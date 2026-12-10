@@ -66,10 +66,9 @@ tensors make each native one (the triangle projections and gates concatenated, t
 22-row single projections cut to 21). It replaced `af2/maps/*.map`, written offline by a value
 search over the checkpoints, and is byte-identical to all ten. The template
 torsions' chi tables are compiled in (`src/chi_tables.cuh`). Chains are joined by `:`. `--template`
-takes `<structure>:<chain>[@<query chain>][+...]` (PDB or mmCIF), each part aligned to its chain by
-the page's own `buildTemplate` in the atom37 layout and merged into the one slot AF2 takes, as the
-page builds it (`1brs.pdb:A+D` is A onto chain 0, D onto chain 1); `--template-search-chains=` with
-`--search` takes the search's best hit per listed chain, as the page's "from the MSA search" does,
+takes up to four comma-separated slots (PDB or mmCIF), tested by `python3 cpp/featurise/af2_template_gate.py`. Within each slot, `buildTemplate` aligns the
+parts to their chains in atom37 layout (`1brs.pdb:A+D` is A onto chain 0, D onto chain 1).
+`--template-search-chains=` with `--search` adds the best hit per listed chain to the first slot,
 and `--job=` reads an AlphaFold 3 job with the page's reader. `af2 --tolerance=<A>` stops early by
 the page's rule (ColabFold's compute_tol between passes, from the second on), and every fold writes
 AlphaFold 3's `<stem>_confidences.json` / `_summary_confidences.json` beside its PDB (expected PAE,
