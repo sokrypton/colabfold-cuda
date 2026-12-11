@@ -800,3 +800,10 @@ compute capability 8.0 to 8.8; `--no-fp8` turns it off with the FP8 forms) is th
   5CAJ at six seeds, same seed against the all-f16 build: 0.03 A, pLDDT +0.06. Four blocks an SM measured: 1.01x (spills).
 - cuBLASLt's int8 batched GEMM measured for the triangle contraction (2026-12-11): 74 TOP/s on the A100 (one algorithm, no tensor-core form) against bf16's 210 TFLOP/s at 512 tokens and 276 at 1,024 - an s8 contraction would need its own kernel and a scale a (channel, row) known before the rows are written; not built.
 - ti8f ablated (2026-12-11, 262,144 rows, 1.73 ms): without the s8 products 1.65, without the f16 products 1.64, without either 1.49, without the per-chunk staging and its barrier 1.33, without all of them 1.07 - the tensor instructions are a seventh of it. Geometries that stage less a row all lose to 4 warps x 3 blocks: 6 x 2 1.81, 8 x 2 1.82, 12 x 1 2.07, 3 x 4 2.25; a third stage (two chunks ahead) 1.77. Left as it is.
+- The blocked triangle on the INT8 kernels (2026-12-11): trii8.cuh and trouti8.cuh take triIn256K's / triangleOutK's rectangle
+  (i0, J, j0, size; not transposed or strided) and null a, b or t2 (no t2: the gating linear's steps are not run). Alone, on
+  both rectangle orientations: a, b and t2 relRMS 7.3e-3..7.8e-3 from the f16 kernel, the whole form's. A 4,096-token fold:
+  trunk 66,909 -> 59,409 ms (triIn256K was 30.9% of it, triangleOutK 11.9%), CA-CA median 3.822 -> 3.819 A, 99.3% in band,
+  pLDDT 61.68 -> 61.78. A scratch build with every 256-channel fold on the blocked path passes the gate (18 ok; its profile
+  at 512 tokens: 384 triInI8K launches for the whole form's 192). Still to take: the b-only and a-only launches each run
+  both planes' MMAs (a and b share a tile's columns).

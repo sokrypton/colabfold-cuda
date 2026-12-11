@@ -4,7 +4,8 @@
 // in the epilogue). A block is 128 rows of the padded plane, the product tile staged 64 rows a round: three blocks an SM
 // as the f16 form, of twice its rows, at half the tensor instructions. (Four blocks an SM - 128 registers - spill, and
 // lose the residual's and the gate's loads ahead of the MMAs: 1.01x where this is 1.22x at 512 tokens, 1.26x at 1,024.)
-// The plain form only (the whole padded plane, a bf16 product, no output bias): rectangles keep triangleOutK.
+// A bf16 product, no output bias; the whole padded plane or a rectangle of it (rm's i0, J, j0 and size, triangleOutK's
+// meaning: the blocked triangle's), not transposed or strided.
 // (included by fused256.cuh, after triangleOutK)
 #pragma once
 #include "../../ef2/src/i8mma.cuh"
@@ -24,7 +25,7 @@ template <int C = 256> constexpr size_t smem() { return Sz<C>::smem; }
 template <class PT, class T2, int C = 256>
 __global__ void __launch_bounds__(NTH, C <= 256 ? 3 : 2)      // (512 channels: the rows' fragments alone are 128 registers)
 triOutI8K(const __nv_bfloat16* __restrict__ prod, const float* __restrict__ cnScale, const float* __restrict__ cnOffset,
-          const unsigned char* __restrict__ Wq, const T2* __restrict__ t2, PT* __restrict__ pair, int L, int Lp) {
+          const unsigned char* __restrict__ Wq, const T2* __restrict__ t2, PT* __restrict__ pair, int L, int Lp, RectMap rm) {
   constexpr int LDW = Sz<C>::LDW;
   constexpr size_t TILE = Sz<C>::TILE, TSM = Sz<C>::TSM, STAGE = Sz<C>::STAGE;
   static_assert(sizeof(PT) == 2, "a 16-bit pair");
@@ -35,12 +36,13 @@ triOutI8K(const __nv_bfloat16* __restrict__ prod, const float* __restrict__ cnSc
   float* stat = (float*)(smem + Sz<C>::MAIN);                 // [XR] mean, [XR] 1/sd, [XR] |max| of the normed row
   float* nsc = stat + 3 * XR;                                 // [C] scale, [C] offset
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3, m = lane >> 3;
-  const size_t plane = (size_t)Lp * Lp, row0 = (size_t)blockIdx.x * R;
+  const size_t plane = rm.J ? rm.size : (size_t)Lp * Lp, row0 = (size_t)blockIdx.x * R;
+  const unsigned Jr = rm.J ? (unsigned)rm.J : (unsigned)Lp;
   for (int c = threadIdx.x; c < C; c += NTH) { nsc[c] = cnScale[c]; nsc[C + c] = cnOffset[c]; }
   unsigned* prs = (unsigned*)(nsc + 2 * C);                   // [R] a row's pair, ~0 for padding
   for (int r = threadIdx.x; r < R; r += NTH) {
     size_t row = row0 + r;
-    unsigned u = (unsigned)row, ii = u / (unsigned)Lp, jj = u - ii * (unsigned)Lp;
+    unsigned u = (unsigned)row, iq = u / Jr, ii = rm.i0 + iq, jj = rm.j0 + (u - iq * Jr);
     prs[r] = row < plane && ii < (unsigned)L && jj < (unsigned)L ? ii * (unsigned)L + jj : ~0u;
   }
   auto issue = [&](int j, int st) {
@@ -220,17 +222,18 @@ template <int C> inline const unsigned char* packed(const half* Wout) {
 }
 // true where it ran: an Ampere card (int8Tensor) whose SM holds three blocks, a bf16 pair
 template <class T2, int C = 256>
-inline bool run(const __nv_bfloat16* prod, const float* sc, const float* of, const half* Wout, const T2* t2, float* pair, int L, int Lp) {
+inline bool run(const __nv_bfloat16* prod, const float* sc, const float* of, const half* Wout, const T2* t2, float* pair, int L, int Lp, RectMap rm = {}) {
   static const int perSm = [] { int dev = 0, v = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&v, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev)); return v; }();
   constexpr int bytes = (int)Sz<C>::smem;
+  const size_t plane = rm.J ? rm.size : (size_t)Lp * Lp;
   static const int sms = [] { int dev = 0, v = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev)); return v; }();
   // (from 1.5 blocks an SM: the f16 form's 64-row blocks are ahead below it - 0.87x at 128 tokens, 0.99x at 144, 1.38x at 160)
   // (512 channels from half a block an SM: 1.11x at 96 tokens, 1.38x at 128, where the f16 form is 0.188 ms)
-  if (!PAIR16 || !int8Tensor() || (size_t)perSm < (C <= 256 ? 3 : 2) * ((size_t)bytes + 1024) || ((size_t)Lp * Lp + R - 1) / R * 2 < (size_t)sms * (C <= 256 ? 3 : 1)) return false;
+  if (!PAIR16 || !int8Tensor() || (size_t)perSm < (C <= 256 ? 3 : 2) * ((size_t)bytes + 1024) || (plane + R - 1) / R * 2 < (size_t)sms * (C <= 256 ? 3 : 1)) return false;
   using PT = __nv_bfloat16;
   static LF_TLS bool attr = false;
   if (!attr) { smemAttr((triOutI8K<PT, T2, C>), bytes); attr = true; }
-  triOutI8K<PT, T2, C><<<(unsigned)(((size_t)Lp * Lp + R - 1) / R), NTH, bytes, STREAM>>>(prod, sc, of, packed<C>(Wout), t2, (PT*)pair, L, Lp);
+  triOutI8K<PT, T2, C><<<(unsigned)((plane + R - 1) / R), NTH, bytes, STREAM>>>(prod, sc, of, packed<C>(Wout), t2, (PT*)pair, L, Lp, rm);
   return true;
 }
 }  // namespace to8

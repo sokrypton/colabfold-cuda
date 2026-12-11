@@ -3,7 +3,8 @@
 // with the LayerNormed rows s8 at a scale a row and the weight tiles s8 at a scale an output column, as transi8.cuh's.
 // The rows s8 are 64 registers for a warp's two 16-row tiles where f16 took 128, and normed a round a tile (34 KB) where
 // the f16 form staged all 128 (68 KB): FOUR blocks an SM where that held two.
-// The plain form only (every channel, a, b and t2 all written, no rectangle): the blocked paths keep triIn256K.
+// Every channel a launch; a, b or t2 may be null (the blocked triangle writes b whole, then a and t2 a rectangle - rm's
+// i0, J, j0 and size, triIn256K's meaning; no transposed or strided rectangle).
 #pragma once
 #include "i8mma.cuh"
 
@@ -26,7 +27,7 @@ template <class PT, class TA, int C = 256, int WARPS = 4>
 __global__ void __launch_bounds__(32 * WARPS, C <= 256 ? 4 : 2)      // (512 channels: the rows' fragments alone are 128 registers)
 triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const float* __restrict__ lnScale,
          const float* __restrict__ lnOffset, const unsigned char* __restrict__ Wq, TA* __restrict__ a, TA* __restrict__ b,
-         half* __restrict__ t2, int n, int np, size_t cs) {
+         half* __restrict__ t2, int n, int np, size_t cs, RectMap rm) {
     constexpr int LDX = Sz<C>::LDX, LDW = Sz<C>::LDW, R = Sz<C, WARPS>::R, NTH = Sz<C, WARPS>::NTH, LDT = Sz<C, WARPS>::LDT, XR = Sz<C, WARPS>::XR;
   constexpr size_t TILE = Sz<C>::TILE, TSM = Sz<C>::TSM, STAGE = Sz<C>::STAGE;
   static_assert(CH * R / 8 == NTH, "a 16-byte piece of a and b a thread");
@@ -36,13 +37,14 @@ triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const f
   TA* Ta = (TA*)(smem + 2 * STAGE);
   TA* Tb = Ta + CH * LDT;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3, m = lane >> 3;
-  const unsigned row0 = blockIdx.x * R, pp = (unsigned)np * (unsigned)np;
+  const unsigned row0 = blockIdx.x * R, pp = rm.J ? (unsigned)rm.size : (unsigned)np * (unsigned)np, Jr = rm.J ? (unsigned)rm.J : (unsigned)np;
   auto pairOf = [&](unsigned q) -> size_t {
     if (q >= pp) return SIZE_MAX;
-    unsigned i = q / (unsigned)np, j = q - i * (unsigned)np;
+    unsigned iq = q / Jr, i = rm.i0 + iq, j = rm.j0 + (q - iq * Jr);
     return i < (unsigned)n && j < (unsigned)n ? (size_t)i * n + j : SIZE_MAX;
   };
-  constexpr int abSteps = C / CH, steps = abSteps + C / NC / 2;
+  constexpr int abSteps = C / CH;
+  const int steps = t2 ? abSteps + C / NC / 2 : abSteps;          // (no t2: the gating linear's steps are not run)
   // step j's two tiles: a/b's projection columns and their gate's, or two of the gating linear's
   auto issue = [&](int j, int st) {
     const int tp = j < abSteps ? j : 2 * abSteps + 2 * (j - abSteps), tq = j < abSteps ? j + abSteps : tp + 1;
@@ -180,8 +182,8 @@ triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const f
         unsigned row = row0 + r8;
         if (row < cs) {
           size_t at = (size_t)(j * CH + ch) * cs + row;
-          *reinterpret_cast<uint4*>(a + at) = *reinterpret_cast<const uint4*>(Ta + ch * LDT + r8);
-          *reinterpret_cast<uint4*>(b + at) = *reinterpret_cast<const uint4*>(Tb + ch * LDT + r8);
+          if (a) *reinterpret_cast<uint4*>(a + at) = *reinterpret_cast<const uint4*>(Ta + ch * LDT + r8);
+          if (b) *reinterpret_cast<uint4*>(b + at) = *reinterpret_cast<const uint4*>(Tb + ch * LDT + r8);
         }
       }
     }
@@ -206,16 +208,17 @@ template <int C = 256> constexpr size_t packedBytes() { return (size_t)Sz<C>::TI
 template <int C = 256> inline void pack(const half* wt, unsigned char* q) { packK<C><<<Sz<C>::TILES * NC, C, 0, STREAM>>>(wt, q); }
 template <class PT, class TA, int C = 256>
 inline void run(const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const unsigned char* Wq,
-                TA* a, TA* b, half* t2, int n, int np, size_t cs) {
+                TA* a, TA* b, half* t2, int n, int np, size_t cs, RectMap rm = {}) {
   static const int sms = [] { int dev, v; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev)); return v; }();
-  const size_t pp = (size_t)np * np;
+  const size_t pp = rm.J ? rm.size : (size_t)np * np;
+  if (rm.J) cs = rm.size;
   auto launch = [&](auto w) {
     constexpr int W = decltype(w)::value;
     static LF_TLS bool attr = false;
     constexpr int bytes = (int)Sz<C, W>::smem;
     if (!attr) { smemAttr((triInI8K<PT, TA, C, W>), bytes); attr = true; }
     triInI8K<PT, TA, C, W><<<(unsigned)((pp + Sz<C, W>::R - 1) / Sz<C, W>::R), Sz<C, W>::NTH, bytes, STREAM>>>(
-      pair, mask, lnScale, lnOffset, Wq, a, b, t2, n, np, cs);
+      pair, mask, lnScale, lnOffset, Wq, a, b, t2, n, np, cs, rm);
   };
   // a pair whose 128-row blocks would not fill the card (to ~1.25 an SM: 128 residues on an A100) in 64-row blocks -
   // 0.095 -> 0.086 ms at 128 residues, 0.073 -> 0.063 at 96; from 160 the 128-row form is ahead (0.099 against 0.118)

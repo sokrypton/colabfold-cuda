@@ -2703,3 +2703,4 @@ configuration difference, not carried state.
   1452 -> 1427 at 512, 7227 -> 6944 at 1,024, 45,010 -> 42,678 at 2,048; IntelliFold-2's 1394.8 -> 1398.3 at 256, 5476 ->
   5448 at 512, 30,338 -> 29,920 at 1,024. Ten other geometries measured behind it (flash.cuh's comment). Not byte-identical
   (the sums' order): Chai-1 on 5CAJ same seed 0.02 / 0.05 / 0.33 / 0.01 A, pLDDT 96.05 -> 96.07. Both gates pass.
+- The fused INT8 transition at 128 channels (AF3's own pair; a scratch copy of ti8f at C = 128, 2026-12-11): 0.596 ms a 262,144 rows against fusedTransitionK's ~0.66 in the fold, the update's relRMS from float64 8.7e-2 (2.4e-2 class at 256 channels). Not built.

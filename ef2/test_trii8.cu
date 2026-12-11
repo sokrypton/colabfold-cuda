@@ -51,7 +51,22 @@ int main(int argc, char** argv) {
     return sqrt(d2 / (n2 + 1e-30));
   };
   const double ea = cmp(a1, a2, (size_t)C * plane, true, "a"), eb = cmp(b1, b2, (size_t)C * plane, true, "b"), et = cmp(t1, t2, plane * C, false, "t2");
-  const int bad = !(ea < 6e-2 && eb < 6e-2 && et < 6e-2);
+  // the blocked triangle's calls: b alone over the plane, then a and t2 over a rectangle (rows [i0, i0 + w) outgoing; columns incoming)
+  double er = 0;
+  for (int inc = 0; inc < 2; ++inc) {
+    const int w = 64, k0 = np >= 128 ? 40 : 0;
+    RectMap rm = inc ? RectMap{0, w, k0, (size_t)np * w} : RectMap{k0, np, 0, (size_t)w * np};
+    for (B16* p : {a1, a2, b1, b2}) CK(cudaMemsetAsync(p, 0, (size_t)C * plane * 2, STREAM));
+    for (half* p : {t1, t2}) CK(cudaMemsetAsync(p, 0, plane * C * 2, STREAM));
+    triIn256K<C, 4, B16, 1, false, B16, 2, MB, half><<<(unsigned)((plane + 127) / 128), 128, smem16, STREAM>>>((float*)x, mk, sc, of, wt, nullptr, b1, nullptr, n, np, plane, nullptr, RectMap{});
+    triIn256K<C, 4, B16, 1, false, B16, 2, MB, half><<<(unsigned)((rm.size + 127) / 128), 128, smem16, STREAM>>>((float*)x, mk, sc, of, wt, a1, nullptr, t1, n, np, plane, nullptr, rm);
+    tri8::run<B16, B16, C>((float*)x, mk, sc, of, wq, nullptr, b2, nullptr, n, np, plane);
+    tri8::run<B16, B16, C>((float*)x, mk, sc, of, wq, a2, nullptr, t2, n, np, plane, rm);
+    CK(cudaStreamSynchronize(STREAM)); CK(cudaGetLastError());
+    printf(" %s rectangle:\n", inc ? "incoming" : "outgoing");
+    er = std::max({er, cmp(a1, a2, (size_t)C * rm.size, true, "a"), cmp(b1, b2, (size_t)C * plane, true, "b"), cmp(t1, t2, rm.size * C, false, "t2")});
+  }
+  const int bad = !(ea < 6e-2 && eb < 6e-2 && et < 6e-2 && er < 6e-2);
   cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
   std::vector<float> ta, tb;
   for (int r = 0; r < reps; ++r)

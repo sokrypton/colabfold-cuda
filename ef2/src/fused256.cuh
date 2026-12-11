@@ -105,7 +105,7 @@ void triIn256Form(const float* pair, const float* mask, const std::string& Tn, T
       CK(cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
       return (size_t)perSm >= 4 * (tri8::smem() + 1024);
     }();
-    if (int8Tensor() && four && !rm.J && !rm.T && rm.ab0 == 0 && rm.ab1 < 0 && a && b && t2) {
+    if (int8Tensor() && four && !rm.T && rm.ab0 == 0 && rm.ab1 < 0 && (!rm.J || !rm.stride || rm.stride == rm.size) && (a || b)) {
       static std::map<std::string, const unsigned char*> wqCache;
       static const bool wqHook = (FORGET_HOOKS.push_back([] { wqCache.clear(); }), true);
       (void)wqHook;
@@ -116,7 +116,7 @@ void triIn256Form(const float* pair, const float* mask, const std::string& Tn, T
         qit = wqCache.emplace(Tn, d).first;
       }
       const unsigned char* wq = qit->second;
-      WITH_PAIR_T(tri8::run<PT, TA>(pair, mask, F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"), wq, a, b, t2, n, np, cs));
+      WITH_PAIR_T(tri8::run<PT, TA>(pair, mask, F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"), wq, a, b, t2, n, np, cs, rm));
       return;
     }
   }
