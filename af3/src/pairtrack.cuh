@@ -798,6 +798,20 @@ inline bool bf16Tensor() {         // bf16 MMA: Ampere on (a T4's contraction st
 #include "triingemm.cuh"
 #include "fp8host.cuh"
 #include "tin90.cuh"       // (Hopper: the triangle input kernel on wgmma)
+// ...and, for the family's 256-channel models (Protenix-2, Chai-1, IntelliFold-2, OpenDDE, Mol-1), ESMFold2's: its trunk is this
+// pairformer at 256 channels, the weights under the same names. Its headers find their weights through these, and its pool
+// (ESMFold2's own build has both already - ef2/src/ops.cuh, included ahead of this file there - and never takes this file's branch)
+#ifndef LF_EF2_BUILD
+#define TRI90_F(n) W(n)
+#define TRI90_FH(n) Wh(n)
+template <class T> T* wpool(size_t n) {
+  static LF_TLS char* chunk = nullptr; static LF_TLS size_t used = 0, have = 0;
+  const size_t bytes = (n * sizeof(T) + 255) / 256 * 256;
+  if (used + bytes > have) { have = std::max<size_t>(bytes, (size_t)16 << 20); CK(cudaMalloc(&chunk, have)); used = 0; }
+  T* p = (T*)(chunk + used); used += bytes; return p;
+}
+#endif
+#include "../../ef2/src/pair90.cuh"
 
 // ---------------------------------------------------------------- the triangle multiplication in blocks
 // A RECTANGLE of the padded pair space - rows [i0, i0 + I), columns [j0, j0 + J) - with q = (i - i0) J
@@ -1188,6 +1202,19 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
         using F8 = __nv_fp8_e4m3;
         F8* a8 = scratch<F8>("tri.a8", cs8 * C); F8* b8 = scratch<F8>("tri.b8", cs8 * C);
         __nv_bfloat16* pb = scratch<__nv_bfloat16>("tri.pbf", cs8 * C);
+        // (a Hopper card at 256 channels: ESMFold2's kernels - ef2/src/triin90.cuh, pair90.cuh - the planes e4m3 in one allocation, the
+        // output kernel making the gate itself; as ef2/src/trunk.cuh calls them)
+        // (a GH200, trunk ms warm: Protenix-2 301 -> 246 at 256 tokens, 1,220 -> 1,020 at 512; Chai-1 216 -> 196, 913 -> 835. 5CAJ
+        // with its alignment, the old kernels against these: Protenix-2 pLDDT 94.90 / 94.89 and 0.04 A apart, Chai-1 93.76 / 93.77
+        // and 0.04 A)
+        if (C == tri90::CZ && PAIR16 && fp8TriHopper() && tri90::use(n) && into(pair) == pair) {
+          uint8_t* ab8 = scratch<uint8_t>("tri.ab90f8", 2 * cs8 * C);
+          tri90::triIn(pair, MASK_ALL_ONES ? nullptr : mask, pre + ".", ab8, nullptr, n, np8, !outgoing, true);
+          if (outgoing) triContractTN(np8, cs8, C, 1.f, ab8, ab8 + cs8 * C, pb, true);
+          else triContractTN(np8, cs8, C, 1.f, ab8 + cs8 * C, ab8, pb, true);
+          tri90::triOutGated(pb, pair, n, np8, pre + ".");
+          return;
+        }
         RectMap rm; rm.T = !outgoing;
         wideWidth(C, [&](auto width) {
           constexpr int CC = decltype(width)::value, WO = 4;

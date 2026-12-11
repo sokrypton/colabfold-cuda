@@ -11,6 +11,12 @@
 #include <cuda_bf16.h>
 #include <utility>
 
+// the weights by name: ESMFold2's own accessors, or - where af3/src/pairtrack.cuh includes these kernels for its family's 256-channel
+// models - that build's, defined before the include (the names after the block's prefix are the same in both)
+#ifndef TRI90_F
+#define TRI90_F(n) F(n)
+#define TRI90_FH(n) Fh(n)
+#endif
 namespace tri90 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
 #define LF_TRI90 1
@@ -534,15 +540,16 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ Para
 // the weights packed for the kernel: [NBLK * 64 (n)][CZ (k)] f16, k contiguous. Block b < 16: rows 0-31 plane channels 32 b .. +31's gates,
 // rows 32-63 their projections (plane channel ch < CZ is a's ch, else b's ch - CZ; Wpg's columns are the projection then the gate, a and b
 // interleaved: column 2 c + {0 a, 1 b}). Block 16 + g: the gating linear's (Wg) output channels 64 g .. +63.
-__global__ void packK(const half* __restrict__ Wpg, const half* __restrict__ Wg, half* __restrict__ out) {
+// (Wp, Wgate: the projection's and the gate's [CZ (k)][2 CZ] - two weights where it took their columns concatenated, so the
+// AlphaFold 3 family's 256-channel models, whose build has no such concatenation, pack the same way)
+__global__ void packK(const half* __restrict__ Wp, const half* __restrict__ Wgate, const half* __restrict__ Wg, half* __restrict__ out) {
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= (size_t)NBLK * 64 * CZ) return;
   const int k = (int)(e % CZ), n = (int)(e / CZ);
   half v;
   if (n < NAB * 64) {
     const int b = n / 64, r = n % 64, ch = 32 * b + (r & 31), ab = ch >= CZ, c = ch & (CZ - 1);
-    const int col = 2 * c + ab + (r < 32 ? 2 * CZ : 0);
-    v = Wpg[(size_t)k * 4 * CZ + col];
+    v = (r < 32 ? Wgate : Wp)[(size_t)k * 2 * CZ + 2 * c + ab];
   } else {
     v = Wg[(size_t)k * CZ + (n - NAB * 64)];
   }
@@ -613,11 +620,9 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
   (void)hook;
   half*& wp = packed[Tn];
   if (!wp) {
-    std::string pg = concatColumns("f/" + Tn + "projectionGate~", CZ, {{"f/" + Tn + "projection", 2 * CZ, false},
-                                                                      {"f/" + Tn + "gate", 2 * CZ, false}});
     wp = wpool<half>((size_t)NBLK * 64 * CZ);
     const size_t e = (size_t)NBLK * 64 * CZ;
-    packK<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(Wh(pg), Fh(Tn + "gatingLinear"), wp);
+    packK<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(TRI90_FH(Tn + "projection"), TRI90_FH(Tn + "gate"), TRI90_FH(Tn + "gatingLinear"), wp);
   }
   // (f8: the products e4m3 too - the blocks without the gating linear's, at the largest power-of-two scale that keeps them in range)
   static std::map<std::string, std::pair<uint8_t*, float>> packed8;
@@ -651,7 +656,7 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
   else p.tm_ab = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, ab, {gd.pc, gd.pr, (uint64_t)2 * CZ}, {gd.pc * 2, gd.pc * gd.pr * 2}, {64, 1, 32}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.tm_t2 = p.tm_ab;       // (with no t2 it is only prefetched, and driver 535 refuses to encode a null address)
   if (t2) p.tm_t2 = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, t2, {(uint64_t)CZ, gd.pc, gd.pr}, {(uint64_t)CZ * 2, gd.pc * CZ * 2}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.mask = mask; p.mt = transpose; p.gamma = F(Tn + "leftNormInputScale"); p.beta = F(Tn + "leftNormInputOffset");
+  p.mask = mask; p.mt = transpose; p.gamma = TRI90_F(Tn + "leftNormInputScale"); p.beta = TRI90_F(Tn + "leftNormInputOffset");
   p.nr = (int)gd.nr; p.nc = (int)gd.nc; p.tiles_j = (int)((gd.pc + BJ - 1) / BJ); p.num_tiles = (int)((gd.pr + BI - 1) / BI) * p.tiles_j; p.eps = 1e-5f;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const unsigned grid = (unsigned)std::min(p.num_tiles, sms);

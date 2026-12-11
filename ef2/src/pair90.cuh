@@ -669,14 +669,14 @@ inline void transition(float* pair, size_t P, const std::string& Tn) {
   static const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
   (void)hook;
   auto& wp = packed[Tn];
-  if (!wp.first) wp = { transposed(Fh(Tn + "transition1"), CZ, 2 * TI), transposed(Fh(Tn + "transition2"), TI, CZ) };   // [2I][C], [C][I]
+  if (!wp.first) wp = { transposed(TRI90_FH(Tn + "transition1"), CZ, 2 * TI), transposed(TRI90_FH(Tn + "transition2"), TI, CZ) };   // [2I][C], [C][I]
   using tc5a::map3;
   TParams p;
   p.tm_w1 = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wp.first, {(uint64_t)CZ, (uint64_t)2 * TI, 1}, {(uint64_t)CZ * 2, (uint64_t)2 * TI * CZ * 2},
                  {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.tm_w2 = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wp.second, {(uint64_t)TI, (uint64_t)CZ, 1}, {(uint64_t)TI * 2, (uint64_t)CZ * TI * 2},
                  {64, 256, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.x = pair; p.gamma = F(Tn + "inputLayerNormScale"); p.beta = F(Tn + "inputLayerNormOffset");
+  p.x = pair; p.gamma = TRI90_F(Tn + "inputLayerNormScale"); p.beta = TRI90_F(Tn + "inputLayerNormOffset");
   p.P = (long long)P; p.num_tiles = (int)((P + T_BM - 1) / T_BM); p.eps = 1e-5f; p.inv = 1.f;
   // (the e4m3 up-projections where the card's FP8 forms are on - a bf16 pair on Hopper; --no-fp8 off)
   const bool w8 = PAIR16 && fp8TriHopper();
@@ -709,14 +709,14 @@ inline void triOut(const __nv_bfloat16* prod, const half* t2, float* pair, int L
   static const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
   (void)hook;
   half*& wo = packed[Tn];
-  if (!wo) wo = transposed(Fh(Tn + "outputProjection"), CZ, CZ);   // [n][k]
+  if (!wo) wo = transposed(TRI90_FH(Tn + "outputProjection"), CZ, CZ);   // [n][k]
   using tc5a::map3;
   const uint64_t NP = (uint64_t)Lp;
   OParams p;
   p.tm_x = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod, {NP, NP, (uint64_t)CZ}, {NP * 2, NP * NP * 2}, {64, 1, 64}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.tm_wo = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wo, {(uint64_t)CZ, (uint64_t)CZ, 1}, {(uint64_t)CZ * 2, (uint64_t)CZ * CZ * 2}, {64, 64, 1},
                  CU_TENSOR_MAP_SWIZZLE_128B);
-  p.t2 = t2; p.pair = pair; p.gamma = F(Tn + "centerNormScale"); p.beta = F(Tn + "centerNormOffset");
+  p.t2 = t2; p.pair = pair; p.gamma = TRI90_F(Tn + "centerNormScale"); p.beta = TRI90_F(Tn + "centerNormOffset");
   p.L = L; p.Lp = Lp; p.tiles_j = (Lp + BJ - 1) / BJ; p.num_tiles = (Lp + BI - 1) / BI * p.tiles_j; p.eps = 1e-5f;
   const unsigned grid = (unsigned)std::min(p.num_tiles, smCount());
   auto launch = [&](auto kernel) {
@@ -734,8 +734,8 @@ inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
   half*& wp = packed[Tn];
   if (!wp) {                                              // [2 CZ (n)][CZ (k)]: W_og's output rows, then W_o's
     wp = wpool<half>((size_t)2 * CZ * CZ);
-    transposeHK<<<(unsigned)((CZ * CZ + 255) / 256), 256, 0, STREAM>>>(Fh(Tn + "gatingLinear"), CZ, CZ, wp);
-    transposeHK<<<(unsigned)((CZ * CZ + 255) / 256), 256, 0, STREAM>>>(Fh(Tn + "outputProjection"), CZ, CZ, wp + (size_t)CZ * CZ);
+    transposeHK<<<(unsigned)((CZ * CZ + 255) / 256), 256, 0, STREAM>>>(TRI90_FH(Tn + "gatingLinear"), CZ, CZ, wp);
+    transposeHK<<<(unsigned)((CZ * CZ + 255) / 256), 256, 0, STREAM>>>(TRI90_FH(Tn + "outputProjection"), CZ, CZ, wp + (size_t)CZ * CZ);
   }
   using tc5a::map3;
   const Grid gd = grid(L, Lp);
@@ -745,7 +745,7 @@ inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
   p.tm_w = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wp, {(uint64_t)CZ, (uint64_t)2 * CZ, 1}, {(uint64_t)CZ * 2, (uint64_t)2 * CZ * CZ * 2}, {64, 32, 1},
                 CU_TENSOR_MAP_SWIZZLE_128B);
   p.tm_o = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, gd.nc, gd.nr}, {(uint64_t)CZ * 2, gd.nc * CZ * 2}, {64, 16, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.gi = F(Tn + "leftNormInputScale"); p.bi = F(Tn + "leftNormInputOffset"); p.go = F(Tn + "centerNormScale"); p.bo = F(Tn + "centerNormOffset");
+  p.gi = TRI90_F(Tn + "leftNormInputScale"); p.bi = TRI90_F(Tn + "leftNormInputOffset"); p.go = TRI90_F(Tn + "centerNormScale"); p.bo = TRI90_F(Tn + "centerNormOffset");
   p.pair = pair; p.nr = (int)gd.nr; p.nc = (int)gd.nc; p.tiles_j = (int)((gd.pc + BJ - 1) / BJ); p.num_tiles = (int)((gd.pr + BI - 1) / BI) * p.tiles_j; p.eps = 1e-5f;
   const unsigned grid = (unsigned)std::min(p.num_tiles, smCount());
   static bool attr = false;

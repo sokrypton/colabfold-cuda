@@ -2,6 +2,7 @@
 // with (ef2/oracle.py). Shared infrastructure - the exported model file, device weights,
 // scratch, cuBLAS - is af3's.
 #pragma once
+#define LF_EF2_BUILD 1      // (af3/src/pairtrack.cuh: this build brings its own weight accessors and pool to ef2/src/pair90.cuh)
 #include "../../af3/src/common.cuh"
 
 inline bool FAST = false;

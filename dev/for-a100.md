@@ -52,6 +52,16 @@ branch when there are any. Measurements and dead ends are in `dev/af3.md` ("Hopp
   took every AF3 gain; Protenix-2, Chai-1, IntelliFold-2, OpenDDE and Mol-1 have a **256-channel** pair (ESMFold2's
   width) and gained 2-7%.
 
+## Protenix-2 and Chai-1 are ESMFold2's trunk (2026-12-11, commit after 768949d)
+
+Their pair is 256 channels and the triangle's weights have the same names as ESMFold2's, so on Hopper they now run
+ESMFold2's triangle kernels (Protenix-2's trunk -18%, Chai-1's -9%, 5CAJ unchanged to 0.04 A). The plumbing is small and may
+be the same for you: `ef2/src/triin90.cuh` / `pair90.cuh` read weights through `TRI90_F` / `TRI90_FH`, and
+`af3/src/pairtrack.cuh` defines those as `W` / `Wh` and includes them. If your A100 work makes an ESMFold2 256-channel
+kernel faster (transi8, or anything for its triangle), check whether `cf-af3 --model=protenix2` and `--model=chai1` can
+take it the same way - `git show` that commit for the pattern. Mol-1 (448), OpenDDE (384) and IntelliFold-2 (512) have
+other widths and nothing new.
+
 ## Cautions
 
 - Issue #19: on sm_89, BioEmu2's FP8 path moved a thresholded ensemble observable by 38% of samples for ~2% speed. A
