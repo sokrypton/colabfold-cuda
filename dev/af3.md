@@ -2782,3 +2782,11 @@ NUMBER of launches, and every fusion needs a GEMM of our own that matches cuBLAS
 ~33 MB of tiles into shared memory in the ~2.5 us it has after its launch, several times the rate any TMA ring here has
 reached, so that is the thing to learn before writing one. Also measured and closed this round: a fourth ring stage for
 `flash90` in the room the gate's tiles left (trunk 406.7 -> 405.4 ms at 512 tokens: nothing).
+
+**Taken: the transition's DOWN projection as an FP8 GEMM** (diffusion.cuh, where the card's FP8 forms are on): the 1,536-wide
+SwiGLU kernel writes its gated output e4m3 at x4 (a flag, `SWIGLU_E8`), the weight is e4m3, cuBLASLt multiplies them into the
+f16 residual. The fold: 320 -> 316 ms at 256 tokens, 488 -> 486 at 384, 717 -> 709 at 512, 2,597 -> 2,593 at 1,024 (the
+diffusion 210.6 -> 207.3, 282.0 -> 272.4, 431.7 -> 427.1). 5CAJ with its alignment, three seeds, same seed against the exact
+fold: 0.01 / 0.01 / 0.00 A, pLDDT 95.21 / 95.36 / 95.31 against 95.24 / 95.34 / 95.31. The gate passes unchanged.
+(🔴 its first version asked for `krows == grows` and so never ran at 261 tokens, whose rows are padded - the three seeds read
+0.00 A because the files were byte-identical. A same-seed 0.00 A at an 8-bit form means the form did not run.)

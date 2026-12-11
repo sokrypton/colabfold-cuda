@@ -1421,8 +1421,37 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     bool up; std::string w1 = upGatedTransition1(B, C, I, up);
     if (grows) {
       linear<T, T>(at(tn, C), at(wide, (size_t)(up ? 3 : 2) * I), grows, C, up ? 3 * I : 2 * I, w1);
-      swiglu<T>(at(wide, (size_t)(up ? 3 : 2) * I), at(gated, I), krows, I, up);
-      linear<T, T>(at(gated, I), at(proj, C), grows, I, C, B + ".ffwTransition2");
+      // (a Hopper card's FP8 forms: the down projection an e4m3 GEMM - the gated activation written e4m3 at x4 by the SwiGLU, the
+      // weight e4m3. Emulated, both are free in the fold - 5CAJ 0.00-0.02 A from the exact one at the same seed, dev/af3.md - and
+      // cuBLASLt's FP8 GEMM is ~1 us a call ahead of the f16 one at these shapes)
+      bool down8 = false;
+      if constexpr (std::is_same_v<T, half>) {
+        static const bool on = fp8TriHopper() && !(getenv("AF3_DOWN8") && !atoi(getenv("AF3_DOWN8")));
+        if (on && !tok && I == 1536 && krows >= 64) {      // (the padded rows past krows: bytes nobody reads the products of)
+          static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
+          static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
+          (void)hook;
+          const half* w2 = Wh(B + ".ffwTransition2");
+          auto& w8 = packed8[w2];
+          if (!w8.first) {                                   // [C (n)][I (k)] e4m3 at a power of two
+            const half* km = ptc::kMajor(w2, I, C);
+            const size_t e = (size_t)I * C;
+            const float mx = tri90::absMaxH(km, e);
+            w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+            w8.first = tri90_wpool8(e);
+            tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
+          }
+          SWIGLU_E8 = 4.f;
+          swiglu<T>(wide, gated, krows, I, up);
+          SWIGLU_E8 = 0.f;
+          fp8GemmTN(C, (int)grows, I, 1.f / (4.f * w8.second), w8.first, I, 0, gated, I, 0, proj, C, 0, 1, CUDA_R_16F);
+          down8 = true;
+        }
+      }
+      if (!down8) {
+        swiglu<T>(at(wide, (size_t)(up ? 3 : 2) * I), at(gated, I), krows, I, up);
+        linear<T, T>(at(gated, I), at(proj, C), grows, I, C, B + ".ffwTransition2");
+      }
     }
   }
   // the last block's transition residual

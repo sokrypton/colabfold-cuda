@@ -134,7 +134,7 @@ void layerNormDual2(const TI* in, TO* out0, TO* out1, size_t rows, int C,
 template <class T, bool UP = false, int I_CONST = 0>
 __global__ void __launch_bounds__(I_CONST == 512 ? 64 : (I_CONST == 256 || I_CONST == 1024) ? 128 : I_CONST == 1536 ? 192 : I_CONST == 3072 ? 384 : 256,
                                   (I_CONST == 256 || I_CONST == 512 || I_CONST == 1024) ? 16 : I_CONST == 1536 ? 10 : I_CONST == 3072 ? 5 : 8)
-swigluK(const T* __restrict__ wide, T* __restrict__ gated, size_t rows, int I, int shift = 0) {
+swigluK(const T* __restrict__ wide, T* __restrict__ gated, size_t rows, int I, int shift = 0, float e8 = 0.f) {
   const int II = I_CONST > 0 ? I_CONST : I, L = UP ? 3 * II : 2 * II;
   if constexpr (std::is_same_v<T, half>) {
     if constexpr (I_CONST == 256) {
@@ -169,9 +169,12 @@ swigluK(const T* __restrict__ wide, T* __restrict__ gated, size_t rows, int I, i
         float2 g = __half22float2(a2[k]), v = __half22float2(b2[k]);
         float x = g.x * sigmH(g.x) * v.x, y = g.y * sigmH(g.y) * v.y;
         if constexpr (UP) { float2 w = __half22float2(u2[k]); x *= w.x; y *= w.y; }
-        o2[k] = __floats2half2_rn(x, y);
+        if (e8 > 0.f) { const __nv_fp8x2_e4m3 e(make_float2(x * e8, y * e8)); ((uint16_t*)&o)[k] = *reinterpret_cast<const uint16_t*>(&e); }
+        else o2[k] = __floats2half2_rn(x, y);
       }
-      *(uint4*)(gated + t) = o;
+      // (e8: the gated activation e4m3 at that scale, a byte an element at the element's index - the FP8 down projection's operand)
+      if (e8 > 0.f) *(uint2*)((uint8_t*)gated + t) = make_uint2(o.x, o.y);
+      else *(uint4*)(gated + t) = o;
       return;
     }
     if (I_CONST || (I & 7) == 0) {      // eight halves (16 bytes) a thread
@@ -246,6 +249,7 @@ swigluK(const T* __restrict__ wide, T* __restrict__ gated, size_t rows, int I, i
   gated[t] = fromF<T>(v);
 }
 // the launch: an eighth of the threads for the vector path
+inline LF_TLS float SWIGLU_E8 = 0.f;      // (set around a call: the 1,536-wide f16 form writes e4m3 at this scale)
 template <class T>
 void swiglu(const T* wide, T* gated, size_t rows, int I, bool up = false) {
   size_t work = std::is_same_v<T, half> && (I & 7) == 0 ? rows * I / 8
@@ -257,7 +261,7 @@ void swiglu(const T* wide, T* gated, size_t rows, int I, bool up = false) {
       if (I == 256 && rows > 0) { swigluK<T, U, 256><<<(unsigned)((rows + 3) / 4), 128, 0, STREAM>>>(wide, gated, rows, 256); return; }
       if (I == 512 && rows > 0) { swigluK<T, U, 512><<<(unsigned)rows, 64, 0, STREAM>>>(wide, gated, rows, 512); return; }
       if (I == 1024 && rows > 0) { swigluK<T, U, 1024><<<(unsigned)rows, 128, 0, STREAM>>>(wide, gated, rows, 1024); return; }
-      if (I == 1536 && rows > 0) { swigluK<T, U, 1536><<<(unsigned)rows, 192, 0, STREAM>>>(wide, gated, rows, 1536); return; }
+      if (I == 1536 && rows > 0) { swigluK<T, U, 1536><<<(unsigned)rows, 192, 0, STREAM>>>(wide, gated, rows, 1536, 0, SWIGLU_E8); return; }
       if (I == 2048 && rows > 0) { swigluK<T, U, 2048><<<(unsigned)rows, 256, 0, STREAM>>>(wide, gated, rows, 2048); return; }
       if (I == 3072 && rows > 0) { swigluK<T, U, 3072><<<(unsigned)rows, 384, 0, STREAM>>>(wide, gated, rows, 3072); return; }
       if (I >= 8 && (I & (I - 1)) == 0) {
@@ -813,6 +817,7 @@ template <class T> T* wpool(size_t n) {
 #endif
 #include "../../ef2/src/pair90.cuh"
 #include "gin256.cuh"      // (Hopper: the grid attention's input projection at 256 channels)
+inline uint8_t* tri90_wpool8(size_t n) { return wpool<uint8_t>(n); }
 
 // ---------------------------------------------------------------- the triangle multiplication in blocks
 // A RECTANGLE of the padded pair space - rows [i0, i0 + I), columns [j0, j0 + J) - with q = (i - i0) J
