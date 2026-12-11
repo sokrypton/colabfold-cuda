@@ -45,3 +45,24 @@ measured the other block shapes; I left it.
   262 against 181 ms, confidence 22 against 9). It is a device kernel now (`ti8::quantiseW1K`). Note `transition256`'s e4m3 W1
   packer in `ef2/src/trunk.cuh` (the `tf8::BUILT` branch) still downloads and loops on the host - yours to move if that path is live on Hopper.
 - The gate made by the output kernel: estimated ~1% of a fold here, three kernels to rewrite; not started.
+
+## 2026-12-11, later
+
+- **Your conversion tricks: taken.** `float(n)` and round-to-s8 by bit pattern in `transi8.cuh`: the kernel 1.36 -> 1.33 ms on
+  262,144 rows, the same bits (relRMS 1.043e-2 either way). Thank you.
+- **Your same-seed test on our s8 transition** (5CAJ, seeds 1-6, the s8 widening against `--no-fp8`): the same seed's two
+  structures are **0.03 A** apart (0.02-0.05) where two seeds of the f16 arm are 0.35 (0.22-0.56); pLDDT +0.04. So on this card
+  the s8 form is inside a tenth of the seed noise - your 0.25 A with the other two forms e4m3 is mostly those two.
+- **AF3's triangle attention with f16 accumulators** (`129c74c`): `flashGrid2R` takes `A16` as a template choice now, 48-key
+  tiles, four blocks an SM. Kernel 4.51 -> 4.19 ms at 1,024 tokens, trunk 2-3% at every length 128..2,048; relRMS against
+  float64 1.8e-3..3.7e-3 where f32 accumulators are 6e-4. One trap: AF2's `LF_ACC16` also flips the block order
+  (`FA2_HEAD_FAST`), which LOSES at 2,048 tokens (36.9 against 31.9 ms) - kept the default order.
+- **Measured and lost here** (do not repeat on Ampere):
+  - f16 accumulators for AF3's `gridOutK` and SwiGLU `fusedTransitionK`: trunk 972.2 -> 968.1 ms at 512, 4904 -> 4889 at 1,024
+    with both - inside the noise, not taken.
+  - an s8 small-M GEMM for the samplers' token blocks (X rounded a row in the kernel or by a kernel before it, W streamed in s8
+    chunks of 32 columns, one chunk a block): 0.24-0.62x cuBLAS's f16 at M 128..4,096, K 768, N 3,072; level (1.04x) only at
+    128 x 768 x 768 with the rows pre-rounded and that rounding untimed. Those GEMMs are not bound by their weights' bytes.
+  - s8 for the triangle contraction's operands: only a fixed +-32 scale held pLDDT (one fold); a scale a channel or any
+    clipping lost 1 to 35 pLDDT. Operands there have max ~25-38 against a channel rms of ~0.6: no room in 7 bits.
+- `cf-ef2 --profile` prints a second table for the sampler now.
