@@ -2663,3 +2663,7 @@ configuration difference, not carried state.
 - **...and their triangle output (trouti8.cuh, inside triangleOutRun at 256 channels)**: trunk Protenix-2 575 -> 564 ms
   (256), 2161 -> 2115 (512), 10755 -> 10552 (1,024); Chai-1 405 -> 399, 1578 -> 1543, 7777 -> 7591. 5CAJ same seed against
   the f16 build: 0.03 A and 0.07 A, pLDDT unchanged.
+- **gridi8: one launch a chunk** - the raw bias of every pair comes with the first chunk's launch (its blocks outside the
+  chunk take the LN and the bias step alone), the bias layout after it; the separate bias launch normed every pair a
+  second time. Byte-identical. Trunk: Protenix-2 564 -> 547 (256), 2115 -> 2060 (512), 10552 -> 10440 (1,024); Chai-1
+  399 -> 387, 1543 -> 1502, 7591 -> 7533; IntelliFold-2 1666 -> 1636, 6797 -> 6700.

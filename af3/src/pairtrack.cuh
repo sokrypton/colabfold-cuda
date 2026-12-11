@@ -1977,10 +1977,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   bool headMajor = false, normTransposed = false;
   if (i8In) {
     const std::string qk = qkvgWeight(pre, C, Wd, true), wb = paddedColumns(pre + ".pairBiasProjection", C, heads, 16);
-    // (the bias of every pair first: a launch with an empty window does the LN and the bias step alone)
+    // (the bias of every pair by the first chunk's launch, below: its blocks outside the chunk take the LN and the bias step alone)
     gi8::byWidth(C, [&](auto c) { constexpr int CW = decltype(c)::value;
       wq8 = i8Packed(pre + ".gi8", gi8::packedBytes<CW>(4 * Wd), [&](unsigned char* d) { gi8::pack<CW>(Wh(qk), 4 * Wd, Wh(wb), d); });
-      gi8::run<__nv_bfloat16, CW>(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), wq8, nullptr, raw, heads, n, false, 0, pairs, 0, 0, 4 * Wd);
       return 0; });
   } else if (!streamNorm) {
     if constexpr (std::is_same_v<T, half>) {
@@ -2005,12 +2004,15 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   int stride = (n + 7) / 8 * 8;
   constexpr bool fast = std::is_same_v<T, half>;
   T* bias = scratch<T>("grid.bias", (size_t)heads * n * stride);
-  if (headMajor)
-    biasLayoutHeadMajorK<T><<<blocks((size_t)heads * n * stride), 256, 0, STREAM>>>(
-      raw, bias, n, stride, heads, tr && swapBias, fast ? LOG2E : 1.f);
-  else
-    biasLayoutK<T><<<blocks((size_t)heads * n * stride), 256, 0, STREAM>>>(
-      raw, bias, n, stride, heads, tr && swapBias, fast ? LOG2E : 1.f);
+  auto layBias = [&] {
+    if (headMajor)
+      biasLayoutHeadMajorK<T><<<blocks((size_t)heads * n * stride), 256, 0, STREAM>>>(
+        raw, bias, n, stride, heads, tr && swapBias, fast ? LOG2E : 1.f);
+    else
+      biasLayoutK<T><<<blocks((size_t)heads * n * stride), 256, 0, STREAM>>>(
+        raw, bias, n, stride, heads, tr && swapBias, fast ? LOG2E : 1.f);
+  };
+  if (!i8In) layBias();        // (the INT8 form's raw bias comes with its first chunk's launch)
   std::string qkvg = qkvgWeight(pre, C, Wd, true);
   const float* gateBias = hasW(pre + ".gatingQueryBias") ? W(pre + ".gatingQueryBias") : nullptr;
   const float* outBias = hasW(pre + ".outputProjectionBias") ? W(pre + ".outputProjectionBias") : nullptr;
@@ -2056,8 +2058,12 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     if (i8In) {
       if constexpr (std::is_same_v<T, half>)
         gi8::byWidth(C, [&](auto c) { constexpr int CW = decltype(c)::value;
-          gi8::run<__nv_bfloat16, CW>(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), wq8, qkvgOut, nullptr, heads, n, tr,
-                                      r0 * n, prs, r0 * n, r0 * n + prs, 4 * Wd);
+          if (r0 == 0) {
+            gi8::run<__nv_bfloat16, CW>(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), wq8, qkvgOut, raw, heads, n, tr,
+                                        0, pairs, 0, prs, 4 * Wd);
+            layBias();
+          } else gi8::run<__nv_bfloat16, CW>(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), wq8, qkvgOut, nullptr, heads, n, tr,
+                                           r0 * n, prs, r0 * n, r0 * n + prs, 4 * Wd);
           return 0; });
     } else linear<T, T>(act, qkvgOut, prs, C, 4 * Wd, qkvg);
     if (gateBias) addGateBiasK<T><<<blocks(prs * Wd), 256, 0, STREAM>>>(qkvgOut, gateBias, prs, Wd);
