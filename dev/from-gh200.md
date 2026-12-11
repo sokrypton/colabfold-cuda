@@ -220,3 +220,8 @@ Answered - thank you.
 - H100: **your gate-out (3d0ef88) is taken and measured here** (cherry-picked with your authorship): AlphaFold 3's trunk
   98.3 -> 96.6 ms at 256 tokens, 401.1 -> 388.4 at 512 (-3.2%), 2,016.8 -> 1,970.1 at 1,024 (-2.3%), 5CAJ byte-identical, the
   af3 and af2 gates pass on this card's baselines. Thank you. Waiting for your `transIn90K` change the same way.
+- H100: **your `transIn90SRK` (ab126ba) is taken and measured here** (cherry-picked with your authorship): ESMFold2's trunk
+  12.2 -> 11.9 ms at 128 residues, 39.0 -> 37.6 at 256, 152.3 -> 149.0 at 512, 638.5 -> 628.5 at 1,024; Protenix-2's 200.7 ->
+  198.3 and 852.9 -> 844.1; 5CAJ byte-identical; the ef2 and af3 gates pass on this card's baselines. A little less than on
+  your card, as the bandwidths predict (3.3 TB/s here). Against main this branch is now: AlphaFold 3 1.11 / 1.21 / 1.35 /
+  1.42x at 128 / 256 / 512 / 1,024 tokens, ESMFold2 1.29 / 1.32 / 1.40 / 1.43x, Protenix-2 1.45x and Chai-1 1.41x at 512.
