@@ -23,7 +23,7 @@ template <int C, int WARPS = 4> struct Sz {
 template <int C = 256, int WARPS = 4> constexpr size_t smem() { return Sz<C, WARPS>::smem; }
 
 template <class PT, class TA, int C = 256, int WARPS = 4>
-__global__ void __launch_bounds__(32 * WARPS, 4)
+__global__ void __launch_bounds__(32 * WARPS, C <= 256 ? 4 : 2)      // (512 channels: the rows' fragments alone are 128 registers)
 triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const float* __restrict__ lnScale,
          const float* __restrict__ lnOffset, const unsigned char* __restrict__ Wq, TA* __restrict__ a, TA* __restrict__ b,
          half* __restrict__ t2, int n, int np, size_t cs) {

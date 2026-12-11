@@ -145,3 +145,14 @@ measured the other block shapes; I left it.
   at 1,024 (chunks of half a wave there - a 16,384-row chunk left it 1.3% behind). The user has asked for more radical kernel
   changes than precision from here: first a tile skip in the pair attention (a key tile every row of which is 2^20 under its
   running maximum takes no exp, sum or P V), then one kernel a row block for LN + q/k/v/g + attention + output.
+
+## 2026-12-11: IntelliFold-2's 512-channel kernels on INT8 (Ampere only), and two attention ideas that did not pay
+
+- `ti8w` (the transition's widening) and `tri8` at C = 512 (the triangle input) now carry IntelliFold-2 on an A100: trunk
+  1617 -> 1425 ms at 256 tokens, 6649 -> 5669 at 512, 34786 -> 31193 at 1,024. Nothing for Hopper in the kernels, but the
+  shape may be: at 512 channels the fused single kernel (LN + projection, rows held as fragments) beat the LN pass + GEMM
+  kernel by 1.3-1.6x here, so if your 512-channel path still runs lnPlaneK + triInGemmK it may be worth a look.
+- Measured and not taken, in case you were about to: a key-tile skip in flashGrid2R (tiles 2^20 under the running max take no
+  exp or P V) is 1% slower - almost no tile qualifies, the pair attention is diffuse; and running the attention's three
+  kernels in row bands that keep q/k/v/gate in L2 is 10-38% slower, so a kernel fused a row block to save that traffic was
+  not built.

@@ -1262,6 +1262,13 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
         wideWidth(C, [&](auto width) {
           constexpr int CC = decltype(width)::value, WO = 4;
           // (the GEMM-shaped input kernel where this device has its shared memory; else triIn256K)
+          // (512 channels on an A100 - IntelliFold-2: trii8.cuh's INT8 form at two blocks an SM, ahead of the GEMM-shaped kernel
+          // and its LN pass - 2.30 ms at 512 tokens and 8.47 at 1,024, where triInGemmK<512> alone is 2.9 and 13.4)
+          if (CC == 512 && C == 512 && PAIR16 && int8Tensor() && smHolds(2, tri8::smem<512>())) {
+            const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
+            const unsigned char* wq = i8Packed(pre + ".tri8", tri8::packedBytes<512>(), [&](unsigned char* d) { tri8::pack<512>(wt, d); });
+            tri8::run<__nv_bfloat16, __nv_bfloat16, 512>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wq, ab, bb, t2, n, np, cs);
+          } else
           if (!triInGemm<CC, __nv_bfloat16>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                            pre, ab, bb, t2, n, np, cs)) {
             const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);

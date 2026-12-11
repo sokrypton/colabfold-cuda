@@ -2686,3 +2686,8 @@ configuration difference, not carried state.
   blocks; 16,384-row chunks were 35238). 5CAJ same seed 0.01-0.04 A (seed to seed 0.39), pLDDT 96.41 -> 96.40.
 - A tile skip in flashGrid2R (2026-12-11): a key tile every row of which is 2^20 under its running maximum taking no exp, sum or P V. AF3's trunk 968.2 -> 976.3 ms at 512 tokens, 4899.6 -> 4944.3 at 1,024 (the vote is paid a tile, and almost none qualify); at 2^6 - not a usable threshold - 4828.5 at 1,024 and 319.1 -> 319.9 on 5CAJ with its alignment. The pair attention is diffuse at a tile's grain. Not taken.
 - The pair attention in row bands whose q/k/v/gate stays in L2 (2026-12-11; a scratch knob on the chunk's rows, the three kernels unchanged): AF3's trunk at 512 tokens 969.5 ms whole, 1063.4 at 48 MB bands, 1098.9 at 24, 1170.8 at 12; at 1,024 4909 / 5302 / 5505 / 6786. The intermediate's trip through DRAM is not what the attention waits on - so one kernel a row block (LN, q/k/v/g, attention, output), whose gain would be that traffic, was not built.
+- IntelliFold-2's triangle input on INT8 at 512 channels (2026-12-11): trii8.cuh's kernel at C = 512, two blocks an SM (the
+  rows' fragments are 128 registers; 255 used, no spill). Alone 2.30 ms at 512 tokens and 8.47 at 1,024 (triIn256K 7.43 and
+  28.9; the GEMM-shaped kernel it replaces ~2.9 and ~13.4 with its LN pass); a, b and t2 relRMS 7.9e-3 / 7.3e-3 from the f16
+  form. Trunk 1530.9 -> 1425.2 ms at 256 tokens, 6306 -> 5669 at 512, 33803 -> 31193 at 1,024. 5CAJ same seed 0.02 / 0.01 /
+  0.03 / 0.04 A, pLDDT 96.40 -> 96.38. Both gates pass.
