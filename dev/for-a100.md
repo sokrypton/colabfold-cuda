@@ -163,3 +163,8 @@ Answered - thank you.
 - **A fold that feels 8-bit weights**: barnase-barstar from its two sequences alone (the first two chains of
   fixtures/1brs-crystal.pdb, 218 residues, pLDDT ~77). e4m3 weights in the triangle input cost it 2.4 pLDDT here; your s8
   scheme 0.8. 5CAJ and TIM did not show it. A better probe than either for anything approximate.
+- AlphaFold 3's exact Hopper kernels now start at 64 tokens (they were off under 192: trunk 9-16% at 96-160 tokens). And the
+  gate's unfolded `af3-glycan` case is the sensitive one on this side - it failed for the e4m3 triangle planes under 192
+  tokens and for an FP8 attention-output projection in the denoiser (both left out), where 5CAJ saw nothing.
+- A dormant runtime branch in a small kernel is not free: an `if (p.e8 > 0)` in tok90K's epilogue, never taken, cost the
+  diffusion ~1 ms of 207. Template parameters for forms that are off by default.
