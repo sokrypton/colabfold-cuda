@@ -224,7 +224,8 @@ static int foldMain(int argc, char** argv) {
   const bool haveWeights = !bundleDir.empty();
   bool seedGiven = false;
   for (int i = 2; i < argc; ++i) if (!strncmp(argv[i], "--seed=", 7)) seedGiven = true;
-  const bool keep16 = fast && ptc::ready();   // (pairStays16)
+  // (...and on Hopper, whose pair kernels - flash90, gin90, gout90, tin90, tout90, trans90, lnh90 - take a bf16 pair alone)
+  const bool keep16 = fast && (ptc::ready() || hopperKernels());   // (pairStays16)
   if (af3Defaults && modelDefaults) { fprintf(stderr, "--af3-defaults and --defaults are two settings: give one\n"); return 1; }
   if (af3Defaults || modelDefaults) {
     bool setR = false, setS = false, setSteps = false;

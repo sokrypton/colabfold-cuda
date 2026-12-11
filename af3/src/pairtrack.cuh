@@ -797,6 +797,7 @@ inline bool bf16Tensor() {         // bf16 MMA: Ampere on (a T4's contraction st
 #include "tricontract.cuh"
 #include "triingemm.cuh"
 #include "fp8host.cuh"
+#include "tin90.cuh"       // (Hopper: the triangle input kernel on wgmma)
 
 // ---------------------------------------------------------------- the triangle multiplication in blocks
 // A RECTANGLE of the padded pair space - rows [i0, i0 + I), columns [j0, j0 + J) - with q = (i - i0) J
@@ -1180,7 +1181,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       // FP8 operands where the card has FP8 tensor instructions (fp8Tensor, at 128 and 256 channels): both directions in
       // the outgoing layout - the incoming one's input kernel reading the pair transposed (RectMap's T) - through an e4m3
       // GEMM into the bf16 product, on a plane padded to 16 (an FP8 GEMM's leading dimensions)
-      const bool f8 = bf16Tensor() && fp8Tensor();
+      const bool f8 = bf16Tensor() && (fp8Tensor() || fp8TriHopper());
       const int np8 = (n + 15) / 16 * 16; const size_t cs8 = (size_t)np8 * np8;
       half* t2 = scratch<half>("tri.t2whole", (f8 ? cs8 : cs) * C);
       if (f8) {
@@ -1205,7 +1206,11 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           const bool in8 = t28 &&
             f8a::triIn8(pre, triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16), pair, mask,
                         (__nv_fp8_e4m3*)a8, (__nv_fp8_e4m3*)b8, t2q, true, n, np8, cs8, rm, C);
-          if (!tcIn && !in8 && !triInGemm<CC, F8>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+          // (a Hopper card: tin90.cuh - the planes e4m3, the gate f16)
+          const bool in90 = !tcIn && !in8 && CC == 128 &&
+            tin90::run(PAIR16, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), Wh(pre + ".projection"),
+                       Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), (uint8_t*)a8, (uint8_t*)b8, t2, n, np8, !outgoing);
+          if (!tcIn && !in8 && !in90 && !triInGemm<CC, F8>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                  pre, a8, b8, t2, n, np8, cs8, !outgoing)) {
             const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
             wideWarps<CC>(C, [&](auto warps) {
@@ -1889,6 +1894,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         // RTX PRO 6000 it is the largest of the three e4m3 forms' deviations from the f16 trunk for the smallest gain,
         // dev/af3.md; `f8a::gridIn8(pre, qkvg, pair, qkvgOut, n, 0, pairs, tr, wb, bias, heads, stride, tr && swapBias, kv8,
         // gateBias ? gateBias - 3 * C : nullptr, r0 * n, r0 * n + prs, C, 4 * Wd)` before each gridIn128 is the arm)
+        // (a Hopper card, the chunk all three of its kernels': the gate made by the output kernel - flash90.cuh's GATE_OUT)
+        static const bool gateOutOn = hopperKernels();
+        fl90::GATE_OUT = fl90::GateOut{};
+        fl90::GATE_OUT.want = gateOutOn && !f8 && PAIR16 && C == 128 && Wd == 128 && heads == 4 && MASK_ALL_ONES && glo == 0 && n >= 192 &&
+                              rows >= 64 && prs >= (size_t)192 * 192;
         const bool whole = !lean && r0 == 0 && prs == pairs && C == 128 && Wd == 128;
         if (whole &&     // (a small pair, every row in this chunk: the projection in warp sets)
             gridInSets(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg), gateBias ? gateBias - 3 * C : nullptr,
@@ -1904,6 +1914,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         else if (r0 == 0 && prs == pairs && C == 128 && Wd == 128 &&
                  gridOutSets<128>(gathered, Wh(pre + ".outputProjection"), outBias, into(pair), n, 0, prs, tr)) {}
         else gridOut128(gathered, pre + ".outputProjection", into(pair), n, r0 * n, prs, tr, outBias);
+        if (fl90::GATE_OUT.in && !fl90::GATE_OUT.out) { fprintf(stderr, "grid attention: gin90 wrote no gate and no kernel after it made one\n"); lfExit(1); }
+        fl90::GATE_OUT = fl90::GateOut{};
       }
       // (on a card short of room given back: the next triangle's blocks size themselves by what is free)
       if (lean) releaseScratch({ "grid.qkvg", "grid.gathered", "grid.kv8", "attn.vt8" });

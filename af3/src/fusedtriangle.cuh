@@ -978,6 +978,8 @@ __global__ void __launch_bounds__(WARPS * 32, C <= 128 ? 4 : 3) lnHeadsK(const f
     }
   }
 }
+// (Hopper: the single track's pair logits on wgmma - lnh90.cuh, included below once the helpers it shares are)
+namespace lnh90 { inline bool run(bool pair16, const float* x, const float* scale, const float* offset, const half* W, float* out, size_t rows, const float* rowBias); }
 template <int N, int C = 128>
 inline void lnHeadsRaw(const float* x, const float* scale, const float* offset, const half* w, float* out, size_t rows,
                        half* biasOut = nullptr, int L = 0, int H = 0, int stride = 0, bool tr = false, size_t r0 = 0,
@@ -993,6 +995,8 @@ inline void lnHeadsRaw(const float* x, const float* scale, const float* offset, 
 template <int N, int C = 128>
 inline void lnHeads128(const float* x, const std::string& scale, const std::string& offset, const std::string& w,
                        float* out, size_t rows, const float* rowBias = nullptr) {
+  if constexpr (N == 16 && C == 128)       // (a Hopper card: lnh90.cuh)
+    if (lnh90::run(PAIR16, x, W(scale), W(offset), Wh(w), out, rows, rowBias)) return;
   lnHeadsRaw<N, C>(x, W(scale), W(offset), Wh(w), out, rows, nullptr, 0, 0, 0, false, 0, nullptr, rowBias);
 }
 
@@ -1872,6 +1876,8 @@ void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, co
 inline size_t gridOutSmem(int warps, int C = 128) { return (size_t)C * (C + 8) * 2 + (size_t)16 * warps * (C + 8) * 2; }
 inline bool gridFusedFits(int C = 128) { return fitsSmem(gridInSmem(2, 64, C)) && fitsSmem(gridOutSmem(2, C)); }
 #include "pair_tc5.cuh"
+#include "trans90.cuh"    // (Hopper: the pair transition, and the PTX helpers gin90.cuh shares)
+#include "gin90.cuh"      // (Hopper: this projection on wgmma)
 template <int C = 128>
 inline void gridInRaw(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, const float* qb,
                       half* out, int n, size_t q0, size_t rows, bool tr, const half* Wb = nullptr, half* bias = nullptr,
@@ -1879,6 +1885,8 @@ inline void gridInRaw(const float* pair, const float* lnScale, const float* lnOf
                       uint8_t* vt8 = nullptr, size_t wlo = 0, size_t whi = SIZE_MAX, bool tc = true) {
   // a B200: its common AF3 form on tcgen05 (pair_tc5.cuh; tc false: gridInK there too - test_pair_tc5 compares the two)
   if (C == 128 && tc && ptc::gridInTcRun(PAIR16, pair, lnScale, lnOffset, Wq, qb, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo, whi)) return;
+  // a Hopper card: the same on wgmma (gin90.cuh; tc false: gridInK there too - test_gin90 compares the two)
+  if (C == 128 && tc && gin90::run(PAIR16, pair, lnScale, lnOffset, Wq, qb, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo, whi)) return;
   // wide (AF2 on sm_12x): 16 warps, 256 rows a block, the weight in 16-column stages to fit (88 KB) - each stage spread
   // over twice the rows: an RTX PRO 6000's 1,000-residue triangle attention 3.63 -> 3.41 ms a call (--bench-pair: 16
   // warps at 32-column stages 3.43, at the 64-column ones 3.63), bit-identical
@@ -1957,12 +1965,15 @@ inline bool gridOutPersist(const half* gathered, const half* Wout, const float* 
     gridOutPK<C, WARPS, PT, 1, SEAT><<<(unsigned)seats, 32 * WARPS, smem, STREAM>>>(gathered, Wout, pair, n, q0, rows, tr, ob));
   return true;
 }
+#include "gout90.cuh"     // (Hopper: this projection on wgmma)
+#include "lnh90.cuh"
 template <int C = 128>
 // (tc false: the mma.sync form where tcgen05 would run - a B200; test_pair_tc5 compares the two)
 // (persist: gridOutPK where it applies - AF2 asks for it)
 inline void gridOutRaw(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr,
                        bool tc = true, bool persist = false) {
   if (C == 128 && tc && ptc::gridOutTcRun(PAIR16, gathered, Wout, ob, pair, n, q0, rows, tr)) return;   // (a B200: pair_tc5.cuh)
+  if (C == 128 && tc && gout90::run(PAIR16, gathered, Wout, ob, pair, n, q0, rows, tr)) return;      // (a Hopper card: gout90.cuh)
   if (persist && gridOutPersist<C>(gathered, Wout, ob, pair, n, q0, rows, tr)) return;
   // 4 warps where an SM holds three of their blocks (an A100's 164 KB): the 8-warp block's 166 registers a thread and
   // 70 KB held one block an SM, the kernel latency-bound at 41% of the memory's bandwidth - 212 -> 149 ms of a 988-token

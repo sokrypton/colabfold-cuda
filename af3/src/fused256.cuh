@@ -9,6 +9,11 @@
 //                    through shared memory 32 output columns at a time
 #pragma once
 #include "fusedtriangle.cuh"
+#include "tout90.cuh"      // (Hopper: the triangle output kernel on wgmma)
+#ifndef TOUT90_R
+#define TOUT90_R 2
+#define TOUT90_NST 2
+#endif
 
 // ---------------------------------------------------------------- the transition's widening
 // A block is 16 WARPS rows; the LN'd rows stay in registers as MMA A fragments; W1's [gate | value]
@@ -1152,6 +1157,9 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
   // (a B200: pair_tc5.cuh; tc false: the mma.sync forms there too - test_pair_tc5 compares the two)
   if constexpr (C == 128 && std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>)
     if (tc && !rm.J && !wtIn && ptc::triOutTcRun(PAIR16, prod, sc, of, Wout, t2, pair, L, Lp, ob)) return;
+  // (a Hopper card: tout90.cuh)
+  if constexpr (C == 128 && std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>)
+    if (tc && !rm.J && !wtIn && !ob && tout90::run<TOUT90_R, TOUT90_NST>(PAIR16, prod, sc, of, Wout, t2, pair, L, Lp)) return;
   if constexpr (!std::is_same_v<T2, half>)          // (an e4m3 gate: the bf16 tile's forms, below, alone take one)
     if (sizeof(TP) != 2) { fprintf(stderr, "triangleOutRun: an e4m3 gate wants the bf16 tile and product\n"); lfExit(1); }
   if (rm.J && sizeof(TP) != 2) { fprintf(stderr, "triangleOutRun: a rectangle wants the bf16 product and tile\n"); lfExit(1); }

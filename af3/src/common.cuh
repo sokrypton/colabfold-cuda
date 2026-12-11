@@ -1942,6 +1942,13 @@ inline bool hopperKernels() {
   cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, hopperProbeK));
   return a.maxThreadsPerBlock == 32;
 }
+// A Hopper card's triangle multiplication alone on e4m3 operands: the a and b planes written e4m3 by the f16-MMA input kernel (half
+// their bytes) and contracted by cuBLASLt's FP8 GEMM - the one FP8 form that gained on a GH200 (fp8Tensor's note: the contraction 43 ms
+// of a 1,024-residue fold ahead, flash8 and the e4m3 input and transition kernels behind). --no-fp8 turns it off as it does the rest
+inline bool fp8TriHopper() {
+  static const bool on = !proc().noFp8 && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204 && hopperKernels();
+  return on;
+}
 // bf16 MMAs: Ampere on, but not a T4's build run on a newer card, where they are compiled out
 inline bool bf16Kernels() {
   static const bool on = [] { cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, fp8ProbeK)); return a.ptxVersion >= 80; }();

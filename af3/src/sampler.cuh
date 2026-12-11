@@ -144,6 +144,90 @@ __global__ void __launch_bounds__(1024) centroidAugmentNoiseK(float* __restrict_
     if (nk) { nk[i * 3] = nv0; nk[i * 3 + 1] = nv1; nk[i * 3 + 2] = nv2; }
   }
 }
+// The same step as two launches, for a sample of many atoms (the kernel above is ONE block a sample: 8,000 atoms' Gaussians on 1,024
+// threads): the centroid by that block's reduction (the same sums in the same order: the same bits), then the augmentation and the
+// noise an atom a thread over as many blocks as the atoms ask for.
+__global__ void __launch_bounds__(1024) centroidStepK(const float* __restrict__ x, const float* __restrict__ mask, float* __restrict__ c, size_t atoms) {
+  __shared__ float s[4][32];
+  size_t k = blockIdx.x;
+  const float* xs = x + k * atoms * 3;
+  float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+  for (size_t i = threadIdx.x; i < atoms; i += blockDim.x)
+    if (__ldg(mask + i)) { a0 += xs[i * 3]; a1 += xs[i * 3 + 1]; a2 += xs[i * 3 + 2]; a3 += 1; }
+  int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  for (int o = 16; o; o >>= 1) {
+    a0 += __shfl_xor_sync(~0u, a0, o);
+    a1 += __shfl_xor_sync(~0u, a1, o);
+    a2 += __shfl_xor_sync(~0u, a2, o);
+    a3 += __shfl_xor_sync(~0u, a3, o);
+  }
+  if (lane == 0) { s[0][warp] = a0; s[1][warp] = a1; s[2][warp] = a2; s[3][warp] = a3; }
+  __syncthreads();
+  if (warp == 0) {
+    int nw = blockDim.x >> 5;
+    float v0 = lane < nw ? s[0][lane] : 0.f;
+    float v1 = lane < nw ? s[1][lane] : 0.f;
+    float v2 = lane < nw ? s[2][lane] : 0.f;
+    float v3 = lane < nw ? s[3][lane] : 0.f;
+    for (int o = 16; o; o >>= 1) {
+      v0 += __shfl_xor_sync(~0u, v0, o);
+      v1 += __shfl_xor_sync(~0u, v1, o);
+      v2 += __shfl_xor_sync(~0u, v2, o);
+      v3 += __shfl_xor_sync(~0u, v3, o);
+    }
+    if (lane < 3) {
+      float cv = (lane == 0 ? v0 : lane == 1 ? v1 : v2) / (v3 + 1e-6f);
+      c[k * 3 + lane] = cv;
+    }
+  }
+}
+__global__ void __launch_bounds__(256) augmentNoiseK(float* __restrict__ x, float* __restrict__ noisy, const float* __restrict__ mask,
+                                                     const float* __restrict__ c, const float* __restrict__ rot,
+                                                     const uint64_t* __restrict__ seeds, uint32_t step, float injected, size_t atoms,
+                                                     float* __restrict__ noisyKeep = nullptr) {
+  const size_t k = blockIdx.y;
+  float* xs = x + k * atoms * 3;
+  float* ns = noisy + k * atoms * 3;
+  float* nk = noisyKeep ? noisyKeep + k * atoms * 3 : nullptr;
+  const float* r = rot + k * 12;
+  float r0 = __ldg(r), r1 = __ldg(r + 1), r2 = __ldg(r + 2);
+  float r3 = __ldg(r + 3), r4 = __ldg(r + 4), r5 = __ldg(r + 5);
+  float r6 = __ldg(r + 6), r7 = __ldg(r + 7), r8 = __ldg(r + 8);
+  float r9 = __ldg(r + 9), r10 = __ldg(r + 10), r11 = __ldg(r + 11);
+  float c0 = __ldg(c + k * 3), c1 = __ldg(c + k * 3 + 1), c2 = __ldg(c + k * 3 + 2);
+  uint64_t seed = __ldg(seeds + k);
+  {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= atoms) return;
+    bool live = __ldg(mask + i) != 0;
+    float v0 = 0.f, v1 = 0.f, v2 = 0.f;
+    if (live) {
+      float p0 = xs[i * 3] - c0, p1 = xs[i * 3 + 1] - c1, p2 = xs[i * 3 + 2] - c2;
+      v0 = p0 * r0 + p1 * r3 + p2 * r6 + r9;
+      v1 = p0 * r1 + p1 * r4 + p2 * r7 + r10;
+      v2 = p0 * r2 + p1 * r5 + p2 * r8 + r11;
+    }
+    xs[i * 3]     = v0;
+    xs[i * 3 + 1] = v1;
+    xs[i * 3 + 2] = v2;
+    float nv0 = v0 + injected * gaussian(seed, step, i * 3);
+    float nv1 = v1 + injected * gaussian(seed, step, i * 3 + 1);
+    float nv2 = v2 + injected * gaussian(seed, step, i * 3 + 2);
+    ns[i * 3]     = nv0;
+    ns[i * 3 + 1] = nv1;
+    ns[i * 3 + 2] = nv2;
+    if (nk) { nk[i * 3] = nv0; nk[i * 3 + 1] = nv1; nk[i * 3 + 2] = nv2; }
+  }
+}
+inline void centroidAugmentNoise(float* x, float* noisy, const float* mask, float* c, const float* rot, const uint64_t* seeds,
+                                 int ns, uint32_t step, float injected, size_t atoms, float* noisyKeep = nullptr) {
+  // (a GH200, the diffusion's 200 steps: 211.6 -> 210.7 ms at 256 tokens / ~2,000 atoms, 285.4 -> 281.5 at 512, 439.5 -> 431.7 at
+  // 1,024 / ~8,000 atoms; the structures the same to the bit)
+  if (atoms >= 1536) {
+    centroidStepK<<<ns, 1024, 0, STREAM>>>(x, mask, c, atoms);
+    augmentNoiseK<<<dim3((unsigned)((atoms + 255) / 256), ns), 256, 0, STREAM>>>(x, noisy, mask, c, rot, seeds, step, injected, atoms, noisyKeep);
+  } else centroidAugmentNoiseK<<<ns, 1024, 0, STREAM>>>(x, noisy, mask, c, rot, seeds, step, injected, atoms, noisyKeep);
+}
 __global__ void eulerK(float* x, const float* noisy, const float* denoised, float scale, size_t n3) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n3) x[i] = noisy[i] + scale * (noisy[i] - denoised[i]);
@@ -276,8 +360,7 @@ inline std::vector<float> sampleChai(int steps, const std::vector<uint64_t>& see
   for (int s = 1; s <= T; ++s) {
     double prev = levels[s - 1], level = levels[s], tHat = tHats[s - 1], dt = level - tHat;
     double injected = 1.003 * std::sqrt(std::max(1e-6, tHat * tHat - prev * prev));
-    centroidAugmentNoiseK<<<ns, 1024, 0, STREAM>>>(dX, dIn, dMask, dC, dRot + (size_t)(s - 1) * ns * 12,
-                                                   dSeeds, (uint32_t)s, (float)injected, atoms, dNoisy);
+    centroidAugmentNoise(dX, dIn, dMask, dC, dRot + (size_t)(s - 1) * ns * 12, dSeeds, ns, (uint32_t)s, (float)injected, atoms, dNoisy);
     const float* d1 = denoiseFn(dIn, (float)tHat, dLevels + 2 * (s - 1));
     if (s == 1 && STAGES) { CK(cudaStreamSynchronize(STREAM)); STAGE_MS.clear(); }
     if (FRAME_HOOK) FRAME_HOOK(d1, s, T);
@@ -488,8 +571,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     // Zero nominal churn stays zero after tHat is rounded to float32.
     double injected = (level > gammaMin && gamma0 != 0)
         ? noiseScale * std::sqrt(std::max(0.0, tHat * tHat - previous * previous)) : 0.0;
-    centroidAugmentNoiseK<<<ns, 1024, 0, STREAM>>>(dX, dNoisy, dMask, dC, dRot + (size_t)(step - 1) * ns * 12,
-                                                   dSeeds, (uint32_t)step, (float)injected, atoms);
+    centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot + (size_t)(step - 1) * ns * 12, dSeeds, ns, (uint32_t)step, (float)injected, atoms);
     const float* d = denoiseFn(dNoisy, (float)tHat, dLevels + step - 1);
     if (step == 1 && STAGES) { CK(cudaStreamSynchronize(STREAM)); STAGE_MS.clear(); }
     if (!opt.motifSlots.empty() && tHat > opt.motifUntil) d = inpaintMotif(d, opt, atoms);

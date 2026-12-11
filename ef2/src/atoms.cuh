@@ -206,7 +206,8 @@ __device__ __forceinline__ uint32_t swaPack16(float a, float b) {
   }
 }
 // q and k (heads of 32, inside the packed [A, 3C] or [A, 4C] qkv): rms per head, rotate, narrow to bfloat16 (or bf16-rounded half on sm_75); v narrowed.
-template <bool BF16 = true>
+// (QH: the packed qkv f16 - written so by its GEMM, half the bytes)
+template <bool BF16 = true, bool QH = false>
 __global__ void qkvPrepare128K(const float* __restrict__ qkv, const float* __restrict__ cosT, const float* __restrict__ sinT,
                                int A, int rs, uint16_t* __restrict__ qkv16) {
   int atom = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
@@ -215,12 +216,16 @@ __global__ void qkvPrepare128K(const float* __restrict__ qkv, const float* __res
   int head = lane >> 3, sub = lane & 7;
   float2 c2 = __ldg(reinterpret_cast<const float2*>(cosT + atom * 16) + sub);
   float2 s2 = __ldg(reinterpret_cast<const float2*>(sinT + atom * 16) + sub);
-  const float* base = qkv + (size_t)atom * rs;
+  const float* base = QH ? reinterpret_cast<const float*>(reinterpret_cast<const half*>(qkv) + (size_t)atom * rs) : qkv + (size_t)atom * rs;
+  auto ld2 = [&](int off, int i) -> float2 {          // elements off + 2 i, off + 2 i + 1 of the atom's row
+    if constexpr (QH) return __half22float2(__ldg(reinterpret_cast<const __half2*>(reinterpret_cast<const half*>(base) + off) + i));
+    else return __ldg(reinterpret_cast<const float2*>(base + off) + i);
+  };
   #pragma unroll
   for (int part = 0; part < 2; ++part) {
-    const float* p = base + part * 128 + head * 32;
-    float2 x0 = __ldg(reinterpret_cast<const float2*>(p) + sub);
-    float2 x1 = __ldg(reinterpret_cast<const float2*>(p + 16) + sub);
+    const int p = part * 128 + head * 32;
+    float2 x0 = ld2(p, sub);
+    float2 x1 = ld2(p + 16, sub);
     float s = (x0.x * x0.x + x0.y * x0.y) + (x1.x * x1.x + x1.y * x1.y);
     s += __shfl_xor_sync(~0u, s, 4);
     s += __shfl_xor_sync(~0u, s, 2);
@@ -232,7 +237,8 @@ __global__ void qkvPrepare128K(const float* __restrict__ qkv, const float* __res
     dst[sub] = swaPack16<BF16>(v0x * c2.x - v1x * s2.x, v0y * c2.y - v1y * s2.y);
     dst[8 + sub] = swaPack16<BF16>(v1x * c2.x + v0x * s2.x, v1y * c2.y + v0y * s2.y);
   }
-  float4 vx = __ldg(reinterpret_cast<const float4*>(base + 256) + lane);
+  const float2 va = ld2(256, 2 * lane), vb = ld2(256, 2 * lane + 1);
+  const float4 vx = make_float4(va.x, va.y, vb.x, vb.y);
   reinterpret_cast<uint2*>(qkv16 + ((size_t)atom * 3 + 2) * 128)[lane] =
       make_uint2(swaPack16<BF16>(vx.x, vx.y), swaPack16<BF16>(vx.z, vx.w));
 }
@@ -431,7 +437,8 @@ __device__ __forceinline__ void swaCpAsync16(void* smem, const void* gmem, bool 
 // Tensor Core m16n8k16 (bf16 on sm_80+, m16n8k8 f16 on sm_75) sliding-window atom attention for D == 32, halfWindow <= 64:
 // 2 warps (64 threads, 16 queries x 2 heads per block, 16 queries x 1 head per warp), 144 keys in XOR-swizzled 16-bit smem.
 constexpr int SWA_MMA_Q = 16, SWA_MMA_KT = 144;
-template <bool BF16 = true>
+// (GH: the gate f16, [A][gateStride] halves)
+template <bool BF16 = true, bool GH = false>
 __global__ void __launch_bounds__(64, 4)
 swaWindowMMAK(const uint16_t* __restrict__ qkv16, const float* __restrict__ gate,
               const int* __restrict__ valid, int nValid,
@@ -541,9 +548,10 @@ swaWindowMMAK(const uint16_t* __restrict__ qkv16, const float* __restrict__ gate
       int e = et * 8 + tig * 2;
       float v0 = o[et][0] * inv0, v1 = o[et][1] * inv0;
       if (ctxh) {
-        float2 gv = __ldg(reinterpret_cast<const float2*>(gate + (size_t)a0 * gs + head * 32 + e));
+        float2 gv = GH ? __half22float2(__ldg(reinterpret_cast<const __half2*>(reinterpret_cast<const half*>(gate) + (size_t)a0 * gs + head * 32 + e)))
+                       : __ldg(reinterpret_cast<const float2*>(gate + (size_t)a0 * gs + head * 32 + e));
         *reinterpret_cast<__half2*>(ctxh + off0 + e) =
-          __floats2half2_rn(v0 / (1.f + expf(-gv.x)), v1 / (1.f + expf(-gv.y)));
+          __floats2half2_rn(v0 * sigmH(gv.x), v1 * sigmH(gv.y));   // (the gate on one special-function instruction: rounded to f16 here)
       } else {
         *reinterpret_cast<float2*>(ctx + off0 + e) = make_float2(v0, v1);
       }
@@ -557,9 +565,10 @@ swaWindowMMAK(const uint16_t* __restrict__ qkv16, const float* __restrict__ gate
       int e = et * 8 + tig * 2;
       float v0 = o[et][2] * inv1, v1 = o[et][3] * inv1;
       if (ctxh) {
-        float2 gv = __ldg(reinterpret_cast<const float2*>(gate + (size_t)a1 * gs + head * 32 + e));
+        float2 gv = GH ? __half22float2(__ldg(reinterpret_cast<const __half2*>(reinterpret_cast<const half*>(gate) + (size_t)a1 * gs + head * 32 + e)))
+                       : __ldg(reinterpret_cast<const float2*>(gate + (size_t)a1 * gs + head * 32 + e));
         *reinterpret_cast<__half2*>(ctxh + off1 + e) =
-          __floats2half2_rn(v0 / (1.f + expf(-gv.x)), v1 / (1.f + expf(-gv.y)));
+          __floats2half2_rn(v0 * sigmH(gv.x), v1 * sigmH(gv.y));   // (the gate on one special-function instruction: rounded to f16 here)
       } else {
         *reinterpret_cast<float2*>(ctx + off1 + e) = make_float2(v0, v1);
       }
@@ -652,12 +661,23 @@ inline void swaBlock(const AtomCtx& a, float* x, const float* cond, const std::s
     std::string wqkvg = concatColumns("f/" + B + "qkvg~", C, {{"f/" + B + "qkv", 3 * C, false},
                                                               {"f/" + B + "attnGate", C, false}});
     float* qkvg = scratch<float>("atom.qkv", A * 4 * C);
-    gemmHPre(xmh, Wh(wqkvg), qkvg, A, C, 4 * C);
     half* ctxh = scratch<half>("atom.ctxh", A * C);
     int hw = std::min(halfWindow, (int)A);
+    // qH: q | k | v | gate written f16 by the GEMM (4.4 MB a block at 4,256 atoms where the f32 rows were 8.7), read so by the
+    // preparation and by the attention's gate
+    // (the sampler 115.5 -> 113.1 ms at 256 residues, 149.0 -> 146.5 at 512, 217.5 -> 212.0 at 1,024)
+    const bool qH = (ATOM_BF16 || FAST) && hw <= 64 && a.heads == 4 && C == 128 && bf16Kernels();
+    if (qH) ltGemm(xmh, Wh(wqkvg), qkvg, true, A, C, 4 * C, nullptr, false, 0.f);
+    else gemmHPre(xmh, Wh(wqkvg), qkvg, A, C, 4 * C);
     if ((ATOM_BF16 || FAST) && hw <= 64 && a.heads == 4 && C == 128) {
       uint16_t* qkv16 = scratch<uint16_t>("atom.qkv16", A * 3 * C);
-      if (bf16Kernels()) {
+      if (qH) {
+        qkvPrepare128K<true, true><<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(qkvg, a.cosT, a.sinT, (int)A, 4 * C, qkv16);
+        if (zeroCtx && a.nValid < (int)A) CK(cudaMemsetAsync(ctxh, 0, A * C * 2, STREAM));
+        if (a.nValid)
+          swaWindowMMAK<true, true><<<dim3((unsigned)((a.nValid + SWA_MMA_Q - 1) / SWA_MMA_Q), 2u), 64, 0, STREAM>>>(
+              qkv16, reinterpret_cast<const float*>(reinterpret_cast<const half*>(qkvg) + 3 * C), a.valid, a.nValid, nullptr, ctxh, C, hw, 1.f / sqrtf(32.f), 4 * C);
+      } else if (bf16Kernels()) {
         qkvPrepare128K<true><<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(qkvg, a.cosT, a.sinT, (int)A, 4 * C, qkv16);
         if (zeroCtx && a.nValid < (int)A) CK(cudaMemsetAsync(ctxh, 0, A * C * 2, STREAM));
         if (a.nValid)
@@ -682,8 +702,14 @@ inline void swaBlock(const AtomCtx& a, float* x, const float* cond, const std::s
     rmsModulateK<half><<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(x, mod, xmh, (int)A, C, 3, 4, att, 2);
     float* h = scratch<float>("atom.h", A * 2 * a.hidden);
     half* gh = scratch<half>("atom.gh", A * a.hidden);
-    gemmHPre(xmh, Fh(B + "ffnUp"), h, A, C, 2 * a.hidden);
-    swigluK<half><<<blocks((a.hidden & 3) == 0 ? A * (size_t)(a.hidden >> 2) : A * a.hidden), 256, 0, STREAM>>>(h, gh, A, a.hidden);
+    if ((a.hidden & 7) == 0 && (C & 7) == 0) {        // (f16 from the GEMM, as the token blocks' widening: diffusion.cuh)
+      half* hh = reinterpret_cast<half*>(h);
+      ltGemm(xmh, Fh(B + "ffnUp"), hh, true, A, C, 2 * a.hidden, nullptr, false, 0.f);
+      swigluRowsHK<<<blocks(A * (size_t)(a.hidden >> 2)), 256, 0, STREAM>>>(hh, gh, A, a.hidden);
+    } else {
+      gemmHPre(xmh, Fh(B + "ffnUp"), h, A, C, 2 * a.hidden);
+      swigluK<half><<<blocks((a.hidden & 3) == 0 ? A * (size_t)(a.hidden >> 2) : A * a.hidden), 256, 0, STREAM>>>(h, gh, A, a.hidden);
+    }
     gemmHPre(gh, Fh(B + "ffnDown"), att, A, a.hidden, C);
     if (!fuseOut) gatedAddK<<<blocks(acVec), 256, 0, STREAM>>>(x, mod, att, (int)A, C, 5);
     return;

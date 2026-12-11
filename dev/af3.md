@@ -992,6 +992,219 @@ kernel (`gridInK`, 32-column stages and the bias projection's weights in the sta
 level (327 -> 336 ms), so it was not taken. Fold-level timing on a T4 cannot resolve 3%: with the clocks locked at
 1110 MHz four alternating pairs still read -19, -106, -45 and +98 ms.
 
+## Hopper (sm_90a) kernels for the 128-channel pair stack (2026-12-11, a GH200)
+
+The ask was AlphaFold 3 twice as fast on a Hopper card, kernels only, settings untouched. Where a warm single-sequence fold
+stood (4 passes, 200 steps, one sample; ms, trunk / diffusion / total): 256 tokens 137 / 224 / 373, 384 312 / 266 / 600,
+512 578 / 308 / 918, 1,024 2,878 / 504 / 3,488. Every hot pair-stack kernel was an Ampere `mma.sync` one. Two are now
+Hopper ones (persistent blocks, TMA, `wgmma`) and the triangle's contraction is FP8, and the folds are 361, 571, 850 and
+3,081 ms (1.03x, 1.05x, 1.08x, 1.13x).
+
+- **`flash90.cuh`: the triangle attention** (`flashGrid2R`'s arithmetic: f16 scores seeded from the bias tile by
+  `ldmatrix`, Q K^T by `wgmma` with f16 accumulators, the speculative softmax in f16 pairs, P's fragments the A
+  operand of P V, whose B is the V tile read N-major - the instruction's transposed B - so K and V load straight from
+  `qkvg` by TMA). `test_flash90`, ms a call against `flashGrid2R`: 256 0.070 / 0.083, 512 0.351 / 0.419, 1,024
+  2.139 / 2.622, 2,048 (512 rows) 3.840 / 5.247. Identical to the bit on inputs whose rows never rebase their
+  maximum; where they do, the two differ at 1e-6 - 1e-4 relRMS (both 4e-3 - 2e-2 from the f32 reference there): the
+  rebase is voted by a warp, and a warp here is 16 queries where `flashGrid2R`'s is 32.
+  🔴 **THE KERNEL IS NOT TENSOR-BOUND.** Cycle counters in the kernel (1,024 tokens): the softmax phase 42-45% of a
+  warp's time, seeding and issuing Q K^T 16%, waiting on a tile 10-12%, the epilogue 8-15%, and the two `wgmma` waits
+  3% each. The exponentials are `MUFU.EX2.F16` twice an f16 pair, and removing them alone is worth 0.46-0.62 ms of
+  the 2.28 at 1,024: about one warp-instruction a cycle an SM. That is the floor a 32-wide head leaves, and why this
+  kernel gained 1.2x where the transition gained 1.7x.
+  Measured and not taken: one to three rows a block at two to four blocks an SM (512: 0.367-0.391, 1,024: 2.33-2.49
+  against four rows, a ring of three, one block: 0.351 / 2.139); a ring of two at four rows (0.391 / 2.40); a block a
+  (head, row group, query tile) launched in its tens of thousands instead of persistent (level); the queries and gates
+  asked for a whole work item ahead (level to 4% worse).
+- **`trans90.cuh`: the pair transition** (ESMFold2's `transIn90K` at 128 channels and 512 hidden: the tile LayerNormed
+  into shared memory, the two up-projections per 64-wide hidden slice with both operands in shared memory, silu * gate
+  in registers as the down projection's A fragments). `test_trans90`: 512^2 rows 0.211 against 0.361 ms, 1,024^2
+  0.780 against 1.370 (1.7x), the update's relRMS from a float64 reference unchanged at 2.1e-2.
+  🔴 **ROWS STAGED 256 BYTES APART PUT A QUAD'S EIGHT ROWS ON ONE BANK.** The residual's 4-byte stores into the staged
+  rows were an 8-way conflict: 0.236 ms before each row's 16-byte pieces were swizzled by the row, 0.211 after.
+- **Tried and not taken: the attention's input projection on `wgmma`** (`gridInK`'s contract - both directions, the
+  bias heads, a window - with the whole 128 KB weight resident and four m64n128 products a tile; correct to 8e-6 of
+  `gridInK` on all six cases). 0.205 against `gridInK`'s 0.186 ms at 512 tokens, 0.787 against 0.704 at 1,024. With
+  the stores, the bias and the products all removed it still took 0.132: the kernel writes 268 MB of q, k, v and gate
+  for 67 MB read, `gridInK` is already within 1.8x of that traffic, and two warpgroups an SM (the resident weight
+  leaves room for no more) do not hide the rest. Loading the next tile's rows a tile ahead and keeping two products
+  in flight changed nothing (0.228 both ways, before the bank fix).
+- **Also measured: the attention in L2-sized row chunks** (`grid.rows` forced to 32, 64, 128 rows where a fold takes
+  every row at once): slower at every size - 512 tokens 1,009 / 962 / 955 ms a fold against 916, 1,024 3,691 / 3,630 /
+  3,566 against 3,487. And the diffusion's attention forms re-swept on this card (`flashGridHalf` at 1, 2, 4 warps,
+  48- and 64-key tiles, the split-key form at 2, 4, 8): the shipped one within 7% of the best at 256 and 512 tokens.
+
+- **The triangle multiplication's operands e4m3 on Hopper** (`fp8TriHopper`, common.cuh): the f16-MMA input kernel writes
+  the a and b planes e4m3 (half their bytes) and cuBLASLt's FP8 GEMM contracts them - the one FP8 form fp8Tensor's
+  note has ahead on a GH200; the attention and the e4m3 input and transition kernels stay off. Folds 863 -> 850 ms at
+  512 tokens and 3,160 -> 3,081 at 1,024. An approximation, as on an L4 or an RTX (`--no-fp8` turns it off): the
+  determined gate cases held (5CAJ with its alignment 95.48 -> 95.44 pLDDT, RMSD 2.029 -> 2.030 A; self-templated
+  94.88 -> 94.89; barnase-barstar 94.70 -> 94.69), the two undetermined ones moved past the tolerance (the kitchen
+  sink 83.77 -> 83.13, the glycan 47.15 -> 45.89 at pTM 0.40 -> 0.41), and this card's baseline was re-recorded.
+- **Tried and not taken: the diffusion's token attention on `wgmma`, its keys split over four warpgroups** (a block one
+  (sample, head, 64 queries), each warpgroup every fourth key tile through its own ring, the four merged at the end;
+  relRMS 5.5e-4 from the f32 reference against `flashGridHalf`'s 3.8e-4, the f16 scores). 15 against 17 us at 512
+  tokens, 11 against 12 at 256, 35 against 37 at 1,024 - and 44 against 25 at 384 tokens and five samples. The serial
+  walk over the key tiles was not the time: a block's start (barriers, the queries from global memory, the first
+  TMA) is ~10 us however the keys are divided.
+
+- **`gin90.cuh`: the attention's input projection, taken after all** (2026-12-11, later the same day). The form that lost above
+  stored its rows from shared memory as 16-byte pieces by every lane; staged as two [64 rows][64 columns] halves under the
+  128B swizzle and stored by TMA it is ahead: `test_gin90` 0.180 against `gridInK`'s 0.188 ms at 512 tokens, 0.685 / 0.704 at
+  1,024, 0.058 / 0.064 at 261, all six cases within 8e-6 - and the folds moved more than the bench (512: 850 -> 832 ms, 1,024:
+  3,081 -> 3,011). A window that does not start at row 0 keeps `gridInK` (the store's row coordinate is the row itself).
+  `trans90`'s residual goes out the same way (level: 0.212 ms; 261^2 rows 0.075 -> 0.068).
+- **`gout90.cuh`: the attention's output projection and residual.** Three warpgroups a block, each streaming 64-position tiles of
+  one grid row through its own two stages - the gathered tile and the pair tile it updates, the latter by a 3-d map so the
+  column direction's 64 pair rows are one box - the weight resident, the residual formed in the pair tile and stored by TMA.
+  Identical to `gridOutK` to the bit on every case of `test_gout90` (rows, columns, a bias, a window of grid rows), ms a
+  call: 261 tokens 0.019 / 0.024-0.027, 512 0.063 / 0.076, 1,024 0.238 / 0.275. Folds 832 -> 821 ms at 512, 3,011 -> 2,968 at 1,024.
+- **64-key tiles for the diffusion's token attention on Hopper** (`flashGridHalfLaunch<48>`; ESMFold2's sampler calls it too):
+  the 48-key form was chosen where an A100's 164 KB hold three 64-key blocks; a Hopper SM holds four. us a call, 64 / 48 keys:
+  256 tokens 10.9 / 11.8, 512 15.7 / 16.7, 1,024 32.3 / 36.6; five samples 15.6 / 17.3 at 256, 42.0 / 44.2 at 512, and at
+  1,024 x 5 119.7 / 127.2 with the registers held to four blocks an SM (134.7 without: taken from 4,096 token rows). The
+  diffusion 308 -> 300 ms at 512 tokens, 503 -> 482 at 1,024.
+- **Measured and not taken, the same day:** a tile whose every P is exactly zero (its row maxima 26 below the running ones)
+  skipping its exponentials - 1.9% of the triangle attention's warp-tiles on a random chain, on 5CAJ with its alignment and
+  on the kitchen sink alike (2.8% at 16 below, 4.4% at 12): the attention is diffuse, there is nothing to skip. The next row
+  group's q, k, v and gate rows prefetched into L2 by `flash90`: level at 256 and 512, 0-8% worse at 1,024.
+
+- **`tout90.cuh`: the triangle's output kernel** (ESMFold2's `triOut90K` at this width, the gate read rather than recomputed): two
+  warpgroups a block, each with two stages of its own - the product tile (channel-major, one 3-d box), the gate tile and the
+  pair tile - the product into registers by `ldmatrix.trans`, the centre norm there, eight m64n128 products against the resident
+  weight, the gate and residual in the pair tile, stored by TMA. `test_tout90`, ms a call against `triangleOutK`: 261 tokens
+  0.027 / 0.053, 512 0.084 / 0.153, 1,024 0.318 / 0.565 (1.8-1.95x; 0.084 is what its bytes cost at the memory's speed), the
+  update's relRMS from float64 4.25e-3 for both, 4.5e-5 between them. Four warpgroups of ONE stage each - the same shared
+  memory - were 0.141 at 512: a tile's loads in flight under the one before it is the whole difference.
+- **`tin90.cuh`: the triangle's input kernel**, e4m3 planes and an f16 gate (the FP8 contraction's operands): the pair tile by TMA
+  (a 3-d map, so the incoming direction's transposed read is one box), `ldmatrix` into the A fragments, the LayerNorm in
+  registers, the 640-column weight resident (160 KB), five m64n128 products a tile, everything stored by TMA out of the stage
+  the tile came in. 🔴 **THE PLANES' TOKENS ARE PERMUTED WITHIN EACH SIXTEEN, ON PURPOSE.** A byte a lane into a
+  [channel][token] tile is a sixteen-way bank conflict, and gathering four lanes' bytes a word by shuffles cost 0.144 ms a call
+  at 512 tokens; a 16-bit element holding one channel's tokens g and g + 8 goes down by one `stmatrix.trans` a block of four
+  channels - 0.105 ms - and lays a sixteen's tokens as (0, 8, 1, 9, ...). That axis is the one the contraction sums over and a
+  and b take the same order, so the product is unchanged; nothing else reads the planes. `test_tin90` (a float64 reference; the
+  planes 2.65e-2 - e4m3's own rounding - the gate 2.1e-4, both directions, the padding and the masked pairs zero): 261 tokens
+  0.046 ms, 512 0.105, 1,000 0.390, where `triIn256K` writing e4m3 took 0.183 at 512 in the fold.
+  (The test's first transposed run "failed" with a gate of zeros: its `cudaMemset` ran on the thread's default stream and
+  raced the kernel. `cudaMemsetAsync` on `STREAM`.)
+
+- **Measured and not taken, later the same day.** `trans90` with a slice's a and b as ONE m64n128 product (0.235 against 0.210 ms
+  at 512^2 rows: two chains let silu(a) run under b's), and with the up-projections e4m3 (0.181, for an update 5.8e-2 from
+  float64 where f16's is 2.1e-2: 0.8% of a fold, kept as `test_trans90`'s arm only). `flash90`'s row sums in registers in
+  place of its four m64n8 products a tile (0.359 against 0.323 ms at 512 tokens). `flash90`'s gate sigmoid as one tanh is in
+  (0.351 -> 0.321 in the bench, nothing a fold shows). The trunk's replayed pass is 25.1 ms at 256 tokens and 106.9 at 512
+  (from 3 and 10 recycles): four of them are the trunk's whole time, so there is no host time left in it.
+
+- **`flash90` at 16-wide heads** (the template stack's triangle attention: the head width a template parameter - 32-byte K and V rows
+  under the 32B swizzle, one k-step of Q K^T, m64n16 for P V). `D16=1 test-flash90`, ms a call against `flashGrid2R<16>`: 261 tokens
+  0.065 / 0.090, 512 0.282 / 0.429, 1,024 1.776 / 3.004; relRMS from the f32 reference 4.1e-4 against 4.2e-4. Folds 757 -> 754 ms at
+  512 tokens, 2,729 -> 2,713 at 1,024. The kitchen sink's pLDDT moved 83.13 -> 83.81 (it has sat anywhere from 82.9 to 84.4 across
+  this day's changes) and the baseline was re-recorded; every other case within 0.1.
+- **The pair kept bf16 past the trunk on Hopper too** (`keep16`, af3.cu: it was the B200's alone). The confidence head's four blocks
+  then run under `PAIR16` on the Hopper kernels where they ran `gridInK`, `triIn256K`, `triangleOutK` and `fusedTransitionK` on an
+  f32 pair: the confidence stage 3.2 -> 2.6 ms at 256 tokens, 11.9 -> 9.9 at 512, 54.8 -> 44.7 at 1,024; the gate's every case
+  within its tolerance on the baseline as it stood.
+- **`tok90`: the denoiser's token attention on wgmma** (`tok90.cuh`, 48-wide heads, the samples its rows). flash90's softmax with the
+  roles turned: a block is one sample and head whose query tiles share the K and V tiles and each carry a bias tile; a 48-wide head
+  has no swizzle (96-byte rows), so K and V are three 16-channel planes under the 32B swizzle. `test-tok90`, us a call over 24 back
+  to back against `flashGridHalf`'s 64-key form, one sample: 70 tokens 4.8 / 6.8, 256 6.0 / 9.1, 512 8.8 / 13.9, 768 13.8 / 23.8,
+  1,024 17.0 / 30.1; five samples at 512 27.2 / 39.3. One query tile a block at two blocks an SM to 896 tokens, two tiles a block
+  past it; four tiles a block lose at every length. relRMS from an f32 reference 5.5e-4 against 3.7e-4 (f16 scores). The diffusion
+  218.7 -> 211.6 ms at 256 tokens, 263.1 -> 250.9 at 384, 302.2 -> 284.7 at 512, 482.7 -> 438.8 at 1,024; folds 327 / 501 / 737 /
+  2,650 ms; the gate's every case within tolerance on the baseline as it stood.
+- **Not taken, `tok90` two ways.** (1) V as ONE tile 64 channels wide under the 128B swizzle, so P V is one m64n64k16 a key chunk
+  where it is three m64n16k16: the same bits and the same time at every length (512 tokens 8.8 us either way) - the products are not
+  what a tile waits on by instruction count. (2) A key split: a block one query tile whose two or three warpgroups take the key
+  tiles in turn and merge at the end (maximum, row sum and O through shared memory). Correct, and 5.9 / 7.1 / 8.1 us at 256 / 384 /
+  512 tokens against 6.1 / 7.5 / 8.8 with two warpgroups, behind with three (7.0 / 7.3 / 9.6) and behind from 768 (16.1 against
+  14.0): a call's ~3 us of launch and first loads is the larger part at these lengths, and a wider block pays more of it.
+- **The triangle attention's gate made by the output kernel** (`fl90::GATE_OUT`, flash90.cuh; `goutg90K`, gout90.cuh). The gate is a
+  pointwise function of the pair - sigmoid(LN(pair) Wg + qb) - and the output kernel already loads each pair tile for the residual,
+  so on a chunk whose three kernels are all Hopper's: `gin90` writes q, k and v alone (three products a tile where there were four,
+  a quarter less of qkvg written), `flash90` reads no gate tiles and leaves O ungated, and `goutg90K` LayerNorms the pair tile in
+  registers (a thread's two rows are a quad's: two shuffles), multiplies by the gate's weight (resident beside Wout), gates its
+  gathered tile in place in shared memory and goes on as `gout90K` does. The caller arms the chain a chunk at a time and stops if a
+  kernel wrote no gate and none after it made one. `test-gate90` (the three kernels, gate inside against gate out): 0.157 -> 0.143 ms
+  at 261 tokens, 0.566 -> 0.505 at 512, 2.95 -> 2.72 at 1,024, the update's relRMS between the two 9e-3 (a bf16 pair's rounding).
+  In a 512-token fold `gin90K` 66.4 -> 54.6 ms and `flash90K` 144.7 -> 135.3, and the output kernel 24.2 -> 35.2 as first written
+  (two warpgroups, each a ring of two stages): it is bound by its tiles' round trips, and with the two weights taking 64 KB of the
+  shared memory that was four tiles in flight an SM where `gout90K` has six. So its warpgroups share ONE ring - tile j in stage
+  j % 5, worked by warpgroup j % 3 - and five tiles are in flight: the chain 0.484 ms at 512 tokens (0.505 before; three
+  warpgroups on four stages 0.484 and behind at 1,024, two on five 0.498, four on five 0.548). Trunk 103.4 -> 99.2 ms at 256 tokens,
+  231.5 -> 222.0 at 384, 422.7 -> 406.8 at 512, 2,135 -> 2,073 at 1,024; folds 321 / 490 / 718 / 2,592 ms; the gate's every case
+  within tolerance on the baseline as it stood.
+  And `gin90K` a template of its warpgroups and resident weight blocks: the gate-less form loads three blocks of the weight where
+  it loaded four (the chain 0.484 -> 0.473 ms at 512 tokens, 2.64 -> 2.61 at 1,024). A THIRD warpgroup, which then fits the
+  shared memory, was behind: 384 threads an SM are 170 registers a thread - 0.612 ms with two products in flight (spilled), 0.512
+  with one. (The same arithmetic is why every four-warpgroup arm of these kernels has lost: 512 threads are 128 registers each.)
+  🔴 A shared ring needs more than the barriers: a stage's phases then belong to DIFFERENT warpgroups, and an mbarrier wait knows a
+  phase only by its parity - a warpgroup that reaches its tile before the tile one phase back has landed reads 'done' and works on
+  a stage mid-load. `goutg90K` passed its test and three gates with that race in it; the same ring tried in `tout90K` failed at once
+  (launch failures, a wrong pair) wherever the stages were not a multiple of the warpgroups. A warpgroup now waits until its own
+  tile's loads have been ISSUED into the stage (`issued[stage] == tile`, a word of shared memory a stage) before the barrier, and
+  `test-gate90` runs the chain eight more times and wants the same bits. (`tout90K` itself gains nothing from the ring - 0.082 ms
+  at 512 tokens with two, three or four stages and two or three warpgroups: it is at its 268 MB a call - and keeps its own.)
+  `nvcc -Xptxas -v` on the tests is the check (a thread's budget is 65,536 / the block's threads counted in whole warpgroups, times
+  the blocks an SM): it showed `gin90K` itself spilling at 255 registers - the LayerNorm's scale and offset were held across the
+  products, 16 registers - and with those read a tile at a time the gate-less form has none (251) and the chain is 0.467 ms at 512
+  tokens, the gate-inside form's 0.570 -> 0.553. Folds 318 / 486 / 711 / 2,573 ms.
+- **What `flash90K` waits on, measured by taking parts out** (`test-flash90`, ms a call at 512 / 1,024 tokens, whole 0.326 / 2.05):
+  the exponentials replaced by a mask 0.301 / 1.86 (so they are 8%, not the bound an earlier note took them for); no P V products
+  0.297 / 1.77; no row-sum products 0.331 / 2.07; neither 0.256 / 1.38; no Q K^T 0.313 / 1.98; and the LOADS ALONE - every tile
+  waited for and released, nothing computed - 0.220 / 1.11. Two thirds of the kernel at 512 tokens and over half at 1,024 is the
+  tiles' stream out of L2: ~10 KB a warpgroup-tile (a K and a V tile each, a quarter of the shared bias tile), 1.3 GB a call at
+  512 tokens. Sharing K and V between query tiles instead of the bias between rows moves the bytes without removing them (8-10 KB
+  in every streamed arrangement of four warpgroups); only K and V held RESIDENT for a row pair across its query tiles halves them
+  (two rows fit to ~512 tokens, with no room to fetch the next pair's ahead). WRITTEN AND NOT TAKEN: a block one head and a pair
+  of rows, their K and V loaded once (128 KB at 512 tokens), four warpgroups two rows x two query tiles a round, the bias tiles
+  alone streaming - the same bits as `flash90K`, and BEHIND it at every length: 0.037 against 0.029 ms at 192 tokens, 0.097 /
+  0.073 at 261, 0.189 / 0.151 at 384, 0.384 / 0.304 at 512 (both ungated). Each item waits for its 128 KB with nothing to do
+  meanwhile, and a bias tile serves two warpgroups where it served four. Also level and not kept: a stage's four K tiles as ONE
+  TMA load of a {32, 64, 4} box, and its V tiles as another (three loads a stage where there were nine) - the same bits, 0.324
+  against 0.326 ms at 512 tokens, folds within their noise: it is the bytes, not the load count. The projection `gin90K` measured the same way: with its products removed 0.100 ms against 0.102
+  - it is its LayerNorm, loads and stores, at 268 MB a call.
+- **Lengths off a multiple of 64** (2026-12-11; the benchmarks above are all multiples). Warm trunks on the GH200: 256 tokens 97 ms,
+  261 121, 300 142, 345 191, 384 217, 430 292, 512 402 - 6-8% over the n^2 line in general and 20% just past a multiple, where a
+  row's fifth tile holds five positions and costs a whole one. By kernel, 256 -> 261 (ms a fold): `flash90K` 21.4 -> 29.3 (five
+  query tiles by five key tiles where 4.08 squared is wanted), `tin90K` 12.7 -> 17.2, the FP8 contraction 4.6 -> 8.2, `trans90K`
+  11.5 -> 13.9 (533 tiles over 132 blocks is five rounds where 512 is four), `gin90K` 12.4 -> 14.4. Tried against it and not
+  kept: the contraction's planes padded to 8, 32 or 64 where they are 16 (trunk within 1% at 261, 300, 345 and 430); cuBLASLt's
+  FP8 candidates each timed at plan time and the fastest taken - its first is the fastest at 256, 272, 304, 352 and 512, and at 432
+  the third saves 8 us a call (0.5% of that fold), for a choice that could change between runs. `lnh90K` is not taken when the
+  pair's positions are not a multiple of four (261^2): its f32 output map wants 16-byte row strides. With an MSA (5CAJ, 1,024 of
+  7,908 rows) the warm trunk is 137 ms against 121: the MSA stack is 16 ms and no kernel of it is above 3.1.
+- **The sampler's step kernel as two launches** (`centroidAugmentNoise`, sampler.cuh). `centroidAugmentNoiseK` is one block a
+  sample - the centroid's reduction needs it - and so ran every atom's augmentation and three Gaussians on 1,024 threads: 15 us a
+  step at ~2,000 atoms, 55 at ~8,000. Now `centroidStepK` (that block's reduction alone, the same sums in the same order) and
+  `augmentNoiseK` (an atom a thread over as many blocks as there are atoms) from 1,536 atoms: the diffusion 211.6 -> 210.7 ms at 256
+  tokens, 250.9 -> 249.2 at 384, 285.4 -> 281.5 at 512, 439.5 -> 431.7 at 1,024, the structures the same to the bit.
+- **Not taken: `sigmH` for the residual gates of `gatedAddAdaLnVecK`** (the one exponential-and-reciprocal sigmoid left in the
+  denoiser's block; ESMFold2's sampler gained 2.5% from the same change across its kernels - dev/ef2.md). The diffusion 211.6 /
+  250.9 / 285.3 / 438.9 ms either way: this kernel is not waiting on its special functions.
+- **Measured in folds and still not taken: `trans90`'s e4m3 up-projections** (after ESMFold2 took the same trade for a tenth of its
+  trunk). Folds 335 -> 333 ms at 256 tokens, 513 -> 509, 757 -> 748 and 2,731 -> 2,693 at 1,024 (1.0-1.4%). The gate's RMSDs held or
+  improved (5CAJ with its alignment 2.029 A, self-templated 0.489, barnase-barstar 0.538, Helico's 5CAJ 1.349), but pLDDT moved:
+  5CAJ self-templated 94.89 -> 94.73, barnase-barstar 94.69 -> 94.88, Helico's 5CAJ 90.76 -> 90.19 (past the gate's 0.5). A point
+  of a fold's time is not worth a model's confidence moving half a point.
+- **Not taken: `flash90` with ONE slot for a work item's queries and gates and the ring a stage deeper** (the slot's 32 KB spent on a
+  fourth stage; the next item's queries asked for once this item's tiles are past the ring's depth). Level in three interleaved
+  rounds: 768 tokens 0.913-0.917 against 0.915-0.919 ms, 1,024 2.031-2.038 against 2.007-2.012, 2,048 (512 rows) 3.88-4.30 against
+  3.75-4.17. The 10-12% a warp waits on a tile is not the ring's depth.
+- **`lnh90.cuh`: the single track's pair logits** (`lnHeadsK` at 16 heads: four warpgroups a block, the rows by TMA into registers,
+  the LayerNorm there, one m64n16 product, the [16 heads][64 rows] tile stored by TMA): `test_lnh90` 0.011 / 0.017 ms at 256
+  tokens, 0.032 / 0.048 at 512, 0.104 / 0.160 at 1,024, within 4e-6 of `lnHeadsK` with and without a row bias. 3 ms of a
+  512-token fold.
+
+Where that leaves the folds: 335, 513, 756 and 2,721 ms (1.11x, 1.17x, 1.21x, 1.28x of where the day began); the trunk alone
+137 -> 105, 312 -> 230, 578 -> 425 and 2,878 -> 2,138 ms (1.31-1.36x).
+
+What is left, by the same profile at 512 tokens (ms of the 759; the triangle's two kernels now ~44 and ~35): the attention kernel ~144, its input projection ~65
+and output ~28, the triangle's input and output kernels 76 and 59 (ESMFold2's Hopper forms of these gained 2.1x and
+1.7x at 256 channels: the next two to write), the contraction 28 (cuBLAS, at ~520 TFLOP/s), and the diffusion 308 -
+whose transformer block is ~60 us of nine launches of ~5 us each on 512 x 768 activations, bound by launch latency
+rather than arithmetic.
+
 ## Tried and not taken
 
 - **Rewriting the T4's pair-track kernels, the measurements that came first** (2026-10-07, a Colab T4, AlphaFold 3 at

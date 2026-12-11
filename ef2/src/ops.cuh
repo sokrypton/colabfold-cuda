@@ -468,6 +468,22 @@ __global__ void swigluK(const float* __restrict__ h, TY* __restrict__ g, size_t 
   else g[t] = v;
 }
 
+// SwiGLU of f16 rows - the widening written f16 by its GEMM (ltGemm's yHalf), half the bytes of the f32 rows it was: [rows][2F] -> [rows][F]
+__global__ void swigluRowsHK(const half* __restrict__ h, half* __restrict__ g, size_t rows, int F) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const unsigned f4 = (unsigned)F >> 2;
+  if (t >= rows * (size_t)f4) return;
+  const size_t r = t / f4; const unsigned c4 = (unsigned)(t - r * f4);
+  const uint2* hr = reinterpret_cast<const uint2*>(h + r * 2 * F);
+  const uint2 a = __ldg(hr + c4), b = __ldg(hr + f4 + c4);
+  const float2 a0 = __half22float2(*reinterpret_cast<const __half2*>(&a.x)), a1 = __half22float2(*reinterpret_cast<const __half2*>(&a.y));
+  const float2 b0 = __half22float2(*reinterpret_cast<const __half2*>(&b.x)), b1 = __half22float2(*reinterpret_cast<const __half2*>(&b.y));
+  // (the swish's sigmoid as (1 + tanh(x / 2)) / 2: one special-function instruction where x / (1 + e^-x) is two, its error below
+  // the f16 this result is rounded to)
+  auto sl = [](float x) { return x * sigmH(x); };
+  const __half2 h0 = __floats2half2_rn(sl(a0.x) * b0.x, sl(a0.y) * b0.y), h1 = __floats2half2_rn(sl(a1.x) * b1.x, sl(a1.y) * b1.y);
+  reinterpret_cast<uint2*>(g)[t] = make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
+}
 // ---------------------------------------------------------------- checks
 inline double checkOracle(const char* label, const float* d, size_t n, const std::string& oracle) {
   if (!M.has(oracle)) { printf("  %-30s (no oracle %s)\n", label, oracle.c_str()); return -1; }

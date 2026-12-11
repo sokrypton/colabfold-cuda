@@ -255,6 +255,17 @@ inline void triangle256As(float* pair, const float* mask, int L, int C, const st
   bool done = false, transposed = false;
   if constexpr (std::is_same_v<TA, __nv_bfloat16> && std::is_same_v<TP, __nv_bfloat16>) {
     // an H100/H200 from 256 tokens: the input and output kernels on wgmma, a and b in one allocation (triin90.cuh, pair90.cuh)
+    // ...its planes e4m3 and the contraction cuBLASLt's FP8 GEMM where the pair is bf16 (fp8TriHopper, af3/src/common.cuh: the one FP8
+    // form ahead on this card; both directions in the outgoing layout, the incoming one's pair read transposed)
+    if (C == tri90::CZ && tri90::use(L) && PAIR16 && fp8TriHopper()) {
+      uint8_t* a8 = scratch<uint8_t>("ftri.ab90f8", 2 * plane * C); uint8_t* b8 = a8 + plane * C;
+      tri90::triIn(pair, mask == tri90::ONES_MASK ? nullptr : mask, Tn, a8, nullptr, L, Lp, !outgoing, true);
+      TP* prod8 = scratch<TP>("ftri.prod", plane * C);
+      if (outgoing) triContractTN(Lp, plane, C, 1.f, a8, b8, prod8, true);
+      else triContractTN(Lp, plane, C, 1.f, b8, a8, prod8, true);
+      tri90::triOutGated(prod8, pair, L, Lp, Tn);
+      return;
+    }
     if (C == tri90::CZ && tri90::use(L)) {
       a = scratch<TA>("ftri.ab90", 2 * plane * C); b = a + plane * C;
       // (a bf16 pair: the gate in the output kernel, no t2 - and on padded planes the incoming direction read transposed, so both directions
@@ -860,6 +871,49 @@ inline void trunkBlocks(float* pair, const float* mask, int L, int C, const std:
   if (p16Out) ef2FromBf16K<<<blocks((n & 3) == 0 ? (n >> 2) : n), 256, 0, STREAM>>>(p16, pair, n);
 }
 
+// The recycle's LayerNorm straight off the bf16 trunk pair (256 channels: a warp a row, 8 channels a lane), f16 out: between passes
+// the pair then stays bf16 - z (f32) was only ever that pair widened, for this norm to read
+__global__ void __launch_bounds__(256) ef2LnBf16K(const __nv_bfloat16* __restrict__ x, half* __restrict__ y, size_t rows,
+                                                  const float* __restrict__ scale, const float* __restrict__ offset) {
+  const size_t row = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  if (row >= rows) return;
+  const uint4 u = __ldg(reinterpret_cast<const uint4*>(x + row * 256) + lane);
+  const uint32_t w[4] = {u.x, u.y, u.z, u.w};
+  float v[8];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) { v[2 * i] = __uint_as_float(w[i] << 16); v[2 * i + 1] = __uint_as_float(w[i] & 0xffff0000u); }
+  float s = 0.f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) s += v[i];
+#pragma unroll
+  for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+  const float mean = s * (1.f / 256.f);
+  float q = 0.f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) { const float d = v[i] - mean; q = fmaf(d, d, q); }
+#pragma unroll
+  for (int o = 16; o; o >>= 1) q += __shfl_xor_sync(~0u, q, o);
+  const float inv = rsqrtf(q * (1.f / 256.f) + 1e-5f);
+  const float4 g0 = __ldg(reinterpret_cast<const float4*>(scale) + 2 * lane), g1 = __ldg(reinterpret_cast<const float4*>(scale) + 2 * lane + 1);
+  const float4 b0 = __ldg(reinterpret_cast<const float4*>(offset) + 2 * lane), b1 = __ldg(reinterpret_cast<const float4*>(offset) + 2 * lane + 1);
+  const float g[8] = {g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w}, b[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
+  uint32_t h[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const __half2 hh = __floats2half2_rn(fmaf((v[2 * i] - mean) * inv, g[2 * i], b[2 * i]), fmaf((v[2 * i + 1] - mean) * inv, g[2 * i + 1], b[2 * i + 1]));
+    h[i] = *reinterpret_cast<const uint32_t*>(&hh);
+  }
+  reinterpret_cast<uint4*>(y + row * 256)[lane] = make_uint4(h[0], h[1], h[2], h[3]);
+}
+// p16 = bf16(z + zInit): a pass's z_init added on the way into the bf16 trunk pair (it was an f32 add in place, then the conversion)
+__global__ void ef2AddToBf16K(const float* __restrict__ z, const float* __restrict__ zi, __nv_bfloat16* __restrict__ out, size_t n4) {
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n4) return;
+  const float4 a = __ldg(reinterpret_cast<const float4*>(z) + i), b = __ldg(reinterpret_cast<const float4*>(zi) + i);
+  const __nv_bfloat162 b0 = __floats2bfloat162_rn(a.x + b.x, a.y + b.y), b1 = __floats2bfloat162_rn(a.z + b.z, a.w + b.w);
+  reinterpret_cast<uint2*>(out)[i] = make_uint2(*reinterpret_cast<const uint32_t*>(&b0), *reinterpret_cast<const uint32_t*>(&b1));
+}
 // the language model's per-pass dropout: biohub's own ESMFold2Processor.fold (esm 3.4.1 and 3.5.0) sets lm_dropout 0.3
 // on every released model (processor.py _lm_dropout_context: lm_encoder.lm_dropout, a fresh mask each pass) over the
 // checkpoints' 0.25 (meta/lmDropout), which only a bare model.forward reads. This port folds as fold() does (2026-12-03)
@@ -968,9 +1022,17 @@ inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops,
   float* zc = EF2_Z16 ? scratch<float>("trunk.zc", chunk * C) : nullptr;      // (a bf16 z's rows, widened)
   __nv_bfloat16* z16 = reinterpret_cast<__nv_bfloat16*>(z);
   int blocksN = (int)M.meta("meta/blocks");
+  // (the bf16 trunk pair kept between passes where every pass adds z_init into it - addInto16 below: the recycle norm reads it bf16)
+  const bool keep16 = zInitP && !check && !EF2_Z16 && FAST && C == 256 && ef2Pair16(T, C) && (P * C) % 4 == 0;
   for (int loop = 0; loop < loops; ++loop) {
     for (size_t r0 = 0; r0 < P; r0 += chunk) {
       size_t r = std::min(chunk, P - r0);
+      if (keep16 && loop > 0) {
+        half* xnh = reinterpret_cast<half*>(xn);
+        ef2LnBf16K<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(scratch<__nv_bfloat16>("ef2.p16", P * C) + r0 * C, xnh, r, F("recycle/norm/scale"), F("recycle/norm/offset"));
+        gemmHPre(xnh, Fh("recycle/projection"), z + r0 * C, r, C, C);
+        continue;
+      }
       if (EF2_Z16) {
         ef2FromBf16K<<<blocks(r * C), 256, 0, STREAM>>>(z16 + r0 * C, zc, r * C);
         layerNorm(zc, xn, r, C, F("recycle/norm/scale"), F("recycle/norm/offset"));
@@ -988,6 +1050,14 @@ inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops,
       }
     }
     if (zInitP && EF2_Z16) { fprintf(stderr, "a bf16 trunk pair takes the streamed z_init\n"); lfExit(1); }
+    // (the bf16 trunk pair: z_init added by the conversion itself - one pass over the pair where the add and the conversion were two)
+    const bool addInto16 = zInitP && !check && !EF2_Z16 && ef2Pair16(T, C) && (P * C) % 4 == 0;
+    if (addInto16) {
+      __nv_bfloat16* p16 = scratch<__nv_bfloat16>("ef2.p16", P * C);
+      ef2AddToBf16K<<<blocks(P * C / 4), 256, 0, STREAM>>>(z, zInitP, p16, P * C / 4);
+      trunkBlocks(z, mask, T, C, "blocks", 0, blocksN, true, !keep16 || loop == loops - 1);   // (widened for the last pass's readers alone)
+      continue;
+    }
     if (zInitP) addK<<<blocks(P * C), 256, 0, STREAM>>>(z, zInitP, P * C);
     else zInitAddStreamed(z, T, C);
     if (check) checkOracle(("trunk pass " + std::to_string(loop) + " in").c_str(), z, P * C, "o/loop" + std::to_string(loop) + "/in");

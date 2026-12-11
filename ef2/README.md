@@ -123,7 +123,7 @@ Advanced options:
 | `--inputs-window=N` | the atom inputs' attention window, in atoms (default 128, biohub's reading); `0` attends densely |
 | `--update=exponential`, `--schedule=geometric`, `--no-churn` | alternative sampler discretisations (the defaults are Euler, Karras and churn); no default changes |
 | `--exact` | float32 throughout - the path held to the reference at ~1e-6; slower. The default is the fast path: f16/bf16 storage on the tensor cores |
-| `--no-fp8` | no FP8 form on a card that has them (compute capability 8.9 on: an L4, an RTX, a Blackwell): FP8 is an approximation, and without it the fold is the one an A100 makes. A card without FP8 takes it and changes nothing |
+| `--no-fp8` | no FP8 form on a card that has them (compute capability 8.9 on: an L4, an RTX, a Blackwell; on Hopper - an H100, a GH200 - only the triangle multiplication's contraction is FP8): FP8 is an approximation, and without it the fold is the one an A100 makes. A card without FP8 takes it and changes nothing |
 | `--mem` | prints the device memory in use at each phase, and the largest scratch buffers |
 | `--profile` | prints the trunk's busiest kernels and the start-up's times (needs CUPTI) |
 

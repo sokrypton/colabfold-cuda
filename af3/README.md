@@ -166,7 +166,7 @@ than fetched. Folds are byte-identical either way.
 | `--frames=<dir>` | | write every intermediate result as it lands (see [Output](#output)) |
 | `--save-embeddings`, `--save-distogram` | | write what AlphaFold 3's flags of the same names write (see [Output](#output)) |
 | `--exact` | | float32 throughout; slower. The default fast path stores in f16/bf16 on the tensor cores and accumulates in float32 |
-| `--no-fp8` | | on a card with FP8 (compute capability 8.9 and up: L4, RTX, Blackwell; not Hopper, where the FP8 forms measured slower and are off), skip the FP8 matrix products, an approximation, and fold as an A100 does. Elsewhere it changes nothing |
+| `--no-fp8` | | on a card with FP8 (compute capability 8.9 and up: L4, RTX, Blackwell; on Hopper only the triangle multiplication's contraction is FP8, the other forms measured slower there and are off), skip the FP8 matrix products, an approximation, and fold as an A100 does. Elsewhere it changes nothing |
 | `--gpus=N\|all` | 1 | one fold split across several GPUs. Not with `--batch`, `--serve`, `--frames`, `--save-*` or `--recycle-tolerance`, nor with `chai1` or `opendde` |
 | `--memory=<GB>` | | hold the fold to this much device memory; the memory-saving paths for large inputs take over sooner |
 | `--weights-dir=<dir>` | `~/.cache/localfold` | where the weights are kept, and downloaded to when absent |

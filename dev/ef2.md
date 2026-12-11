@@ -660,3 +660,88 @@ The closing pointer:
 
 Development notes - what was measured, tried, taken and not taken, the kernels, start-up, memory, exactness tables,
 the released models' internals and the traps: [dev/ef2.md](../dev/ef2.md).
+
+## The sampler without its host round trip, and two small ones (2026-12-11, a GH200)
+
+`--profile` times the trunk alone; with the profiler held over the sampler too (a local patch, not kept) a 512-residue fold's
+sampler was 169 ms of kernels in a 212 ms walk: every one of its 138 steps brought the prediction down, centred, rotated and
+re-noised the positions on the host in float64, sent them up and synchronised.
+
+- **The walk on the device** (`sampler.cuh`: `samplerPreK`, `rigidAlignK` - cpp/af3/src/rigid.cuh's, boltz2's - and
+  `samplerEulerK` around the captured denoiser; the host only draws, into a pinned slot a step, ahead of the queue; one GPU
+  and no `--frames`, else the old loop). Sampler 152 -> 130 ms at 256 residues, 212 -> 171 at 512, 343 -> 263 at 1,024; the
+  structures the same to the PDB's third decimal (random 256 and 512, 5CAJ: 1.860 A either way), pLDDT and pTM to the digit.
+  The float64 sums run in another order (a reduction where the host summed in sequence), so it is not bit for bit.
+- **The token blocks' q | k | v | gate projection written f16 by the GEMM** (`ltGemm`'s `yHalf`), where it was f32 rows and
+  `toHalfRowsK`: 2.7 us a block of every step, the sampler 212 -> 205 ms at 512 before the change above.
+- **64-key tiles for the token attention on Hopper** (af3/src/flash.cuh, dev/af3.md): the sampler 263 -> 255 ms at 1,024, ~1 ms
+  below that.
+- **The contraction in FP8 on Hopper** (`fp8TriHopper`, as AF3's: a bf16 pair's Hopper path alone; `--no-fp8` turns it off).
+  `triIn90K<..., PF8>` writes the planes e4m3 and `triContractTN` contracts them with cuBLASLt's FP8 GEMM, both directions in
+  the outgoing layout (the incoming one's pair read transposed, on the square grid). The contraction 25.7 -> 17.1 ms of a
+  512-residue trunk and 170 -> 103 of a 1,024-residue one. 🔴 **THE PLANES' BYTES GO DOWN TWO TOKENS AN ELEMENT.** The first
+  form gathered four lanes' bytes into a word by shuffles and gave the contraction's gain straight back (the input kernel 55 ->
+  75 ms at 512, 220 -> 305 at 1,024). A 16-bit element of one channel's tokens g and g + 8 is ONE `stmatrix.trans` for the
+  warp's 16 tokens of 32 channels (the bf16 planes took two), with a sixteen's tokens in the order (0, 8, 1, 9, ...) - the
+  axis the contraction sums over, a and b alike, so the product is unchanged (the folds' pLDDT and pTM the same to the digit
+  either way). The trunk 48.6 -> 45.3 ms at 256 residues, 203 -> 194 at 512, 886 -> 815 at 1,024.
+  An approximation: 5CAJ's RMSD 1.860 -> 1.859 A, its pLDDT 90.81 -> 90.40 and pTM 0.9442 -> 0.9427, the same 0.41 on four
+  seeds - with the 0.17 the stored baseline was already ahead of this binary that passed the gate's 0.5, and this card's
+  baseline was re-recorded.
+- **The input kernel's products on e4m3 operands** (`triIn90K<..., W8>`, with the FP8 contraction above: the same switch). The
+  FP8 cards' input kernel has been e4m3 since 2026-11-14 at twice the f16 form's rate; `wgmma` takes e4m3 too (m64n64k32).
+  The LayerNorm'd rows leave the registers as e4m3 at x16 - `ln_regs8`, the raw bf16 fragments by the same `ldmatrix` - and
+  the weights are packed e4m3 at a power-of-two scale (`pack8K`), a block 16 KB where it was 32, so a ring slot holds a whole
+  block and two are in flight. 🔴 **THE K AXIS IS PERMUTED, AND THAT IS FREE.** An e4m3 A register is four k of one row; this
+  thread's values of a 32-k step are k = 2 q, 2 q + 1 and those + 8, + 16, + 24. They go into the registers in that order and
+  the weights' k is packed in the same one: a dot product does not care, and no shuffle is spent.
+  The trunk 45.5 -> 43.2 ms at 256 residues, 195 -> 178 at 512, 818 -> 754 at 1,024.
+  What it costs, 5CAJ over six seeds against `--no-fp8` (the f16 forms): pLDDT 89.73-89.76 against 90.81-90.84 (0.41 of it the
+  FP8 contraction's), pTM 0.938 against 0.9445, CA RMSD 2.065 against 2.033 A on average (1.875-2.193 against 1.860-2.154: the
+  seeds differ more than the forms). This card's baseline re-recorded again.
+- **The pair transition's up-projections e4m3 too** (`transIn90K<..., W8>`; first set aside - see the next lines - then measured):
+  the LayerNorm'd tile e4m3 at x16 (two slabs where f16's were four), W1 e4m3 at a power-of-two scale with a slice's a rows and
+  b rows in one ring slot (two slots a slice where there were three), two m64n64k32 chains so silu(a) still runs under b's; the
+  down projection stays f16. The trunk 42.5 -> 38.5 ms at 256 residues, 176 -> 156 at 512, 750 -> 674 at 1,024.
+  5CAJ over six seeds with all three FP8 forms: pLDDT 89.83-89.84, pTM 0.938, CA RMSD 2.102 A on average (1.919-2.210);
+  with two (the contraction and the input kernel) 89.73-89.76 and 2.065; `--no-fp8` 90.81-90.84 and 2.033 (1.860-2.154). The gate
+  passed on the baseline recorded for two forms.
+  (It had been declined on AF3's arm of the same trade - an update 5.8e-2 from float64 where f16's is 2.1e-2, for 0.8% of an AF3
+  fold. Here it is a tenth of the trunk, and the fold's own numbers moved less than the seeds do.)
+- **The denoiser's widenings f16 from their GEMMs** (the token blocks' swish weights and the atom blocks' ffnUp: `ltGemm`'s `yHalf`,
+  then `swigluRowsHK` reading f16) where they were f32 rows: the sampler 128 -> 126 ms at 256 residues, 168 -> 164 at 512, 255 ->
+  248 at 1,024; 5CAJ's pLDDT, pTM and RMSD to the digit.
+- **A pass's z_init added by the bf16 conversion itself** (`ef2AddToBf16K`: the f32 add in place and `ef2ToBf16K` were two passes over
+  a 268 MB pair at 512 residues): the trunk 178.3 -> 175.2 ms at 512, 754 -> 750 at 1,024, the outputs identical.
+- **The step's adaptive-LayerNorm projections f16** (`gHalf`: `singleProjections`' two GEMMs write `d.G` f16 through `ltGemm`'s `yHalf`,
+  and `adaLNHalf768K` and the last block's `gateAddK` read it so). The table is [tokens][72 entries][768] - 113 MB a step f32 at
+  512 tokens, written by the GEMMs and read back in slices by 25 kernels a step. The sampler 126 -> 124 ms at 256 residues,
+  165 -> 161 at 512, 247 -> 241 at 1,024; 5CAJ 89.82 / 1.917 A against 89.83 / 1.919.
+- **The fast models' pair bf16 between passes** (as the released models' already was): the recycle's LayerNorm reads the blocks' bf16
+  pair itself (`ef2LnBf16K`) where each pass widened it to f32 for that one read, and only the last pass widens. The trunk 157.8 ->
+  153.6 ms at 512 residues, level within the noise at 1,024 (665-673 before, 670 after); 5CAJ 89.68 / 1.864 A (89.82 / 1.917).
+- **The sampler's token attention on `tok90`** (af3/src/tok90.cuh, through the shared `flashGrid`: nothing changed here). The
+  sampler 124.0 -> 119.2 ms at 256 residues, 161.5 -> 154.3 at 512, 241.3 -> 224.2 at 1,024.
+- **The sampler's sigmoids on one special-function instruction** (`sigmH`, (1 + tanh(v / 2)) / 2, where 1 / (1 + e^-v) is an
+  exponential and a division): the adaptive LayerNorm's gate and its fused residual gate (`adaLNHalf768K<.., TANH>`), the token and
+  atom widenings' swish (`swigluRowsHK`) and the atom attention's output gate (`swaWindowMMAK`) - each rounded to f16 straight after,
+  or (the residual gate) multiplying an f16 product. The sampler 119.3 -> 115.4 ms at 256 residues, 153.5 -> 149.4 at 512, 224.2 ->
+  219.8 at 1,024; 5CAJ over four seeds the same to 0.01 pLDDT and 0.004 A. Measured on the way and not taken: the adaptive LayerNorm
+  a warp a row with six float4s a lane (no block-wide barrier) - 25 ms BEHIND at every length with the exponential form, 6 behind
+  with tanh: a block a row spreads the row's special-function work over six warps.
+- **More of the sampler's GEMMs writing f16** (`ltGemm`'s yHalf, as the widenings and the conditioning table already did). The token
+  block's two updates - the attention's and the transition's output projections - read f16 by the adaptive LayerNorm's fused
+  residual add (`adaLNHalf768K<.., OH>`, `gateAddK<.., XH>`): the sampler 115.6 -> 114.7 ms at 256 residues, 149.5 -> 149.0 at 512,
+  219.5 -> 217.9 at 1,024. The atom block's q | k | v | gate projection (4.4 MB a block at 4,256 atoms where the f32 rows were 8.7),
+  read f16 by `qkvPrepare128K<.., QH>` and the window attention's gate (`swaWindowMMAK<.., GH>`): 115.5 -> 113.1, 149.0 -> 146.5,
+  217.5 -> 212.0. 5CAJ over four seeds the same to 0.01 pLDDT and 0.005 A after each. Not taken: the atom block's two updates
+  (`attnOut`, `ffnDown`: 2.2 MB each) f16 into `rmsModulateK` - level within the noise at every length.
+- **Not taken: the pair kernels' loaders as one trailing warp** (288 threads a block where they are 384, hoping for 65,536 / 288 = 227
+  registers a thread: `triOutG90K` spills 22 words). ptxas counts a block's threads in whole warpgroups - 288 is 384 to it - and it
+  DOES honour `setmaxnreg`: its "Used 168 registers" line is the launch budget, not the consumers' 232-240. Without the setmaxnreg
+  pair every one of the four kernels spilled (300-900 bytes). Reverted before a fold was run.
+- **Looked at and left** (2026-12-11): the sampler's pre-step kernel as two launches (AlphaFold 3's gain: level here, 146.7 ms either
+  way at 512 residues); the host's per-step draws (skipped entirely: 146.1 against 146.2 ms - they run ahead of the queue as meant);
+  the confidence head (8 ms at 512 residues: the same four pair kernels, nothing of its own above 0.4 ms). The trunk's three pair
+  kernels are each bound by two consumer warpgroups' products (`triOutG90K` ~300 TFLOP/s) and a third does not fit their registers.
+

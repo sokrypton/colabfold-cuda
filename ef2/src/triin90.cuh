@@ -30,6 +30,8 @@ template <bool ZF32> struct Ring {
   static constexpr int SKCH = ZF32 ? 2 : 4, SPB = NKC / SKCH, NSLOT = 4, SLOT = SKCH * 8192, BYTES = NSLOT * SLOT;
   static constexpr bool TWO = SPB == 1;
 };
+// the same ring for e4m3 weights (W8): a block is [64 n][256 k] bytes - two 8 KB chunks of 128 k - so a slot holds a whole block
+struct Ring8 { static constexpr int SKCH = 2, SPB = 1, NSLOT = 4, SLOT = 16384, BYTES = NSLOT * SLOT; static constexpr bool TWO = true; };
 constexpr int NSLOT = 4;
 constexpr int NAB = 2 * CZ / 32, NG = CZ / 64, NBLK = NAB + NG;   // 16 a/b blocks (32 plane channels each), 4 gate blocks (64 t2 channels)
 template <bool ZF32> struct Tile { static constexpr int CH = ZF32 ? 32 : 64, NKCA = CZ / CH, BYTES = NKCA * CHUNK_BYTES; };
@@ -48,6 +50,7 @@ struct Params {
   const float* mask;     // [n][n] f32 or null
   const float* gamma; const float* beta;
   int nr, nc, tiles_j, num_tiles;   // the pair as nr rows of nc tokens (n x n, or flat: n * n / 64 rows of 64 - host's grid())
+  float inv;                         // W8: 1 / (16 x the weights' scale)
   int mt;                            // the pair read transposed (the incoming direction's planes): the mask then at [j][i]
   float eps;
 };
@@ -155,6 +158,23 @@ T90_DEVI void mma64r(float (&d)[32], const uint32_t (&a)[4], uint32_t lo, uint32
     : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31])
     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
 }
+// the same with e4m3 operands, 32 k a step: A's registers hold rows g and g + 8, four k a register
+template <int OFF>
+T90_DEVI void mma64r8(float (&d)[32], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
+  asm volatile(
+    "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %36, %38;\nmov.b64 ds, {l, %37};\n"
+    "wgmma.mma_async.sync.aligned.m64n64k32.f32.e4m3.e4m3 "
+    "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, ds, 1, 1, 1;\n}\n"
+    : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31])
+    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+}
+template <int... Is>
+T90_DEVI void chain8_(float (&acc)[32], const uint32_t (&f)[KS / 2][4], uint32_t lo, uint32_t hi, std::integer_sequence<int, Is...>) {
+  (mma64r8<(Is >> 2) * 8192 + (Is & 3) * 32>(acc, f[Is], lo, hi), ...);
+}
+T90_DEVI void chain8(float (&acc)[32], const uint32_t (&f)[KS / 2][4], uint64_t desc) {
+  chain8_(acc, f, (uint32_t)desc, (uint32_t)(desc >> 32), std::make_integer_sequence<int, KS / 2>{});
+}
 template <int OFF>
 T90_DEVI void mma256r(float (&d)[128], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
   asm volatile(
@@ -231,6 +251,43 @@ T90_DEVI void ln_regs(uint32_t (&fa)[KS][4], const float* sG, const float* sB, i
     fa[ks][3] = pack_h2(fmaf((bflo(fa[ks][3]) - mB) * rB, g1.x, c1.x), fmaf((bfhi(fa[ks][3]) - mB) * rB, g1.y, c1.y));
   }
 }
+// the LayerNorm of a bf16 A fragment in registers, out as e4m3 at x16 in the m64k32 fragment's registers: a register is four k of
+// one row, and this thread's eight values of a 32-k step - k = 2 q, 2 q + 1 and those + 8, + 16, + 24 - go to it in that order. So
+// the hardware's k position 16 h + 4 t + j holds channel 16 h + 8 (j >> 1) + 2 t + (j & 1) of the step: W8's k axis is packed in
+// the same order (pack8K), and a dot product does not care
+T90_DEVI void ln_regs8(uint32_t (&fe)[KS / 2][4], const uint32_t (&fa)[KS][4], const float* sG, const float* sB, int lane, float eps) {
+  const int q = lane & 3;
+  float sa = 0.f, sb = 0.f;
+#pragma unroll
+  for (int ks = 0; ks < KS; ++ks) {
+    sa += (bflo(fa[ks][0]) + bfhi(fa[ks][0])) + (bflo(fa[ks][2]) + bfhi(fa[ks][2]));
+    sb += (bflo(fa[ks][1]) + bfhi(fa[ks][1])) + (bflo(fa[ks][3]) + bfhi(fa[ks][3]));
+  }
+  const float mA = quad_sum(sa) * (1.f / CZ), mB = quad_sum(sb) * (1.f / CZ);
+  float va = 0.f, vb = 0.f;
+#pragma unroll
+  for (int ks = 0; ks < KS; ++ks) {
+    float d;
+    d = bflo(fa[ks][0]) - mA; va = fmaf(d, d, va); d = bfhi(fa[ks][0]) - mA; va = fmaf(d, d, va);
+    d = bflo(fa[ks][2]) - mA; va = fmaf(d, d, va); d = bfhi(fa[ks][2]) - mA; va = fmaf(d, d, va);
+    d = bflo(fa[ks][1]) - mB; vb = fmaf(d, d, vb); d = bfhi(fa[ks][1]) - mB; vb = fmaf(d, d, vb);
+    d = bflo(fa[ks][3]) - mB; vb = fmaf(d, d, vb); d = bfhi(fa[ks][3]) - mB; vb = fmaf(d, d, vb);
+  }
+  const float rA = 16.f * rsqrtf_(quad_sum(va) * (1.f / CZ) + eps), rB = 16.f * rsqrtf_(quad_sum(vb) * (1.f / CZ) + eps);
+  auto e2 = [](float x, float y) { const __nv_fp8x2_e4m3 e(make_float2(x, y)); return (uint32_t)(*reinterpret_cast<const uint16_t*>(&e)); };
+#pragma unroll
+  for (int ks = 0; ks < KS; ++ks) {
+    const int k0 = 16 * ks + 2 * q;
+    const float2 g0 = lds64f(smem_u32(sG) + 4u * k0), c0 = lds64f(smem_u32(sB) + 4u * k0);
+    const float2 g1 = lds64f(smem_u32(sG) + 4u * k0 + 32u), c1 = lds64f(smem_u32(sB) + 4u * k0 + 32u);
+    // (the offset times 16 with the rest: x16 is the fragment's scale)
+    const uint32_t a = e2(fmaf((bflo(fa[ks][0]) - mA) * rA, g0.x, 16.f * c0.x), fmaf((bfhi(fa[ks][0]) - mA) * rA, g0.y, 16.f * c0.y)) |
+                       (e2(fmaf((bflo(fa[ks][2]) - mA) * rA, g1.x, 16.f * c1.x), fmaf((bfhi(fa[ks][2]) - mA) * rA, g1.y, 16.f * c1.y)) << 16);
+    const uint32_t b = e2(fmaf((bflo(fa[ks][1]) - mB) * rB, g0.x, 16.f * c0.x), fmaf((bfhi(fa[ks][1]) - mB) * rB, g0.y, 16.f * c0.y)) |
+                       (e2(fmaf((bflo(fa[ks][3]) - mB) * rB, g1.x, 16.f * c1.x), fmaf((bfhi(fa[ks][3]) - mB) * rB, g1.y, 16.f * c1.y)) << 16);
+    fe[ks >> 1][(ks & 1) * 2] = a; fe[ks >> 1][(ks & 1) * 2 + 1] = b;
+  }
+}
 // the same LayerNorm for an f32 tile: statistics and normalisation read the f32 values from shared memory (chunk ks / 2, byte column
 // ((ks & 1) 16 + 2 q (+8)) 4), only the output rounded to f16 into the fragment
 T90_DEVI void ln_rows32(uint32_t (&fa)[KS][4], uint32_t sA, int rowA, int rowB, const float* sG, const float* sB, int lane, float eps) {
@@ -269,12 +326,15 @@ T90_DEVI void ln_rows32(uint32_t (&fa)[KS][4], uint32_t sA, int rowA, int rowB, 
 #endif
 
 // GATE: the four t2 blocks too (else the gated output kernel computes the gate itself, pair90.cuh's triOutG90K)
-template <bool HAS_MASK, bool ZF32, bool GATE>
+// PF8: the planes e4m3 (a byte an element, for the FP8 contraction) where they were bf16
+// W8: the products themselves on e4m3 operands (the LayerNorm'd rows at x16, the weights at a power-of-two scale, p.inv undoing both):
+// twice the tensor cores' rate, the approximation the FP8 cards' input kernel makes (fp8tri.cu)
+template <bool HAS_MASK, bool ZF32, bool GATE, bool PF8 = false, bool W8 = false>
 __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ Params p) {
 #if LF_TRI90
   using TL = Tile<ZF32>;
   constexpr int SMEM_A = TL::BYTES, NKCA = TL::NKCA, CHUNK_CH = TL::CH;
-  using RG = Ring<ZF32>;
+  using RG = std::conditional_t<W8, Ring8, Ring<ZF32>>;
   constexpr int SKCH = RG::SKCH, SPB = RG::SPB, SLOT_BYTES = RG::SLOT, SMEM_W = RG::BYTES;
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sA = smem;
@@ -317,7 +377,7 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ Para
         mbar_expect(wFull + s, SLOT_BYTES);
         const int hb = w % perTile, b = hb / SPB, h = hb % SPB;
 #pragma unroll
-        for (int kk = 0; kk < SKCH; ++kk) tma_load_3d(sW + s * SLOT_BYTES + kk * 8192, &p.tm_w, wFull + s, (h * SKCH + kk) * 64, 64 * b, 0);
+        for (int kk = 0; kk < SKCH; ++kk) tma_load_3d(sW + s * SLOT_BYTES + kk * 8192, &p.tm_w, wFull + s, (h * SKCH + kk) * (W8 ? 128 : 64), 64 * b, 0);
       }
     }
     __syncwarp();
@@ -353,7 +413,13 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ Para
     const int iw = i0 + cw, jw = j0;
     mbar_wait(aFull, t & 1);
     uint32_t fa[KS][4];
-    if constexpr (ZF32) ln_rows32(fa, sA_u, rowA, rowB, sG, sBt, lane, p.eps);
+    uint32_t fe[KS / 2][4];
+    if constexpr (W8) {                   // (the raw bf16 fragments, then their LayerNorm out as e4m3)
+      const int mat = lane >> 3, r8 = lane & 7, row = rho0 + r8 + ((mat & 1) ? 8 : 0);
+#pragma unroll
+      for (int ks = 0; ks < KS; ++ks) ldsm_x4(fa[ks], sA_u + (uint32_t)(ks >> 2) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)(((ks & 3) * 16 + ((mat & 2) ? 8 : 0)) * 2)));
+      ln_regs8(fe, fa, sG, sBt, lane, p.eps);
+    } else if constexpr (ZF32) ln_rows32(fa, sA_u, rowA, rowB, sG, sBt, lane, p.eps);
     else ln_frag(fa, sA_u, rho0, sG, sBt, lane, p.eps);
     fence_proxy_async();                  // the generic-proxy reads above before the producer's TMA refill of the tile
     __syncwarp();
@@ -366,7 +432,10 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ Para
       fence_regs(acc);
       const int s0 = wi % NSLOT; mbar_wait(wFull + s0, (wi / NSLOT) & 1);
       wgmma_fence();
-      if constexpr (SPB == 1) {
+      if constexpr (W8) {
+        chain8(acc, fe, smem_desc(sW_u + s0 * SLOT_BYTES));
+        wgmma_commit();
+      } else if constexpr (SPB == 1) {
         chain64<0, 16>(acc, fa, smem_desc(sW_u + s0 * SLOT_BYTES));
         wgmma_commit();
       } else {
@@ -384,6 +453,10 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ Para
     };
     auto epilogue = [&](float (&acc)[32], int b) {
       fence_regs(acc);
+      if constexpr (W8) {
+#pragma unroll
+        for (int i = 0; i < 32; ++i) acc[i] *= p.inv;
+      }
       // warpgroup 1 starts once warpgroup 0 has retired two blocks (one with one block in flight); measured at 1,410 MHz, 2,000 tokens:
       // after one block 1,038 ms, two 1,023, three 1,029
       if (cw == 0 && t == 0 && b == (RG::TWO ? 1 : 0) && elect) mbar_arrive(go);
@@ -396,10 +469,22 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ Para
           float a0 = __fmul_rn(__fmul_rn(sigm(acc[4 * q + 0]), acc[4 * (q + 4) + 0]), mA), a1 = __fmul_rn(__fmul_rn(sigm(acc[4 * q + 1]), acc[4 * (q + 4) + 1]), mA);
           float b0 = __fmul_rn(__fmul_rn(sigm(acc[4 * q + 2]), acc[4 * (q + 4) + 2]), mB), b1 = __fmul_rn(__fmul_rn(sigm(acc[4 * q + 3]), acc[4 * (q + 4) + 3]), mB);
           // (a token past the chain: mA, mB are 0 there, and its LayerNormed zeros project to finite values)
-          pk[q][0] = pack_bf16(a0, a1); pk[q][1] = pack_bf16(b0, b1);
+          if constexpr (PF8) {
+            // e4m3: a 16-bit element is one channel's two tokens, rows A and A + 8 - so stmatrix.trans lays this warp's 16 tokens of 8
+            // channels a matrix, in the order (0, 8, 1, 9, ...). The planes' token axis is the one the contraction sums over, and
+            // a and b take the same order: the product is what it was
+            const __nv_fp8x2_e4m3 e0(make_float2(a0, b0)), e1(make_float2(a1, b1));
+            pk[q][0] = (uint32_t)(*reinterpret_cast<const uint16_t*>(&e0)) | ((uint32_t)(*reinterpret_cast<const uint16_t*>(&e1)) << 16);
+          } else {
+            pk[q][0] = pack_bf16(a0, a1); pk[q][1] = pack_bf16(b0, b1);
+          }
         }
-        stsm_x4_t(sbuf + sts0, pk[0][0], pk[0][1], pk[1][0], pk[1][1]);
-        stsm_x4_t(sbuf + sts1, pk[2][0], pk[2][1], pk[3][0], pk[3][1]);
+        if constexpr (PF8) {            // (matrix lane >> 3 is channels 8 (lane >> 3) .., a 64-byte row a channel)
+          stsm_x4_t(sbuf + (uint32_t)lane * 64u + 16u * wiw, pk[0][0], pk[1][0], pk[2][0], pk[3][0]);
+        } else {
+          stsm_x4_t(sbuf + sts0, pk[0][0], pk[0][1], pk[1][0], pk[1][1]);
+          stsm_x4_t(sbuf + sts1, pk[2][0], pk[2][1], pk[3][0], pk[3][1]);
+        }
         fence_proxy_async();
         if (elect) tma_wait_read0();      // the store two blocks back has read this buffer (waited a block ago: normally done)
         named_bar_sync(bar, 128);
@@ -437,6 +522,8 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ Para
     }
 #pragma unroll
     for (int ks = 0; ks < KS; ++ks) fence_regs(fa[ks]);
+#pragma unroll
+    for (int ks = 0; ks < KS / 2; ++ks) fence_regs(fe[ks]);
   }
   if (elect) tma_wait_all();
 #else
@@ -462,6 +549,16 @@ __global__ void packK(const half* __restrict__ Wpg, const half* __restrict__ Wg,
   out[e] = v;
 }
 
+// the same blocks e4m3 at `scale`, each row's k in the order ln_regs8 lays a fragment's: position 16 h + 4 t + j of a 32-k step holds
+// channel 16 h + 8 (j >> 1) + 2 t + (j & 1)
+__global__ void pack8K(const half* __restrict__ packed, uint8_t* __restrict__ out, float scale, size_t n) {
+  const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (e >= n) return;
+  const int pos = (int)(e % CZ), step = pos >> 5, w = pos & 31, hh = w >> 4, t = (w >> 2) & 3, j = w & 3;
+  const int k = 32 * step + 16 * hh + 8 * (j >> 1) + 2 * t + (j & 1);
+  const __nv_fp8_e4m3 v(__half2float(packed[e - pos + k]) * scale);
+  out[e] = *reinterpret_cast<const uint8_t*>(&v);
+}
 // ---------------------------------------------------------------- host
 // The token grid the kernels tile, 2 rows x 64 tokens at a time: the pair as n rows of n with its planes as np rows of np - or, where n is a
 // multiple of 8 (the planes then unpadded: np == n, n * n a multiple of 64), both as n * n / 64 rows of 64, the same memory viewed flat, so a
@@ -490,8 +587,10 @@ inline bool use(int L) {
 // ab: a's CZ planes then b's (each np * np, channel-major bf16); t2: [np * np][CZ] f16. Every plane row is written, the pad with zeros.
 // transpose: the pair read with its token axes swapped (the planes then hold a[k][i] at [i][k]: the incoming direction contracts in the
 // outgoing one's form, cuBLAS's faster of the two - esm's trimul_native does the same); square grid only, and no t2 (it would be transposed)
-inline void triIn(const float* pair, const float* mask, const std::string& Tn, __nv_bfloat16* ab, half* t2, int n, int np, bool transpose = false) {
-  if (transpose && (t2 || grid(n, np).nc == 64)) { fprintf(stderr, "triin90: a transposed read takes the square grid and no t2\n"); lfExit(1); }
+// f8: the planes e4m3 (`ab` bytes; a bf16 pair and no t2), and a transposed read then on the square grid whatever n is
+inline void triIn(const float* pair, const float* mask, const std::string& Tn, void* ab, half* t2, int n, int np, bool transpose = false, bool f8 = false) {
+  if (transpose && (t2 || (!f8 && grid(n, np).nc == 64))) { fprintf(stderr, "triin90: a transposed read takes the square grid and no t2\n"); lfExit(1); }
+  if (f8 && (t2 || !PAIR16)) { fprintf(stderr, "triin90: e4m3 planes take a bf16 pair and no t2\n"); lfExit(1); }
   static std::map<std::string, half*> packed;
   static const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
   (void)hook;
@@ -503,17 +602,38 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, _
     const size_t e = (size_t)NBLK * 64 * CZ;
     packK<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(Wh(pg), Fh(Tn + "gatingLinear"), wp);
   }
+  // (f8: the products e4m3 too - the blocks without the gating linear's, at the largest power-of-two scale that keeps them in range)
+  static std::map<std::string, std::pair<uint8_t*, float>> packed8;
+  static const bool hook8 = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
+  (void)hook8;
+  std::pair<uint8_t*, float>* w8 = nullptr;
+  if (f8) {
+    w8 = &packed8[Tn];
+    if (!w8->first) {
+      const size_t e = (size_t)NAB * 64 * CZ;
+      std::vector<half> h(e);
+      CK(cudaMemcpyAsync(h.data(), wp, e * 2, cudaMemcpyDeviceToHost, STREAM)); CK(cudaStreamSynchronize(STREAM));
+      float mx = 0.f; for (half v : h) mx = std::max(mx, fabsf(__half2float(v)));
+      const float scale = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+      w8->first = wpool<uint8_t>(e); w8->second = scale;
+      pack8K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(wp, w8->first, scale, e);
+    }
+  }
   using tc5a::map3;
-  const Grid gd = grid(n, np);
+  const Grid gd = f8 && transpose ? Grid{(uint64_t)n, (uint64_t)n, (uint64_t)np, (uint64_t)np} : grid(n, np);
   Params p;
   const bool z16 = PAIR16;
   const uint64_t es = z16 ? 2 : 4;
   const uint64_t sFast = transpose ? gd.nc * CZ * es : (uint64_t)CZ * es, sSlow = transpose ? (uint64_t)CZ * es : gd.nc * CZ * es;
   p.tm_z = map3p(z16 ? CU_TENSOR_MAP_DATA_TYPE_BFLOAT16 : CU_TENSOR_MAP_DATA_TYPE_FLOAT32, pair, {(uint64_t)CZ, gd.nc, gd.nr}, {sFast, sSlow},
                  {(uint32_t)(128 / es), BJ, BI}, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
-  p.tm_w = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wp, {(uint64_t)CZ, (uint64_t)NBLK * 64, 1}, {(uint64_t)CZ * 2, (uint64_t)NBLK * 64 * CZ * 2},
+  if (f8) p.tm_w = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w8->first, {(uint64_t)CZ, (uint64_t)NAB * 64, 1}, {(uint64_t)CZ, (uint64_t)NAB * 64 * CZ},
+                        {128, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  else p.tm_w = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wp, {(uint64_t)CZ, (uint64_t)NBLK * 64, 1}, {(uint64_t)CZ * 2, (uint64_t)NBLK * 64 * CZ * 2},
                 {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.tm_ab = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, ab, {gd.pc, gd.pr, (uint64_t)2 * CZ}, {gd.pc * 2, gd.pc * gd.pr * 2}, {64, 1, 32}, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.inv = f8 ? 1.f / (16.f * w8->second) : 1.f;
+  if (f8) p.tm_ab = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, ab, {gd.pc, gd.pr, (uint64_t)2 * CZ}, {gd.pc, gd.pc * gd.pr}, {64, 1, 32}, CU_TENSOR_MAP_SWIZZLE_NONE);
+  else p.tm_ab = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, ab, {gd.pc, gd.pr, (uint64_t)2 * CZ}, {gd.pc * 2, gd.pc * gd.pr * 2}, {64, 1, 32}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.tm_t2 = p.tm_ab;       // (with no t2 it is only prefetched, and driver 535 refuses to encode a null address)
   if (t2) p.tm_t2 = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, t2, {(uint64_t)CZ, gd.pc, gd.pr}, {(uint64_t)CZ * 2, gd.pc * CZ * 2}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.mask = mask; p.mt = transpose; p.gamma = F(Tn + "leftNormInputScale"); p.beta = F(Tn + "leftNormInputOffset");
@@ -527,7 +647,8 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, _
   };
   const bool gate = t2 != nullptr;
 #define T90_LAUNCH(M, Z, G) launch(triIn90K<M, Z, G>, smemOf<Z>())
-  if (z16) {
+  if (f8) { if (mask) launch(triIn90K<true, false, false, true, true>, smemOf<false>()); else launch(triIn90K<false, false, false, true, true>, smemOf<false>()); }
+  else if (z16) {
     if (gate) { if (mask) T90_LAUNCH(true, false, true); else T90_LAUNCH(false, false, true); }
     else { if (mask) T90_LAUNCH(true, false, false); else T90_LAUNCH(false, false, false); }
   } else {

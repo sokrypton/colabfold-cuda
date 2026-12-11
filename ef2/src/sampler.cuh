@@ -56,6 +56,39 @@ inline std::vector<double> noiseSchedule(const SamplerSettings& s, double sigmaD
 
 #include "../../cpp/af3/src/rigid.cuh"   // rigidAlign, shared with boltz2's sampler
 
+// A sampler step's update on the device (the host's arithmetic, float64): the masked centroid out, the step's rotation, shift and noise in
+struct StepFrame { double R[9], sh[3]; };
+__global__ void __launch_bounds__(256) samplerPreK(float* __restrict__ x, const float* __restrict__ mask, const float* __restrict__ noise,
+                                                    StepFrame f, int A) {
+  __shared__ double red[8][4];
+  __shared__ double cen[3];
+  const int tx = threadIdx.x, warp = tx >> 5, lane = tx & 31;
+  double tot = 0, c0 = 0, c1 = 0, c2 = 0;
+  for (int a = tx; a < A; a += 256) { const double m = mask[a]; tot += m; c0 += m * x[a * 3]; c1 += m * x[a * 3 + 1]; c2 += m * x[a * 3 + 2]; }
+  for (int o = 16; o; o >>= 1) {
+    tot += __shfl_xor_sync(~0u, tot, o); c0 += __shfl_xor_sync(~0u, c0, o); c1 += __shfl_xor_sync(~0u, c1, o); c2 += __shfl_xor_sync(~0u, c2, o);
+  }
+  if (lane == 0) { red[warp][0] = tot; red[warp][1] = c0; red[warp][2] = c1; red[warp][3] = c2; }
+  __syncthreads();
+  if (tx == 0) {
+    double t = 0, s0 = 0, s1 = 0, s2 = 0;
+    for (int k = 0; k < 8; ++k) { t += red[k][0]; s0 += red[k][1]; s1 += red[k][2]; s2 += red[k][3]; }
+    if (t < 1.0) t = 1.0;
+    cen[0] = s0 / t; cen[1] = s1 / t; cen[2] = s2 / t;
+  }
+  __syncthreads();
+  const double c[3] = {cen[0], cen[1], cen[2]};
+  for (int a = tx; a < A; a += 256) {
+    const double p0 = x[a * 3] - c[0], p1 = x[a * 3 + 1] - c[1], p2 = x[a * 3 + 2] - c[2];
+#pragma unroll
+    for (int k = 0; k < 3; ++k) x[a * 3 + k] = (float)(p0 * f.R[k] + p1 * f.R[3 + k] + p2 * f.R[6 + k] + f.sh[k]) + noise[a * 3 + k];
+  }
+}
+// x += f (x - d)
+__global__ void samplerEulerK(float* __restrict__ x, const float* __restrict__ d, double f, int n) {
+  const int k = blockIdx.x * blockDim.x + threadIdx.x;
+  if (k < n) x[k] = (float)(x[k] + f * (x[k] - d[k]));
+}
 // the whole sampler; returns the final coordinates [A, 3] on the host
 // what a sampler step's prediction is handed to (ef2.cu's --frames): the denoised positions on the device
 inline std::function<void(const float*, int, int)> FRAME_HOOK;
@@ -85,6 +118,52 @@ inline std::vector<float> sample(const Denoiser& d, const SamplerSettings& s, ui
     double eps = s.noiseScale * sqrt(std::max(t * t - sig * sig, 0.0));
     for (int k = 0; k < A * 3; ++k) ns[k] = (float)(eps * N(rng));
   };
+  // One GPU and no frame hook: the walk stays on the device. A step's centring, rotation and noise, its realignment onto the
+  // prediction and its update are three small kernels around the captured denoiser, and nothing waits on the host: its draws (the
+  // same stream of them, a pinned slot a step) run ahead of the queue. The host round trip - the prediction down, the noisy
+  // positions up, a synchronisation a step - was 5 / 10 / 21 ms of a 256 / 512 / 1,024-residue fold's sampler.
+  if (!FRAME_HOOK && !EF2_SPLIT && steps > 0) {
+    static float* pinned = nullptr; static size_t pinnedN = 0;
+    const size_t need = (size_t)steps * A * 3;
+    if (need > pinnedN) { if (pinned) CK(cudaFreeHost(pinned)); CK(cudaMallocHost(&pinned, need * 4)); pinnedN = need; }
+    float* dn = scratch<float>("samp.noise", (size_t)A * 3);
+    CK(cudaMemcpyAsync(dx, x.data(), (size_t)A * 12, cudaMemcpyHostToDevice, STREAM));
+    CK(cudaStreamSynchronize(STREAM));                    // (x is pageable: its copy done before the vector is touched again)
+    for (int i = 0; i < steps; ++i) {
+      double sigma = sched[i], next = sched[i + 1], gamma = s.churn && next > s.gammaMin ? s.gamma0 : 0;
+      float* ns = pinned + (size_t)i * A * 3;
+      StepFrame fr;
+      {
+        std::vector<float> tmp(A * 3);
+        drawStep(i, fr.R, fr.sh, tmp);
+        memcpy(ns, tmp.data(), (size_t)A * 12);
+      }
+      CK(cudaMemcpyAsync(dn, ns, (size_t)A * 12, cudaMemcpyHostToDevice, STREAM));
+      samplerPreK<<<1, 256, 0, STREAM>>>(dx, d.atoms.ctx.mask, dn, fr, A);
+      double t = sigma * (1 + gamma);
+      setLevel(d, (float)t);
+      if (i == 0) denoiseAtLevel(d, dx, dd);
+      else {
+        if (!graph) {
+          cudaGraph_t g;
+          CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
+          denoiseAtLevel(d, dx, dd);
+          CK(cudaStreamEndCapture(STREAM, &g));
+          CK(cudaGraphInstantiate(&graph, g, 0));
+          CK(cudaGraphDestroy(g));
+        }
+        CK(cudaGraphLaunch(graph, STREAM));
+      }
+      rigidAlignK<float, float><<<1, 256, 0, STREAM>>>(dx, dd, d.atoms.ctx.mask, A);
+      double f = s.exponential ? pow(next / t, s.stepScale) - 1 : s.stepScale * (next - t) / t;
+      samplerEulerK<<<(A * 3 + 255) / 256, 256, 0, STREAM>>>(dx, dd, f, A * 3);
+    }
+    CK(cudaMemcpyAsync(x.data(), dx, (size_t)A * 12, cudaMemcpyDeviceToHost, STREAM));
+    CK(cudaStreamSynchronize(STREAM));
+    if (graph) CK(cudaGraphExecDestroy(graph));
+    if (stepsRun) *stepsRun = steps;
+    return x;
+  }
   if (steps > 0) drawStep(0, R, sh, noise);
   for (int i = 0; i < steps; ++i) {
     double sigma = sched[i], next = sched[i + 1], gamma = s.churn && next > s.gammaMin ? s.gamma0 : 0;
