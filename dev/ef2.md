@@ -788,3 +788,24 @@ re-noised the positions on the host in float64, sent them up and synchronised.
   is the obvious repair if the s8 wgmma's slowness in a real kernel (above) is ever explained. The switches used for this table
   are not in the tree.
 
+
+## An s8 triangle input on Hopper (2026-12-12): the accuracy back, 5% of the trunk - opt-in, `EF2_TRI_I8=1`
+
+The FP8 forms' whole accuracy cost is the triangle input's e4m3 WEIGHTS (the per-form table above). `triIn90K<..., I8>` runs
+that kernel on `wgmma ... s32.s8.s8` instead: a LayerNormed row s8 at its own scale (127 / its largest |x|, two passes over the
+raw fragments in registers), a weight row s8 at its own scale (`pack8sK`), the s32 sums back through a bit trick and the two
+inverse scales. The A100 branch's scheme (`trii8.cuh`), in W8's layout.
+
+| 5CAJ, six seeds, against `--no-fp8` at the same seed | CA RMSD | pLDDT | trunk 256 / 512 / 1,024 |
+|---|---|---|---|
+| e4m3 weights (the default) | 0.46 A | -1.17 | 37.8 / 155 / 665 ms |
+| s8 (`EF2_TRI_I8=1`) | 0.06 A | -0.11 | 41 / 164 / 694 ms |
+
+So it is accurate and SLOWER, and the one point was accepted: it stays off. Where the time goes (kernel 40.1 -> 50.7 ms of a
+512 fold; registers 168 and no spills in both):
+- not the quantisation arithmetic (the row maximum stubbed out, the scale table stubbed out: 164.6 -> 161.9 ms of 164.6);
+- **an s8 product and floating-point work do not interleave freely on this card.** Microbenchmarks (scratch `rate3d`, `rate5`):
+  s8 chains alone run at e4m3's rate exactly (19.6 / 19.6 ms; 16.8 / 16.9); with an f16 wgmma in the same loop e4m3 25.4 ms
+  and s8 43.7; with only a floating-point EPILOGUE between chains (tanh and multiplies) e4m3 14.9 and s8 18.7. That second
+  case is this kernel. Batching two blocks' products before their two epilogues did not help (166.7 ms).
+- the first case is why the s8 TRANSITION lost here (its f16 down-projection shares the loop).
