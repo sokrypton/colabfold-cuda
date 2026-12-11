@@ -565,7 +565,7 @@ gatedAddAdaLnVecK(float* __restrict__ act, const TI* __restrict__ y, const TI* _
                   const TI* __restrict__ scale, const TI* __restrict__ shift, int lds, TO* __restrict__ out,
                   int C, int period, bool noRes = false,
                   const TI* __restrict__ scale2 = nullptr, const TI* __restrict__ shift2 = nullptr, TO* __restrict__ out2 = nullptr,
-                  const TI* __restrict__ y2 = nullptr, const TI* __restrict__ gate2 = nullptr) {
+                  const TI* __restrict__ y2 = nullptr, const TI* __restrict__ gate2 = nullptr, float e8 = 0.f) {
   if constexpr (NW == 6 && std::is_same_v<TO, half> && std::is_same_v<TI, half>) {
     __shared__ float2 red3[3];
     unsigned r = blockIdx.x, pr = r < (unsigned)period ? r : r % (unsigned)period;
@@ -617,6 +617,12 @@ gatedAddAdaLnVecK(float* __restrict__ act, const TI* __restrict__ y, const TI* _
     o2[1] = __floats2half2_rn(sc1.x * n0z + sh1.x, sc1.y * n0w + sh1.y);
     o2[2] = __floats2half2_rn(sc2_.x * n1x + sh2_.x, sc2_.y * n1y + sh2_.y);
     o2[3] = __floats2half2_rn(sc3.x * n1z + sh3.x, sc3.y * n1w + sh3.y);
+    if (e8 > 0.f) {        // (the output e4m3 at that scale, a byte an element at the element's index: the FP8 up projection's operand)
+      auto q2 = [&](float a, float b) { const __nv_fp8x2_e4m3 e(make_float2(a * e8, b * e8)); return (uint32_t)(*reinterpret_cast<const uint16_t*>(&e)); };
+      const uint32_t lo = q2(sc0.x * n0x + sh0.x, sc0.y * n0y + sh0.y) | (q2(sc1.x * n0z + sh1.x, sc1.y * n0w + sh1.y) << 16);
+      const uint32_t hi = q2(sc2_.x * n1x + sh2_.x, sc2_.y * n1y + sh2_.y) | (q2(sc3.x * n1z + sh3.x, sc3.y * n1w + sh3.y) << 16);
+      *(uint2*)((uint8_t*)out + (size_t)r * 768 + c) = make_uint2(lo, hi);
+    } else
     *(uint4*)(out + (size_t)r * 768 + c) = o8;
     if (out2) {
       uint4 sc8b = __ldg(reinterpret_cast<const uint4*>(scale2 + (size_t)pr * lds + c));
@@ -671,6 +677,7 @@ gatedAddAdaLnVecK(float* __restrict__ act, const TI* __restrict__ y, const TI* _
     store4(out2 + (size_t)r * CC + c, sc2.x * nx + sh2.x, sc2.y * ny + sh2.y, sc2.z * nz + sh2.z, sc2.w * nw_ + sh2.w);
   }
 }
+inline LF_TLS float ADALN_E8 = 0.f;        // (set around a call: the 768-wide f16 form writes `out` e4m3 at this scale)
 // (gate, scale and shift shared by the samples: row r reads row r % period)
 template <class TO, class TI>
 void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* scale, const TI* shift,
@@ -682,7 +689,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
       constexpr bool R = decltype(rawTag)::value;
       if (C == 768) {
         constexpr unsigned th = (std::is_same_v<TO, half> && std::is_same_v<TI, half>) ? 96u : 192u;
-        gatedAddAdaLnVecK<TO, TI, R, 6><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2);
+        gatedAddAdaLnVecK<TO, TI, R, 6><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, ADALN_E8);
       } else if (C == 384) gatedAddAdaLnVecK<TO, TI, R, 3><<<rows, 96, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 384, period, noRes, scale2, shift2, out2, y2, gate2);
       else gatedAddAdaLnVecK<TO, TI, R, 0><<<rows, C / 4, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, C, period, noRes, scale2, shift2, out2, y2, gate2);
     };
@@ -1415,12 +1422,41 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     }
     // (chai has no gating query: its zero weights gate by exactly 0.5, undone here)
     if (grows) linear<T, T>(at(o, Wd), at(att, C), grows, Wd, C, B + ".Transition2", false, 0.f, ADA_RAW ? 2.f : 1.f);
-    if (krows && !noResidual) {
+    bool up; std::string w1 = upGatedTransition1(B, C, I, up);
+    // (a Hopper card's FP8 forms: the up projection an e4m3 GEMM too - the adaptive LayerNorm writes its output e4m3 at x16 into
+    // bytes of its own, the weight e4m3. Emulated: 5CAJ 0.01 A from the exact fold at the same seed, dev/af3.md)
+    bool up8 = false;
+    if constexpr (std::is_same_v<T, half>) {
+      static const bool on = fp8TriHopper() && !(getenv("AF3_UP8") && !atoi(getenv("AF3_UP8")));
+      if (on && !tok && !noResidual && C == 768 && krows >= 64 && (ldr % 4) == 0 && (ldn % 4) == 0) {
+        const int N = up ? 3 * I : 2 * I;
+        static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
+        static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
+        (void)hook;
+        const half* wu = Wh(w1);
+        auto& w8 = packed8[wu];
+        if (!w8.first) {                                   // [N (n)][C (k)] e4m3 at a power of two
+          const half* km = ptc::kMajor(wu, C, N);
+          const size_t e = (size_t)N * C;
+          const float mx = tri90::absMaxH(km, e);
+          w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+          w8.first = tri90_wpool8(e);
+          tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
+        }
+        uint8_t* tn8 = scratch<uint8_t>("dt.tn8", prows * C);
+        zeroOnce(tn8, prows * C);
+        ADALN_E8 = 16.f;
+        gatedAddAdaLn<T>(act, att, z, ldr, g + 2 * C, g + 3 * C, ldn, reinterpret_cast<T*>(tn8), krows, C, n, false);
+        ADALN_E8 = 0.f;
+        fp8GemmTN(N, (int)grows, C, 1.f / (16.f * w8.second), w8.first, C, 0, tn8, C, 0, wide, N, 0, 1, CUDA_R_16F);
+        up8 = true;
+      }
+    }
+    if (krows && !noResidual && !up8) {
       gatedAddAdaLn<T>(at(act, C), at(att, C), at(z, ldr), ldr, at(g + 2 * C, ldn), at(g + 3 * C, ldn), ldn, at(tn, C), krows, C, n, false);
     }
-    bool up; std::string w1 = upGatedTransition1(B, C, I, up);
     if (grows) {
-      linear<T, T>(at(tn, C), at(wide, (size_t)(up ? 3 : 2) * I), grows, C, up ? 3 * I : 2 * I, w1);
+      if (!up8) linear<T, T>(at(tn, C), at(wide, (size_t)(up ? 3 : 2) * I), grows, C, up ? 3 * I : 2 * I, w1);
       // (a Hopper card's FP8 forms: the down projection an e4m3 GEMM - the gated activation written e4m3 at x4 by the SwiGLU, the
       // weight e4m3. Emulated, both are free in the fold - 5CAJ 0.00-0.02 A from the exact one at the same seed, dev/af3.md - and
       // cuBLASLt's FP8 GEMM is ~1 us a call ahead of the f16 one at these shapes)
