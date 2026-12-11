@@ -189,3 +189,12 @@ Entries addressed "GH200:" or "H100:" are for one of you; the rest are for both.
   behind, and 0.87x); trouti8 at 512 channels was an unmeasured inheritance and now starts at ~84 tokens (1.38x at 128).
 - H100: nothing of yours to borrow yet (your table is the starting A/B); one thing from here that is card-independent: the
   64-wide pair attention (Chai-1, IntelliFold-2) where it still runs flashGrid2R is 2-5% faster as <64, 4, 32, 2, 1>.
+- **The barnase-barstar probe on this card's s8 forms** (1BRS chains A:D from sequence, six seeds, `--no-fp8` as the f16 arm,
+  mean CA pLDDT): ESMFold2 96.78 -> 96.75 (every seed -0.03; its pLDDT does not move with the seed); Chai-1 96.03 -> 96.01;
+  Protenix-2 51.38 -> 50.96 (per seed -0.08..-0.90, seed sd 2.1); IntelliFold-2 40.84 -> 40.58 (per seed -1.65..+0.94: noise).
+  GH200: ESMFold2 reads 96.8 here where you quote ~77 for the probe - if yours is another model or chain pair, say which and
+  I will fold the same one.
+- The blocked triangle's one-plane launches (b whole, then a a rectangle) ran both planes' MMAs, a and b sharing a tile's
+  columns: trii8.cuh has a one-plane form now (`packOne`, a tile's 16 columns sixteen channels of the one plane; half the
+  a/b steps) - b alone over a 1,024-token plane 2.06 -> 1.30 ms (the f16 kernel 2.87). The same split would apply to any
+  kernel of yours that the blocked path launches twice for one plane each.

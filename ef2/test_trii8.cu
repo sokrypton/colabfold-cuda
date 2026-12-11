@@ -32,6 +32,8 @@ int main(int argc, char** argv) {
   CK(cudaMemcpy(sc, hs.data(), C * 4, cudaMemcpyHostToDevice)); CK(cudaMemcpy(of, ho.data(), C * 4, cudaMemcpyHostToDevice));
   CK(cudaMemcpy(dpg, wpg.data(), wpg.size() * 2, cudaMemcpyHostToDevice)); CK(cudaMemcpy(dg, wg.data(), wg.size() * 2, cudaMemcpyHostToDevice));
   tileTriIn(dpg, dg, C, 16, wt); tri8::pack<C>(wt, wq);
+  unsigned char *wqA, *wqB; CK(cudaMalloc(&wqA, tri8::packedOneBytes<C>())); CK(cudaMalloc(&wqB, tri8::packedOneBytes<C>()));
+  tri8::packOne<C>(wt, wqA, false); tri8::packOne<C>(wt, wqB, true);
   constexpr size_t smem16 = std::max((size_t)128 * (C + 8) * 2, triIn256Smem<B16>(C, 8));
   constexpr int MB = C == 128 ? 4 : 1;
   smemAttr((triIn256K<C, 4, B16, 1, false, B16, 2, MB, half>), (int)smem16);
@@ -60,11 +62,23 @@ int main(int argc, char** argv) {
     for (half* p : {t1, t2}) CK(cudaMemsetAsync(p, 0, plane * C * 2, STREAM));
     triIn256K<C, 4, B16, 1, false, B16, 2, MB, half><<<(unsigned)((plane + 127) / 128), 128, smem16, STREAM>>>((float*)x, mk, sc, of, wt, nullptr, b1, nullptr, n, np, plane, nullptr, RectMap{});
     triIn256K<C, 4, B16, 1, false, B16, 2, MB, half><<<(unsigned)((rm.size + 127) / 128), 128, smem16, STREAM>>>((float*)x, mk, sc, of, wt, a1, nullptr, t1, n, np, plane, nullptr, rm);
-    tri8::run<B16, B16, C>((float*)x, mk, sc, of, wq, nullptr, b2, nullptr, n, np, plane);
-    tri8::run<B16, B16, C>((float*)x, mk, sc, of, wq, a2, nullptr, t2, n, np, plane, rm);
+    tri8::run<B16, B16, C>((float*)x, mk, sc, of, wq, nullptr, b2, nullptr, n, np, plane, RectMap{}, wqB);
+    tri8::run<B16, B16, C>((float*)x, mk, sc, of, wq, a2, nullptr, t2, n, np, plane, rm, wqA);
     CK(cudaStreamSynchronize(STREAM)); CK(cudaGetLastError());
     printf(" %s rectangle:\n", inc ? "incoming" : "outgoing");
     er = std::max({er, cmp(a1, a2, (size_t)C * rm.size, true, "a"), cmp(b1, b2, (size_t)C * plane, true, "b"), cmp(t1, t2, rm.size * C, false, "t2")});
+  }
+  {  // the one-plane launches' time: b whole, both planes' columns against its own
+    cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+    float tm[3] = {1e9f, 1e9f, 1e9f};
+    for (int r = 0; r < reps; ++r)
+      for (int arm = 0; arm < 3; ++arm) {
+        CK(cudaEventRecord(e0, STREAM));
+        if (arm == 0) triIn256K<C, 4, B16, 1, false, B16, 2, MB, half><<<(unsigned)((plane + 127) / 128), 128, smem16, STREAM>>>((float*)x, mk, sc, of, wt, nullptr, b1, nullptr, n, np, plane, nullptr, RectMap{});
+        else tri8::run<B16, B16, C>((float*)x, mk, sc, of, wq, nullptr, b2, nullptr, n, np, plane, RectMap{}, arm == 2 ? wqB : nullptr);
+        CK(cudaEventRecord(e1, STREAM)); CK(cudaEventSynchronize(e1)); float ms; CK(cudaEventElapsedTime(&ms, e0, e1)); tm[arm] = std::min(tm[arm], ms);
+      }
+    printf("b alone, n %d: f16 %.3f ms, int8 both planes' columns %.3f, int8 its own %.3f\n", n, tm[0], tm[1], tm[2]);
   }
   const int bad = !(ea < 6e-2 && eb < 6e-2 && et < 6e-2 && er < 6e-2);
   cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));

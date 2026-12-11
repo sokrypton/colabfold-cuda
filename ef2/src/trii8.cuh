@@ -23,7 +23,9 @@ template <int C, int WARPS = 4> struct Sz {
 };
 template <int C = 256, int WARPS = 4> constexpr size_t smem() { return Sz<C, WARPS>::smem; }
 
-template <class PT, class TA, int C = 256, int WARPS = 4>
+// ONE: a launch that writes one plane (a or b null - the blocked triangle's): Wq is that plane's own tiles (packOne: a tile's
+// 16 columns sixteen of ITS channels, column 2c channel 16 j + c and 2c + 1 channel 16 j + 8 + c), half the a/b steps
+template <class PT, class TA, int C = 256, int WARPS = 4, bool ONE = false>
 __global__ void __launch_bounds__(32 * WARPS, C <= 256 ? 4 : 2)      // (512 channels: the rows' fragments alone are 128 registers)
 triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const float* __restrict__ lnScale,
          const float* __restrict__ lnOffset, const unsigned char* __restrict__ Wq, TA* __restrict__ a, TA* __restrict__ b,
@@ -43,7 +45,8 @@ triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const f
     unsigned iq = q / Jr, i = rm.i0 + iq, j = rm.j0 + (q - iq * Jr);
     return i < (unsigned)n && j < (unsigned)n ? (size_t)i * n + j : SIZE_MAX;
   };
-  constexpr int abSteps = C / CH;
+  constexpr int abSteps = ONE ? C / NC : C / CH;
+  TA* const one = a ? a : b;
   const int steps = t2 ? abSteps + C / NC / 2 : abSteps;          // (no t2: the gating linear's steps are not run)
   // step j's two tiles: a/b's projection columns and their gate's, or two of the gating linear's
   auto issue = [&](int j, int st) {
@@ -182,8 +185,13 @@ triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const f
         unsigned row = row0 + r8;
         if (row < cs) {
           size_t at = (size_t)(j * CH + ch) * cs + row;
-          if (a) *reinterpret_cast<uint4*>(a + at) = *reinterpret_cast<const uint4*>(Ta + ch * LDT + r8);
-          if (b) *reinterpret_cast<uint4*>(b + at) = *reinterpret_cast<const uint4*>(Tb + ch * LDT + r8);
+          if constexpr (ONE) {
+            *reinterpret_cast<uint4*>(one + (size_t)(j * NC + ch) * cs + row) = *reinterpret_cast<const uint4*>(Ta + ch * LDT + r8);
+            *reinterpret_cast<uint4*>(one + (size_t)(j * NC + CH + ch) * cs + row) = *reinterpret_cast<const uint4*>(Tb + ch * LDT + r8);
+          } else {
+            if (a) *reinterpret_cast<uint4*>(a + at) = *reinterpret_cast<const uint4*>(Ta + ch * LDT + r8);
+            if (b) *reinterpret_cast<uint4*>(b + at) = *reinterpret_cast<const uint4*>(Tb + ch * LDT + r8);
+          }
         }
       }
     }
@@ -204,11 +212,32 @@ __global__ void packK(const half* __restrict__ wt, unsigned char* __restrict__ q
   t[(size_t)nn * C + k] = (unsigned char)(signed char)__float2int_rn(w * sc);
   if (k == 0) reinterpret_cast<float*>(t + (size_t)NC * C)[nn] = mx / 127.f;
 }
+// one plane's tiles from the f16 tiles: which = 0 a, 1 b
+template <int C>
+__global__ void packOneK(const half* __restrict__ wt, unsigned char* __restrict__ q, int which) {
+  constexpr int ab = C / CH, ab1 = C / NC;
+  const int col = blockIdx.x, T = col / NC, nn = col % NC, k = threadIdx.x;
+  int srcT, srcN;
+  if (T < 2 * ab1) { const int kind = T / ab1, ch = (T % ab1) * NC + (nn & 1) * CH + nn / 2; srcT = kind * ab + ch / CH; srcN = 2 * (ch % CH) + which; }
+  else { srcT = 2 * ab + (T - 2 * ab1); srcN = nn; }
+  __shared__ float mx_[C];
+  const float w = __half2float(wt[((size_t)srcT * C + k) * NC + srcN]);
+  mx_[k] = fabsf(w);
+  __syncthreads();
+  for (int s = C / 2; s > 0; s >>= 1) { if (k < s) mx_[k] = fmaxf(mx_[k], mx_[k + s]); __syncthreads(); }
+  const float mx = mx_[0], sc = mx > 0.f ? 127.f / mx : 0.f;
+  unsigned char* t = q + (size_t)T * Sz<C>::TILE;
+  t[(size_t)nn * C + k] = (unsigned char)(signed char)__float2int_rn(w * sc);
+  if (k == 0) reinterpret_cast<float*>(t + (size_t)NC * C)[nn] = mx / 127.f;
+}
+template <int C = 256> constexpr size_t packedOneBytes() { return (size_t)(3 * C / NC) * Sz<C>::TILE; }
+template <int C = 256> inline void packOne(const half* wt, unsigned char* q, bool planeB) { packOneK<C><<<(3 * C / NC) * NC, C, 0, STREAM>>>(wt, q, planeB ? 1 : 0); }
 template <int C = 256> constexpr size_t packedBytes() { return (size_t)Sz<C>::TILES * Sz<C>::TILE; }
 template <int C = 256> inline void pack(const half* wt, unsigned char* q) { packK<C><<<Sz<C>::TILES * NC, C, 0, STREAM>>>(wt, q); }
 template <class PT, class TA, int C = 256>
 inline void run(const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const unsigned char* Wq,
-                TA* a, TA* b, half* t2, int n, int np, size_t cs, RectMap rm = {}) {
+                TA* a, TA* b, half* t2, int n, int np, size_t cs, RectMap rm = {}, const unsigned char* WqOne = nullptr) {
+  // WqOne: packOne's tiles of the one plane this launch writes (a or b null); without it such a launch runs both planes' columns
   static const int sms = [] { int dev, v; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev)); return v; }();
   const size_t pp = rm.J ? rm.size : (size_t)np * np;
   if (rm.J) cs = rm.size;
@@ -222,6 +251,14 @@ inline void run(const float* pair, const float* mask, const float* lnScale, cons
   };
   // a pair whose 128-row blocks would not fill the card (to ~1.25 an SM: 128 residues on an A100) in 64-row blocks -
   // 0.095 -> 0.086 ms at 128 residues, 0.073 -> 0.063 at 96; from 160 the 128-row form is ahead (0.099 against 0.118)
+  if (WqOne && (!a || !b)) {
+    static LF_TLS bool attr1 = false;
+    constexpr int bytes = (int)Sz<C, 4>::smem;
+    if (!attr1) { smemAttr((triInI8K<PT, TA, C, 4, true>), bytes); attr1 = true; }
+    triInI8K<PT, TA, C, 4, true><<<(unsigned)((pp + Sz<C, 4>::R - 1) / Sz<C, 4>::R), Sz<C, 4>::NTH, bytes, STREAM>>>(
+      pair, mask, lnScale, lnOffset, WqOne, a, b, t2, n, np, cs, rm);
+    return;
+  }
   if ((pp + 127) / 128 * 4 <= (size_t)sms * 5) launch(std::integral_constant<int, 2>{});
   else launch(std::integral_constant<int, 4>{});
 }

@@ -116,7 +116,19 @@ void triIn256Form(const float* pair, const float* mask, const std::string& Tn, T
         qit = wqCache.emplace(Tn, d).first;
       }
       const unsigned char* wq = qit->second;
-      WITH_PAIR_T(tri8::run<PT, TA>(pair, mask, F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"), wq, a, b, t2, n, np, cs, rm));
+      // (one plane a launch - the blocked triangle's b, then a: that plane's own tiles, half the a/b steps)
+      const unsigned char* wq1 = nullptr;
+      if (!a || !b) {
+        const std::string key = Tn + (b ? "~b" : "~a");
+        auto it1 = wqCache.find(key);
+        if (it1 == wqCache.end()) {
+          unsigned char* d = wpool<unsigned char>(tri8::packedOneBytes());
+          tri8::packOne(wt, d, b != nullptr);
+          it1 = wqCache.emplace(key, d).first;
+        }
+        wq1 = it1->second;
+      }
+      WITH_PAIR_T(tri8::run<PT, TA>(pair, mask, F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"), wq, a, b, t2, n, np, cs, rm, wq1));
       return;
     }
   }

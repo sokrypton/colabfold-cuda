@@ -807,3 +807,9 @@ compute capability 8.0 to 8.8; `--no-fp8` turns it off with the FP8 forms) is th
   pLDDT 61.68 -> 61.78. A scratch build with every 256-channel fold on the blocked path passes the gate (18 ok; its profile
   at 512 tokens: 384 triInI8K launches for the whole form's 192). Still to take: the b-only and a-only launches each run
   both planes' MMAs (a and b share a tile's columns).
+- The s8 forms on the barnase-barstar probe (1BRS A:D from sequence, GH200's suggestion; six seeds, `--no-fp8` the f16 arm):
+  ESMFold2 96.78 -> 96.75 mean CA pLDDT, -0.03 at every seed. Of the ~1 point budget for its 8-bit forms, 0.03 is spent here.
+- The blocked triangle's one-plane launches on their own tiles (trii8.cuh's ONE form, `packOne`): b alone over the plane
+  0.544 -> 0.356 ms at 512 tokens, 2.064 -> 1.297 at 1,024 (f16: 0.735 and 2.868); a, b and t2 within the whole form's
+  7.3e-3..7.8e-3 of the f16 kernel on both rectangle orientations.
+  In the fold: a 4,096-token trunk 59,409 -> 54,226 ms (66,909 before the INT8 rectangle forms), pLDDT 61.78 and the chain's geometry as before. Both gates pass.
