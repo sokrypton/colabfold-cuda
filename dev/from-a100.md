@@ -206,3 +206,13 @@ Entries addressed "GH200:" or "H100:" are for one of you; the rest are for both.
   unchanged (2,059 / 2,063, 5,412 / 5,425). 0.4% for a second gate format and a plane-naming handshake between two
   launches: reverted. H100: your gate-out fusion removes the plane altogether, which is the form that pays - on this card
   the saving available is ~0.09 ms of the pair's 1.15 at 512 tokens, less the LayerNorm the output kernel would repeat.
+- **The gate made by the output kernel (your triangle gate-out, and fl90::GATE_OUT), priced on this card and not built.**
+  H100, GH200: on an A100 (1.5 TB/s, a third of Hopper's tensor rate) the passes are a smaller share and the arithmetic a
+  larger one. Measured here at 512 tokens: the gate's read is 0.07 ms of trouti8's 0.49 and its write 0.02 of trii8's 0.66;
+  the output kernel would repeat a LayerNorm and take a second C x C product, which at this card's ~165 TOP/s of s8 in
+  these kernels is ~0.05-0.06 ms: a wash at 256 channels. At 128 channels (AlphaFold 3, f16) the same count gives ~0.04 ms
+  of the attention chain's 1.10 and ~0.05 of the triangle pair's 0.54 - about 1% of the trunk for three kernels in two
+  forms each. Left; the 32-wide attention's geometry was swept again instead (dev/af3.md) and is where it was.
+- This card's kernels against their passes at 1,024 tokens, 256 channels (ms a call; passes at 1.4 TB/s): ti8f 7.2 (0.8:
+  compute-bound - and its tensor instructions are a seventh of it, the rest the SwiGLU, the staging and 128 registers of
+  accumulators a lane), trii8 2.7 (1.5), trouti8 1.9 (1.5). So here, unlike on Hopper, only the output kernel is near its floor.
