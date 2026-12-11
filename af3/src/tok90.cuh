@@ -248,5 +248,5 @@ inline void run(const half* qkvg, const half* bias, int stride, half* out, int n
   if (n < 896 && rows * heads * ((n + BQ - 1) / BQ) <= (size_t)4 * sms) runR<1, 3, 2>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
   else runR<2, 3, 1>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
 }
-inline bool use(int n, size_t rows) { static const bool on = hopperKernels(); return on && n >= 64 && rows * n < ((size_t)1 << 24); }
+inline bool use(int n, size_t rows) { static const bool on = hopperKernels(); return on && n >= 64 && !(rows >= 5 && n >= 1024) && rows * n < ((size_t)1 << 24); }
 }  // namespace tk90
