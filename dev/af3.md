@@ -2702,3 +2702,29 @@ argument it cost ESMFold2's trunk 1%): glu90 + cuBLAS -> the fused kernel with b
 tokens, 671 -> 627 at 512**; 5CAJ 0.06 A from yesterday's fold, pLDDT 93.77 -> 93.79, 1.575 -> 1.590 A to the crystal.
 Chai-1's trunk at 512 tokens: 913 ms two days ago, 627 now (1.46x). What is left: the attention's projections
 (`lnNormHeadsK` and cuBLAS, a fifth of the trunk: gin90 / gout90 are 128 channels only).
+
+## Written and not taken: the 256-channel attention projection in one Hopper kernel (2026-12-12)
+
+What is left of Chai-1's and Protenix-2's trunks outside the kernels above is the pair attention's input: `lnNormHeadsK` (the
+normed pair and the raw bias), a bias-layout pass, a transposed gather, cuBLAS's f16 GEMM into q | k | v | gate and a gate-bias
+pass - a fifth of Chai-1's trunk at 512 tokens (40 + 85 ms and the small passes, of 627). The A100 branch fused these on s8
+(`gridi8.cuh`) for 4%. The same on wgmma, f16 and exact: `gin256K`, gin90's contract with ESMFold2's transition's front half -
+a 128-row tile LayerNormed into shared memory by two warpgroups, the weight streamed a 64-column block a ring slot, m64n64k16
+chains, two blocks in flight, staged blocks stored by TMA, the bias heads from a resident [16][256] weight. It folds right
+(5CAJ: Chai-1 0.07 A and Protenix-2 0.03 A from the old path, pLDDT within 0.05) and is SLOWER:
+
+| warm trunk, ms | Chai-1 256 / 512 | Protenix-2 256 / 512 |
+|---|---|---|
+| the old path | 152 / 627 | 208 / 882 |
+| `gin256K` | 153 / 639 | 209 / 892 |
+
+In a 512-token Chai-1 trunk the kernel is 143 ms where what it replaces is ~130. Taken apart by the profiler's own time for
+it: without its products 92 ms; without the row loads 132; without the bias 138; every slot loading the SAME weight block
+(hot in L2) 143.5. So two thirds of it is not products, and not L2 misses: it is the weight's stream into shared memory.
+A 128-row tile takes the whole [1,024][256] f16 weight through each block's ring - 512 KB a tile, 1 GB a call, 3.6 TB/s
+across the card while nothing else runs - where gin90 at 128 channels holds its 128 KB resident. Three things changed
+nothing or made it worse: the rows loaded a tile ahead (642 -> 642 ms), three staging buffers so no block waits on the
+store before it (642 -> 639), and plain 16-byte stores from per-warp staging in place of TMA's (642 -> 701: the 0.5 GB of
+output a call must go by TMA). What would work is fewer weight bytes a row: 256-row tiles (no room beside f16 slots) or
+e4m3 operands (a quarter of the traffic with both) - an approximation on q, k and v's inputs that nobody has measured in
+these models, so not built on a guess. Code not kept.

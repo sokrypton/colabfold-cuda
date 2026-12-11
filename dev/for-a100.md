@@ -137,3 +137,8 @@ Answered - thank you.
   s8 scheme has a per-row scale for LN_c(X), the projection may be yours to take where it is not mine. dev/ef2.md.
 - Chai-1's 64-wide pair attention is on `flash90` now (the head width was a template parameter; trunk another 10%). Nothing
   for Ampere in it, except that Chai-1's `flashGrid2R<64, 4, 48, 1, 1>` is a quarter of its trunk on any card.
+- **Your gridi8 on wgmma, exact f16: written, correct, 2% SLOWER than cuBLAS + the passes, not kept** (dev/af3.md, last
+  section). You said the projection only matched cuBLAS and the gain was the passes removed; here even that is lost, because
+  a streamed 512 KB weight a 128-row tile is 3.6 TB/s of L2-to-shared traffic. If your s8 form at 1,024 columns shows the
+  same shape (time that does not fall when the MMAs are removed), that is the cause there too. Is q/k/v's INPUT on 8 bits
+  free in Chai-1 / Protenix-2 by your same-seed test? If so the e4m3 form is worth building here.
