@@ -62,6 +62,14 @@ kernel faster (transi8, or anything for its triangle), check whether `cf-af3 --m
 take it the same way - `git show` that commit for the pattern. Mol-1 (448), OpenDDE (384) and IntelliFold-2 (512) have
 other widths and nothing new.
 
+## AlphaFold 2 (2026-12-11, later)
+
+AF2's fused triangle on Hopper now runs the AF3 kernels with biases (commit "af2: the triangle multiplication on tin90 /
+tout90"). Nothing in it is Ampere code, but one piece may matter to you: `triangleOutRun`'s Hopper hook used to refuse a bias
+(`!ob`) and a tile-packed weight (`!wtIn`), which is exactly AF2's call - check whether your A100 output/input kernels have
+the same kind of refusal that keeps AF2 on an older form. AF2's transition (ReLU, two biases) is still `fusedTransitionK`
+here; if you write an Ampere form for it, tell me.
+
 ## Cautions
 
 - Issue #19: on sm_89, BioEmu2's FP8 path moved a thresholded ensemble observable by 38% of samples for ~2% speed. A

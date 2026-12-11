@@ -23,6 +23,7 @@ struct Params {
   CUtensorMap mt;            // the gate f16 [Lp][Lp][C]: dims {C, Lp, Lp}, box {64, 64, 1} (T: {64, 1, 64}), 128B swizzle
   CUtensorMap mw;            // the weights K-major f16 [640 (n): Wp, Wgate, Wg][C (k)]: dims {C, 640, 1}, box {64, 128, 1}, 128B swizzle
   const float* gamma; const float* beta; const float* mask;
+  const float* bias;         // (AlphaFold 2's: the projection's [2 C], the gate's [2 C], the gating linear's [C], in the weights' column order; or null)
   int L, Lp, tilesRow, tiles; bool T;
 };
 
@@ -157,8 +158,10 @@ __global__ void __launch_bounds__(NTHR, 1) tin90K(const __grid_constant__ Params
 #pragma unroll
         for (int m = 0; m < 4; ++m) {
           const int nb = n4 + m;
-          const __nv_fp8x2_e4m3 ea(make_float2(accP[4 * nb] * sg(accG[4 * nb]) * mA, accP[4 * nb + 2] * sg(accG[4 * nb + 2]) * mB));
-          const __nv_fp8x2_e4m3 eb(make_float2(accP[4 * nb + 1] * sg(accG[4 * nb + 1]) * mA, accP[4 * nb + 3] * sg(accG[4 * nb + 3]) * mB));
+          float2 bp = make_float2(0.f, 0.f), bg = bp;      // (this thread's two columns of the block: a's channel and b's)
+          if (p.bias) { bp = __ldg(reinterpret_cast<const float2*>(p.bias + blk * 128 + 8 * nb + 2 * q)); bg = __ldg(reinterpret_cast<const float2*>(p.bias + 256 + blk * 128 + 8 * nb + 2 * q)); }
+          const __nv_fp8x2_e4m3 ea(make_float2((accP[4 * nb] + bp.x) * sg(accG[4 * nb] + bg.x) * mA, (accP[4 * nb + 2] + bp.x) * sg(accG[4 * nb + 2] + bg.x) * mB));
+          const __nv_fp8x2_e4m3 eb(make_float2((accP[4 * nb + 1] + bp.y) * sg(accG[4 * nb + 1] + bg.y) * mA, (accP[4 * nb + 3] + bp.y) * sg(accG[4 * nb + 3] + bg.y) * mB));
           pk[m] = (uint32_t)(*reinterpret_cast<const uint16_t*>(&ea)) | ((uint32_t)(*reinterpret_cast<const uint16_t*>(&eb)) << 16);
         }
         const uint32_t ch = 4u * (uint32_t)(n4 + (lane >> 3)) + mch;
@@ -203,8 +206,10 @@ __global__ void __launch_bounds__(NTHR, 1) tin90K(const __grid_constant__ Params
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
         const uint32_t off = (uint32_t)(nb >> 3) * 8192u + swz(rl, (uint32_t)((nb & 7) * 16)) + 4u * q;
-        *reinterpret_cast<uint32_t*>(stp + off) = packH(accP[4 * nb], accP[4 * nb + 1]);
-        *reinterpret_cast<uint32_t*>(stp + off + 1024) = packH(accP[4 * nb + 2], accP[4 * nb + 3]);
+        float2 bl = make_float2(0.f, 0.f);
+        if (p.bias) bl = __ldg(reinterpret_cast<const float2*>(p.bias + 512 + 8 * nb + 2 * q));
+        *reinterpret_cast<uint32_t*>(stp + off) = packH(accP[4 * nb] + bl.x, accP[4 * nb + 1] + bl.y);
+        *reinterpret_cast<uint32_t*>(stp + off + 1024) = packH(accP[4 * nb + 2] + bl.x, accP[4 * nb + 3] + bl.y);
       }
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
@@ -236,9 +241,28 @@ inline const half* packed(const half* Wp, const half* Wgate, const half* Wg) {
   CK(cudaMemcpyAsync(d + (size_t)512 * C, ptc::kMajor(Wg, C, C), (size_t)128 * C * 2, cudaMemcpyDeviceToDevice, STREAM));
   return made[Wp] = d;
 }
+// ...from AlphaFold 2's layout: the projection and the gate as ONE [C][4 C] (a and b interleaved already: af2/src/fast.cuh's
+// interleaveTriK) and the gating linear's [C][C]
+__global__ void packConcatK(const half* __restrict__ wpg, const half* __restrict__ Wg, half* __restrict__ out) {
+  const unsigned e = blockIdx.x * blockDim.x + threadIdx.x;
+  if (e >= 640u * C) return;
+  const unsigned n = e / C, k = e - n * C;
+  out[e] = n < 512u ? wpg[(size_t)k * 512 + n] : Wg[(size_t)k * C + (n - 512u)];
+}
+inline const half* packedConcat(const half* wpg, const half* Wg) {
+  static LF_TLS std::map<const half*, half*> made;
+  static LF_TLS bool hooked = false;
+  if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& [k, v] : made) CK(cudaFreeAsync(v, STREAM)); made.clear(); }); hooked = true; }
+  auto it = made.find(wpg);
+  if (it != made.end()) return it->second;
+  half* d; CK(cudaMalloc(&d, (size_t)640 * C * 2));
+  packConcatK<<<(640 * C + 255) / 256, 256, 0, STREAM>>>(wpg, Wg, d);
+  return made[wpg] = d;
+}
 // where it runs: a Hopper card in a build that holds the kernel, a bf16 pair, planes padded to 16 (the FP8 contraction's)
+// (packedW: the weights as packed() or packedConcat() made them, in place of the three; bias: Params' bias)
 inline bool run(bool pair16, const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const half* Wp, const half* Wgate,
-                const half* Wg, uint8_t* a, uint8_t* b, half* t2, int L, int Lp, bool T) {
+                const half* Wg, uint8_t* a, uint8_t* b, half* t2, int L, int Lp, bool T, const half* packedW = nullptr, const float* bias = nullptr) {
   static const bool hopper = hopperKernels();
   if (!hopper || !pair16 || L < 192 || Lp % 16 || !t2) return false;
   const uint64_t plane = (uint64_t)Lp * Lp;
@@ -249,9 +273,9 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
   p.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, b, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp, plane }, { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_NONE);
   p.mt = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, t2, { (uint64_t)C, (uint64_t)Lp, (uint64_t)Lp }, { (uint64_t)C * 2, (uint64_t)Lp * C * 2 },
                     T ? std::array<uint32_t, 3>{ 64, 1, 64 } : std::array<uint32_t, 3>{ 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, packed(Wp, Wgate, Wg), { (uint64_t)C, 640, 1 }, { (uint64_t)C * 2, (uint64_t)640 * C * 2 },
+  p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, packedW ? packedW : packed(Wp, Wgate, Wg), { (uint64_t)C, 640, 1 }, { (uint64_t)C * 2, (uint64_t)640 * C * 2 },
                     { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.gamma = lnScale; p.beta = lnOffset; p.mask = mask; p.L = L; p.Lp = Lp; p.tilesRow = (Lp + 63) / 64; p.tiles = Lp * p.tilesRow; p.T = T;
+  p.gamma = lnScale; p.beta = lnOffset; p.mask = mask; p.bias = bias; p.L = L; p.Lp = Lp; p.tilesRow = (Lp + 63) / 64; p.tiles = Lp * p.tilesRow; p.T = T;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   static LF_TLS bool attr = false;
   if (!attr) { smemAttrNamed(tin90K, (size_t)SMEM, "tin90::tin90K"); attr = true; }

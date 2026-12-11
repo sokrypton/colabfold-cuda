@@ -1164,6 +1164,15 @@ Hopper ones (persistent blocks, TMA, `wgmma`) and the triangle's contraction is 
   TMA load of a {32, 64, 4} box, and its V tiles as another (three loads a stage where there were nine) - the same bits, 0.324
   against 0.326 ms at 512 tokens, folds within their noise: it is the bytes, not the load count. The projection `gin90K` measured the same way: with its products removed 0.100 ms against 0.102
   - it is its LayerNorm, loads and stores, at 268 MB a call.
+- **AlphaFold 2's triangle multiplication on `tin90` / `tout90`** (2026-12-11). On this card AlphaFold 2 took `flash90`, `gin90`
+  and `gout90` and still ran `triIn256K`, a bf16 contraction, `triangleOutK` and `fusedTransitionK`: its linears have biases
+  and its transition is a ReLU. `tin90K` and `tout90K` take a bias now (read from global memory in the epilogue: the projection's
+  and the gate's, the gating linear's, the output projection's), `tin90::packedConcat` packs AF2's interleaved [C][4 C]
+  projection-and-gate, and af2/src/evoformer.cuh's fused triangle runs e4m3 planes, the FP8 contraction and `tout90` where
+  `fp8TriHopper()`. Cold folds of four passes: 256 residues 134 -> 123 ms (main: 142), 512 532 -> 458 (566), 1,024 2,474 -> 2,170
+  (2,756); 6MRR x12 1,585 -> 1,393. Every folded gate case within 0.2 pLDDT, 5CAJ with its alignment 95.88 / 95.89 and 0.06 A from
+  the old kernels' structure; the two unfolded cases move as they do with any change, and AF2's GH200 baseline is recorded again.
+  NOT done: the transition (`fusedTransitionK` with a ReLU and two biases: `trans90` is SwiGLU), 11% of an AF2 fold at 256.
 - **The family's 256-channel models on ESMFold2's Hopper triangle kernels** (2026-12-11). Tested across the family, the day's
   kernels reached the 128-channel models alone (Boltz-2, Helico, RoseTTAFold3, OpenBind-0: folds 1.15-1.3x) - Protenix-2 and
   Chai-1 have a 256-channel pair, Mol-1 448, OpenDDE 384, IntelliFold-2 512, and gained 2-7%. ESMFold2's trunk IS this pairformer

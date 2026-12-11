@@ -21,6 +21,7 @@ struct Params {
   CUtensorMap mp;            // the pair bf16 [L][L][C]: dims {C, L, L}, box {64, 64, 1}, 128B swizzle
   CUtensorMap mw;            // Wout K-major f16 [C (n)][C (k)]: dims {C, C, 1}, box {64, 128, 1}, 128B swizzle
   const float* gamma; const float* beta;
+  const float* ob;           // (the output projection's bias, AlphaFold 2's; or null)
   int L, Lp, tilesRow, tiles;
 };
 
@@ -141,8 +142,10 @@ __global__ void __launch_bounds__(R * 128, 1) tout90K(const __grid_constant__ Pa
       uint32_t* r1 = r0 + 8 * 128 / 4;
       const uint32_t x0 = *r0, x1 = *r1;
       auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
-      *r0 = packB(bflo(x0) + acc[4 * nb] * sg(ga.x), bfhi(x0) + acc[4 * nb + 1] * sg(ga.y));
-      *r1 = packB(bflo(x1) + acc[4 * nb + 2] * sg(gb.x), bfhi(x1) + acc[4 * nb + 3] * sg(gb.y));
+      float2 bo = make_float2(0.f, 0.f);
+      if (p.ob) bo = __ldg(reinterpret_cast<const float2*>(p.ob + 8 * nb + 2 * q));
+      *r0 = packB(bflo(x0) + (acc[4 * nb] + bo.x) * sg(ga.x), bfhi(x0) + (acc[4 * nb + 1] + bo.y) * sg(ga.y));
+      *r1 = packB(bflo(x1) + (acc[4 * nb + 2] + bo.x) * sg(gb.x), bfhi(x1) + (acc[4 * nb + 3] + bo.y) * sg(gb.y));
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     barSync(1 + wg);
@@ -165,7 +168,8 @@ __global__ void __launch_bounds__(R * 128, 1) tout90K(const __grid_constant__ Pa
 // where it runs: a Hopper card in a build that holds the kernel, a bf16 pair, at least 64 positions a row, no output bias, enough
 // tiles to fill the persistent blocks
 template <int R = 2, int NST = 2>
-inline bool run(bool pair16, const __nv_bfloat16* prod, const float* sc, const float* of, const half* Wout, const half* t2, float* pair, int L, int Lp) {
+inline bool run(bool pair16, const __nv_bfloat16* prod, const float* sc, const float* of, const half* Wout, const half* t2, float* pair, int L, int Lp,
+                const float* ob = nullptr) {
   static const bool hopper = hopperKernels();
   if (!hopper || !pair16 || L < 192 || Lp % 8) return false;
   using LY = Lay<R, NST>;
@@ -176,7 +180,7 @@ inline bool run(bool pair16, const __nv_bfloat16* prod, const float* sc, const f
   p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, (uint64_t)L, (uint64_t)L }, { (uint64_t)C * 2, (uint64_t)L * C * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wout, C, C), { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C * 2, (uint64_t)C * C * 2 },
                     { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.gamma = sc; p.beta = of; p.L = L; p.Lp = Lp; p.tilesRow = (L + 63) / 64; p.tiles = L * p.tilesRow;
+  p.gamma = sc; p.beta = of; p.ob = ob; p.L = L; p.Lp = Lp; p.tilesRow = (L + 63) / 64; p.tiles = L * p.tilesRow;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   static LF_TLS bool attr = false;
   if (!attr) { smemAttrNamed((tout90K<R, NST>), (size_t)LY::SMEM, "tout90::tout90K"); attr = true; }
