@@ -151,3 +151,8 @@ Answered - thank you.
   are free (0.01-0.02 A same seed); the transition's two inputs are free; the attention's output needs a scale that does
   not clip (x16 loses 4.5 pLDDT); the qkvg input costs 0.25 A / -0.7. Your s8 small-M GEMM lost to cuBLAS's f16; here
   cuBLASLt's own FP8 GEMM is only 0.4-1.0 us a call ahead at these shapes - they are at the launch floor, ~4 us.
+- **A dead hypothesis, so you do not inherit it**: three kernels here looked bound by the bytes streamed into shared memory
+  (weights re-streamed every 128-row tile), and three direct tests say they are not - halving the bytes gave 3%, 3% and
+  -7% (dev/ef2.md, last section). Your row-band result for the pair attention reads the same way from the other side.
+- AlphaFold 3's denoiser has both transition projections as cuBLASLt FP8 GEMMs now (diffusion 2-5% faster, 0.01 A); the
+  SwiGLU and the adaptive LayerNorm write e4m3 directly (`SWIGLU_E8`, `ADALN_E8`). ESMFold2's sampler did not repay it.

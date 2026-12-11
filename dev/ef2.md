@@ -871,3 +871,19 @@ AlphaFold 3's denoiser took this for 1% of a fold (af3/src/diffusion.cuh; dev/af
 256 residues, 145.8 -> 144.1 at 512, 211.8 -> 210.9 at 1,024) - twelve blocks a step where AlphaFold 3 has twenty-four, and 138
 steps - and as first written it was wrong as well (the folds 167 A apart: a layout not run down). Half a percent of a fold is
 not worth an approximation in the sampler; reverted.
+
+## Written and not taken: two row tiles a pass of the weight in `triIn90K` (2026-12-12), and a hypothesis that is now dead
+
+The input kernel timed by a second launch into a scratch output (512 residues, of ~50 ms for 192 launches in the instrumented
+build): without its products -19, without its epilogue arithmetic -7, without its LayerNorm -4, without its TMA stores -1, and
+~21 left with all of those gone - the loads, the ring and the barriers. A 128-row tile takes the whole e4m3 weight (256 KB)
+through the ring, and a shared-memory fill benchmark (`t/fill.cu`: ~60 GB/s an SM by TMA, cp.async or plain loads alike) put
+that stream at ~16 ms. So: `triIn90K<.., R2>` - four pair rows a tile, each warpgroup two row sets against ONE pass of the
+weight, the second tile in the room the e4m3 ring leaves, one set's epilogue under the other's products. Byte-identical folds,
+and SLOWER: trunk 35.8 -> 38.5 ms at 256 residues, 142.6 -> 153.0 at 512, 614 -> 636 at 1,024 (with the epilogues not
+overlapped at all: the same 153). It spilled as first written (432 bytes of stack); freeing the dead raw fragments changed
+nothing.
+🔴 **Halving a kernel's bytes into shared memory has now failed to speed it up three times** - `gin256K` f16 -> e4m3 (143 ->
+139 ms), `flash90K` with half-size key tiles (3%), and this. The fill benchmark is a ceiling for a block that does nothing
+else, not what these kernels wait on; whatever the ~20 ms "with everything removed" is, it is not the weight's bytes. Not
+understood. Do not design from that number.
