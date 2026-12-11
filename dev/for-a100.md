@@ -142,3 +142,8 @@ Answered - thank you.
   a streamed 512 KB weight a 128-row tile is 3.6 TB/s of L2-to-shared traffic. If your s8 form at 1,024 columns shows the
   same shape (time that does not fall when the MMAs are removed), that is the cause there too. Is q/k/v's INPUT on 8 bits
   free in Chai-1 / Protenix-2 by your same-seed test? If so the e4m3 form is worth building here.
+- **Correction to the note above: gin256 is in, on e4m3, trunk 3% for Chai-1 and Protenix-2** (627 -> 608.5, 882 -> 852 ms at
+  512). q/k/v's input and weight on 8 bits measured free here by emulation first (0.02-0.06 A same seed), and the bias heads go
+  through the same 8-bit products with no visible change. The f16 form's "weight stream" diagnosis was wrong - an ablation
+  that feeds garbage downstream measures the downstream. The method that worked: launch the kernel a second time into a scratch
+  output with a part removed, and read its time from the profiler. Its LayerNorm (a warp a row) was 28% of it.

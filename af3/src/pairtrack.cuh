@@ -812,6 +812,7 @@ template <class T> T* wpool(size_t n) {
 }
 #endif
 #include "../../ef2/src/pair90.cuh"
+#include "gin256.cuh"      // (Hopper: the grid attention's input projection at 256 channels)
 
 // ---------------------------------------------------------------- the triangle multiplication in blocks
 // A RECTANGLE of the padded pair space - rows [i0, i0 + I), columns [j0, j0 + J) - with q = (i - i0) J
@@ -1964,10 +1965,15 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   // place that is safe: a row chunk writes only its own rows, a column chunk only its own columns, and the
   // bias is all taken before any is written.
   const bool streamNorm = shortPair(pairs, C);
-  T* norm = streamNorm ? nullptr : scratch<T>("grid.norm", pairs * C);
-  float* raw = scratch<float>("grid.rawbias", pairs * heads);
+  // (a Hopper card at 256 channels: gin256.cuh makes the bias and each chunk's q, k, v and gate from the pair itself - no normed
+  // copy, no bias layout pass, no transposed gather, no GEMM)
+  bool g256 = false;
+  if constexpr (std::is_same_v<T, half>) g256 = C == tri90::CZ && !streamNorm && !mg::splitting(pair) && tri90::gridIn256Use(4 * Wd, pairs, heads);
+  T* norm = streamNorm || g256 ? nullptr : scratch<T>("grid.norm", pairs * C);
+  float* raw = g256 ? nullptr : scratch<float>("grid.rawbias", pairs * heads);
   bool headMajor = false, normTransposed = false;
-  if (!streamNorm) {
+  if (g256) {
+  } else if (!streamNorm) {
     if constexpr (std::is_same_v<T, half>) {
       normTransposed = tr;
       headMajor = lnNormHeads(pair, norm, raw, pairs, C, heads, pre, normTransposed ? n : 0);
@@ -1990,7 +1996,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   int stride = (n + 7) / 8 * 8;
   constexpr bool fast = std::is_same_v<T, half>;
   T* bias = scratch<T>("grid.bias", (size_t)heads * n * stride);
-  if (headMajor)
+  if (g256) {}
+  else if (headMajor)
     biasLayoutHeadMajorK<T><<<blocks((size_t)heads * n * stride), 256, 0, STREAM>>>(
       raw, bias, n, stride, heads, tr && swapBias, fast ? LOG2E : 1.f);
   else
@@ -2011,7 +2018,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   int glo, ghi; mg::myShare(pair, n, 1, glo, ghi);            // (multi-GPU: this rank's rows or columns)
   for (size_t r0 = glo; r0 < (size_t)ghi; r0 += R) {
     size_t rows = std::min(R, (size_t)ghi - r0), prs = rows * n;
-    const T* act = streamNorm ? nullptr : norm + r0 * n * C;
+    const T* act = streamNorm || g256 ? nullptr : norm + r0 * n * C;
     if (streamNorm) {
       T* g = scratch<T>("grid.act", prs * C);
       // (a bf16 pair's rows, or the column direction's gathered in the pair's own element - 2 bytes or 4 - and
@@ -2030,7 +2037,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       act = g;
     }
     T* qkvgOut = scratch<T>("grid.qkvg", (prs + 128) * 4 * Wd);   // padding: the last query block
-    if (tr && !streamNorm && !normTransposed) {
+    if (tr && !streamNorm && !normTransposed && !g256) {
       // (read transposed in place by a strided-batched GEMM instead: 41.6 against 35 ms for the gather and
       // one GEMM, Chai-1 at 255 tokens - not taken)
       T* g = scratch<T>("grid.act", prs * C);
@@ -2038,8 +2045,22 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       gatherTransposedK<<<blocks(prs * C * sizeof(T) / 16), 256, 0, STREAM>>>(norm, g, n, C, r0, rows, sizeof(T));
       act = g;
     }
-    linear<T, T>(act, qkvgOut, prs, C, 4 * Wd, qkvg);
-    if (gateBias) addGateBiasK<T><<<blocks(prs * Wd), 256, 0, STREAM>>>(qkvgOut, gateBias, prs, Wd);
+    bool made = false;
+    if constexpr (std::is_same_v<T, half>) {
+      if (g256) {                // (the first chunk's launch makes every pair's bias; the window is the chunk's rows)
+        const bool first = r0 == 0;
+        const std::string bp = pre + ".pairBiasProjection";
+        const std::string wbn = heads == 16 ? bp : concatColumns(bp + "~pad16", C, {{bp, heads, false}, {"", 16 - heads, false}});
+        made = tri90::gridIn256(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg), 4 * Wd, gateBias, qkvgOut, n,
+                                first ? 0 : r0 * n, first ? pairs : prs, tr, Wh(wbn), first ? bias : nullptr, heads, stride,
+                                tr && swapBias, first ? prs : SIZE_MAX);
+        if (!made) { fprintf(stderr, "grid attention: gin256 refused a chunk it had taken\n"); lfExit(1); }
+      }
+    }
+    if (!made) {
+      linear<T, T>(act, qkvgOut, prs, C, 4 * Wd, qkvg);
+      if (gateBias) addGateBiasK<T><<<blocks(prs * Wd), 256, 0, STREAM>>>(qkvgOut, gateBias, prs, Wd);
+    }
     if constexpr (std::is_same_v<T, half>) {
       const float* m = MASK_ALL_ONES ? nullptr : mask;
       const bool trOut = tr && !RESIDUAL_UNTRANSPOSED && r0 == 0 && rows == (size_t)n;
