@@ -18,18 +18,45 @@ constexpr int C = 128, NQ = 512, TM = 128;
 // shared memory: A [2 buffers][2 K-atoms][128 rows][128 B] 64 KB; B (the weight, K-major) [2 K-atoms][512 rows][128 B]
 // 128 KB; Bb (the bias weight) [2][16 rows][128 B] 4 KB; the store staging [2][8 KB]; LN scale/offset 1 KB; barriers
 
-// the K-major weight copies (Wq is C x NQ row-major), made once a weight
+// the K-major weight copies (Wq is C x NQ row-major), made once a weight - ON THE DEVICE: the copy was a download, a host loop and
+// an upload, ~350 us of a stalled queue a weight, and a fold's first pass makes some five hundred of them (the Hopper kernels'
+// resident weights: a cold AlphaFold 3 fold spent ~100 ms there, and a cold AlphaFold 2 fold lost to it what gin90 gained)
+__global__ void kMajorK(const half* __restrict__ w, half* __restrict__ t, int K, int N) {
+  const unsigned e = blockIdx.x * blockDim.x + threadIdx.x;
+  if (e >= (unsigned)K * (unsigned)N) return;
+  const unsigned n = e / (unsigned)K, k = e - n * (unsigned)K;
+  t[e] = w[(size_t)k * N + n];
+}
 inline const half* kMajor(const half* w, int K, int N) {
   // (a derived weight: forgotten with the others - ef2 warms up on weights still arriving, test/cuda-derived-caches)
   static LF_TLS std::map<const half*, half*> made;
+  static LF_TLS std::vector<half*> slabs;                  // (2 MB at a time: five hundred cudaMallocs were a cost of their own)
+  static LF_TLS size_t slabUsed = 0, slabSize = 0;         // (of the last slab, in halves)
+  static LF_TLS cudaStream_t side = nullptr;
   static LF_TLS bool hooked = false;
-  if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& [k, p] : made) CK(cudaFreeAsync(p, STREAM)); made.clear(); }); hooked = true; }
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] { for (half* p : slabs) CK(cudaFreeAsync(p, STREAM)); slabs.clear(); slabUsed = slabSize = 0; made.clear(); });
+    hooked = true;
+  }
   auto it = made.find(w);
   if (it != made.end()) return it->second;
-  std::vector<half> h((size_t)K * N), t((size_t)K * N);
-  CK(cudaMemcpy(h.data(), w, h.size() * 2, cudaMemcpyDeviceToHost));
-  for (int k = 0; k < K; ++k) for (int n = 0; n < N; ++n) t[(size_t)n * K + k] = h[(size_t)k * N + n];
-  half* d; CK(cudaMalloc(&d, t.size() * 2)); CK(cudaMemcpy(d, t.data(), t.size() * 2, cudaMemcpyHostToDevice));
+  const size_t need = ((size_t)K * N + 127) / 128 * 128;   // (256-byte steps: every copy 16-byte aligned for its tensor map)
+  if (slabs.empty() || slabUsed + need > slabSize) {
+    half* sl; slabSize = std::max(need, (size_t)1 << 20);
+    CK(cudaMalloc(&sl, slabSize * 2)); slabs.push_back(sl); slabUsed = 0;
+  }
+  half* d = slabs.back() + slabUsed; slabUsed += need;
+  // on the fold's own stream, in order with whatever made w and whatever reads the copy - unless that stream is capturing a
+  // graph (the copy must not be replayed with it): then on a stream of its own, waited for
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  CK(cudaStreamIsCapturing(STREAM, &cap));
+  const unsigned blocksN = (unsigned)(((size_t)K * N + 255) / 256);
+  if (cap == cudaStreamCaptureStatusNone) kMajorK<<<blocksN, 256, 0, STREAM>>>(w, d, K, N);
+  else {
+    if (!side) CK(cudaStreamCreate(&side));
+    kMajorK<<<blocksN, 256, 0, side>>>(w, d, K, N);
+    CK(cudaStreamSynchronize(side));
+  }
   made[w] = d;
   return d;
 }

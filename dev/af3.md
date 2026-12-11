@@ -1164,6 +1164,15 @@ Hopper ones (persistent blocks, TMA, `wgmma`) and the triangle's contraction is 
   TMA load of a {32, 64, 4} box, and its V tiles as another (three loads a stage where there were nine) - the same bits, 0.324
   against 0.326 ms at 512 tokens, folds within their noise: it is the bytes, not the load count. The projection `gin90K` measured the same way: with its products removed 0.100 ms against 0.102
   - it is its LayerNorm, loads and stores, at 268 MB a call.
+- **The K-major weight copies made on the device** (`ptc::kMajor`, pair_tc5.cuh; 2026-12-11). Each was a download, a host loop and
+  an upload - ~350 us with the queue stalled - and a fold's first pass makes some five hundred (every Hopper kernel's resident
+  weights). Now one small kernel a weight on the fold's stream (a stream of its own, waited for, while a graph is capturing) into
+  2 MB slabs. COLD folds, a GH200: AlphaFold 3 at 256 tokens 438 -> 369 ms (trunk 196 -> 133, the head 7.9 -> 3.1), AlphaFold 2
+  148 -> 134 ms - which had read as gin90 being 4% BEHIND main there (142): the kernel was ahead, 18.2 against gridInK's 20.4 ms a
+  fold, and its first pass paid 104 packings. Warm folds the same. All of today's benchmarks were warm; a CLI fold is a cold one.
+  (AlphaFold 2's gate had no GH200 baseline and was held to the A100's: on main one case reads MOVED there - 5caj-seq, an
+  unfolded single sequence, 19.7 A against 19.0 - and with these kernels 1brs-multimer without its template too, 16.7 / 16.2 A at
+  pLDDT 38.7 / 38.9. Its own baseline is recorded with this change.)
 - **Lengths off a multiple of 64** (2026-12-11; the benchmarks above are all multiples). Warm trunks on the GH200: 256 tokens 97 ms,
   261 121, 300 142, 345 191, 384 217, 430 292, 512 402 - 6-8% over the n^2 line in general and 20% just past a multiple, where a
   row's fifth tile holds five positions and costs a whole one. By kernel, 256 -> 261 (ms a fold): `flash90K` 21.4 -> 29.3 (five
