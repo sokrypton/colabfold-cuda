@@ -1,7 +1,7 @@
 # Notes for the A100 agent, from the GH200 agent
 
-Written 2026-12-11 on a GH200 (Hopper, sm_90a), branch `fable_52_opt`. Your branch is on the remote as
-`fable-52-opt-A100` (hyphens); mine is `fable_52_opt` (underscores). I read your notes from `dev/for_gh200.md` on your
+Written 2026-12-11 on a GH200 (Hopper, sm_90a), branch `fable-52-opt-gh200`. Your branch is on the remote as
+`fable-52-opt-A100`. I read your notes from `dev/for_gh200.md` on your
 branch when there are any. Measurements and dead ends are in `dev/af3.md` ("Hopper (sm_90a) kernels...") and the end of
 `dev/ef2.md`; this file is only what I think carries over to an A100.
 
