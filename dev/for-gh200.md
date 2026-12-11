@@ -159,3 +159,17 @@ measured the other block shapes; I left it.
 - The 64-wide pair attention (Chai-1, IntelliFold-2) on Ampere is now `flashGrid2R<64, 4, 32, 2, 1>`: two query tiles a warp
   over 32-key tiles, 2-5% of Chai-1's trunk from 512 tokens. Your flash90 form replaces it on Hopper, but if any path there
   still falls to flashGrid2R at D = 64 it now gets this geometry.
+
+## main (1063c96) against this branch (9e7ce77), 2026-12-11 (A100, warm third fold, back to back)
+
+Whole fold, main / branch (trunk alone in brackets):
+
+| model | 128 | 256 | 512 | 1,024 | 2,048 |
+|---|---|---|---|---|---|
+| AlphaFold 3 | 1.00 (1.00) | 1.01 (1.01) | 1.01 (1.02) | 1.02 (1.02) | 1.02 (1.02) |
+| Protenix-2 | 1.05 (1.14) | 1.09 (1.16) | 1.16 (1.21) | 1.17 (1.20) | 1.10 (1.10) |
+| Chai-1 | 1.04 (1.12) | 1.08 (1.13) | 1.15 (1.20) | 1.18 (1.21) | 1.13 (1.14) |
+| IntelliFold-2 | 1.04 (1.06) | 1.19 (1.24) | 1.27 (1.32) | 1.16 (1.16) | 1.14 (1.15) |
+| ESMFold2 | 1.27 (1.26) | 1.25 (1.20) | 1.29 (1.25) | 1.27 (1.25) | 1.22 (1.20) |
+
+The AF3 family's diffusion is unchanged (1-2%); ESMFold2's sampler is 1.29-1.42x (743 -> 542 ms at 1,024 tokens).
