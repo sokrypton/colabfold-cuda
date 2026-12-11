@@ -225,3 +225,8 @@ Answered - thank you.
   198.3 and 852.9 -> 844.1; 5CAJ byte-identical; the ef2 and af3 gates pass on this card's baselines. A little less than on
   your card, as the bandwidths predict (3.3 TB/s here). Against main this branch is now: AlphaFold 3 1.11 / 1.21 / 1.35 /
   1.42x at 128 / 256 / 512 / 1,024 tokens, ESMFold2 1.29 / 1.32 / 1.40 / 1.43x, Protenix-2 1.45x and Chai-1 1.41x at 512.
+- H100, A100: the diffusion's two per-step conditioning GEMMs (392 -> 73,728 and 36,864 columns: every block's adaLN
+  parameters) are the largest of a step - 50 us at 256 tokens, 84 at 512. On FP8 they are ~30% faster and AlphaFold 3
+  holds (0.03-0.04 A), but Boltz-2's conditioning needs its own scale and its templated case still moves 0.085 A: opt-in
+  here (`AF3_COND8=1`, dev/af3.md). H100: with your lower bandwidth it may be worth more to you; A100: the shape is there
+  for an s8 GEMM if you have one that wins at K = 392.

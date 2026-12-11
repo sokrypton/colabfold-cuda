@@ -2891,3 +2891,14 @@ the baseline is re-recorded for those two; AlphaFold 2, which takes the same ker
 e4m3 in memory as well (decoded by hand in flash90 where q's bias and scale are applied) was built next and is NOT a win:
 0.01-0.03 A, but the trunk 98.3 -> 99.5 ms at 256 tokens, 401.1 -> 404.3 at 512, 2,016.8 -> 2,026.4 at 1,024 - a query tile is read
 once an item, where a key tile is read once a query tile, so its bytes were never the cost and its decode is. Reverted.
+
+**Built, opt-in (`AF3_COND8=1`): the diffusion's two per-step conditioning products as FP8 GEMMs.** Each step projects the
+tokens' conditioning into every block's adaptive-LayerNorm scale, shift and gates: 392 -> 73,728 and 36,864 columns, the two
+largest GEMMs of a step (33 + 17 us at 256 tokens, 55 + 29 at 512). As e4m3 (one kernel converts both inputs, their rows
+padded to 416 - cuBLASLt has no FP8 algorithm for a K of 392 - and the weights e4m3): 24 + 12 us and 39 + 22. The diffusion
+175.6 -> 173.5 ms at 128 tokens, 201.7 -> 199.3 at 256, 263.1 -> 259.0 at 512, 418.5 -> 411.0 at 1,024. AlphaFold 3 on 5CAJ, three
+seeds: 0.03-0.04 A from the fold beside it, pLDDT within 0.05. 🔴 The operands' scale has to come from their range: at a
+fixed x4 Boltz-2's conditioning clipped and its 6mrr lost 3.7 pLDDT (0.58 -> 0.72 A); with the scale taken from the first
+eager step's maximum that case passes. But the family's gate cases still move - boltz2-5caj-template 0.285 -> 0.370 A at an
+unmoved pLDDT 97.7, intellifold2 / openbind0 / helico 6mrr-type cases 0.05-0.12 A either way - and a per-step GEMM this wide
+is not worth five re-recorded cases. Off by default; the host-side switch costs the kernels nothing.

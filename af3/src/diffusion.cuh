@@ -678,6 +678,34 @@ gatedAddAdaLnVecK(float* __restrict__ act, const TI* __restrict__ y, const TI* _
     store4(out2 + (size_t)r * CC + c, sc2.x * nx + sh2.x, sc2.y * ny + sh2.y, sc2.z * nz + sh2.z, sc2.w * nw_ + sh2.w);
   }
 }
+// two f16 arrays [rows][K] to e4m3 at `sc` with their rows padded to Kp (zeros), eight elements a thread: the conditioning
+// products' operands (cuBLASLt's FP8 GEMM has no algorithm for a K of 392)
+__global__ void condE8K(const half* __restrict__ a, const half* __restrict__ b, uint8_t* __restrict__ a8, uint8_t* __restrict__ b8, size_t rows, int K, int Kp, float sc) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const unsigned g8 = (unsigned)(Kp >> 3);
+  if (t >= rows * g8) return;
+  const size_t r = t / g8; const int c = (int)(t - r * g8) * 8;
+  auto cv = [&](const half* src, uint8_t* dst) {
+    uint2 o = make_uint2(0u, 0u);
+    if (c < K) {
+      const uint4 x = __ldg(reinterpret_cast<const uint4*>(src + r * K + c));
+      const half2* h = reinterpret_cast<const half2*>(&x);
+      uint16_t* o16 = reinterpret_cast<uint16_t*>(&o);
+#pragma unroll
+      for (int k = 0; k < 4; ++k) { const float2 f = __half22float2(h[k]); const __nv_fp8x2_e4m3 e(make_float2(f.x * sc, f.y * sc)); o16[k] = *reinterpret_cast<const uint16_t*>(&e); }
+    }
+    *reinterpret_cast<uint2*>(dst + r * Kp + c) = o;
+  };
+  cv(a, a8); cv(b, b8);
+}
+// a K-major f16 weight [N][K] to e4m3 at `scale`, its rows padded to Kp
+__global__ void condW8K(const half* __restrict__ w, uint8_t* __restrict__ out, float scale, size_t N, int K, int Kp) {
+  const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (e >= N * Kp) return;
+  const size_t n = e / Kp; const int k = (int)(e - n * Kp);
+  const __nv_fp8_e4m3 v(k < K ? __half2float(w[n * K + k]) * scale : 0.f);
+  out[e] = *reinterpret_cast<const uint8_t*>(&v);
+}
 inline LF_TLS float ADALN_E8 = 0.f;        // (set around a call: the 768-wide f16 form writes `out` e4m3 at this scale)
 // (gate, scale and shift shared by the samples: row r reads row r % period)
 template <class TO, class TI>
@@ -1304,8 +1332,62 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     T* cn = scratch<T>("dt.cn", (size_t)n * Ca);
     T* condT = scratch<T>("dt.condT", (size_t)n * Ca);
     layerNormPlainOnesK<T><<<(unsigned)((held + 7) / 8), 256, 0, STREAM>>>(at(cond, Cc), at(cn, Ca), at(condT, Ca), held, Cc, Ca);
+    // (a Hopper card's FP8 forms: the step's two conditioning products - every block's adaptive-LayerNorm scale, shift and gates
+    // from the tokens' conditioning, 384 -> 73,728 and 36,864 columns - as e4m3 GEMMs: both inputs converted by one kernel at x4,
+    // the weights e4m3. cuBLASLt is 33.4 -> 24.1 and 16.7 -> 12.2 us a call at 256 tokens, 54.8 -> 39.3 and 29.2 -> 21.9 at 512.
+    // Emulated at x2 and x8: 5CAJ 0.03 A from the fold beside it; x32 clips and loses 8 pLDDT)
+    bool cond8 = false;
+    if constexpr (std::is_same_v<T, half>) {
+      // (OFF unless AF3_COND8=1: AlphaFold 3 itself is 0.03-0.04 A from its fold with it and its gate cases hold, but the
+      // family's do not all - boltz2-5caj-template 0.285 -> 0.370 A, three 6mrr cases 0.05-0.12 A - for 1-2% of the diffusion)
+      static const bool on = fp8TriHopper() && getenv("AF3_COND8") && atoi(getenv("AF3_COND8"));
+      if (on && !tok && held >= 64 && (Ca & 7) == 0) {
+        const int Kp = (Ca + 31) / 32 * 32;
+        static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
+        static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
+        (void)hook;
+        auto pack = [&](const std::string& wn, int N) -> std::pair<uint8_t*, float>& {
+          const half* w = Wh(wn);
+          auto& w8 = packed8[w];
+          if (!w8.first) {                                 // [N (n)][Ca (k)] e4m3 at a power of two
+            const half* km = ptc::kMajor(w, Ca, N);
+            const size_t e = (size_t)N * Ca, ep = (size_t)N * Kp;
+            const float mx = tri90::absMaxH(km, e);
+            w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+            w8.first = tri90_wpool8(ep);
+            condW8K<<<blocks(ep), 256, 0, STREAM>>>(km, w8.first, w8.second, (size_t)N, Ca, Kp);
+          }
+          return w8;
+        };
+        auto& wn8 = pack(tc.wNorm, ldn); auto& wr8 = pack(tc.wRaw, ldr);
+        const size_t ne = (size_t)held * Kp;
+        uint8_t* c8 = scratch<uint8_t>("dt.cond8", 2 * ne);
+        // (the operands' scale from their own range, measured at the model's first eager step with a factor of four to spare:
+        // AlphaFold 3's conditioning fits x4, Boltz-2's does not - at a fixed x4 its 6mrr lost 3.7 pLDDT)
+        static std::map<const half*, float> scales;
+        static const bool hook2 = (FORGET_HOOKS.push_back([] { scales.clear(); }), true);
+        (void)hook2;
+        float& sc = scales[Wh(tc.wNorm)];
+        if (sc == 0.f) {
+          cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+          CK(cudaStreamIsCapturing(STREAM, &cap));
+          if (cap == cudaStreamCaptureStatusNone) {
+            const float mx = std::max(tri90::absMaxH(ADA_RAW ? condT : cn, (size_t)held * Ca), tri90::absMaxH(condT, (size_t)held * Ca));
+            sc = mx > 0 ? exp2f(floorf(log2f(112.f / mx))) : 1.f;
+          }
+        }
+        if (sc > 0.f) {
+        condE8K<<<blocks(ne / 8), 256, 0, STREAM>>>(ADA_RAW ? condT : cn, condT, c8, c8 + ne, (size_t)held, Ca, Kp, sc);
+        fp8GemmTN(ldn, (int)held, Kp, 1.f / (sc * wn8.second), wn8.first, Kp, 0, c8, Kp, 0, gNorm, ldn, 0, 1, CUDA_R_16F);
+        fp8GemmTN(ldr, (int)held, Kp, 1.f / (sc * wr8.second), wr8.first, Kp, 0, c8 + ne, Kp, 0, gRaw, ldr, 0, 1, CUDA_R_16F);
+        }
+        cond8 = sc > 0.f;
+      }
+    }
+    if (!cond8) {
     linear<T, T>(ADA_RAW ? at(condT, Ca) : at(cn, Ca), at(gNorm, ldn), held, Ca, ldn, tc.wNorm);      // (chai: the raw conditioning)
     linear<T, T>(at(condT, Ca), at(gRaw, ldr), held, Ca, ldr, tc.wRaw);
+    }
   }
   // the key mask once per sample (the flash kernel reads it per row of its batch)
   const float* maskRows = mask;
