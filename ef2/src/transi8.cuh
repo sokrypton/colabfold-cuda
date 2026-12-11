@@ -146,15 +146,16 @@ inline void quantiseW1(const half* w1h, unsigned char* q, int I) {
 // The WHOLE transition in one kernel: pair[r] += SwiGLU(LN(pair[r]) W1) W2, the widened rows never written (they were
 // rows x I bf16 out and back in: 537 MB a call at 512 residues - a quarter of the widening kernel's time was that store, and
 // the second GEMM read it again). The rows s8 in registers leave room for the output's accumulators there too, which an
-// f16 form of this at C 256 has not: a chunk of NC = 32 hidden columns is gated straight from its int32 accumulators into
-// two m16n8k16 A fragments, and multiplied into the 16 x C output (f16 accumulators: 64 registers) against W2's chunk.
-// A block is 6 warps of 16 rows, two an SM (76 KB, 168 registers of the 170 that leaves). Of the shapes measured on 262,144
-// rows (the two kernels 1.98 ms): 6 warps with 32-column chunks 1.85, with 16-column 1.86; 12 warps (one block an SM)
-// 1.92-2.07; 4 warps (three an SM) 2.02; 8 warps at one block 2.13-2.46. Not the weights' bytes (12 warps stream a third
-// of 4 warps'); 1.31x at 16,384 rows, where the second GEMM was a small cuBLAS call.
+// f16 form of this at C 256 has not: a chunk of NC = 16 hidden columns is gated straight from its int32 accumulators into
+// one m16n8k16 A fragment, and multiplied into the 16 x C output (f16 accumulators: 64 registers) against W2's chunk.
+// A block is 4 warps of 16 rows, three an SM (34 KB, 167 registers of the 170 that leaves). Of the shapes measured on
+// 262,144 rows (the two kernels 1.98 ms): this one 1.72; 6 warps (two an SM) with 32-column chunks and padded W2 rows 1.85,
+// swizzled 1.94; 4 warps with padded rows (42 KB) 2.02; 4 warps at four an SM (128 registers: spills) 1.82; 12 warps (one
+// block an SM) 1.92-2.07; 8 warps at one block 2.13-2.46; 2 warps at six 2.89. 1.3x at 16,384 rows, where the second GEMM
+// was a small cuBLAS call.
 namespace ti8f {
 using ti8::C;
-constexpr int WARPS = 6, R = 16 * WARPS, XR = 48, ROUNDS = R / XR, LDX = C + 8, NC = 32, LDW = C + 16, LD2 = NC * 2 + 16;
+constexpr int WARPS = 4, R = 16 * WARPS, XR = 32, ROUNDS = R / XR, LDX = C + 8, NC = 16, LDW = C + 16, LD2 = NC * 2;
 constexpr size_t W1B = (size_t)2 * NC * LDW, INVB = (size_t)2 * NC * 4, W2B = (size_t)C * LD2;
 constexpr size_t STAGE = W1B + INVB + W2B;
 constexpr size_t CHUNK = (size_t)2 * NC * C + INVB + (size_t)C * NC * 2;   // global: [a, b][NC][C] s8; [a, b][NC] f32; W2 [C][NC] f16
@@ -162,8 +163,11 @@ constexpr size_t XS = (size_t)XR * LDX * 2;
 constexpr size_t smem() { return 2 * STAGE; }                   // (the rows reuse stage 1, as ti8's)
 static_assert(XS <= STAGE && CHUNK % 16 == 0 && STAGE % 16 == 0 && R % XR == 0 && XR % 16 == 0 && XR % WARPS == 0, "16-byte pieces; whole tiles a round");
 
+// W2's rows (an output column's NC halves, unpadded) hold their 16-byte pieces swizzled, so ldmatrix's eight rows land in
+// eight banks (fused256.cuh's stageSw idea)
+__host__ __device__ constexpr int swz(int n) { return NC == 16 ? (n >> 2) & 1 : (n >> 1) & 3; }
 template <class PT>
-__global__ void __launch_bounds__(WARPS * 32, 2)
+__global__ void __launch_bounds__(WARPS * 32, 3)
 transitionI8K(float* __restrict__ x, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
               const unsigned char* __restrict__ Wq, size_t rows, int I) {
   extern __shared__ __align__(16) unsigned char smem[];
@@ -183,7 +187,7 @@ transitionI8K(float* __restrict__ x, const float* __restrict__ lnScale, const fl
     if (threadIdx.x < INVB / 16) cpAsync16(dst + W1B + threadIdx.x * 16, src + (size_t)2 * NC * C + threadIdx.x * 16, true);
 #pragma unroll
     for (int piece = threadIdx.x; piece < C * NC * 2 / 16; piece += WARPS * 32) {     // W2: a row an output column, NC halves (two pieces)
-      cpAsync16(dst + W1B + INVB + (piece / (NC / 8)) * LD2 + (piece % (NC / 8)) * 16, src + (size_t)2 * NC * C + INVB + (size_t)piece * 16, true);
+      cpAsync16(dst + W1B + INVB + (piece / (NC / 8)) * LD2 + ((piece % (NC / 8)) ^ swz(piece / (NC / 8))) * 16, src + (size_t)2 * NC * C + INVB + (size_t)piece * 16, true);
     }
     cpCommit();
   };
@@ -260,7 +264,7 @@ transitionI8K(float* __restrict__ x, const float* __restrict__ lnScale, const fl
       uint32_t f[4];                                 // matrix m: n-tile t + (m >> 1), hidden [0, 8) or [8, 16)
 #pragma unroll
       for (int k2 = 0; k2 < NC / 16; ++k2) {
-        ldsm4(f, reinterpret_cast<const half*>(W2s + ((t + (m >> 1)) * 8 + (lane & 7)) * LD2 + k2 * 32 + (m & 1) * 16));
+        ldsm4(f, reinterpret_cast<const half*>(W2s + ((t + (m >> 1)) * 8 + (lane & 7)) * LD2 + ((k2 * 2 + (m & 1)) ^ swz(lane & 7)) * 16));
         mma16816h(acc[t], ga[k2], f[0], f[1]);
         mma16816h(acc[t + 1], ga[k2], f[2], f[3]);
       }

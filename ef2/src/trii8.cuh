@@ -8,21 +8,26 @@
 #include "i8mma.cuh"
 
 namespace tri8 {
-constexpr int C = 256, WARPS = 4, MT = 2, NC = 16, CH = NC / 2, R = 16 * WARPS * MT, NTH = 32 * WARPS, LDX = C + 8, LDW = C + 16,
-              LDT = R + 8, XR = 16 * WARPS, TILES = 5 * C / NC;
-constexpr size_t TILE = (size_t)NC * C + NC * 4;                 // global: [NC][C] s8, then [NC] f32 inverse scales
-constexpr size_t TSM = (size_t)NC * LDW + NC * 4;                // in shared memory (rows padded)
-constexpr size_t STAGE = 2 * TSM;
-constexpr size_t XS = (size_t)XR * LDX * 2;
-constexpr size_t TAIL = (size_t)2 * CH * LDT * 2 > (size_t)WARPS * 16 * 32 * 2 ? (size_t)2 * CH * LDT * 2 : (size_t)WARPS * 16 * 32 * 2;
-constexpr size_t smem() { return XS > 2 * STAGE + TAIL ? XS : 2 * STAGE + TAIL; }
-static_assert(TILE % 16 == 0 && TSM % 16 == 0 && (NC * C / 16) % NTH == 0, "16-byte pieces, whole pieces a thread");
+constexpr int WARPS = 4, MT = 2, NC = 16, CH = NC / 2, R = 16 * WARPS * MT, NTH = 32 * WARPS, LDT = R + 8, XR = 16 * WARPS;
+template <int C> struct Sz {
+  static constexpr int LDX = C + 8, LDW = C + 16, TILES = 5 * C / NC;
+  static constexpr size_t TILE = (size_t)NC * C + NC * 4;                 // global: [NC][C] s8, then [NC] f32 inverse scales
+  static constexpr size_t TSM = (size_t)NC * LDW + NC * 4;                // in shared memory (rows padded)
+  static constexpr size_t STAGE = 2 * TSM;
+  static constexpr size_t XS = (size_t)XR * LDX * 2;
+  static constexpr size_t TAIL = (size_t)2 * CH * LDT * 2 > (size_t)WARPS * 16 * 32 * 2 ? (size_t)2 * CH * LDT * 2 : (size_t)WARPS * 16 * 32 * 2;
+  static constexpr size_t smem = XS > 2 * STAGE + TAIL ? XS : 2 * STAGE + TAIL;
+};
+template <int C = 256> constexpr size_t smem() { return Sz<C>::smem; }
 
-template <class PT, class TA>
+template <class PT, class TA, int C = 256>
 __global__ void __launch_bounds__(NTH, 4)
 triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const float* __restrict__ lnScale,
          const float* __restrict__ lnOffset, const unsigned char* __restrict__ Wq, TA* __restrict__ a, TA* __restrict__ b,
          half* __restrict__ t2, int n, int np, size_t cs) {
+  static_assert(C % 32 == 0 && (NC * C / 16) % NTH == 0 && Sz<C>::TILE % 16 == 0 && Sz<C>::TSM % 16 == 0, "whole k32 steps; whole 16-byte pieces a thread");
+  constexpr int LDX = Sz<C>::LDX, LDW = Sz<C>::LDW;
+  constexpr size_t TILE = Sz<C>::TILE, TSM = Sz<C>::TSM, STAGE = Sz<C>::STAGE;
   extern __shared__ __align__(16) unsigned char smem[];
   half* Xs = (half*)smem;
   TA* Ta = (TA*)(smem + 2 * STAGE);
@@ -182,6 +187,7 @@ triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const f
 static_assert(CH * (R / 8) == NTH, "a 16-byte piece of a and b a thread");
 
 // the f16 tiles (tileTriIn's at 16 columns: [tile][C][NC]) into s8 tiles, on the device: a block an output column
+template <int C>
 __global__ void packK(const half* __restrict__ wt, unsigned char* __restrict__ q) {
   const int col = blockIdx.x, T = col / NC, nn = col % NC, k = threadIdx.x;
   __shared__ float mx_[C];
@@ -190,18 +196,18 @@ __global__ void packK(const half* __restrict__ wt, unsigned char* __restrict__ q
   __syncthreads();
   for (int s = C / 2; s > 0; s >>= 1) { if (k < s) mx_[k] = fmaxf(mx_[k], mx_[k + s]); __syncthreads(); }
   const float mx = mx_[0], sc = mx > 0.f ? 127.f / mx : 0.f;
-  unsigned char* t = q + (size_t)T * TILE;
+  unsigned char* t = q + (size_t)T * Sz<C>::TILE;
   t[(size_t)nn * C + k] = (unsigned char)(signed char)__float2int_rn(w * sc);
   if (k == 0) reinterpret_cast<float*>(t + (size_t)NC * C)[nn] = mx / 127.f;
 }
-constexpr size_t packedBytes() { return (size_t)TILES * TILE; }
-inline void pack(const half* wt, unsigned char* q) { packK<<<TILES * NC, C, 0, STREAM>>>(wt, q); }
-template <class PT, class TA>
+template <int C = 256> constexpr size_t packedBytes() { return (size_t)Sz<C>::TILES * Sz<C>::TILE; }
+template <int C = 256> inline void pack(const half* wt, unsigned char* q) { packK<C><<<Sz<C>::TILES * NC, C, 0, STREAM>>>(wt, q); }
+template <class PT, class TA, int C = 256>
 inline void run(const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const unsigned char* Wq,
                 TA* a, TA* b, half* t2, int n, int np, size_t cs) {
   static LF_TLS bool attr = false;
-  if (!attr) { smemAttr((triInI8K<PT, TA>), (int)smem()); attr = true; }
+  if (!attr) { smemAttr((triInI8K<PT, TA, C>), (int)smem<C>()); attr = true; }
   const size_t pp = (size_t)np * np;
-  triInI8K<PT, TA><<<(unsigned)((pp + R - 1) / R), NTH, smem(), STREAM>>>(pair, mask, lnScale, lnOffset, Wq, a, b, t2, n, np, cs);
+  triInI8K<PT, TA, C><<<(unsigned)((pp + R - 1) / R), NTH, smem<C>(), STREAM>>>(pair, mask, lnScale, lnOffset, Wq, a, b, t2, n, np, cs);
 }
 }  // namespace tri8

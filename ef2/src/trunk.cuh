@@ -489,11 +489,11 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
     }
     // an Ampere card (int8Tensor): the whole transition in one kernel on the INT8 tensor cores (transi8.cuh's ti8f) - the
     // widened rows never written, so no scratch and no chunks of rows either
-    // (where an SM holds two of its blocks - an A100's 164 KB; an sm_86 card's 100 KB keeps the two-kernel form below)
+    // (where an SM holds three of its blocks - an A100's 164 KB; an sm_86 card's 100 KB keeps the two-kernel form below)
     static const bool fusedI8 = [] {
       int dev = 0, perSm = 0; CK(cudaGetDevice(&dev));
       CK(cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
-      return (size_t)perSm >= 2 * (ti8f::smem() + 1024);
+      return (size_t)perSm >= 3 * (ti8f::smem() + 1024);
     }();
     if (int8Tensor() && fusedI8 && C == ti8::C && I % ti8f::NC == 0 && fitsSmem(ti8f::smem())) {
       static std::map<std::string, const unsigned char*> wqCache;
