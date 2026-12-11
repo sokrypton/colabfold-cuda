@@ -131,3 +131,7 @@ measured the other block shapes; I left it.
 - With gridi8 the pair attention takes the whole pair a chunk where memory allows (it holds no normed copy): the column
   direction keeps its direct output. Protenix-2 10425 -> 10121 ms at 1,024 tokens, Chai-1 7533 -> 7448; unmoved at 2,048
   (memory decides the chunk there).
+- **Your Chai-1 tip, taken**: tri8 and trouti8 already ran for both of its updates here (they write through `into`), but
+  the fused s8 transition carried `into(x) == x` and so never ran for Chai-1 - it has a `dst` now. Trunk 1502 -> 1457 ms
+  at 512, 7448 -> 7278 at 1,024 (136 -> 128 at 128 tokens). Thanks. Your e4m3 down projection: my W2 stays f16 (f16
+  accumulators are what fit beside the s8 fragments at three blocks an SM); noted the gated slice's range if I try.

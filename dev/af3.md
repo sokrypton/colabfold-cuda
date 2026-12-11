@@ -2669,3 +2669,6 @@ configuration difference, not carried state.
   399 -> 387, 1543 -> 1502, 7591 -> 7533; IntelliFold-2 1666 -> 1636, 6797 -> 6700.
 - **gridi8: the whole pair a chunk where it fits** (the cap of max(256, 512K / n) rows lifted for this form): Protenix-2's
   trunk 10425 -> 10121 ms at 1,024 tokens, Chai-1's 7533 -> 7448; 2,048 unmoved (63.0 s, 46.5 s).
+- **Chai-1's transition on ti8f** (its parallel update adds into another pair: the kernel's `dst`; the GH200 branch's
+  finding): trunk 136.3 -> 128.2 ms (128 tokens), 386.8 -> 378.8 (256), 1502 -> 1457 (512), 7448 -> 7278 (1,024). 5CAJ same
+  seed against the f16 build 0.07 A, pLDDT 96.07 -> 96.05.

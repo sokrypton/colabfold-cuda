@@ -168,8 +168,9 @@ static_assert(XS <= STAGE && CHUNK % 16 == 0 && STAGE % 16 == 0 && R % XR == 0 &
 __host__ __device__ constexpr int swz(int n) { return NC == 16 ? (n >> 2) & 1 : (n >> 1) & 3; }
 template <class PT>
 __global__ void __launch_bounds__(WARPS * 32, 3)
-transitionI8K(float* __restrict__ x, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
+transitionI8K(const float* x, float* dst, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
               const unsigned char* __restrict__ Wq, size_t rows, int I) {
+  // dst: the rows the update is added to - x itself, or another pair's (Chai-1's parallel updates read the block's input)
   extern __shared__ __align__(16) unsigned char smem[];
   unsigned char* stages = smem;
   half* Xs = (half*)(smem + STAGE);
@@ -276,11 +277,11 @@ transitionI8K(float* __restrict__ x, const float* __restrict__ lnScale, const fl
     const int c = t * 8 + tig * 2;
     const float2 a0 = __half22float2(*reinterpret_cast<half2*>(&acc[t][0])), a1 = __half22float2(*reinterpret_cast<half2*>(&acc[t][1]));
     if constexpr (std::is_same_v<PT, __nv_bfloat16>) {
-      __nv_bfloat162* p = reinterpret_cast<__nv_bfloat162*>(x);
+      __nv_bfloat162* p = reinterpret_cast<__nv_bfloat162*>(dst);
       if (r0 < rows) { const float2 v = __bfloat1622float2(p[(r0 * C + c) >> 1]); p[(r0 * C + c) >> 1] = __floats2bfloat162_rn(v.x + a0.x, v.y + a0.y); }
       if (r1 < rows) { const float2 v = __bfloat1622float2(p[(r1 * C + c) >> 1]); p[(r1 * C + c) >> 1] = __floats2bfloat162_rn(v.x + a1.x, v.y + a1.y); }
     } else {
-      float2* p = reinterpret_cast<float2*>(x);
+      float2* p = reinterpret_cast<float2*>(dst);
       if (r0 < rows) { float2 v = p[(r0 * C + c) >> 1]; v.x += a0.x; v.y += a0.y; p[(r0 * C + c) >> 1] = v; }
       if (r1 < rows) { float2 v = p[(r1 * C + c) >> 1]; v.x += a1.x; v.y += a1.y; p[(r1 * C + c) >> 1] = v; }
     }
@@ -309,9 +310,9 @@ inline void pack(const half* w1h, const half* w2h, unsigned char* q, int I) {
   packW1K<<<2 * I, C, 0, STREAM>>>(w1h, q, I);
   packW2K<<<I, C, 0, STREAM>>>(w2h, q, I);
 }
-template <class PT> inline void run(float* x, const float* lnScale, const float* lnOffset, const unsigned char* Wq, size_t rows, int I) {
+template <class PT> inline void run(float* x, const float* lnScale, const float* lnOffset, const unsigned char* Wq, size_t rows, int I, float* dst = nullptr) {
   static LF_TLS bool attr = false;
   if (!attr) { smemAttr((transitionI8K<PT>), (int)smem()); attr = true; }
-  transitionI8K<PT><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem(), STREAM>>>(x, lnScale, lnOffset, Wq, rows, I);
+  transitionI8K<PT><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem(), STREAM>>>(x, dst ? dst : x, lnScale, lnOffset, Wq, rows, I);
 }
 }  // namespace ti8f

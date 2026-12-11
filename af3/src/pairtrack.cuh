@@ -1398,11 +1398,11 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
   }
   // (256 channels on an A100, a bf16 pair: the whole transition in one kernel on the INT8 tensor cores - transi8.cuh's ti8f, ESMFold2's)
   if constexpr (std::is_same_v<T, half>)
-    if (!xnGiven && PAIR16 && C == ti8::C && I % ti8f::NC == 0 && into(x) == x && int8Tensor() && smHolds(3, ti8f::smem()) &&
+    if (!xnGiven && PAIR16 && C == ti8::C && I % ti8f::NC == 0 && int8Tensor() && smHolds(3, ti8f::smem()) &&
         rows >= (size_t)FUSED_WIDE_MIN_TOKENS * FUSED_WIDE_MIN_TOKENS) {
       const unsigned char* wq = i8Packed(pre + ".ti8f", ti8f::packedBytes(I),
                                          [&](unsigned char* d) { ti8f::pack(Wh(pre + ".transition1"), Wh(pre + ".transition2"), d, I); });
-      ti8f::run<__nv_bfloat16>(x, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"), wq, rows, I);
+      ti8f::run<__nv_bfloat16>(x, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"), wq, rows, I, into(x));   // (Chai-1's parallel update: into another pair)
       return;
     }
   if constexpr (std::is_same_v<T, half>) {
