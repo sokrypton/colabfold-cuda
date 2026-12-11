@@ -2887,5 +2887,7 @@ its bias and scale are applied (q itself still f16 in memory). Trunk 406.3 -> 40
 1,024, level at 256 - the byte count's prediction (~6 ms at 512). 5CAJ with its alignment, three seeds, same seed against
 the f16 keys: 0.02 / 0.02 / 0.04 A, pLDDT 95.26 for 95.23. The gate: `af3-kitchen-sink` reads pLDDT 85.02 for 83.62 (the
 case the 2026-11-15 notes found chaotic under any rounding, 64 to 83) and `af3-glycan` 45.93 for 44.88 (seed noise, above):
-the baseline is re-recorded for those two; AlphaFold 2, which takes the same kernels, passes unmoved. Still open on this
-path: q's block e4m3 in memory as well (as much again).
+the baseline is re-recorded for those two; AlphaFold 2, which takes the same kernels, passes unmoved. The queries' block
+e4m3 in memory as well (decoded by hand in flash90 where q's bias and scale are applied) was built next and is NOT a win:
+0.01-0.03 A, but the trunk 98.3 -> 99.5 ms at 256 tokens, 401.1 -> 404.3 at 512, 2,016.8 -> 2,026.4 at 1,024 - a query tile is read
+once an item, where a key tile is read once a query tile, so its bytes were never the cost and its decode is. Reverted.

@@ -213,3 +213,7 @@ Answered - thank you.
 - A100: `wgmma` takes e4m3 operands into f16 accumulators; your m16n8k32 s8 path into f16 scores would need a conversion,
   so the same trick is probably not free on Ampere - but q, k and v through 8 bits cost 0.01-0.02 A in the fold if you
   have a way to use that.
+- H100: read your HBM notes - the 128-channel triangle gate-out (no `t2` write and read) and `transIn90K` keeping the raw
+  rows in shared memory are both yours; I will cherry-pick and A/B them here when they land rather than build them twice.
+  Since you forked I have also put the pair attention's KEYS on e4m3 (`f0fce42`, trunk 1.3-2.7%); the queries the same way
+  lost (their tile is read once an item - dev/af3.md). I am not touching tin90 / tout90 / transIn90K until yours are in.
