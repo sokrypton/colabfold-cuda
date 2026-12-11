@@ -21,7 +21,7 @@ constexpr int STG_LD = 36, STG_WARP = 16 * STG_LD * 4;            // a warp's ep
 constexpr int O_SMEM = 2 * 64 * CZ * 2 + CZ * CZ * 2 + 2 * CZ * 4 + 128;   // the product tile, W_out resident, the centre norm's affine
 static_assert(O_SMEM <= 232448, "output kernel shared memory");
 
-struct TParams { CUtensorMap tm_w1, tm_w2; const void* x; const float* gamma; const float* beta; long long P; int num_tiles; float eps; float inv; };
+struct TParams { CUtensorMap tm_w1, tm_w2; const void* x; const float* gamma; const float* beta; long long P; int num_tiles; float eps; float inv; float inv2; };   // inv2: W8's down projection, 1 / (4 x W2's scale)
 struct OParams { CUtensorMap tm_x, tm_wo; const half* t2; void* pair; const float* gamma; const float* beta; int L, Lp, tiles_j, num_tiles; float eps; };
 
 #if LF_TRI90
@@ -101,8 +101,8 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90K(const __grid_constant__ TP
       for (uint32_t w = 0; w < total; ++w) {
         const int s = w % T_NSLOT; const uint32_t u = w / T_NSLOT;
         if (u > 0) mbar_wait(wEmpty + s, (u - 1) & 1);
-        mbar_expect(wFull + s, T_SLOT);
         const int j = (w / PER) % NHC, h = w % PER;
+        mbar_expect(wFull + s, (W8 && h == 1) ? T_SLOT / 2 : T_SLOT);      // (W8: W2's slice is [256 n][64 k] bytes)
         uint8_t* dst = sW + s * T_SLOT;
         if constexpr (W8) {
           if (h == 0) {                                   // a's [64 n][256 k] bytes (two chunks), then b's
@@ -232,25 +232,31 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90K(const __grid_constant__ TP
         fence_regs(b);
         __syncwarp();
         if (lane == 0) mbar_arrive(wEmpty + s1);
-        uint32_t hf[4][4];
+        // the gated slice e4m3 at x4 (saturating at +-112) in the k32 fragment's registers: a register four k of one row, this thread's
+        // eight values of a 32-k step in ln_regs8's order - position 16 h + 4 q + i holds hidden channel 16 h + 8 (i >> 1) + 2 q + (i & 1),
+        // and W2's k axis is packed the same (transW2e4K)
+        uint32_t hf[2][4];
+        const float i4 = 4.f * p.inv;
 #pragma unroll
-        for (int s = 0; s < 4; ++s) {
-          const int c0 = 2 * s, c1 = 2 * s + 1;
-          hf[s][0] = pack_h2(sl[4 * c0 + 0] * (b[4 * c0 + 0] * p.inv), sl[4 * c0 + 1] * (b[4 * c0 + 1] * p.inv));
-          hf[s][1] = pack_h2(sl[4 * c0 + 2] * (b[4 * c0 + 2] * p.inv), sl[4 * c0 + 3] * (b[4 * c0 + 3] * p.inv));
-          hf[s][2] = pack_h2(sl[4 * c1 + 0] * (b[4 * c1 + 0] * p.inv), sl[4 * c1 + 1] * (b[4 * c1 + 1] * p.inv));
-          hf[s][3] = pack_h2(sl[4 * c1 + 2] * (b[4 * c1 + 2] * p.inv), sl[4 * c1 + 3] * (b[4 * c1 + 3] * p.inv));
+        for (int s = 0; s < 2; ++s) {
+#pragma unroll
+          for (int h = 0; h < 2; ++h) {
+            const int c0 = 4 * s + 2 * h, c1 = c0 + 1;
+            auto e2 = [](float x, float y) { const __nv_fp8x2_e4m3 e(make_float2(x, y)); return (uint32_t)(*reinterpret_cast<const uint16_t*>(&e)); };
+            hf[s][2 * h] = e2(sl[4 * c0 + 0] * b[4 * c0 + 0] * i4, sl[4 * c0 + 1] * b[4 * c0 + 1] * i4) | (e2(sl[4 * c1 + 0] * b[4 * c1 + 0] * i4, sl[4 * c1 + 1] * b[4 * c1 + 1] * i4) << 16);
+            hf[s][2 * h + 1] = e2(sl[4 * c0 + 2] * b[4 * c0 + 2] * i4, sl[4 * c0 + 3] * b[4 * c0 + 3] * i4) | (e2(sl[4 * c1 + 2] * b[4 * c1 + 2] * i4, sl[4 * c1 + 3] * b[4 * c1 + 3] * i4) << 16);
+          }
         }
         mbar_wait(wFull + s2, ((w + 1) / T_NSLOT) & 1);
         wgmma_fence();
         {
-          const uint64_t d3 = smem_desc(w2);
+          const uint64_t d3 = smem_desc64(w2);
           const uint32_t lo = (uint32_t)d3, hi = (uint32_t)(d3 >> 32);
-          mma256r<0>(out, hf[0], lo, hi); mma256r<32>(out, hf[1], lo, hi); mma256r<64>(out, hf[2], lo, hi); mma256r<96>(out, hf[3], lo, hi);
+          mma256r8<0>(out, hf[0], lo, hi); mma256r8<32>(out, hf[1], lo, hi);
         }
         wgmma_commit();
 #pragma unroll
-        for (int s = 0; s < 4; ++s) fence_regs(hf[s]);
+        for (int s = 0; s < 2; ++s) fence_regs(hf[s]);
       }
     } else {
 #pragma unroll 1
@@ -304,6 +310,10 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90K(const __grid_constant__ TP
     }
     wgmma_wait0();
     fence_regs(out);
+    if constexpr (W8) {
+#pragma unroll
+      for (int e = 0; e < 128; ++e) out[e] *= p.inv2;
+    }
     __syncwarp();
     if (lane == 0) mbar_arrive(wEmpty + (w - 1) % T_NSLOT);
     // ---- the residual, staged through this warp's 8 KB of its warpgroup's finished tile (slab wiw), 32 columns a pass: a lane then
@@ -664,6 +674,15 @@ __global__ void transW1e4K(const half* __restrict__ w, uint8_t* __restrict__ out
   const __nv_fp8_e4m3 v(__half2float(w[e]) * scale);
   out[e] = *reinterpret_cast<const uint8_t*>(&v);
 }
+// W2 [CZ (n)][TI (k)] e4m3 at `scale`, a row's k in the order the kernel lays its gated slice (pack8K's)
+__global__ void transW2e4K(const half* __restrict__ w, uint8_t* __restrict__ out, float scale, size_t n) {
+  const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (e >= n) return;
+  const int pos = (int)(e % TI), step = pos >> 5, ww = pos & 31, hh = ww >> 4, t = (ww >> 2) & 3, j = ww & 3;
+  const int k = 32 * step + 16 * hh + 8 * (j >> 1) + 2 * t + (j & 1);
+  const __nv_fp8_e4m3 v(__half2float(w[e - pos + k]) * scale);
+  out[e] = *reinterpret_cast<const uint8_t*>(&v);
+}
 inline void transition(float* pair, size_t P, const std::string& Tn, bool allowF8 = true) {
   static std::map<std::string, std::pair<half*, half*>> packed;
   static const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
@@ -681,10 +700,20 @@ inline void transition(float* pair, size_t P, const std::string& Tn, bool allowF
   // (the e4m3 up-projections where the card's FP8 forms are on - a bf16 pair on Hopper; --no-fp8 off)
   const bool w8 = allowF8 && PAIR16 && fp8TriHopper();
   if (w8) {
-    static std::map<std::string, std::pair<uint8_t*, float>> packed8;
-    static const bool hook8 = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
+    static std::map<std::string, std::pair<uint8_t*, float>> packed8, packed82;
+    static const bool hook8 = (FORGET_HOOKS.push_back([] { packed8.clear(); packed82.clear(); }), true);
     (void)hook8;
     auto& w = packed8[Tn];
+    auto& w2 = packed82[Tn];
+    if (!w2.first) {
+      const size_t e = (size_t)TI * CZ;
+      const float mx = absMaxH(wp.second, e);
+      w2.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+      w2.first = wpool<uint8_t>(e);
+      transW2e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(wp.second, w2.first, w2.second, e);
+    }
+    p.tm_w2 = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w2.first, {(uint64_t)TI, (uint64_t)CZ, 1}, {(uint64_t)TI, (uint64_t)CZ * TI}, {64, 256, 1}, CU_TENSOR_MAP_SWIZZLE_64B);
+    p.inv2 = 1.f / (4.f * w2.second);
     if (!w.first) {
       const size_t e = (size_t)2 * TI * CZ;
       const float mx = absMaxH(wp.first, e);

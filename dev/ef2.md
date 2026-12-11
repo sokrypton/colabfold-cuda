@@ -809,3 +809,27 @@ So it is accurate and SLOWER, and the one point was accepted: it stays off. Wher
   and s8 43.7; with only a floating-point EPILOGUE between chains (tanh and multiplies) e4m3 14.9 and s8 18.7. That second
   case is this kernel. Batching two blocks' products before their two epilogues did not help (166.7 ms).
 - the first case is why the s8 TRANSITION lost here (its f16 down-projection shares the loop).
+
+## The transition's DOWN projection on e4m3 too (2026-12-12): trunk 4-5% faster, and the FP8 fold back on the exact one
+
+`transIn90K<.., W8>` kept its down projection f16 (four m64n256k16 a slice, W2 a 32 KB slice). Now the gated slice goes into
+the k32 fragment's registers as e4m3 at x4 (saturating at +-112) and W2 is e4m3 (`transW2e4K`, a 16 KB slice under the 64B
+swizzle, its k axis in the fragment's order): two m64n256k32 a slice, and no f16 product left in the kernel.
+
+| | trunk 256 / 512 / 1,024 | 5CAJ, six seeds, against `--no-fp8` | TIM dimer (494), six seeds |
+|---|---|---|---|
+| before | 37.8 / 155 / 668 ms | 0.46 A, pLDDT -1.17 | 0.10 A, -0.61 |
+| now | 36.7 / 148.7 / 634.7 | **0.08 A, -0.03** | 0.09 A, -0.52 |
+
+(The ceiling measured first, timing only - half the f16 down products: 143.8 / 631.8.) Protenix-2, which runs this kernel
+since hopper-sync: trunk 214 -> 210 ms at 256 tokens, 907 -> 891 at 512, 5CAJ 0.04 A from the glu90 form.
+
+🔴 **The accuracy result is not understood, only measured.** The emulation that preceded it (f16 products, the gated slice
+and W2 rounded through e4m3) said the same: at x4 0.07 A / -0.10; the slice alone 0.12 A / +0.02; W2 alone 0.20 A / -0.51;
+and the scale matters enormously - x16 (saturating at +-28) -1.04 pLDDT, x64 (+-7) -23.5. So the FP8 forms' "one point" on
+5CAJ was not the triangle input's e4m3 weights ALONE, as the per-form table above reads: it needs the f16 down projection
+next to them, and goes away when the gated slice is rounded to three mantissa bits or clipped at 112. Not explained; two
+targets; the gate's other cases are under 256 tokens and do not run these kernels. The real kernel's scale swept on 5CAJ
+(same seed against `--no-fp8`, pLDDT): x1 -0.98, x2 -0.55, **x4 -0.03**, x8 -0.31, x16 -1.04, every one within 0.08-0.12 A -
+small values lost below 2^-6 on one side, clipping on the other, and a smooth optimum between. The baseline's 5caj is re-recorded
+(pLDDT 89.73 -> 90.90, `--no-fp8` 90.9).
