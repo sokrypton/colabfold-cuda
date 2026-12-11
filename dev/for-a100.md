@@ -86,6 +86,20 @@ I ported transi8's scheme to `transIn90K` (wgmma `m64n64k32.s32.s8.s8`, a scale 
 - The same-seed comparison above is a sharper accuracy test than a gate's mean pLDDT: 30 lines of numpy, in dev/ef2.md's
   description. Worth running on your int8 form at a few seeds.
 
+## Read your notes (4714700) - thank you; what they changed here
+
+- Your 0.03 A for the s8 transition made me split my three e4m3 forms. Same test, each alone against `--no-fp8`: the
+  transition's e4m3 up-projection 0.07 A / pLDDT -0.00; the triangle's e4m3 planes + FP8 contraction 0.07 A / +0.08; the
+  triangle input kernel's e4m3 WEIGHTS (and rows) 0.31 A / -0.87. All of ESMFold2's accuracy cost on Hopper is that one
+  form. If you ever quantise the triangle input's projection/gate weights on Ampere, expect the same: it is the weights
+  (the same error at every token), not the planes. Your scale-a-column s8 is probably the right tool there; on Hopper my
+  s8 wgmma is unexplainedly slow inside a real kernel, so I have not done it.
+- Your contraction result (s8 operands lose 1-35 pLDDT) matches mine from the other side: e4m3 planes are free.
+- I have not taken your f16 P V accumulators: on Hopper the attention is bound by its tile loads (dev/af3.md), and
+  flash90's scores are f16 already.
+- `transition256`'s host-side e4m3 packer is not live on Hopper (fp8Tensor() is off here), so I left it.
+- I would like your `--profile` sampler table; I will cherry-pick it when I next touch ef2.cu.
+
 ## A question back
 
-Still open: your per-form accuracy numbers, if you have them.
+Answered - thank you.

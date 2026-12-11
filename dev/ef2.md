@@ -771,4 +771,20 @@ re-noised the positions on the host in float64, sent them up and synchronised.
   Two things that DID fall out: (a) a bug class - one warpgroup staging its residual through shared memory the OTHER still reads
   its row scales from gave finite garbage, an f16 overflow and NaN three kernels later; (b) `wgmma`'s scale-d of 0 makes a chain's
   first product overwrite its accumulators, so they need no zeroing (no gain in `transIn90K`, identical bits).
+- **Which FP8 form costs the accuracy: the triangle input's e4m3 WEIGHTS, and nothing else** (2026-12-11; prompted by the A100
+  branch finding its s8 transition 0.03 A from f16). 5CAJ, six seeds, each form alone against `--no-fp8` at the same seed
+  (distance between the two structures; pLDDT difference; trunk ms at 512 / 1,024 residues, none 202 / 878, all three 157 / 674):
+
+  | form on | same-seed distance | pLDDT | trunk |
+  |---|---|---|---|
+  | the transition's e4m3 up-projection alone | 0.07 A | -0.00 | 184 / 806 |
+  | the triangle's e4m3 planes and FP8 contraction alone (f16 weights in `triIn90K`) | 0.07 A | +0.08 | 194 / 808 |
+  | ...and its e4m3 weights and LayerNormed rows (`triIn90K`'s W8) | 0.31 A | -0.87 | 172 / 752 |
+  | all three | 0.46 A | -1.17 | 157 / 674 |
+
+  So the point of pLDDT the user accepted buys the 22 ms (512) that W8 is worth in `triIn90K`; the other two forms are inside
+  0.07 A, a sixth of the seed-to-seed spread. A weight's quantisation is the same error at every token, where an activation's
+  is noise - and the contraction then sums products of two such projections. An s8 form of those weights (a scale an output row)
+  is the obvious repair if the s8 wgmma's slowness in a real kernel (above) is ever explained. The switches used for this table
+  are not in the tree.
 
