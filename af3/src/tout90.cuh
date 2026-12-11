@@ -171,7 +171,7 @@ template <int R = 2, int NST = 2>
 inline bool run(bool pair16, const __nv_bfloat16* prod, const float* sc, const float* of, const half* Wout, const half* t2, float* pair, int L, int Lp,
                 const float* ob = nullptr) {
   static const bool hopper = hopperKernels();
-  if (!hopper || !pair16 || L < 192 || Lp % 8) return false;
+  if (!hopper || !pair16 || L < h90TriMin() || Lp % 8) return false;
   using LY = Lay<R, NST>;
   const uint64_t plane = (uint64_t)Lp * Lp;
   Params p;

@@ -1948,7 +1948,10 @@ inline bool hopperKernels() {
 // the Hopper pair kernels' floor in tokens (a pair of h90Min() x h90Min() rows): the EXACT ones - flash90, gin90, gout90, trans90,
 // lnh90, gin256 and the 256-channel transition. It was 192, measured only from above: on a GH200 the trunk at 96 / 128 / 160
 // tokens is 48.8 / 54.9 / 77.4 ms at 192 and 44.4 / 47.5 / 66.1 at 64, level at 64 itself. (tin90 / tout90 - the triangle's e4m3
-// planes - stay at 192: lowered too, the trunk is 38.7 / 41.1 / 59.8 ms, and the gate's glycan case, pLDDT 45.9, reads 44.1.)
+// planes, h90TriMin() - were held at 192 because the gate's glycan case read pLDDT 44.1 for 45.9 with them. That case is seed
+// noise: over six seeds 44.0-47.1 as shipped, 43.4-46.5 with them, 42.8-47.2 in the EXACT arm, means 45.4 / 45.1 / 45.1. So they
+// are at 64 too, the trunk 38.7 / 41.1 / 59.8 ms.)
+inline int h90TriMin() { static const int m = getenv("AF3_TRI_MIN") ? atoi(getenv("AF3_TRI_MIN")) : 64; return m; }
 inline int h90Min() { static const int m = getenv("AF3_H90_MIN") ? atoi(getenv("AF3_H90_MIN")) : 64; return m; }
 inline bool fp8TriHopper() {
   static const bool on = !proc().noFp8 && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204 && hopperKernels();

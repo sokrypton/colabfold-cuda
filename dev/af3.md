@@ -2825,3 +2825,20 @@ ligand measure 0.020 for 0.014 - the case that also kept tin90 / tout90 at their
 0.06 A. Two gate cases for 1% of a fold: not taken - and not kept behind a switch either: with the switch off the dormant
 branch in tok90K's epilogue cost the diffusion ~1 ms (208.1 against 206.6-207.8 ms at 256 tokens, 269.6 against 267.3-268.1 at 512).
 The code is in 6f49074 if a card or a model ever wants it (as a template parameter, not a runtime flag).
+
+**The triangle's e4m3 kernels from 64 tokens too (2026-12-12, later): the glycan case that held them back is seed noise.**
+`af3-glycan` (RNase B with its glycan, ~130 tokens, unfolded) read pLDDT 44.1 for 45.9 with tin90 / tout90 under 192 tokens and
+failed the gate. Folded at six seeds in three arms, pLDDT:
+
+| seed | 0 | 1 | 2 | 3 | 4 | 5 | mean |
+|---|---|---|---|---|---|---|---|
+| tin90 / tout90 from 192 | 46.44 | 47.08 | 44.66 | 44.12 | 43.96 | 46.25 | 45.42 |
+| ...from 64 | 46.02 | 46.49 | 45.85 | 43.55 | 43.42 | 45.19 | 45.09 |
+| the exact arm (`--no-fp8`) | 45.41 | 47.22 | 44.58 | 46.29 | 42.83 | 44.37 | 45.12 |
+
+A seed moves it three points; the exact arm differs from the shipped one by up to 2.2 at one seed, in both directions; the
+three means are within 0.33. One seed of this case cannot rank forms. So `h90TriMin()` is 64 as well: the trunk 44.6 -> 39.3 ms
+at 96 tokens, 47.0 -> 41.2 at 128, 65.9 -> 58.9 at 160 (from 48.8 / 54.9 / 77.4 this morning: 1.24-1.33x), a fold 242 -> 228 ms
+at 128 tokens. The GH200 baseline's glycan is re-recorded (45.93 -> 44.11); every other case passes unmoved, AlphaFold 2's too.
+The FP8 attention-output projection (6f49074, removed) was turned down on this same case's word and is worth a second look as
+a template variant.
