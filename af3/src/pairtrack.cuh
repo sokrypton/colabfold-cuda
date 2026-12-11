@@ -131,7 +131,8 @@ void layerNormDual2(const TI* in, TO* out0, TO* out1, size_t rows, int C,
 }
 // gated = swish(a) * b (* u with `up`: boltz2's conditioned transition up-gate), a row of wide
 // being [a | b] or [a | b | u], each I wide
-template <class T, bool UP = false, int I_CONST = 0>
+// (E8: the 1,536-wide f16 form's e4m3 output - a template parameter: as a runtime test of `e8` it is paid by every launch)
+template <class T, bool UP = false, int I_CONST = 0, bool E8 = false>
 __global__ void __launch_bounds__(I_CONST == 512 ? 64 : (I_CONST == 256 || I_CONST == 1024) ? 128 : I_CONST == 1536 ? 192 : I_CONST == 3072 ? 384 : 256,
                                   (I_CONST == 256 || I_CONST == 512 || I_CONST == 1024) ? 16 : I_CONST == 1536 ? 10 : I_CONST == 3072 ? 5 : 8)
 swigluK(const T* __restrict__ wide, T* __restrict__ gated, size_t rows, int I, int shift = 0, float e8 = 0.f) {
@@ -169,11 +170,11 @@ swigluK(const T* __restrict__ wide, T* __restrict__ gated, size_t rows, int I, i
         float2 g = __half22float2(a2[k]), v = __half22float2(b2[k]);
         float x = g.x * sigmH(g.x) * v.x, y = g.y * sigmH(g.y) * v.y;
         if constexpr (UP) { float2 w = __half22float2(u2[k]); x *= w.x; y *= w.y; }
-        if (e8 > 0.f) { const __nv_fp8x2_e4m3 e(make_float2(x * e8, y * e8)); ((uint16_t*)&o)[k] = *reinterpret_cast<const uint16_t*>(&e); }
+        if constexpr (E8) { const __nv_fp8x2_e4m3 e(make_float2(x * e8, y * e8)); ((uint16_t*)&o)[k] = *reinterpret_cast<const uint16_t*>(&e); }
         else o2[k] = __floats2half2_rn(x, y);
       }
       // (e8: the gated activation e4m3 at that scale, a byte an element at the element's index - the FP8 down projection's operand)
-      if (e8 > 0.f) *(uint2*)((uint8_t*)gated + t) = make_uint2(o.x, o.y);
+      if constexpr (E8) *(uint2*)((uint8_t*)gated + t) = make_uint2(o.x, o.y);
       else *(uint4*)(gated + t) = o;
       return;
     }
@@ -261,7 +262,11 @@ void swiglu(const T* wide, T* gated, size_t rows, int I, bool up = false) {
       if (I == 256 && rows > 0) { swigluK<T, U, 256><<<(unsigned)((rows + 3) / 4), 128, 0, STREAM>>>(wide, gated, rows, 256); return; }
       if (I == 512 && rows > 0) { swigluK<T, U, 512><<<(unsigned)rows, 64, 0, STREAM>>>(wide, gated, rows, 512); return; }
       if (I == 1024 && rows > 0) { swigluK<T, U, 1024><<<(unsigned)rows, 128, 0, STREAM>>>(wide, gated, rows, 1024); return; }
-      if (I == 1536 && rows > 0) { swigluK<T, U, 1536><<<(unsigned)rows, 192, 0, STREAM>>>(wide, gated, rows, 1536, 0, SWIGLU_E8); return; }
+      if (I == 1536 && rows > 0) {
+        if (SWIGLU_E8 > 0.f) swigluK<T, U, 1536, true><<<(unsigned)rows, 192, 0, STREAM>>>(wide, gated, rows, 1536, 0, SWIGLU_E8);
+        else swigluK<T, U, 1536><<<(unsigned)rows, 192, 0, STREAM>>>(wide, gated, rows, 1536);
+        return;
+      }
       if (I == 2048 && rows > 0) { swigluK<T, U, 2048><<<(unsigned)rows, 256, 0, STREAM>>>(wide, gated, rows, 2048); return; }
       if (I == 3072 && rows > 0) { swigluK<T, U, 3072><<<(unsigned)rows, 384, 0, STREAM>>>(wide, gated, rows, 3072); return; }
       if (I >= 8 && (I & (I - 1)) == 0) {
