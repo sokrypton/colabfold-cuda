@@ -22,7 +22,7 @@ template <int C> struct Sz {
 template <int C = 256> constexpr size_t smem() { return Sz<C>::smem; }
 
 template <class PT, class T2, int C = 256>
-__global__ void __launch_bounds__(NTH, 3)
+__global__ void __launch_bounds__(NTH, C <= 256 ? 3 : 2)      // (512 channels: the rows' fragments alone are 128 registers)
 triOutI8K(const __nv_bfloat16* __restrict__ prod, const float* __restrict__ cnScale, const float* __restrict__ cnOffset,
           const unsigned char* __restrict__ Wq, const T2* __restrict__ t2, PT* __restrict__ pair, int L, int Lp) {
   constexpr int LDW = Sz<C>::LDW;
@@ -225,7 +225,7 @@ inline bool run(const __nv_bfloat16* prod, const float* sc, const float* of, con
   constexpr int bytes = (int)Sz<C>::smem;
   static const int sms = [] { int dev = 0, v = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev)); return v; }();
   // (from 1.5 blocks an SM: the f16 form's 64-row blocks are ahead below it - 0.87x at 128 tokens, 0.99x at 144, 1.38x at 160)
-  if (!PAIR16 || !int8Tensor() || (size_t)perSm < 3 * ((size_t)bytes + 1024) || ((size_t)Lp * Lp + R - 1) / R * 2 < (size_t)sms * 3) return false;
+  if (!PAIR16 || !int8Tensor() || (size_t)perSm < (C <= 256 ? 3 : 2) * ((size_t)bytes + 1024) || ((size_t)Lp * Lp + R - 1) / R * 2 < (size_t)sms * 3) return false;
   using PT = __nv_bfloat16;
   static LF_TLS bool attr = false;
   if (!attr) { smemAttr((triOutI8K<PT, T2, C>), bytes); attr = true; }

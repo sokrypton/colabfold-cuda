@@ -5,7 +5,10 @@
 #include "src/common.cuh"
 #include "src/fusedtriangle.cuh"
 #include "src/fused256.cuh"
-constexpr int C = 256;
+#ifndef TC
+#define TC 256
+#endif
+constexpr int C = TC;
 int main(int argc, char** argv) {
   const int nBig = argc > 1 ? atoi(argv[1]) : 512;
   using B16 = __nv_bfloat16;
@@ -17,7 +20,7 @@ int main(int argc, char** argv) {
   CK(cudaMalloc(&w, hw.size() * 2)); CK(cudaMalloc(&sc, C * 4)); CK(cudaMalloc(&of, C * 4));
   CK(cudaMemcpy(w, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice)); CK(cudaMemcpy(sc, hs.data(), C * 4, cudaMemcpyHostToDevice)); CK(cudaMemcpy(of, ho.data(), C * 4, cudaMemcpyHostToDevice));
   bool ok = true;
-  for (int n : {37, 64, nBig}) {
+  for (int n : {160, 200, nBig}) {       // (the INT8 form runs from 1.5 blocks an SM)
     const int np = (n + 7) / 8 * 8; const size_t P = (size_t)n * n, plane = (size_t)np * np;
     std::vector<B16> hp(plane * C), hx(P * C); for (auto& v : hp) v = __float2bfloat16(4.f * rnd()); for (auto& v : hx) v = __float2bfloat16(2.f * rnd());
     std::vector<half> ht(plane * C); for (auto& v : ht) v = __float2half(6.f * rnd());
@@ -25,8 +28,8 @@ int main(int argc, char** argv) {
     CK(cudaMalloc(&prod, plane * C * 2)); CK(cudaMalloc(&x1, P * C * 2)); CK(cudaMalloc(&x2, P * C * 2)); CK(cudaMalloc(&t2, plane * C * 2));
     CK(cudaMemcpyAsync(prod, hp.data(), plane * C * 2, cudaMemcpyHostToDevice, STREAM)); CK(cudaMemcpyAsync(t2, ht.data(), plane * C * 2, cudaMemcpyHostToDevice, STREAM));
     CK(cudaMemcpyAsync(x1, hx.data(), P * C * 2, cudaMemcpyHostToDevice, STREAM)); CK(cudaMemcpyAsync(x2, hx.data(), P * C * 2, cudaMemcpyHostToDevice, STREAM));
-    auto run16 = [&] { triangleOutRun<256, 4, B16, half>(prod, sc, of, w, t2, (float*)x1, n, np, nullptr, {}, nullptr, false); };
-    auto run8 = [&] { if (!to8::run<half, 256>(prod, sc, of, w, t2, (float*)x2, n, np)) { printf("the INT8 form did not run\n"); exit(1); } };
+    auto run16 = [&] { triangleOutRun<C, 4, B16, half>(prod, sc, of, w, t2, (float*)x1, n, np, nullptr, {}, nullptr, false); };
+    auto run8 = [&] { if (!to8::run<half, C>(prod, sc, of, w, t2, (float*)x2, n, np)) { printf("the INT8 form did not run\n"); exit(1); } };
     run16(); run8(); CK(cudaStreamSynchronize(STREAM)); CK(cudaGetLastError());
     std::vector<B16> o1(P * C), o2(P * C); CK(cudaMemcpy(o1.data(), x1, P * C * 2, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(o2.data(), x2, P * C * 2, cudaMemcpyDeviceToHost));
     double d = 0, u = 0; for (size_t i = 0; i < P * C; ++i) { double a = __bfloat162float(o1[i]) - __bfloat162float(hx[i]), b = __bfloat162float(o2[i]) - __bfloat162float(hx[i]); d += (a - b) * (a - b); u += a * a; }

@@ -2691,3 +2691,7 @@ configuration difference, not carried state.
   28.9; the GEMM-shaped kernel it replaces ~2.9 and ~13.4 with its LN pass); a, b and t2 relRMS 7.9e-3 / 7.3e-3 from the f16
   form. Trunk 1530.9 -> 1425.2 ms at 256 tokens, 6306 -> 5669 at 512, 33803 -> 31193 at 1,024. 5CAJ same seed 0.02 / 0.01 /
   0.03 / 0.04 A, pLDDT 96.40 -> 96.38. Both gates pass.
+- IntelliFold-2's triangle output on INT8 at 512 channels (2026-12-11): trouti8.cuh's kernel at C = 512, two blocks an SM
+  (255 registers, a 252-byte spill). Alone 1.21x of the f16 form at 256 tokens, 1.33x at 512, 1.40x at 1,024. Trunk 1425.2 ->
+  1394.8 ms at 256 tokens, 5669 -> 5476 at 512, 31193 -> 30338 at 1,024. 5CAJ same seed 0.02 / 0.03 / 0.02 / 0.02 A, pLDDT
+  96.38 -> 96.36 (96.41 on the f16 build). Both gates pass.

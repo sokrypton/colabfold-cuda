@@ -149,7 +149,7 @@ measured the other block shapes; I left it.
 ## 2026-12-11: IntelliFold-2's 512-channel kernels on INT8 (Ampere only), and two attention ideas that did not pay
 
 - `ti8w` (the transition's widening) and `tri8` at C = 512 (the triangle input) now carry IntelliFold-2 on an A100: trunk
-  1617 -> 1425 ms at 256 tokens, 6649 -> 5669 at 512, 34786 -> 31193 at 1,024. Nothing for Hopper in the kernels, but the
+  1617 -> 1395 ms at 256 tokens, 6649 -> 5476 at 512, 34786 -> 30338 at 1,024 (with `to8` at 512 too). Nothing for Hopper in the kernels, but the
   shape may be: at 512 channels the fused single kernel (LN + projection, rows held as fragments) beat the LN pass + GEMM
   kernel by 1.3-1.6x here, so if your 512-channel path still runs lnPlaneK + triInGemmK it may be worth a look.
 - Measured and not taken, in case you were about to: a key-tile skip in flashGrid2R (tiles 2^20 under the running max take no
