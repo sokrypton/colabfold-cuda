@@ -773,3 +773,7 @@ compute capability 8.0 to 8.8; `--no-fp8` turns it off with the FP8 forms) is th
   prologue 0.19, the weight stream 0.15, the stores 0.38 (537 MB of gated rows at the memory's speed), and a chunk loop of
   0.63 in which the products (0.5 ms alone, ~550 TOP/s) and the epilogue with its fragment loads (0.6 alone) overlap. The
   products are no longer the bound: the gated rows' bytes are. Three blocks an SM (85 registers) and one were both behind.
+- **The s8 weights packed on the device** (`ti8::quantiseW1K`, a block an output column): the host packer downloaded each W1 and
+  stalled a COLD fold - trunk 262 ms against 181 with `--no-fp8` at 256 residues, confidence 22 against 9; now 180 and 9 (a warm
+  trunk is 157). With the GH200 branch's cold-fold commits (the K-major packer, `warmCublas`) a cold `cf-ef2 --sequence=` of 256
+  residues is 1.08 s of wall on the A100, language model 56 ms.

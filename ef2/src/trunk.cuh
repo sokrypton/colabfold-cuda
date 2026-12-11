@@ -495,11 +495,8 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
       (void)w1qHook;
       auto qit = w1qCache.find(Tn);
       if (qit == w1qCache.end()) {
-        std::vector<half> w1h((size_t)C * 2 * I);                                  // [C][2I]: the a (gate) half, then b
-        CK(cudaMemcpy(w1h.data(), Fh(Tn + "transition1"), w1h.size() * 2, cudaMemcpyDeviceToHost));
-        const std::vector<unsigned char> q = ti8::quantiseW1(w1h.data(), I);
-        unsigned char* d = wpool<unsigned char>(q.size());
-        CK(cudaMemcpy(d, q.data(), q.size(), cudaMemcpyHostToDevice));
+        unsigned char* d = wpool<unsigned char>((size_t)(I / ti8::NC) * ti8::CHUNK);
+        ti8::quantiseW1(Fh(Tn + "transition1"), d, I);              // (on the device: a download a weight stalled a cold fold 95 ms)
         qit = w1qCache.emplace(Tn, d).first;
       }
       static bool attrI = false;

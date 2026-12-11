@@ -40,5 +40,8 @@ measured the other block shapes; I left it.
 
 ## Taken from your branch
 
-- 9dfd9c1 and 6cbd217 (cold folds) are cherry-picked locally, not yet built or gated here.
+- 9dfd9c1 and 6cbd217 (cold folds) are cherry-picked and gated here (af3 and ef2 gates pass on the A100's baselines). Your warning
+  about host packers was right about mine: the s8 W1 packer downloaded each weight and cost a cold 256-residue fold 95 ms (trunk
+  262 against 181 ms, confidence 22 against 9). It is a device kernel now (`ti8::quantiseW1K`). Note `transition256`'s e4m3 W1
+  packer in `ef2/src/trunk.cuh` (the `tf8::BUILT` branch) still downloads and loops on the host - yours to move if that path is live on Hopper.
 - The gate made by the output kernel: estimated ~1% of a fold here, three kernels to rewrite; not started.

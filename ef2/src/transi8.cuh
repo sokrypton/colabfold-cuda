@@ -144,24 +144,22 @@ transitionUpI8K(const float* __restrict__ x, const float* __restrict__ lnScale, 
   }
 }
 
-// W1 [C][2I] f16 (the a half's I columns, then b's) quantised into the kernel's chunks, on the host: once a weight
-inline std::vector<unsigned char> quantiseW1(const half* w1h, int I) {
-  const int chunks = I / NC;
-  std::vector<unsigned char> q((size_t)chunks * CHUNK);
-  for (int j = 0; j < chunks; ++j) {
-    unsigned char* ch = q.data() + (size_t)j * CHUNK;
-    float* inv = reinterpret_cast<float*>(ch + (size_t)2 * NC * C);
-    for (int h = 0; h < 2; ++h)
-      for (int n = 0; n < NC; ++n) {
-        const int col = h * I + j * NC + n;
-        float mx = 0.f;
-        for (int k = 0; k < C; ++k) mx = std::max(mx, std::fabs(__half2float(w1h[(size_t)k * 2 * I + col])));
-        const float s = mx > 0.f ? 127.f / mx : 0.f;
-        inv[h * NC + n] = mx / 127.f;
-        for (int k = 0; k < C; ++k)
-          ch[((size_t)h * NC + n) * C + k] = (unsigned char)(signed char)lrintf(__half2float(w1h[(size_t)k * 2 * I + col]) * s);
-      }
-  }
-  return q;
+// W1 [C][2I] f16 (the a half's I columns, then b's) quantised into the kernel's chunks: once a weight
+__global__ void quantiseW1K(const half* __restrict__ w1h, unsigned char* __restrict__ q, int I) {
+  // a block an output column (C threads, one a k): the column's max |w| by a shared-memory reduction, then its s8 codes
+  const int col = blockIdx.x, k = threadIdx.x, h = col / I, j = (col % I) / NC, n = (col % I) % NC;
+  __shared__ float m[C];
+  const float w = __half2float(w1h[(size_t)k * 2 * I + col]);
+  m[k] = fabsf(w);
+  __syncthreads();
+  for (int s = C / 2; s > 0; s >>= 1) { if (k < s) m[k] = fmaxf(m[k], m[k + s]); __syncthreads(); }
+  const float mx = m[0], sc = mx > 0.f ? 127.f / mx : 0.f;
+  unsigned char* ch = q + (size_t)j * CHUNK;
+  ch[((size_t)h * NC + n) * C + k] = (unsigned char)(signed char)__float2int_rn(w * sc);
+  if (k == 0) reinterpret_cast<float*>(ch + (size_t)2 * NC * C)[h * NC + n] = mx / 127.f;
+}
+// W1 ([C][2I] f16 on the device: the gate half's columns, then b's) into `q` ((I / NC) * CHUNK bytes), on the device
+inline void quantiseW1(const half* w1h, unsigned char* q, int I) {
+  quantiseW1K<<<2 * I, C, 0, STREAM>>>(w1h, q, I);
 }
 }  // namespace ti8

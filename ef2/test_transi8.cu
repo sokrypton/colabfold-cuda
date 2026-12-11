@@ -18,14 +18,13 @@ int main(int argc, char** argv) {
   std::vector<B16> hx(rows * C); for (auto& v : hx) v = __float2bfloat16(3.f * rnd() + 0.3f);
   std::vector<float> hs(C), ho(C); for (auto& v : hs) v = 1.f + 0.3f * rnd(); for (auto& v : ho) v = 0.2f * rnd();
   std::vector<half> w1((size_t)C * 2 * I); for (auto& v : w1) { float r = rnd(); v = __float2half(0.6f * r * r * r); }   // (heavy-tailed)
-  const std::vector<unsigned char> q = ti8::quantiseW1(w1.data(), I);
+  const size_t qBytes = (size_t)(I / ti8::NC) * ti8::CHUNK;
   B16 *x, *g16, *g8; float *sc, *of; half* dt; unsigned char* dq;
-  CK(cudaMalloc(&x, rows * C * 2)); CK(cudaMalloc(&sc, C * 4)); CK(cudaMalloc(&of, C * 4)); CK(cudaMalloc(&dt, w1.size() * 2)); CK(cudaMalloc(&dq, q.size()));
+  CK(cudaMalloc(&x, rows * C * 2)); CK(cudaMalloc(&sc, C * 4)); CK(cudaMalloc(&of, C * 4)); CK(cudaMalloc(&dt, w1.size() * 2)); CK(cudaMalloc(&dq, qBytes));
   CK(cudaMalloc(&g16, rows * I * 2)); CK(cudaMalloc(&g8, (rows + 16) * I * 2));
   CK(cudaMemcpy(x, hx.data(), rows * C * 2, cudaMemcpyHostToDevice));
   CK(cudaMemcpy(sc, hs.data(), C * 4, cudaMemcpyHostToDevice)); CK(cudaMemcpy(of, ho.data(), C * 4, cudaMemcpyHostToDevice));
-  { half* dw; CK(cudaMalloc(&dw, w1.size() * 2)); CK(cudaMemcpy(dw, w1.data(), w1.size() * 2, cudaMemcpyHostToDevice)); tileTransitionUp(dw, C, I, dt); CK(cudaStreamSynchronize(STREAM)); }
-  CK(cudaMemcpy(dq, q.data(), q.size(), cudaMemcpyHostToDevice));
+  { half* dw; CK(cudaMalloc(&dw, w1.size() * 2)); CK(cudaMemcpy(dw, w1.data(), w1.size() * 2, cudaMemcpyHostToDevice)); tileTransitionUp(dw, C, I, dt); ti8::quantiseW1(dw, dq, I); CK(cudaStreamSynchronize(STREAM)); }
   std::vector<B16> guard(16 * I, __float2bfloat16(7.f)); CK(cudaMemcpy(g8 + rows * I, guard.data(), guard.size() * 2, cudaMemcpyHostToDevice));
   constexpr size_t smem16 = transitionUpSmem<256, 8>();
   smemAttr((transitionUpK<256, 8, 32, 1, B16, B16>), (int)smem16);
