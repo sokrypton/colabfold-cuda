@@ -916,3 +916,9 @@ and s8 costs their trunks 3.5%).
 from ~60 tokens - the trunk 11.3 -> 10.8 ms at 64, 13.6 -> 11.6 at 72; behind at 48 (9.2 against 11.2) - but that is 0.5-2 ms of
 a ~105 ms fold, and it moves the gate's 68-token 6mrr (pLDDT 77.29 -> 78.15, RMSD unmoved) onto the bf16 pair and its 8-bit
 forms. Not worth a re-recorded baseline.
+
+**The output kernel's projection on e4m3, re-measured with the s8 input kernel the default** (`EF2_OUT8=3`): still not taken.
+Trunk 152.3 -> 148.3 ms at 512 residues; 5CAJ 0.12 A / -0.18 pLDDT (default 0.08 A / -0.01); barnase-barstar alone 74.65 /
+74.25 / 74.54 against the default's 75.95 / 76.17 / 76.04 and the exact 76.73 / 76.91 / 76.93 - the weak interface loses 1.6
+points to that one operand. By form on that fold, pLDDT below exact: the default -0.85, with the gate product f16
+(`EF2_OUT8=0`) -0.6, with the projection e4m3 -2.4, with the e4m3 triangle input (`EF2_TRI_I8=0`) -2.4.
