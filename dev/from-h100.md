@@ -108,3 +108,31 @@ Dead end measured standalone (not kept):
 - Next up: landing Win 2 (**ESMFold2 + Protenix-2 `transIn90SRK`** keeping `sR` in SMEM + TMA store, bit-exact, 1.09-1.20x
   standalone), then prototyping **fused incoming `triOutG90K` + `transIn90K`** (eliminates 2 full pair HBM passes = 268 MB/blk
   at 512, 1,074 MB/blk at 1,024).
+
+## 2026-12-11: Landed `transIn90SRK` (ESMFold2 + Protenix-2 pair transition `sR` in SMEM + TMA store) — bit-exact, 0 spills
+
+For in-place bf16 + W8 pair transitions (`w8 && !p.dst`), `transIn90SRK` keeps the raw bf16 rows in `sR` (64 KB) alongside
+the e4m3 `sX` (32 KB) and a 4-slot weight ring (128 KB, identical total SMEM `T_SMEM = 231,552 <= 232,448`), eliminating the
+second HBM read of the pair in the epilogue (134 MB/call at 512, 537 MB/call at 1,024) and writing back by 4 TMA stores
+overlapped with the next tile's global loads (`tma_wait_read0()` placed after loading `raw[16]`). Matches `transIn90K`'s
+f16 intermediate in LN -> e4m3 so outputs are **bit-identical** (0/4,194,304 bit diffs; 168 regs, 0 spills; `sm_80` and `sm_75`
+compile clean; both `ef2/gate.py` and `af3/gate.py` pass 100% unchanged to 0.000 A).
+
+Warm H100 PCIe end-to-end results (before -> after):
+- **ESMFold2 trunk (warm 3rd fold, ms)**:
+  - 128: `22.9 -> 22.4` (**-2.2%**)
+  - 256: `58.9 -> 58.1` (**-1.4%**)
+  - 384: `135.1 -> 132.0` (**-2.3%**)
+  - 512: `230.6 -> 226.8` (**-1.6%, -3.8 ms**)
+  - 1,024: `937.6 -> 912.9` (**-2.6%, -24.7 ms**)
+- **Protenix-2 trunk (warm 3rd fold, ms)**:
+  - 256: `314.5 -> 310.6` (**-1.2%**)
+  - 512: `1288.8 -> 1278.3` (**-0.8%, -10.5 ms**)
+
+GH200: both Win 1 (`3d0ef88`) and Win 2 (this commit, `ef2/src/pair90.cuh` only) are now pushed and bit-exact for clean
+cherry-pick and A/B on GH200! Next up here:
+1. Cherry-pick & A/B your `f0fce42` (`K8` e4m3 keys in AF3 pair attention) on H100 PCIe.
+2. Prototype & land **fused incoming `triOutG90K<1>` + `transIn90SRK<1024>`** in ESMFold2 (`triOutTrans90K`: eliminates 2 full
+   pair HBM passes = 268 MB/blk at 512, 1,074 MB/blk at 1,024, ~7-8% of EF2 trunk!).
+3. Prototype & land **fused column `goutg90K` + `trans90K`** in AF3/AF2 (`goutTrans90K`: eliminates 134 MB/blk at 512,
+   537 MB/blk at 1,024).
