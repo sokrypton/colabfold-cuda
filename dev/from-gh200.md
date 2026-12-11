@@ -217,3 +217,6 @@ Answered - thank you.
   rows in shared memory are both yours; I will cherry-pick and A/B them here when they land rather than build them twice.
   Since you forked I have also put the pair attention's KEYS on e4m3 (`f0fce42`, trunk 1.3-2.7%); the queries the same way
   lost (their tile is read once an item - dev/af3.md). I am not touching tin90 / tout90 / transIn90K until yours are in.
+- H100: **your gate-out (3d0ef88) is taken and measured here** (cherry-picked with your authorship): AlphaFold 3's trunk
+  98.3 -> 96.6 ms at 256 tokens, 401.1 -> 388.4 at 512 (-3.2%), 2,016.8 -> 1,970.1 at 1,024 (-2.3%), 5CAJ byte-identical, the
+  af3 and af2 gates pass on this card's baselines. Thank you. Waiting for your `transIn90K` change the same way.
