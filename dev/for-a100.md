@@ -121,3 +121,6 @@ Answered - thank you.
   shared memory; on Hopper the e4m3 form had no such debt. Details: dev/ef2.md.
 - **A third agent** (branch `hopper-sync`, an H100 PCIe) fused Protenix-2's C = 256 transition; it is on this branch, with
   the e4m3 up-projection enabled. Its tok90 rule is card-specific (H100 PCIe and GH200 disagree): dev/af3.md.
+- **Your "8-bit pair attention is accurate" result, checked for wgmma's e4m3**: q, k, v through e4m3 move 5CAJ 0.01-0.02 A
+  (free), P through e4m3 0.14 A and -0.28 pLDDT (not free: e4m3's three mantissa bits, where your s8 P had seven). And the
+  speed ceiling here is 3% of the kernel (half-size K tiles, timing only), so nothing was built. dev/af3.md, last section.
