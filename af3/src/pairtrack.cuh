@@ -2023,6 +2023,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   // opendde trunk 1288.2 -> 1228.1 ms, intellifold2 trunk 1937.3 -> 1891.9 ms)
   const size_t perRow = (size_t)n * (5 * Wd * sizeof(T) + C * (sizeof(T) + 8));
   size_t maxR = shortPair(pairs, C) ? 256 : std::max<size_t>(256, ((size_t)1 << 19) / std::max(n, 1));
+  // (the INT8 form holds no normed copy of the pair: the whole pair a chunk where it fits, so the column direction keeps its
+  // direct output - no gather, no scattered add. Protenix-2's trunk 10425 -> 10150 ms at 1,024 tokens, Chai-1's 7533 -> 7449)
+  if (i8In) maxR = n;
   R = std::max<size_t>(R, std::min<size_t>(n, leverRows("grid.rows", perRow, maxR, spareKept(cardBytes(), 16))));
   float scale = 1.f / sqrtf((float)D);
   int glo, ghi; mg::myShare(pair, n, 1, glo, ghi);            // (multi-GPU: this rank's rows or columns)

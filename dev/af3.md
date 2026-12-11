@@ -2667,3 +2667,5 @@ configuration difference, not carried state.
   chunk take the LN and the bias step alone), the bias layout after it; the separate bias launch normed every pair a
   second time. Byte-identical. Trunk: Protenix-2 564 -> 547 (256), 2115 -> 2060 (512), 10552 -> 10440 (1,024); Chai-1
   399 -> 387, 1543 -> 1502, 7591 -> 7533; IntelliFold-2 1666 -> 1636, 6797 -> 6700.
+- **gridi8: the whole pair a chunk where it fits** (the cap of max(256, 512K / n) rows lifted for this form): Protenix-2's
+  trunk 10425 -> 10121 ms at 1,024 tokens, Chai-1's 7533 -> 7448; 2,048 unmoved (63.0 s, 46.5 s).

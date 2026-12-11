@@ -128,3 +128,6 @@ measured the other block shapes; I left it.
 - gridi8's bias launch folded into the first chunk's (it was normalising every pair twice): Protenix-2 2115 -> 2060 ms at
   512, Chai-1 1543 -> 1502, IntelliFold-2 6797 -> 6700; byte-identical. Since this morning at 512 tokens: Protenix-2
   2449 -> 2060 (-16%), Chai-1 1732 -> 1502 (-13%), ESMFold2 trunk 495 -> 472.
+- With gridi8 the pair attention takes the whole pair a chunk where memory allows (it holds no normed copy): the column
+  direction keeps its direct output. Protenix-2 10425 -> 10121 ms at 1,024 tokens, Chai-1 7533 -> 7448; unmoved at 2,048
+  (memory decides the chunk there).
