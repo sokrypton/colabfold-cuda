@@ -911,3 +911,8 @@ and the complex placed 0.7-16 A away); with the gate product f16 the same; with 
 points is past the one point accepted. s8 costs 5% of the trunk (10.9 -> 12.3 ms at 128 residues, 35.7 -> 38.5 at 256, 144.5 ->
 152 at 512, 614 -> 637 at 1,024) and reads 0.08 A / -0.01 pLDDT on 5CAJ. Protenix-2 and Chai-1 keep e4m3 (0.03-0.06 A there,
 and s8 costs their trunks 3.5%).
+
+**Not taken: the bf16 trunk itself from 64 tokens** (`fused256MinTokens`, 80 on this card). With the Hopper kernels it is ahead
+from ~60 tokens - the trunk 11.3 -> 10.8 ms at 64, 13.6 -> 11.6 at 72; behind at 48 (9.2 against 11.2) - but that is 0.5-2 ms of
+a ~105 ms fold, and it moves the gate's 68-token 6mrr (pLDDT 77.29 -> 78.15, RMSD unmoved) onto the bf16 pair and its 8-bit
+forms. Not worth a re-recorded baseline.
