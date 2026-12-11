@@ -1208,10 +1208,8 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       // GEMM into the bf16 product, on a plane padded to 16 (an FP8 GEMM's leading dimensions)
       const bool f8 = bf16Tensor() && (fp8Tensor() || fp8TriHopper());
       const int np8 = (n + 15) / 16 * 16; const size_t cs8 = (size_t)np8 * np8;
-      half* t2 = scratch<half>("tri.t2whole", (f8 ? cs8 : cs) * C);
       if (f8) {
         using F8 = __nv_fp8_e4m3;
-        F8* a8 = scratch<F8>("tri.a8", cs8 * C); F8* b8 = scratch<F8>("tri.b8", cs8 * C);
         __nv_bfloat16* pb = scratch<__nv_bfloat16>("tri.pbf", cs8 * C);
         // (a Hopper card at 256 channels: ESMFold2's kernels - ef2/src/triin90.cuh, pair90.cuh - the planes e4m3 in one allocation, the
         // output kernel making the gate itself; as ef2/src/trunk.cuh calls them)
@@ -1226,6 +1224,19 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           tri90::triOutGated(pb, pair, n, np8, pre + ".", into(pair));
           return;
         }
+        F8* a8 = scratch<F8>("tri.a8", cs8 * C); F8* b8 = scratch<F8>("tri.b8", cs8 * C);
+        // (a Hopper card at 128 channels: tin90 without t2 + tout90::runGated - eliminates the t2 write & read)
+        if (C == 128 && PAIR16 && fp8TriHopper() && into(pair) == pair &&
+            tin90::run(true, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                       Wh(pre + ".projection"), Wh(pre + ".gate"), nullptr, (uint8_t*)a8, (uint8_t*)b8, nullptr, n, np8, !outgoing)) {
+          if (outgoing) triContractTN(np8, cs8, C, alpha, a8, b8, pb, true);
+          else triContractTN(np8, cs8, C, alpha, b8, a8, pb, true);
+          tout90::runGated(true, pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+                           W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                           Wh(pre + ".outputProjection"), Wh(pre + ".gatingLinear"), pair, n, np8);
+          return;
+        }
+        half* t2 = scratch<half>("tri.t2whole", cs8 * C);
         RectMap rm; rm.T = !outgoing;
         wideWidth(C, [&](auto width) {
           constexpr int CC = decltype(width)::value, WO = 4;
@@ -1271,6 +1282,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
         });
         return;
       }
+      half* t2 = scratch<half>("tri.t2whole", cs * C);
       if (bf16Tensor()) {
         // as the 128-channel path: a, b and the product in bf16, the product half the bytes both ways
         __nv_bfloat16* ab = scratch<__nv_bfloat16>("tri.abf", cs * C);

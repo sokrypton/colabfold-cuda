@@ -1653,14 +1653,15 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
     if (fp8TriHopper() && PAIR16) {
       const int np8 = (L + 15) / 16 * 16; const size_t cs8 = (size_t)np8 * np8;
       uint8_t* a8 = scratch<uint8_t>("ftri.a8", cs8 * C); uint8_t* b8 = scratch<uint8_t>("ftri.b8", cs8 * C);
-      half* t2 = scratch<half>("ftri.t2", cs8 * C);
       if (tin90::run(true, pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk), nullptr, nullptr, nullptr,
-                     a8, b8, t2, L, np8, !outgoing, tin90::packedConcat(w.wpg, PH(T + "/gating_linear/weights", blk)), w.bias)) {
+                     a8, b8, nullptr, L, np8, !outgoing, ptc::kMajor(w.wpg, C, 4 * C), w.bias)) {
         __nv_bfloat16* pb = scratch<__nv_bfloat16>("ftri.pbf", cs8 * C);
         if (outgoing) triContractTN(np8, cs8, C, 1.f, a8, b8, pb, true);
         else triContractTN(np8, cs8, C, 1.f, b8, a8, pb, true);
-        triangleOutRun<128, 4, __nv_bfloat16>(pb, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
-                                              PH(T + "/output_projection/weights", blk), t2, pair, L, np8, P(T + "/output_projection/bias", blk), {}, w.wout);
+        tout90::runGated(true, pb, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
+                         P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk),
+                         PH(T + "/output_projection/weights", blk), PH(T + "/gating_linear/weights", blk),
+                         pair, L, np8, P(T + "/output_projection/bias", blk), P(T + "/gating_linear/bias", blk));
         return;
       }
     }
