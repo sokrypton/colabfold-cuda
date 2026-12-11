@@ -798,3 +798,4 @@ compute capability 8.0 to 8.8; `--no-fp8` turns it off with the FP8 forms) is th
   8.8e-3 from the f16 form; 0.87x at 128 tokens, 1.38x at 160, 1.14x at 256, 1.28x at 512, 1.29x at 1,024 - taken from 1.5
   blocks an SM. Trunk: 140.0 -> 134.5 ms (256), 495.3 -> 472.4 (512), 2127 -> 2016 (1,024), 10386 -> 9926 (2,048).
   5CAJ at six seeds, same seed against the all-f16 build: 0.03 A, pLDDT +0.06. Four blocks an SM measured: 1.01x (spills).
+- cuBLASLt's int8 batched GEMM measured for the triangle contraction (2026-12-11): 74 TOP/s on the A100 (one algorithm, no tensor-core form) against bf16's 210 TFLOP/s at 512 tokens and 276 at 1,024 - an s8 contraction would need its own kernel and a scale a (channel, row) known before the rows are written; not built.

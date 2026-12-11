@@ -2672,3 +2672,4 @@ configuration difference, not carried state.
 - **Chai-1's transition on ti8f** (its parallel update adds into another pair: the kernel's `dst`; the GH200 branch's
   finding): trunk 136.3 -> 128.2 ms (128 tokens), 386.8 -> 378.8 (256), 1502 -> 1457 (512), 7448 -> 7278 (1,024). 5CAJ same
   seed against the f16 build 0.07 A, pLDDT 96.07 -> 96.05.
+- s8 for the diffusion transformer's four GEMMs, emulated (rows at a scale a row, weights a column; 2026-12-11): AF3 on 5CAJ at four seeds moves 0.13-0.17 A from the f16 fold (seed to seed 0.28), pLDDT 97.17 -> 96.98 - two to three times the pair track's int8 kernels, on GEMMs that are bandwidth-bound at a sample's row count. Not built.
