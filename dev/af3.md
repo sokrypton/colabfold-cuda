@@ -2697,3 +2697,4 @@ configuration difference, not carried state.
   96.38 -> 96.36 (96.41 on the f16 build). Both gates pass.
   (IntelliFold-2 at the range's ends, the three 512-channel INT8 kernels together: trunk 508.0 -> 499.7 ms at 128 tokens, 176,693 -> 157,825 ms at 2,048.)
   (and the 512-channel triangle output from half a block an SM, not 1.5: alone 1.11x of the f16 form at 96 tokens, 1.38x at 128; IntelliFold-2's trunk 499.7 -> 476.7 ms at 128 tokens. Both gates pass.)
+- A 64-row-block (2-warp) form of the INT8 triangle output for pairs under the 256-channel floor (2026-12-11): 0.80x of the f16 form at 96 tokens, 0.87x at 128, 0.98x at 144 - the f16 form's small-pair path (0.045 ms at 128 tokens) is not beaten. Not kept.
