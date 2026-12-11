@@ -264,7 +264,7 @@ inline const half* packedConcat(const half* wpg, const half* Wg) {
 inline bool run(bool pair16, const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const half* Wp, const half* Wgate,
                 const half* Wg, uint8_t* a, uint8_t* b, half* t2, int L, int Lp, bool T, const half* packedW = nullptr, const float* bias = nullptr) {
   static const bool hopper = hopperKernels();
-  if (!hopper || !pair16 || L < 192 || Lp % 16 || !t2) return false;
+  if (!hopper || !pair16 || L < h90TriMin() || Lp % 16 || !t2) return false;
   const uint64_t plane = (uint64_t)Lp * Lp;
   Params p;
   p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, (uint64_t)L, (uint64_t)L }, { (uint64_t)C * 2, (uint64_t)L * C * 2 },
