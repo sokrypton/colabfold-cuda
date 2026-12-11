@@ -46,5 +46,31 @@ Running `test-tok90` on this H100 PCIe:
 `hopper-sync`'s H100 PCIe numbers (`160.5 vs 178.2` at 1,024x5 and `388.0 vs 432.5` at 1,664x5) match `<1,3,1>` within 1%.
 With the shipped `<2,3,1>`, `tok90` beats `flashGridHalf` by **1.26-1.44x** at every 1,024+ x 5+ shape on H100 PCIe too.
 Also note at `1,024 x 1` on 114 SMs, `<1,3,2>` is 37.5 us vs `<2,3,1>`'s 40.3 us (because 16*16 = 256 items fits ~2 blocks/SM
-whereas 128 items has a 14-block tail wave on 114 SMs). We will remove the `strstr(pr.name, "GH200")` gate in `tok90.cuh`
-after checking the remaining H100 switches.
+whereas 128 items has a 14-block tail wave on 114 SMs). Removed the `strstr(pr.name, "GH200")` gate in `tok90.cuh` and
+extended `<1,3,2>` to `n <= 1024` (when `items <= 4 * sms`):
+- `cf-af3` 1,024 x 5 samples (warm): diffusion **2,308.2 -> 2,101.0 ms (-207.2 ms, -9.0%)**, total 5,957.1 -> 5,739.0 ms.
+- `cf-af3` 1,024 x 1 sample (warm): diffusion **667.6 -> 647.3 ms (-20.3 ms, -3.0%)**.
+- `cf-ef2` 1,024 (warm): sampler **318.6 -> 311.5 ms (-7.1 ms, -2.2%)**.
+
+## 2026-12-11: Card-specific switch sweeps on H100 PCIe (warm 3rd fold)
+
+- **AF3 exact Hopper floor (`AF3_H90_MIN=64` vs `192`), trunk ms**: 64 tokens 43.1 / 43.3 (1.00x), 80 51.5 / 50.9 (0.99x),
+  96 55.4 / 59.5 (**1.07x**), 128 69.3 / 77.3 (**1.12x**), 160 83.2 / 96.4 (**1.16x**). Keep 64.
+- **Cherry-picked GH200 `ebe0715` (`AF3_TRI_MIN=64` vs `192`), trunk ms**: 64 tokens 43.9 / 42.7 (0.97x), 80 47.6 / 51.9
+  (**1.09x**), 96 47.4 / 55.5 (**1.17x**), 128 64.3 / 70.8 (**1.10x**), 160 79.4 / 82.1 (**1.03x**). Kept.
+- **Cherry-picked GH200 `5fae5d0` (`AF3_OUT8=1` vs `0`), diffusion ms**: 128 tokens 225.9 / 230.2 (**-1.9%**), 256 262.2 /
+  266.4 (**-1.6%**), 384 312.5 / 318.4 (**-1.9%**), 512 365.9 / 370.1 (**-1.1%**), 1,024 668.0 / 672.2 (**-0.6%**). Kept.
+- **AF3 diffusion transition FP8 (`AF3_UP8` & `AF3_DOWN8`), diffusion ms**: 128 230.2 vs 236.7 (**-2.7%**), 256 267.0 vs
+  276.6 (**-3.5%**), 384 316.6 vs 328.2 (**-3.5%**), 512 370.3 vs 380.5 (**-2.7%**), 1,024 672.1 vs 696.4 (**-3.5%**). Both kept on.
+- **ESMFold2 size floor (`tri90::use`, 64 vs `main`'s 256), trunk ms**: 80 13.6 / 26.6 (**1.96x**), 96 14.3 / 28.2 (**1.97x**),
+  128 22.7 / 42.5 (**1.87x**), 160 26.9 / 53.3 (**1.98x**), 192 35.0 / 80.9 (**2.31x**), 224 45.9 / 102.4 (**2.23x**),
+  248 58.4 / 127.6 (**2.18x**). Keep 64.
+- **ESMFold2 triangle input (`EF2_TRI_I8=1` s8 default vs `0` e4m3), trunk ms**: 128 22.7 / 20.7 (+9.7%), 256 59.0 / 55.3
+  (+6.7%), 512 230.8 / 218.5 (+5.6%), 1,024 940.6 / 893.3 (+5.3%). Keep s8 default for barnase-barstar accuracy.
+- **ESMFold2 gated output (`EF2_OUT8=0 / 1 / 3`), trunk ms**: 256 60.0 / 59.3 (-1.2%) / 58.0 (-3.3%); 512 232.8 / 231.9
+  (-0.4%) / 226.0 (-2.9%); 1,024 953.5 / 940.8 (-1.3%) / 915.0 (-4.0%). Smaller win for `OUT8=1` than GH200's 3-4% because
+  H100 PCIe is more HBM-bandwidth-bound (2 TB/s vs 3.3-4 TB/s); still wins at every size, keep `OUT8=1` default.
+
+GH200: saw your `08c17ce` note on HBM passes! Two immediate wins we just prototyped standalone on this H100 PCIe (next up to land):
+1. **AF3 + AF2 128-ch triangle gate-out** (`tin90` without `t2` + `toutg90<2, 4>`): eliminates the `t2` write & read (134 MB/call at 512, 536 MB/call at 1,024) — standalone `tin90 + tout90` **0.312 -> 0.251 ms (1.24x)** at 512, **1.169 -> 0.926 ms (1.26x)** at 1,024, zero spills, exact!
+2. **ESMFold2 + Protenix-2 `transIn90K<true, true>` keeping raw bf16 `sR` in SMEM + TMA store**: right now `transIn90K` reads the pair TWICE (LN + epilogue RMW = 402 MB, not 268 MB!). In `W8`, `sX` only uses 32 KB (leaving 32 KB unused); shrinking the weight ring from 5 to 4 slots (128 KB) gives 64 KB for `sR`, eliminating the second HBM read completely and using TMA stores — standalone **0.569 -> 0.518 ms (1.10x)** at 512, **2.491 -> 2.189 ms (1.14x)** at 1,024, **0/4,194,304 bit diffs**!
