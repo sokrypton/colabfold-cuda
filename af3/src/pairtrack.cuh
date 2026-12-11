@@ -802,6 +802,7 @@ inline bool bf16Tensor() {         // bf16 MMA: Ampere on (a T4's contraction st
 // pairformer at 256 channels under the same weight names (the idea the GH200 branch's 367ba66 had for its Hopper kernels)
 #include "../../ef2/src/trii8.cuh"
 #include "../../ef2/src/transi8.cuh"
+#include "gridi8.cuh"          // (the pair attention's input projection in the same form)
 // a weight packed s8 once, by name (forgotten with the derived weights)
 template <class Pack> inline const unsigned char* i8Packed(const std::string& key, size_t bytes, Pack&& pack) {
   static LF_TLS std::map<std::string, unsigned char*> made;
@@ -1962,10 +1963,23 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   // place that is safe: a row chunk writes only its own rows, a column chunk only its own columns, and the
   // bias is all taken before any is written.
   const bool streamNorm = shortPair(pairs, C);
-  T* norm = streamNorm ? nullptr : scratch<T>("grid.norm", pairs * C);
+  // 256 channels on an A100, a bf16 pair: LN, q/k/v/gate and the bias heads on the INT8 tensor cores (gridi8.cuh), read from
+  // the pair in the attention's own order - no normed copy of the pair written, none gathered for the column direction.
+  // (Each chunk reads its own rows or columns of the live pair, which only that chunk writes - as the stream form below.)
+  bool i8In = false;
+  if constexpr (std::is_same_v<T, half>)
+    i8In = !streamNorm && C == 256 && PAIR16 && heads <= 8 && (4 * Wd) % 32 == 0 && !mg::splitting(pair) && int8Tensor() &&
+           smHolds(4, gi8::smem<256>()) && gi8::fills(pairs);       // (a pair that fills the card with its blocks: from ~235 tokens)
+  const unsigned char* wq8 = nullptr;
+  T* norm = streamNorm || i8In ? nullptr : scratch<T>("grid.norm", pairs * C);
   float* raw = scratch<float>("grid.rawbias", pairs * heads);
   bool headMajor = false, normTransposed = false;
-  if (!streamNorm) {
+  if (i8In) {
+    const std::string qk = qkvgWeight(pre, C, Wd, true), wb = paddedColumns(pre + ".pairBiasProjection", C, heads, 16);
+    wq8 = i8Packed(pre + ".gi8", gi8::packedBytes<256>(4 * Wd), [&](unsigned char* d) { gi8::pack<256>(Wh(qk), 4 * Wd, Wh(wb), d); });
+    // (the bias of every pair first: a launch with an empty window does the LN and the bias step alone)
+    gi8::run<__nv_bfloat16, 256>(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), wq8, nullptr, raw, heads, n, false, 0, pairs, 0, 0, 4 * Wd);
+  } else if (!streamNorm) {
     if constexpr (std::is_same_v<T, half>) {
       normTransposed = tr;
       headMajor = lnNormHeads(pair, norm, raw, pairs, C, heads, pre, normTransposed ? n : 0);
@@ -2009,7 +2023,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   int glo, ghi; mg::myShare(pair, n, 1, glo, ghi);            // (multi-GPU: this rank's rows or columns)
   for (size_t r0 = glo; r0 < (size_t)ghi; r0 += R) {
     size_t rows = std::min(R, (size_t)ghi - r0), prs = rows * n;
-    const T* act = streamNorm ? nullptr : norm + r0 * n * C;
+    const T* act = streamNorm || i8In ? nullptr : norm + r0 * n * C;
     if (streamNorm) {
       T* g = scratch<T>("grid.act", prs * C);
       // (a bf16 pair's rows, or the column direction's gathered in the pair's own element - 2 bytes or 4 - and
@@ -2028,7 +2042,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       act = g;
     }
     T* qkvgOut = scratch<T>("grid.qkvg", (prs + 128) * 4 * Wd);   // padding: the last query block
-    if (tr && !streamNorm && !normTransposed) {
+    if (tr && !streamNorm && !normTransposed && !i8In) {
       // (read transposed in place by a strided-batched GEMM instead: 41.6 against 35 ms for the gather and
       // one GEMM, Chai-1 at 255 tokens - not taken)
       T* g = scratch<T>("grid.act", prs * C);
@@ -2036,7 +2050,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       gatherTransposedK<<<blocks(prs * C * sizeof(T) / 16), 256, 0, STREAM>>>(norm, g, n, C, r0, rows, sizeof(T));
       act = g;
     }
-    linear<T, T>(act, qkvgOut, prs, C, 4 * Wd, qkvg);
+    if (i8In) {
+      if constexpr (std::is_same_v<T, half>)
+        gi8::run<__nv_bfloat16, 256>(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), wq8, qkvgOut, nullptr, heads, n, tr,
+                                     r0 * n, prs, r0 * n, r0 * n + prs, 4 * Wd);
+    } else linear<T, T>(act, qkvgOut, prs, C, 4 * Wd, qkvg);
     if (gateBias) addGateBiasK<T><<<blocks(prs * Wd), 256, 0, STREAM>>>(qkvgOut, gateBias, prs, Wd);
     if constexpr (std::is_same_v<T, half>) {
       const float* m = MASK_ALL_ONES ? nullptr : mask;

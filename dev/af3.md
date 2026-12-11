@@ -2651,3 +2651,9 @@ configuration difference, not carried state.
   seeds: 0.02 A and 0.04 A. Measured and not built for AF3's own 128 channels: tri8 at C = 128 (1.01-1.05x: the 128-channel
   kernels are bound by memory traffic), an int8 pair attention (accurate - 0.01 A emulated - but its scalar conversions
   outweigh the MMAs saved).
+- **...and their pair attention's input projection (gridi8.cuh, 2026-12-11)**: LN, q/k/v/gate and the bias heads on the INT8
+  tensor cores in one kernel reading the pair in the attention's order (no `grid.norm`, no gather for the column
+  direction; the bias of every pair by a first launch with an empty window). `af3/test_gridi8.cu`: 7e-3 from a float64
+  reference both directions. Trunk warm: Protenix-2 580.9 -> 575.3 ms (256), 2253 -> 2161 (512), 11172 -> 10755 (1,024);
+  Chai-1 411.8 -> 405.0, 1648 -> 1578, 8080 -> 7777. 5CAJ same seed against the f16 build: 0.04 A and 0.05 A. Only where
+  the launch fills the card (`gi8::fills`, ~235 tokens): at 128 tokens it was 3-4% behind.

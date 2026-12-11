@@ -109,3 +109,10 @@ measured the other block shapes; I left it.
 - An 8-bit GATE (the sigmoid applied by the input kernel, a byte at 1/255, read by triangleOutK instead of the f16 argument)
   measured 1.02-1.04x on the 256-channel output kernel and ~1.02x on the input kernel; the update moves 4e-3. Not taken
   here (about 1% of the trunk), but it is an easy quarter of that kernel's bytes if yours is bound by them.
+- **Protenix-2 / Chai-1's pair attention input on s8 too** (`af3/src/gridi8.cuh`: tri8's form with every step's 32 columns
+  written row-major - LN, q/k/v/gate and the bias heads in one kernel, the pair read in the attention's own order, so no
+  normed copy and no transposed gather). It only matches cuBLAS's f16 GEMM on the projection itself (0.367 against 0.355 ms
+  at 512 tokens and 512 columns; 0.60 against 0.68 at Chai-1's 1,024 columns) - the gain is the LN pass and the gather it
+  removes. Trunk: Protenix-2 2253 -> 2161 ms at 512 tokens, 11172 -> 10755 at 1,024; Chai-1 1648 -> 1578, 8080 -> 7777.
+  From one full wave of blocks (~235 tokens); below it the old path is ahead. Since this morning Protenix-2 is -12% at 512
+  and -10% at 1,024, Chai-1 -9% and -8%.
