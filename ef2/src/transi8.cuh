@@ -1,0 +1,167 @@
+// The pair transition's widening on an Ampere card's INT8 tensor cores (mma.sync m16n8k32 s8, sm_80 on): gated[r] =
+// SwiGLU(LN(x[r]) W1). An A100 has no FP8 tensor instruction, but its integer one runs at twice the f16 rate (measured
+// here, registers only: 620 TOP/s against 310 TFLOP/s) - this card's form of the trade transf8.cuh makes on e4m3.
+// transf8.cuh's kernel with the operands int8:
+//   the LN'd rows   a row at its own scale, 127 / max|x| over the row (a quad of lanes holds a whole row: two shuffles),
+//                   rounded to nearest - a row's scale is exact in the product, so nothing saturates
+//   W1              at a scale an output column (127 / max|w| down the column, a and b halves each), the inverse scales
+//                   riding in the chunk the weights stream in
+//   the products    int32 accumulators (256 products of at most 127^2: 4.1e6), widened to float in the epilogue
+// The gated rows leave as transitionUpK writes them (bf16 here), so the second GEMM is unchanged.
+// A block is 8 warps of 16 rows, the rows normed 32 at a time (four rounds); the weight chunks double-buffered, 35 KB a
+// block.
+#pragma once
+
+namespace ti8 {
+constexpr int C = 256, WARPS = 8, R = 16 * WARPS, XR = 32, ROUNDS = R / XR, LDX = C + 8, NC = 32, LDW = C + 16;
+constexpr size_t XS = (size_t)XR * LDX * 2;
+constexpr size_t WBYTES = (size_t)2 * NC * LDW;                 // a chunk's weights in shared memory (rows padded)
+constexpr size_t STAGE = WBYTES + (size_t)2 * NC * 4;           // ...and its 2 NC inverse column scales
+constexpr size_t CHUNK = (size_t)2 * NC * C + (size_t)2 * NC * 4;   // a chunk in global memory: [a, b][NC][C] s8, then [a, b][NC] f32
+constexpr size_t smem() { return 2 * STAGE; }                   // (the rows reuse stage 1, issued only once they are fragments)
+static_assert(XS <= WBYTES, "the normed rows fit in a stage");
+static_assert(CHUNK % 16 == 0 && STAGE % 16 == 0, "16-byte pieces");
+
+__device__ __forceinline__ void mmaS8(int (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+               : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+  (void)c; (void)a; (void)b0; (void)b1;
+  __trap();
+#endif
+}
+// four consecutive halves, scaled and rounded to four s8 in one register (element 0 in the low byte)
+__device__ __forceinline__ uint32_t s8x4(const half* p, float s) {
+  uint2 v = *reinterpret_cast<const uint2*>(p);
+  float2 lo = __half22float2(*reinterpret_cast<half2*>(&v.x)), hi = __half22float2(*reinterpret_cast<half2*>(&v.y));
+  return ((uint32_t)__float2int_rn(lo.x * s) & 255u) | (((uint32_t)__float2int_rn(lo.y * s) & 255u) << 8) |
+         (((uint32_t)__float2int_rn(hi.x * s) & 255u) << 16) | ((uint32_t)__float2int_rn(hi.y * s) << 24);
+}
+__device__ __forceinline__ float absMax4(const half* p) {
+  uint2 v = *reinterpret_cast<const uint2*>(p);
+  float2 lo = __half22float2(*reinterpret_cast<half2*>(&v.x)), hi = __half22float2(*reinterpret_cast<half2*>(&v.y));
+  return fmaxf(fmaxf(fabsf(lo.x), fabsf(lo.y)), fmaxf(fabsf(hi.x), fabsf(hi.y)));
+}
+
+// W1q: [I / NC chunks] of CHUNK bytes (above). PT: the pair's type (bf16 under PAIR16); TG: the gated rows' (bf16 or f16)
+template <class PT, class TG, int MINB = 2>
+__global__ void __launch_bounds__(WARPS * 32, MINB)
+transitionUpI8K(const float* __restrict__ x, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
+                const unsigned char* __restrict__ W1q, TG* __restrict__ gated, size_t rows, int I) {
+  extern __shared__ __align__(16) unsigned char smem[];
+  unsigned char* stages = smem;
+  half* Xs = (half*)(smem + STAGE);
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
+  const size_t row0 = (size_t)blockIdx.x * R;
+  const int chunks = I / NC;
+  auto issue = [&](int j, int st) {
+    // a chunk's weights are 2 * NC rows of C bytes: C / 16 pieces a row, 2 * NC * C / 16 = 1,024 pieces, four a thread
+    const unsigned char* src = W1q + (size_t)j * CHUNK;
+    unsigned char* dst = stages + st * STAGE;
+#pragma unroll
+    for (int it = 0; it < (2 * NC * C / 16) / (WARPS * 32); ++it) {
+      int piece = it * WARPS * 32 + threadIdx.x, row = piece / (C / 16), col = (piece % (C / 16)) * 16;
+      cpAsync16(dst + row * LDW + col, src + (size_t)row * C + col, true);
+    }
+    // ...and the 2 NC inverse scales, 16 pieces
+    if (threadIdx.x < 2 * NC * 4 / 16) cpAsync16(dst + WBYTES + threadIdx.x * 16, src + (size_t)2 * NC * C + threadIdx.x * 16, true);
+    cpCommit();
+  };
+  issue(0, 0);
+  uint32_t xa[C / 32][4];
+  float invA = 0.f, invB = 0.f;                     // this thread's two rows' inverse scales (rows g and g + 8 of the warp's 16)
+#pragma unroll 1
+  for (int rd = 0; rd < ROUNDS; ++rd) {
+    lnRowsToShared<C, XR, WARPS, PT>(x, [&](int r) { size_t row = row0 + rd * XR + r; return row < rows ? row : SIZE_MAX; },
+                                    lnScale, lnOffset, Xs, LDX, warp, lane);
+    __syncthreads();
+    if (warp * 16 / XR == rd) {
+      const half* ra = Xs + (warp * 16 - rd * XR + g) * LDX;
+      const half* rb = ra + 8 * LDX;
+      float ma = 0.f, mb = 0.f;
+#pragma unroll
+      for (int ks = 0; ks < C / 32; ++ks) {
+        int k = ks * 32 + tig * 4;
+        ma = fmaxf(ma, fmaxf(absMax4(ra + k), absMax4(ra + k + 16)));
+        mb = fmaxf(mb, fmaxf(absMax4(rb + k), absMax4(rb + k + 16)));
+      }
+      ma = fmaxf(ma, __shfl_xor_sync(~0u, ma, 1)); ma = fmaxf(ma, __shfl_xor_sync(~0u, ma, 2));
+      mb = fmaxf(mb, __shfl_xor_sync(~0u, mb, 1)); mb = fmaxf(mb, __shfl_xor_sync(~0u, mb, 2));
+      const float sa = ma > 0.f ? 127.f / ma : 0.f, sb = mb > 0.f ? 127.f / mb : 0.f;
+      invA = ma * (1.f / 127.f); invB = mb * (1.f / 127.f);
+#pragma unroll
+      for (int ks = 0; ks < C / 32; ++ks) {
+        int k = ks * 32 + tig * 4;
+        xa[ks][0] = s8x4(ra + k, sa); xa[ks][1] = s8x4(rb + k, sb); xa[ks][2] = s8x4(ra + k + 16, sa); xa[ks][3] = s8x4(rb + k + 16, sb);
+      }
+    }
+    __syncthreads();
+  }
+  const size_t r0 = row0 + warp * 16 + g, r1 = r0 + 8;
+  for (int j = 0; j < chunks; ++j) {
+    const int st = j & 1;
+    cpWait<0>();
+    __syncthreads();
+    if (j + 1 < chunks) issue(j + 1, st ^ 1);
+    const unsigned char* Wa = stages + st * STAGE;
+    const unsigned char* Wb = Wa + NC * LDW;
+    const float* inv = reinterpret_cast<const float*>(Wa + WBYTES);          // [a: NC][b: NC]
+    int ha[NC / 8][4] = {}, hb[NC / 8][4] = {};
+#pragma unroll
+    for (int ks = 0; ks < C / 32; ++ks) {
+#pragma unroll
+      for (int nt = 0; nt < NC / 8; ++nt) {
+        // one ldmatrix.x4 for both halves' fragments: matrix m (lanes 8m..8m+7 address its rows) is the a (m < 2) or b
+        // half, k bytes [0, 16) or [16, 32) of the step - a lane then holds column g, bytes tig*4.. of each: B fragments
+        const int m = lane >> 3;
+        const unsigned char* src = (m < 2 ? Wa : Wb) + (nt * 8 + (lane & 7)) * LDW + ks * 32 + (m & 1) * 16;
+        uint32_t f[4];
+        ldsm4(f, reinterpret_cast<const half*>(src));
+        mmaS8(ha[nt], xa[ks], f[0], f[1]);
+        mmaS8(hb[nt], xa[ks], f[2], f[3]);
+      }
+    }
+#pragma unroll
+    for (int nt = 0; nt < NC / 8; ++nt) {
+      const int cn = nt * 8 + tig * 2;
+      const float2 ia = *reinterpret_cast<const float2*>(inv + cn), ib = *reinterpret_cast<const float2*>(inv + NC + cn);
+      auto gate = [&](int e) {
+        const float ri = e < 2 ? invA : invB;
+        const float va = (float)ha[nt][e] * (ri * ((e & 1) ? ia.y : ia.x)), vb = (float)hb[nt][e] * (ri * ((e & 1) ? ib.y : ib.x));
+        return va * sigmH(va) * vb;
+      };
+      const int c = j * NC + cn;
+      if constexpr (std::is_same_v<TG, half>) {
+        if (r0 < rows) *reinterpret_cast<uint32_t*>(gated + r0 * I + c) = pack2(gate(0), gate(1));
+        if (r1 < rows) *reinterpret_cast<uint32_t*>(gated + r1 * I + c) = pack2(gate(2), gate(3));
+      } else {
+        if (r0 < rows) *reinterpret_cast<__nv_bfloat162*>(gated + r0 * I + c) = __floats2bfloat162_rn(gate(0), gate(1));
+        if (r1 < rows) *reinterpret_cast<__nv_bfloat162*>(gated + r1 * I + c) = __floats2bfloat162_rn(gate(2), gate(3));
+      }
+    }
+  }
+}
+
+// W1 [C][2I] f16 (the a half's I columns, then b's) quantised into the kernel's chunks, on the host: once a weight
+inline std::vector<unsigned char> quantiseW1(const half* w1h, int I) {
+  const int chunks = I / NC;
+  std::vector<unsigned char> q((size_t)chunks * CHUNK);
+  for (int j = 0; j < chunks; ++j) {
+    unsigned char* ch = q.data() + (size_t)j * CHUNK;
+    float* inv = reinterpret_cast<float*>(ch + (size_t)2 * NC * C);
+    for (int h = 0; h < 2; ++h)
+      for (int n = 0; n < NC; ++n) {
+        const int col = h * I + j * NC + n;
+        float mx = 0.f;
+        for (int k = 0; k < C; ++k) mx = std::max(mx, std::fabs(__half2float(w1h[(size_t)k * 2 * I + col])));
+        const float s = mx > 0.f ? 127.f / mx : 0.f;
+        inv[h * NC + n] = mx / 127.f;
+        for (int k = 0; k < C; ++k)
+          ch[((size_t)h * NC + n) * C + k] = (unsigned char)(signed char)lrintf(__half2float(w1h[(size_t)k * 2 * I + col]) * s);
+      }
+  }
+  return q;
+}
+}  // namespace ti8

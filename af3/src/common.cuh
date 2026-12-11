@@ -1949,6 +1949,18 @@ inline bool fp8TriHopper() {
   static const bool on = !proc().noFp8 && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204 && hopperKernels();
   return on;
 }
+// An Ampere card's INT8 tensor instructions (mma.sync m16n8k32 s8: compute capability 8.0 to 8.8 - an A100, an A10, an RTX 30) as
+// the 8-bit forms of a card without FP8: twice the f16 rate (an A100, registers only: 620 TOP/s against 310 TFLOP/s). An
+// approximation as FP8 is, and --no-fp8 turns these off too. (FP8 cards keep their e4m3 forms; Hopper its own.)
+static __global__ void int8ProbeK() {}
+inline bool int8Tensor() {
+  static const bool on = [] {
+    if (proc().noFp8 || ccOf() < 80 || ccOf() >= 89) return false;
+    cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, int8ProbeK));
+    return a.ptxVersion >= 80;        // (not a T4's build run on this card)
+  }();
+  return on;
+}
 // bf16 MMAs: Ampere on, but not a T4's build run on a newer card, where they are compiled out
 inline bool bf16Kernels() {
   static const bool on = [] { cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, fp8ProbeK)); return a.ptxVersion >= 80; }();

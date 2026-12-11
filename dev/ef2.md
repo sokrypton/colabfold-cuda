@@ -745,3 +745,20 @@ re-noised the positions on the host in float64, sent them up and synchronised.
   the confidence head (8 ms at 512 residues: the same four pair kernels, nothing of its own above 0.4 ms). The trunk's three pair
   kernels are each bound by two consumer warpgroups' products (`triOutG90K` ~300 TFLOP/s) and a third does not fit their registers.
 
+
+## INT8 tensor forms on an A100 (2026-12-11, branch fable-52-opt-A100)
+
+An Ampere card has no FP8 tensor instruction, but its INT8 one (`mma.sync m16n8k32 s8`) runs at twice the f16 rate: measured
+on this A100, registers only, 620 TOP/s against 310 TFLOP/s at every block shape tried. `int8Tensor()` (af3/src/common.cuh:
+compute capability 8.0 to 8.8; `--no-fp8` turns it off with the FP8 forms) is this card's switch for the 8-bit forms.
+
+- **The pair transition's widening on INT8** (`transi8.cuh`, `transf8.cuh`'s kernel with the operands int8: a LayerNormed row
+  at its own scale, 127 / max|x| by two shuffles in the quad that holds it; W1 at a scale an output column, the inverse
+  scales riding in the weight chunk; int32 accumulators widened in the epilogue; the gated rows bf16 as before).
+  `ef2/test_transi8.cu`: 1.0e-2 from a float64 reference (the f16 kernel 1.7e-3), 1.1e-2 - 3.0e-2 from the f16 kernel on a
+  fold's own rows. The trunk, ms, against `--no-fp8`: 128 residues 54.2 / 57.0, 256 157.6 / 160.1, 512 571 / 589, 1,024
+  2,444 / 2,533, 2,048 11,601 / 11,986. The gate's every case within tolerance (5CAJ 90.61 pLDDT, 1.851 A).
+  What the kernel waits on, by taking parts out (512^2 rows, 1.36 ms a call where the f16 one is 1.44): the LayerNorm
+  prologue 0.19, the weight stream 0.15, the stores 0.38 (537 MB of gated rows at the memory's speed), and a chunk loop of
+  0.63 in which the products (0.5 ms alone, ~550 TOP/s) and the epilogue with its fragment loads (0.6 alone) overlap. The
+  products are no longer the bound: the gated rows' bytes are. Three blocks an SM (85 registers) and one were both behind.

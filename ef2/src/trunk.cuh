@@ -320,6 +320,7 @@ inline void triangle256(float* pair, const float* mask, int L, int C, const std:
   else triangle256As<half, float>(pair, mask, L, C, Tn, outgoing, CUDA_R_16F, CUDA_R_32F);
 }
 #include "transf8.cuh"
+#include "transi8.cuh"
 // pair (bf16) += x (f32), four elements a thread: a T4's down projection, f32 a chunk of rows, into its 16-bit pair
 __global__ void addIntoBf16K(const float4* __restrict__ x, uint2* __restrict__ pair, size_t n4) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -487,6 +488,49 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
       return;
     }
     B16* g = scratch<B16>("ftr.gbf", std::min(P, chunk) * I);
+    // an Ampere card (int8Tensor): the widening on the INT8 tensor cores (transi8.cuh), W1 held s8 at a scale a column
+    if (int8Tensor() && C == ti8::C && I % ti8::NC == 0 && fitsSmem(ti8::smem())) {
+      static std::map<std::string, const unsigned char*> w1qCache;
+      static const bool w1qHook = (FORGET_HOOKS.push_back([] { w1qCache.clear(); }), true);
+      (void)w1qHook;
+      auto qit = w1qCache.find(Tn);
+      if (qit == w1qCache.end()) {
+        std::vector<half> w1h((size_t)C * 2 * I);                                  // [C][2I]: the a (gate) half, then b
+        CK(cudaMemcpy(w1h.data(), Fh(Tn + "transition1"), w1h.size() * 2, cudaMemcpyDeviceToHost));
+        const std::vector<unsigned char> q = ti8::quantiseW1(w1h.data(), I);
+        unsigned char* d = wpool<unsigned char>(q.size());
+        CK(cudaMemcpy(d, q.data(), q.size(), cudaMemcpyHostToDevice));
+        qit = w1qCache.emplace(Tn, d).first;
+      }
+      static bool attrI = false;
+      if (!attrI) { smemAttr((ti8::transitionUpI8K<B16, B16>), (int)ti8::smem()); attrI = true; }
+      const float oneI = 1.f;
+      for (size_t r0 = 0; r0 < P; r0 += chunk) {
+        size_t r = std::min(chunk, P - r0);
+        B16* rows = reinterpret_cast<B16*>(pair) + r0 * C;
+        ti8::transitionUpI8K<B16, B16><<<(unsigned)((r + ti8::R - 1) / ti8::R), 32 * ti8::WARPS, ti8::smem(), STREAM>>>(
+          reinterpret_cast<float*>(rows), F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), qit->second, g, r, I);
+#ifdef LF_I8_CHECK
+        {
+          static bool attrC = false;
+          if (!attrC) { smemAttr((transitionUpK<256, WU, 32, 1, B16, B16>), (int)smem); attrC = true; }
+          B16* g2 = scratch<B16>("ftr.gbf.check", std::min(P, chunk) * I);
+          transitionUpK<256, WU, 32, 1, B16, B16><<<(unsigned)((r + R - 1) / R), 32 * WU, smem, STREAM>>>(
+            reinterpret_cast<float*>(rows), F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), w1t, g2, r, I);
+          std::vector<B16> ha(r * I), hb(r * I);
+          CK(cudaMemcpyAsync(ha.data(), g, ha.size() * 2, cudaMemcpyDeviceToHost, STREAM));
+          CK(cudaMemcpyAsync(hb.data(), g2, hb.size() * 2, cudaMemcpyDeviceToHost, STREAM));
+          CK(cudaStreamSynchronize(STREAM));
+          double d2 = 0, n2 = 0; for (size_t i = 0; i < ha.size(); ++i) { double a = __bfloat162float(ha[i]), b = __bfloat162float(hb[i]); d2 += (a - b) * (a - b); n2 += b * b; }
+          fprintf(stderr, "i8check transitionUp %s rows %zu relRMS %.3e\n", Tn.c_str(), r, std::sqrt(d2 / (n2 + 1e-30)));
+        }
+#endif
+        const __nv_bfloat16* w2 = Wbf("f/" + Tn + "transition2");
+        CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, C, (int)r, I, &oneI, w2, CUDA_R_16BF, C, g,
+                        CUDA_R_16BF, I, &oneI, rows, CUDA_R_16BF, C, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+      }
+      return;
+    }
     static bool attr = false;
     if (!attr) { smemAttr((transitionUpK<256, WU, 32, 1, B16, B16>), (int)smem); attr = true; }
     const float one = 1.f;
