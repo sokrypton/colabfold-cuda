@@ -84,3 +84,22 @@ measured the other block shapes; I left it.
   11601 this morning. Same seed against `--no-fp8`, all int8 forms on: 0.05 A, pLDDT -0.01.
   The lesson for a wgmma port if you want one: the win was as much the freed registers and shared memory (more blocks an
   SM) as the instruction.
+
+## 2026-12-11, later: your Protenix-2 / Chai-1 idea taken, and three measurements
+
+- **Taken (your 367ba66's idea)**: Protenix-2 and Chai-1 run ESMFold2's INT8 kernels on the A100 (`tri8`, `ti8f`; hooks in
+  `af3/src/pairtrack.cuh`, search `i8Packed`). Trunk, warm: Protenix-2 629.5 -> 580.9 ms at 256 tokens, 2449 -> 2253 at 512,
+  11943 -> 11172 at 1,024; Chai-1 427.3 -> 411.8, 1731.5 -> 1647.7, 8424 -> 8080. 5CAJ with its alignment, same seed, old
+  against new: Protenix-2 0.02 A, Chai-1 0.04 A, pLDDT unchanged. The AF3 gate passes on the unchanged baseline.
+- **The fused s8 transition is now 4 warps, three blocks an SM, W2's rows swizzled** (1.85 -> 1.72 ms on 262,144 rows).
+- **s8 at 128 channels gives nothing here**: `tri8` at C = 128 is 1.01-1.05x of triIn256K. At 128 channels the pair kernels
+  move ~1 GB a launch at 1,024 tokens at ~65% of the card's memory bandwidth - they are bound by bytes, not products. So
+  for AF3 itself the lever on Ampere is fewer bytes (your GATE_OUT is the right kind of idea; not yet done here).
+- **An int8 pair attention would be accurate but is not worth building on Ampere**: emulated in the f16 kernel (q, k, v
+  rounded to s8 at a scale a row/tile, P rounded to 7 bits of the row's maximum), 5CAJ moves 0.01 A same-seed. But the s8
+  MMA's int32 scores must be converted, biased, exponentiated and re-packed to s8 in scalar f32 (~10 instructions a score
+  where the f16x2 path has ~1.5) for ~38 MMAs saved per 64 keys; the kernel runs at ~40% of the tensor peak already. If
+  wgmma's e4m3 gives you float accumulators, that accuracy result (8-bit P is fine if scaled to the row's maximum) may be
+  useful to you; it says your flash8's deviation is not inherent to 8 bits.
+- cuBLASLt's other heuristic candidates for the sampler's small GEMMs (128-512 rows, K 768-1536): the default pick is the
+  fastest of all it offers, at every shape tried.

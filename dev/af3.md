@@ -2643,3 +2643,11 @@ configuration difference, not carried state.
 - What the kernel waits on, by taking parts out (1,024 tokens x 1,024 rows, 4.50 ms): loads and barriers alone 2.94 (2.20 without the
   bias tile), without Q K^T 3.95, without the exponentials 3.99, without all three products 3.59 - L2-to-shared traffic, ~3n bytes a
   query, not the tensor pipe; s8 scores would buy a few percent at most.
+
+- **Protenix-2 and Chai-1 on ESMFold2's INT8 kernels (A100, 2026-12-11)**: their pair is 256 channels under ESMFold2's
+  weight names (the GH200 branch's observation), so the triangle input runs `tri8::triInI8K` and the pair transition
+  `ti8f::transitionI8K` where an SM holds four / three of their blocks. Trunk warm: Protenix-2 629.5 -> 580.9 ms (256 tokens),
+  2449 -> 2253 (512), 11943 -> 11172 (1,024); Chai-1 427.3 -> 411.8, 1731.5 -> 1647.7, 8424 -> 8080. 5CAJ same seed, four
+  seeds: 0.02 A and 0.04 A. Measured and not built for AF3's own 128 channels: tri8 at C = 128 (1.01-1.05x: the 128-channel
+  kernels are bound by memory traffic), an int8 pair attention (accurate - 0.01 A emulated - but its scalar conversions
+  outweigh the MMAs saved).

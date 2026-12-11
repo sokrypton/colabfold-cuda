@@ -798,6 +798,26 @@ inline bool bf16Tensor() {         // bf16 MMA: Ampere on (a T4's contraction st
 #include "triingemm.cuh"
 #include "fp8host.cuh"
 #include "tin90.cuh"       // (Hopper: the triangle input kernel on wgmma)
+// ...and, for the family's 256-channel models (Protenix-2, Chai-1) on an Ampere card, ESMFold2's INT8 kernels: its trunk is this
+// pairformer at 256 channels under the same weight names (the idea the GH200 branch's 367ba66 had for its Hopper kernels)
+#include "../../ef2/src/trii8.cuh"
+#include "../../ef2/src/transi8.cuh"
+// a weight packed s8 once, by name (forgotten with the derived weights)
+template <class Pack> inline const unsigned char* i8Packed(const std::string& key, size_t bytes, Pack&& pack) {
+  static LF_TLS std::map<std::string, unsigned char*> made;
+  static LF_TLS bool hooked = false;
+  if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& [k, v] : made) CK(cudaFreeAsync(v, STREAM)); made.clear(); }); hooked = true; }
+  auto it = made.find(key);
+  if (it != made.end()) return it->second;
+  unsigned char* d; CK(cudaMalloc(&d, bytes));
+  pack(d);
+  return made.emplace(key, d).first->second;
+}
+// (an SM that holds `blocksAnSm` blocks of `bytes` shared memory each: an A100's 164 KB, not an sm_86 card's 100)
+inline bool smHolds(int blocksAnSm, size_t bytes) {
+  static const int perSm = [] { int dev = 0, v = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&v, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev)); return v; }();
+  return (size_t)perSm >= blocksAnSm * (bytes + 1024);
+}
 
 // ---------------------------------------------------------------- the triangle multiplication in blocks
 // A RECTANGLE of the padded pair space - rows [i0, i0 + I), columns [j0, j0 + J) - with q = (i - i0) J
@@ -1244,6 +1264,11 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           if (!triInGemm<CC, __nv_bfloat16>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                            pre, ab, bb, t2, n, np, cs)) {
             const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
+            // (256 channels on an A100: trii8.cuh's INT8 form - ESMFold2's, 1.37-1.41x of triIn256K from 512 tokens)
+            if (CC == 256 && C == 256 && PAIR16 && int8Tensor() && smHolds(4, tri8::smem<256>())) {
+              const unsigned char* wq = i8Packed(pre + ".tri8", tri8::packedBytes<256>(), [&](unsigned char* d) { tri8::pack<256>(wt, d); });
+              tri8::run<__nv_bfloat16, __nv_bfloat16, 256>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wq, ab, bb, t2, n, np, cs);
+            } else
             if (!(C == 128 && triInSets(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, ab, bb, t2, n, np, cs, nullptr)))
             wideWarps<CC>(C, [&](auto warps) {
               constexpr int WI = decltype(warps)::value;
@@ -1370,6 +1395,15 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     }
     return;
   }
+  // (256 channels on an A100, a bf16 pair: the whole transition in one kernel on the INT8 tensor cores - transi8.cuh's ti8f, ESMFold2's)
+  if constexpr (std::is_same_v<T, half>)
+    if (!xnGiven && PAIR16 && C == ti8::C && I % ti8f::NC == 0 && into(x) == x && int8Tensor() && smHolds(3, ti8f::smem()) &&
+        rows >= (size_t)FUSED_WIDE_MIN_TOKENS * FUSED_WIDE_MIN_TOKENS) {
+      const unsigned char* wq = i8Packed(pre + ".ti8f", ti8f::packedBytes(I),
+                                         [&](unsigned char* d) { ti8f::pack(Wh(pre + ".transition1"), Wh(pre + ".transition2"), d, I); });
+      ti8f::run<__nv_bfloat16>(x, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"), wq, rows, I);
+      return;
+    }
   if constexpr (std::is_same_v<T, half>) {
     // 256 channels: LN, the widening and SwiGLU in one kernel (fused256.cuh), then the second GEMM with the
     // residual as its beta - the [rows, 2I] widening never written
