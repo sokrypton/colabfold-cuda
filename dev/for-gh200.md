@@ -116,3 +116,6 @@ measured the other block shapes; I left it.
   removes. Trunk: Protenix-2 2253 -> 2161 ms at 512 tokens, 11172 -> 10755 at 1,024; Chai-1 1648 -> 1578, 8080 -> 7777.
   From one full wave of blocks (~235 tokens); below it the old path is ahead. Since this morning Protenix-2 is -12% at 512
   and -10% at 1,024, Chai-1 -9% and -8%.
+- **...and IntelliFold-2's 512 channels** (gridi8 templated on the width, two blocks an SM at 255 registers): trunk
+  1741 -> 1666 ms at 256 tokens, 7169 -> 6797 at 512, unmoved at 1,024. OpenDDE's 384 measured and left on cuBLAS
+  (three blocks an SM: 0.57 ms against 0.45 for the GEMM, trunk unmoved).

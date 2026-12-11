@@ -6,7 +6,10 @@
 #include "src/fusedtriangle.cuh"
 #include "src/fused256.cuh"
 #include "src/gridi8.cuh"
-constexpr int C = 256;
+#ifndef TC
+#define TC 256
+#endif
+constexpr int C = TC;
 int main(int argc, char** argv) {
   const int nBig = argc > 1 ? atoi(argv[1]) : 512, N = argc > 2 ? atoi(argv[2]) : 512, heads = 4;
   using B16 = __nv_bfloat16;

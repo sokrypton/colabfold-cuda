@@ -14,9 +14,12 @@ namespace gi8 {
 using tri8::MT; using tri8::NC;
 template <int C, int WARPS = 4> using Sz = tri8::Sz<C, WARPS>;
 template <int C = 256> constexpr size_t smem() { return Sz<C, 4>::smem; }
+// blocks an SM: the rows' fragments are C / 8 registers a tile, so 128 registers (four blocks) hold 256 channels' two tiles,
+// 170 (three) 384's, 255 (two) 512's
+template <int C> constexpr int minBlocks() { return C <= 256 ? 4 : C <= 384 ? 3 : 2; }
 
 template <class PT, int C = 256, int WARPS = 4>
-__global__ void __launch_bounds__(32 * WARPS, 4)
+__global__ void __launch_bounds__(32 * WARPS, minBlocks<C>())
 rowsI8K(const float* __restrict__ pair, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
         const unsigned char* __restrict__ Wq, half* __restrict__ out, float* __restrict__ raw, int heads, int n, int tr,
         unsigned q0, unsigned count, unsigned w0, unsigned w1, int N) {
@@ -156,7 +159,12 @@ __global__ void packK(const half* __restrict__ W, int N, const half* __restrict_
   const float w = T < wTiles ? __half2float(W[(size_t)k * N + col]) : (T == wTiles && Wb) ? __half2float(Wb[(size_t)k * NC + nn]) : 0.f;
   mx_[k] = fabsf(w);
   __syncthreads();
-  for (int s = C / 2; s > 0; s >>= 1) { if (k < s) mx_[k] = fmaxf(mx_[k], mx_[k + s]); __syncthreads(); }
+  for (int len = C; len > 1;) {       // (any width: 384 is not a power of two)
+    const int s = (len + 1) / 2;
+    if (k + s < len) mx_[k] = fmaxf(mx_[k], mx_[k + s]);
+    __syncthreads();
+    len = s;
+  }
   const float mx = mx_[0], sc = mx > 0.f ? 127.f / mx : 0.f;
   unsigned char* t = q + (size_t)T * Sz<C>::TILE;
   t[(size_t)nn * C + k] = (unsigned char)(signed char)__float2int_rn(w * sc);
@@ -175,10 +183,14 @@ inline void run(const float* pair, const float* lnScale, const float* lnOffset, 
   rowsI8K<PT, C, 4><<<(unsigned)((count + Sz<C, 4>::R - 1) / Sz<C, 4>::R), Sz<C, 4>::NTH, bytes, STREAM>>>(
     pair, lnScale, lnOffset, Wq, out, raw, heads, n, tr ? 1 : 0, (unsigned)q0, (unsigned)count, (unsigned)w0, (unsigned)w1, N);
 }
-// a launch of at least one full wave of blocks (four an SM): below it the f16 path is ahead (Protenix-2's trunk at 128 tokens
-// 188 ms against 194, Chai-1's 136 against 142), from 256 tokens this one (575 against 581, 2161 against 2253 at 512)
-inline bool fills(size_t rows) {
+// a launch of at least one full wave of blocks: below it the f16 path is ahead (Protenix-2's trunk at 128 tokens 188 ms
+// against 194, Chai-1's 136 against 142), from 256 tokens this one (575 against 581, 2161 against 2253 at 512)
+template <int C> inline bool fills(size_t rows) {
   static const int sms = [] { int dev, v; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev)); return v; }();
-  return (rows + 127) / 128 >= (size_t)sms * 4;
+  return (rows + 127) / 128 >= (size_t)sms * minBlocks<C>();
 }
+// the widths it is taken at: Protenix-2's and Chai-1's 256 and IntelliFold-2's 512 (trunk 1741 -> 1666 ms at 256 tokens,
+// 7169 -> 6797 at 512). Not OpenDDE's 384: three blocks an SM, 0.57 ms against the GEMM's 0.45 - its trunk unmoved.
+inline bool width(int C) { return C == 256 || C == 512; }
+template <class F> inline auto byWidth(int C, F f) { return C == 256 ? f(std::integral_constant<int, 256>{}) : f(std::integral_constant<int, 512>{}); }
 }  // namespace gi8

@@ -2657,3 +2657,6 @@ configuration difference, not carried state.
   reference both directions. Trunk warm: Protenix-2 580.9 -> 575.3 ms (256), 2253 -> 2161 (512), 11172 -> 10755 (1,024);
   Chai-1 411.8 -> 405.0, 1648 -> 1578, 8080 -> 7777. 5CAJ same seed against the f16 build: 0.04 A and 0.05 A. Only where
   the launch fills the card (`gi8::fills`, ~235 tokens): at 128 tokens it was 3-4% behind.
+- **gridi8 at 512 channels (IntelliFold-2)**: trunk 1741 -> 1666 ms (256 tokens), 7169 -> 6797 (512), 34857 -> 34871
+  (1,024: unmoved). 5CAJ same seed 0.03 A (seed-to-seed 0.38), pLDDT 96.42 -> 96.41. Not taken at 384 (OpenDDE: trunk
+  4567 -> 4591 at 512). packK's maximum now reduces any width (the halving lost an element at 384).

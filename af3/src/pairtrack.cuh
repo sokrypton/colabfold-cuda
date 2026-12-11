@@ -1968,17 +1968,20 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   // (Each chunk reads its own rows or columns of the live pair, which only that chunk writes - as the stream form below.)
   bool i8In = false;
   if constexpr (std::is_same_v<T, half>)
-    i8In = !streamNorm && C == 256 && PAIR16 && heads <= 8 && (4 * Wd) % 32 == 0 && !mg::splitting(pair) && int8Tensor() &&
-           smHolds(4, gi8::smem<256>()) && gi8::fills(pairs);       // (a pair that fills the card with its blocks: from ~235 tokens)
+    i8In = !streamNorm && gi8::width(C) && PAIR16 && heads <= 8 && (4 * Wd) % 32 == 0 && !mg::splitting(pair) && int8Tensor() &&
+           gi8::byWidth(C, [&](auto c) { constexpr int CW = decltype(c)::value;       // (a pair that fills the card with its blocks)
+             return smHolds(gi8::minBlocks<CW>(), gi8::smem<CW>()) && gi8::fills<CW>(pairs); });
   const unsigned char* wq8 = nullptr;
   T* norm = streamNorm || i8In ? nullptr : scratch<T>("grid.norm", pairs * C);
   float* raw = scratch<float>("grid.rawbias", pairs * heads);
   bool headMajor = false, normTransposed = false;
   if (i8In) {
     const std::string qk = qkvgWeight(pre, C, Wd, true), wb = paddedColumns(pre + ".pairBiasProjection", C, heads, 16);
-    wq8 = i8Packed(pre + ".gi8", gi8::packedBytes<256>(4 * Wd), [&](unsigned char* d) { gi8::pack<256>(Wh(qk), 4 * Wd, Wh(wb), d); });
     // (the bias of every pair first: a launch with an empty window does the LN and the bias step alone)
-    gi8::run<__nv_bfloat16, 256>(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), wq8, nullptr, raw, heads, n, false, 0, pairs, 0, 0, 4 * Wd);
+    gi8::byWidth(C, [&](auto c) { constexpr int CW = decltype(c)::value;
+      wq8 = i8Packed(pre + ".gi8", gi8::packedBytes<CW>(4 * Wd), [&](unsigned char* d) { gi8::pack<CW>(Wh(qk), 4 * Wd, Wh(wb), d); });
+      gi8::run<__nv_bfloat16, CW>(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), wq8, nullptr, raw, heads, n, false, 0, pairs, 0, 0, 4 * Wd);
+      return 0; });
   } else if (!streamNorm) {
     if constexpr (std::is_same_v<T, half>) {
       normTransposed = tr;
@@ -2052,8 +2055,10 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     }
     if (i8In) {
       if constexpr (std::is_same_v<T, half>)
-        gi8::run<__nv_bfloat16, 256>(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), wq8, qkvgOut, nullptr, heads, n, tr,
-                                     r0 * n, prs, r0 * n, r0 * n + prs, 4 * Wd);
+        gi8::byWidth(C, [&](auto c) { constexpr int CW = decltype(c)::value;
+          gi8::run<__nv_bfloat16, CW>(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), wq8, qkvgOut, nullptr, heads, n, tr,
+                                      r0 * n, prs, r0 * n, r0 * n + prs, 4 * Wd);
+          return 0; });
     } else linear<T, T>(act, qkvgOut, prs, C, 4 * Wd, qkvg);
     if (gateBias) addGateBiasK<T><<<blocks(prs * Wd), 256, 0, STREAM>>>(qkvgOut, gateBias, prs, Wd);
     if constexpr (std::is_same_v<T, half>) {
