@@ -1,0 +1,109 @@
+{
+ "af3-1brs-template": {
+  "plddt": 94.68,
+  "ptm": "0.9379",
+  "rmsd": 0.55
+ },
+ "af3-5caj-msa": {
+  "plddt": 95.44,
+  "ptm": "0.9515",
+  "rmsd": 2.031
+ },
+ "af3-5caj-template": {
+  "plddt": 94.9,
+  "ptm": "0.9503",
+  "rmsd": 0.485
+ },
+ "af3-6mrr": {
+  "plddt": 87.72,
+  "ptm": "0.7649",
+  "rmsd": 0.621
+ },
+ "af3-6mrr-gol-sep3": {
+  "ligand": 0.037,
+  "plddt": 90.2,
+  "ptm": "0.8502",
+  "rmsd": 1.52
+ },
+ "af3-dna-5cm": {
+  "ligand": 0.043,
+  "nucleic": 0.044,
+  "plddt": 93.83,
+  "ptm": "0.8120",
+  "rmsd": null
+ },
+ "af3-dna-duplex": {
+  "nucleic": 0.038,
+  "plddt": 93.41,
+  "ptm": "0.2051",
+  "rmsd": null
+ },
+ "af3-glycan": {
+  "ligand": 0.014,
+  "plddt": 45.81,
+  "ptm": "0.4160",
+  "rmsd": null
+ },
+ "af3-kitchen-sink": {
+  "ligand": 0.043,
+  "nucleic": 0.034,
+  "plddt": 85.21,
+  "ptm": "0.8881",
+  "rmsd": null
+ },
+ "boltz2-5caj-template": {
+  "plddt": 97.77,
+  "ptm": "0.9758",
+  "rmsd": 0.273
+ },
+ "boltz2-6mrr": {
+  "plddt": 96.53,
+  "ptm": "0.8109",
+  "rmsd": 0.577
+ },
+ "helico-5caj-contacts": {
+  "plddt": 90.75,
+  "ptm": "0.9321",
+  "rmsd": 1.398
+ },
+ "helico-6mrr": {
+  "plddt": 83.69,
+  "ptm": "0.7403",
+  "rmsd": 1.107
+ },
+ "intellifold2-6mrr": {
+  "plddt": 85.4,
+  "ptm": "0.7015",
+  "rmsd": 1.61
+ },
+ "mol1-6mrr": {
+  "plddt": 87.86,
+  "ptm": "0.8949",
+  "rmsd": 1.502
+ },
+ "openbind0-6mrr": {
+  "plddt": 83.39,
+  "ptm": "0.7864",
+  "rmsd": 1.75
+ },
+ "opendde-6mrr": {
+  "plddt": 89.57,
+  "ptm": "0.8723",
+  "rmsd": 0.828
+ },
+ "opendde_v2-6mrr": {
+  "plddt": 86.78,
+  "ptm": "0.8296",
+  "rmsd": 1.765
+ },
+ "protenix2-6mrr": {
+  "plddt": 87.98,
+  "ptm": "0.8823",
+  "rmsd": 1.509
+ },
+ "rosettafold3-6mrr": {
+  "plddt": 81.45,
+  "ptm": "0.8061",
+  "rmsd": 1.027
+ }
+}
