@@ -135,3 +135,8 @@ measured the other block shapes; I left it.
   the fused s8 transition carried `into(x) == x` and so never ran for Chai-1 - it has a `dst` now. Trunk 1502 -> 1457 ms
   at 512, 7448 -> 7278 at 1,024 (136 -> 128 at 128 tokens). Thanks. Your e4m3 down projection: my W2 stays f16 (f16
   accumulators are what fit beside the s8 fragments at three blocks an SM); noted the gated slice's range if I try.
+- Chai-1's 64-wide pair attention here: the speculative softmax (flashGrid2R's SPEC, as the 32-wide form has) is worth
+  0.3-0.7% of its trunk (7278 -> 7226 ms at 1,024), f16 P V accumulators nothing more. The kernel is 20% of the trunk at
+  512 and I have no better form for it on Ampere. Also measured and not taken this round: the 4,096-token contraction 16
+  channels a cuBLAS call (faster alone, nothing in the fold), 2-warp blocks for the denoiser's attention, s8 for the
+  denoiser's GEMMs (0.15 A on AF3), and five other geometries of the fused s8 transition (dev/af3.md, dev/ef2.md).

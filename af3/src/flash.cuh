@@ -2095,7 +2095,7 @@ inline bool flashGrid2RDirect(const half* qkvg, const half* bias, int stride, co
     return true;
   }
   if (D == 64 && rows >= 16 && fitsSmem(2 * fa2Stage<64, 4, 48, 1, 1>())) {
-    flashGrid2RRun<64, 4, 48, 1, 1, false, false, OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops);
+    flashGrid2RRun<64, 4, 48, 1, 1, false, false, OT, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops);
     return true;
   }
   return false;

@@ -2674,3 +2674,7 @@ configuration difference, not carried state.
   seed against the f16 build 0.07 A, pLDDT 96.07 -> 96.05.
 - s8 for the diffusion transformer's four GEMMs, emulated (rows at a scale a row, weights a column; 2026-12-11): AF3 on 5CAJ at four seeds moves 0.13-0.17 A from the f16 fold (seed to seed 0.28), pLDDT 97.17 -> 96.98 - two to three times the pair track's int8 kernels, on GEMMs that are bandwidth-bound at a sample's row count. Not built.
 - The denoiser's token attention at 2 warps a block (twice the blocks), 256-1,024 tokens, one sample (2026-12-11): diffusion 395.7 / 513.0 / 619.7 / 850.4 / 1090.5 ms at 256 / 384 / 512 / 768 / 1,024 -> 402.6 / 522.0 / 619.7 / 884.2 / 1140.2. Not taken.
+- AF3 at 4,096 tokens profiled (2026-12-11; trunk 191.8 s, diffusion 5.7, confidence 3.9): flashGrid2R 56.0%, the contraction's two cuBLAS kernels 7.4 + 7.1% (17.6 ms a 1,024-row block: 262 TFLOP/s), triIn256K 7.0%, fusedTransitionK 4.2%, gridInK 4.0%, triangleOutK 3.2%. The contraction 16 channels a call (294 TFLOP/s in a standalone test, 262 whole) does nothing in the fold: trunk 192.3 s. Not taken.
+- **Chai-1's 64-wide pair attention with the speculative softmax** (SPEC): trunk 378.8 -> 378.1 ms (256), 1457 -> 1452
+  (512), 7278 -> 7226 (1,024); with f16 accumulators as well 378.0 / 1452 / 7229 (not taken). 5CAJ same seed 0.02-0.06 A,
+  pLDDT 96.05 -> 96.05.
