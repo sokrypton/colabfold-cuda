@@ -715,8 +715,8 @@ inline half* transposed(const half* in, int R, int C) {
 }
 inline int smCount() { static const int s = [] { int d, n; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d)); return n; }(); return s; }
 
-// ---------------------------------------------------------------- host: the pair transition, from 256 x 256 rows on Hopper
-inline bool useTrans(size_t P, int I) { static const bool hopper = hopperKernels(); return hopper && I == TI && P >= (size_t)256 * 256; }
+// ---------------------------------------------------------------- host: the pair transition, from 64 x 64 rows on Hopper (tri90::use's floor)
+inline bool useTrans(size_t P, int I) { static const bool hopper = hopperKernels(); return hopper && I == TI && P >= (size_t)64 * 64; }
 // W1 [2 TI][CZ] e4m3 at `scale` (the largest power of two that keeps it in range), for transIn90K's W8
 __global__ void transW1e4K(const half* __restrict__ w, uint8_t* __restrict__ out, float scale, size_t n) {
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;

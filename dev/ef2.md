@@ -887,3 +887,27 @@ nothing.
 139 ms), `flash90K` with half-size key tiles (3%), and this. The fill benchmark is a ceiling for a block that does nothing
 else, not what these kernels wait on; whatever the ~20 ms "with everything removed" is, it is not the weight's bytes. Not
 understood. Do not design from that number.
+
+## 🔴 The Hopper trunk kernels from 64 tokens, not 256 (2026-12-12): the trunk 2.2-2.4x faster under 256 residues
+
+`tri90::use` and `useTrans` said "from 256 tokens", a floor nobody had measured below - and every fold under 256 residues, the
+commonest sizes, took the old kernels. On a GH200, warm trunk ms, before -> the floor at 64 (e4m3 triangle input):
+
+| residues | 80 | 96 | 128 | 160 | 192 | 224 | 248 |
+|---|---|---|---|---|---|---|---|
+| before | 22.6 | 23.5 | 25.5 | 42.6 | 62.7 | 69.7 | 84.4 |
+| now | 10.1 | 10.4 | 10.9 | 18.9 | 26.7 | 29.0 | 35.3 |
+
+Under ~80 tokens the fused bf16 trunk is not taken at all (`fused256MinTokens`) and nothing changes. The gate passes on the
+unchanged baseline (its cases are these sizes: 1qys 83.95 -> 84.00, 1brs-complex 94.43 -> 94.48). `--no-fp8` under 256 is the
+f16 forms of the same kernels: 0.01-0.2 A from the old path. (The sampler is ~100 ms at these sizes, so a 128-residue fold is
+~127 -> ~113 ms.)
+
+**...and the s8 triangle input is the DEFAULT now (ESMFold2's build; `EF2_TRI_I8=0` for e4m3).** The small sizes brought a
+case that 5CAJ and the TIM dimer were not: barnase-barstar from its two sequences alone (218 residues, a weak interface,
+pLDDT 76.9 exact). Same seed, three seeds, pLDDT: exact 76.73 / 76.91 / 76.93; the e4m3 forms 74.49 / 74.46 / 74.20 (**-2.4**,
+and the complex placed 0.7-16 A away); with the gate product f16 the same; with the s8 triangle input 75.95 / 76.17 / 76.04
+(-0.8). So the input kernel's e4m3 WEIGHTS are what an uncertain fold feels - the first per-form table was right - and two
+points is past the one point accepted. s8 costs 5% of the trunk (10.9 -> 12.3 ms at 128 residues, 35.7 -> 38.5 at 256, 144.5 ->
+152 at 512, 614 -> 637 at 1,024) and reads 0.08 A / -0.01 pLDDT on 5CAJ. Protenix-2 and Chai-1 keep e4m3 (0.03-0.06 A there,
+and s8 costs their trunks 3.5%).

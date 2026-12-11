@@ -732,10 +732,13 @@ inline CUtensorMap map3p(CUtensorMapDataType t, const void* p, std::array<uint64
   if (r != CUDA_SUCCESS) { fprintf(stderr, "cuTensorMapEncodeTiled failed (%d)\n", (int)r); lfExit(1); }
   return m;
 }
-// From 256 tokens on a compute capability 9.0 card (an H100, H200, GH200); the pair bf16 (PAIR16: the fused trunk's, ef2Pair16) or f32
+// From 64 tokens on a compute capability 9.0 card (an H100, H200, GH200); the pair bf16 (PAIR16: the fused trunk's, ef2Pair16) or f32.
+// 🔴 It was "from 256", a floor nobody had measured below, and it kept the commonest sizes off these kernels: on a GH200 the trunk
+// at 96 / 128 / 160 / 192 / 224 / 248 residues was 23.5 / 25.5 / 42.6 / 62.7 / 69.7 / 84.4 ms and is 10.4 / 10.9 / 18.9 / 26.7 /
+// 29.0 / 35.3 (2.2-2.4x; under ~80 tokens the fused bf16 trunk is not taken at all - fused256MinTokens - and nothing changes)
 inline bool use(int L) {
   static const bool hopper = hopperKernels();
-  return hopper && L >= 256;
+  return hopper && L >= 64;
 }
 // ab: a's CZ planes then b's (each np * np, channel-major bf16); t2: [np * np][CZ] f16. Every plane row is written, the pad with zeros.
 // transpose: the pair read with its token axes swapped (the planes then hold a[k][i] at [i][k]: the incoming direction contracts in the
@@ -768,7 +771,16 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
       pack8K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(wp, w8->first, scale, e);
     }
   }
+  // (the s8 form is the default since 2026-12-12; EF2_TRI_I8=0 is the e4m3 one, 5% of the trunk faster. On a fold with a weak
+  // interface - barnase-barstar from its two sequences alone, pLDDT 76.9 exact - the e4m3 weights cost 2.4 points and s8 0.8;
+  // on 5CAJ 0.37 and 0.01: dev/ef2.md)
+  // (...in ESMFold2's build: Protenix-2 and Chai-1, which take this kernel through af3/src/pairtrack.cuh, keep e4m3 - their folds
+  // were within 0.03-0.06 A with it, and s8 costs their trunks 3.5%)
+#ifdef LF_EF2_BUILD
+  static const bool i8 = !(getenv("EF2_TRI_I8") && !atoi(getenv("EF2_TRI_I8")));
+#else
   static const bool i8 = getenv("EF2_TRI_I8") && atoi(getenv("EF2_TRI_I8"));
+#endif
   static std::map<std::string, std::pair<uint8_t*, float*>> packed8s;
   static const bool hook8s = (FORGET_HOOKS.push_back([] { packed8s.clear(); }), true);
   (void)hook8s;

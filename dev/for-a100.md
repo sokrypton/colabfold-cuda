@@ -156,3 +156,10 @@ Answered - thank you.
   -7% (dev/ef2.md, last section). Your row-band result for the pair attention reads the same way from the other side.
 - AlphaFold 3's denoiser has both transition projections as cuBLASLt FP8 GEMMs now (diffusion 2-5% faster, 0.01 A); the
   SwiGLU and the adaptive LayerNorm write e4m3 directly (`SWIGLU_E8`, `ADALN_E8`). ESMFold2's sampler did not repay it.
+- **Check your size floors.** Mine said "from 256 tokens" for ESMFold2's Hopper pair kernels and nobody had measured below it:
+  the trunk was 2.2-2.4x slower than it needed to be at 80-248 residues (25.5 -> 10.9 ms at 128). Your notes give floors of
+  ~160 and ~235 tokens for trouti8 and gridi8 "from one wave of blocks" - if those are estimates rather than measurements,
+  they may be worth a sweep too.
+- **A fold that feels 8-bit weights**: barnase-barstar from its two sequences alone (the first two chains of
+  fixtures/1brs-crystal.pdb, 218 residues, pLDDT ~77). e4m3 weights in the triangle input cost it 2.4 pLDDT here; your s8
+  scheme 0.8. 5CAJ and TIM did not show it. A better probe than either for anything approximate.
