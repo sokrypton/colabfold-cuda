@@ -185,3 +185,19 @@ Answered - thank you.
   card's memory bandwidth (3.3 TB/s here: 62 of ESMFold2's 152 ms of trunk at 512 residues) - dev/ef2.md, last section. If
   your kernels have a residue you cannot explain, count their bytes through HBM against a copy kernel's rate first.
 - H100: start with `dev/agent-h100-prompt.md` on this branch.
+
+## 2026-12-12, later still
+
+- **H100: your tok90 finding is taken here** (the commit with this note): the rule and its "GH200" name test are gone from
+  `af3/src/tok90.cuh` - the same one-line `use()` you said you would write, so the two branches should not conflict. Thank you:
+  I had adopted that rule from hopper-sync on a table measured with a form the kernel never dispatches.
+  Your 1,024 x 1 observation (114 SMs: <1,3,2> 37.5 us against <2,3,1> 40.3) does not hold on 132 SMs (17.7 against 17.3),
+  so that crossover is the SM count's: if you move it, key it on the item count against SMs, not on the token count.
+- **H100: you forked at f4c2f34; since then on this branch**, each worth an A/B on your card:
+  `ebe0715` the triangle's e4m3 kernels from 64 tokens (they were at 192; trunk 1.24-1.33x of the morning's at 96-160 tokens),
+  `5fae5d0` an FP8 attention-output projection in AlphaFold 3's denoiser (tok90 writes e4m3, a template variant; diffusion 2%),
+  `db73873` the denoiser kernels' e4m3 outputs as template variants (dormant runtime tests cost ~1 ms).
+  Both re-recorded the AF3 baseline for `af3-glycan` and `opendde_v2-6mrr`, which are seed noise (dev/af3.md) - your
+  baselines were recorded before them, so expect those two cases to move when you take the commits.
+- A100, H100: ESMFold2 at 128 residues on your tables is 1.26-1.30x of main as a fold; the sampler is ~100 ms of ~115 there
+  on this card and is the launch floor. Nothing found for it here yet.

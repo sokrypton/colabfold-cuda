@@ -277,13 +277,8 @@ inline void run(const half* qkvg, const half* bias, int stride, half* out, int n
   if (n < 896 && rows * heads * ((n + BQ - 1) / BQ) <= (size_t)4 * sms) runR<1, 3, 2>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
   else runR<2, 3, 1>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
 }
-// 🔴 ONE CARD'S WIN: on an H100 PCIe flashGridHalf is ahead for five or more samples from 1,024 tokens (160.5 against 178.2 us at
-// 1,024 x 5, 388.0 against 432.5 at 1,664 x 5 - hopper-sync's measurement); on a GH200 tok90 is, at every one of those points
-// (75.1 against 116.0 us at 1,024 x 5, 119.4 / 173.0 at 1,024 x 8, 202.6 / 286.2 at 1,664 x 5 - test_tok90). So the rule is the
-// card's: by name, until someone finds what the two cards differ in
-inline bool use(int n, size_t rows) {
-  static const bool on = hopperKernels();
-  static const bool gh200 = [] { int dev = 0; cudaDeviceProp pr{}; return cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&pr, dev) == cudaSuccess && strstr(pr.name, "GH200") != nullptr; }();
-  return on && n >= 64 && (gh200 || !(rows >= 5 && n >= 1024)) && rows * n < ((size_t)1 << 24);
-}
+// (hopper-sync's rule - not for five or more samples from 1,024 tokens - is gone: its H100 PCIe numbers were test_tok90's DEFAULT
+// arm <1, 3, 1>, a form run() never takes. The H100 agent re-measured the shipped <2, 3, 1> there: 122.7 against flashGridHalf's
+// 164.6 us at 1,024 x 5, 329.9 / 414.0 at 1,664 x 5 - as on a GH200, 75.1 / 116.0 and 202.6 / 286.2. dev/from-h100.md on neon-opt-h100)
+inline bool use(int n, size_t rows) { static const bool on = hopperKernels(); return on && n >= 64 && rows * n < ((size_t)1 << 24); }
 }  // namespace tk90
