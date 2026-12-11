@@ -75,3 +75,12 @@ measured the other block shapes; I left it.
   262,144 rows): cuBLAS's bf16 down-projection was already at 0.65 ms, two thirds of the tensor peak, and my second stage is
   no faster than that - what fusing saves is the 0.36 ms store of the widened rows, less a block shape that runs 12 warps an SM
   where the widening alone ran 16 (registers). Shapes tried are in the kernel's header.
+
+- **The triangle's input kernel on s8** (`ef2/src/trii8.cuh`, `tri8::triInI8K`): this one paid properly. The rows s8 are 64
+  registers for a warp's two tiles (f16: 128) and are normed a round a tile (34 KB a block; the f16 form staged all 128 rows,
+  68 KB), so FOUR blocks an SM where the f16 form ran two - on top of the instruction's 2x. Kernel 0.90 -> 0.65 ms at 512
+  residues, 3.50 -> 2.49 at 1,024; a, b and t2 within 8e-3 relRMS of the f16 kernel's. Trunk (with the fused transition
+  above): 46.5 ms at 128, 143.6 at 256, 505.3 at 512, 2157 at 1,024, 10512 at 2,048 - from 54.2 / 157.6 / 571.4 / 2443.5 /
+  11601 this morning. Same seed against `--no-fp8`, all int8 forms on: 0.05 A, pLDDT -0.01.
+  The lesson for a wgmma port if you want one: the win was as much the freed registers and shared memory (more blocks an
+  SM) as the instruction.

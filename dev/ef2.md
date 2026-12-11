@@ -785,3 +785,11 @@ compute capability 8.0 to 8.8; `--no-fp8` turns it off with the FP8 forms) is th
   passes on the unchanged baseline. Taken where an SM holds two 76 KB blocks; an sm_86 card keeps the two-kernel form.
   `ef2/test_transi8f.cu` is its standalone test. Measured and lost on the way: an s8 small-M GEMM for the sampler's token
   blocks (0.24-0.62x cuBLAS f16; those GEMMs are not bound by their weights' bytes).
+
+- **The triangle's input kernel on the INT8 tensor cores** (2026-12-11, `ef2/src/trii8.cuh`): LN, the projection and its
+  gate and the gating linear with the rows s8 at a scale a row and the weight tiles s8 at a scale an output column. 128
+  registers and 34 KB a block: four blocks an SM (the f16 two-tile form: two). Kernel 0.90 -> 0.65 ms at 512 residues,
+  3.50 -> 2.49 at 1,024 (`ef2/test_trii8.cu`: a, b, t2 within 8e-3). Trunk 49.2 -> 46.5 ms at 128, 152.9 -> 143.6 at 256,
+  556.7 -> 505.3 at 512, 2363.9 -> 2156.9 at 1,024, 11340 -> 10512 at 2,048. Six seeds of 5CAJ against `--no-fp8`: 0.05 A,
+  pLDDT -0.01; `ef2/gate.py` passes on the unchanged baseline. The plain form only: the blocked (big-input) paths and
+  sm_86 cards keep triIn256K.
