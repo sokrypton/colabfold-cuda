@@ -687,9 +687,7 @@ inline void transition(float* pair, size_t P, const std::string& Tn) {
     auto& w = packed8[Tn];
     if (!w.first) {
       const size_t e = (size_t)2 * TI * CZ;
-      std::vector<half> h(e);
-      CK(cudaMemcpyAsync(h.data(), wp.first, e * 2, cudaMemcpyDeviceToHost, STREAM)); CK(cudaStreamSynchronize(STREAM));
-      float mx = 0.f; for (half v : h) mx = std::max(mx, fabsf(__half2float(v)));
+      const float mx = absMaxH(wp.first, e);
       w.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
       w.first = wpool<uint8_t>(e);
       transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(wp.first, w.first, w.second, e);
