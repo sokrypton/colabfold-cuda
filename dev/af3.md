@@ -2704,3 +2704,6 @@ configuration difference, not carried state.
   5448 at 512, 30,338 -> 29,920 at 1,024. Ten other geometries measured behind it (flash.cuh's comment). Not byte-identical
   (the sums' order): Chai-1 on 5CAJ same seed 0.02 / 0.05 / 0.33 / 0.01 A, pLDDT 96.05 -> 96.07. Both gates pass.
 - The fused INT8 transition at 128 channels (AF3's own pair; a scratch copy of ti8f at C = 128, 2026-12-11): 0.596 ms a 262,144 rows against fusedTransitionK's ~0.66 in the fold, the update's relRMS from float64 8.7e-2 (2.4e-2 class at 256 channels). Not built.
+- The 32-wide pair attention's geometry again (2026-12-11, Protenix-2's trunk at 512 / 1,024 tokens, `<32, 2, 48, 2, 2>` 2,073 /
+  10,163 ms): `<4, 48, 2, 1>` 2,117 / 10,432, `<4, 32, 2, 1>` (the 64-wide form's winner) 2,115 / 10,527, `<2, 32, 2, 2>` 2,087 /
+  10,301, `<2, 64, 2, 2>` 2,066 / 10,143 (inside the drift). Nothing taken.
