@@ -1963,6 +1963,13 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
     uint8_t* kv8 = f8 ? scratch<uint8_t>("fatt.kv8", pairs * 2 * Wp) : nullptr;
     // (sm_12x: V written straight into flash8's transposed form, no fp8VtK pass - the same bytes)
     uint8_t* vt8 = f8 && ccMajor() == 12 ? scratch<uint8_t>("attn.vt8", (size_t)L * Wp * ((L + 63) / 64 * 64)) : nullptr;
+    // (a Hopper card, all three kernels its own: the gate made by the output kernel - af3/src/flash90.cuh's GATE_OUT, as
+    // AlphaFold 3's pair stack arms it)
+    // (a cold fold of four passes: 118.6 -> 109.8 ms at 256 residues, 436 -> 409 at 512, 2,082 -> 1,995 at 1,024; 5CAJ with its
+    // alignment pLDDT 95.89 / 95.87, 0.02 A away)
+    static const bool gateOutOn = hopperKernels();
+    fl90::GATE_OUT = fl90::GateOut{};
+    fl90::GATE_OUT.want = gateOutOn && !f8 && PAIR16 && !mask && H == 4 && w.Dp == 32 && L >= 192;
     if (!f8p::gridIn8(A + "#" + std::to_string(blk), pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, 0, pairs, tr, Wb, bias, H, stride, tr, kv8, vt8, C, 4 * Wp))
       if (!gridInSets(pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, pairs, tr, Wb, bias, H, stride, kv8, C, 4 * Wp, tr))
         gridInRaw<C>(pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, 0, pairs, tr, Wb, bias, H, stride, tr, kv8, ccMajor() == 12, vt8);
@@ -1976,6 +1983,8 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
     // candidates found none without it)
     if (!tr && !PAIR16 && ccMajor() != 12) ltGemm(o, w.out, pair, false, pairs, Wp, C, ob, false, 1.f);
     else gridOutRaw<C>(o, w.out, ob, pair, L, 0, pairs, tr, true, true);
+    if (fl90::GATE_OUT.in && !fl90::GATE_OUT.out) { fprintf(stderr, "triangle attention: gin90 wrote no gate and no kernel after it made one\n"); lfExit(1); }
+    fl90::GATE_OUT = fl90::GateOut{};
     return;
   }
   {   // the bias, all of it before any row is attended (and before any is written): LN + the 16-column
