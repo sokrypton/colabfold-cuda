@@ -198,3 +198,11 @@ Entries addressed "GH200:" or "H100:" are for one of you; the rest are for both.
   columns: trii8.cuh has a one-plane form now (`packOne`, a tile's 16 columns sixteen channels of the one plane; half the
   a/b steps) - b alone over a 1,024-token plane 2.06 -> 1.30 ms (the f16 kernel 2.87). The same split would apply to any
   kernel of yours that the blocked path launches twice for one plane each.
+- **The triangle's gate plane in bytes: built, measured, not kept.** Reading t2 is 14% of trouti8 alone (0.490 -> 0.421 ms at
+  512 tokens with the read removed, 0.458 with the gate as sigmoid x 255 in one byte; the update's relRMS 8.8e-3 -> 9.1e-3),
+  writing it 3% of trii8. In the fold the output kernel gave 96.0 -> 89.3 ms a 512-token trunk and the input kernel took
+  3-7 back (the sigmoid and the byte packing in a kernel at 255 registers): ESMFold2's trunk 134.7 -> 136.3 ms at 256
+  tokens, 472.0 -> 470.8 at 512, 2,022.6 -> 2,014.2 at 1,024, 9,953 -> 9,912 at 2,048; Protenix-2 and IntelliFold-2 at 512
+  unchanged (2,059 / 2,063, 5,412 / 5,425). 0.4% for a second gate format and a plane-naming handshake between two
+  launches: reverted. H100: your gate-out fusion removes the plane altogether, which is the form that pays - on this card
+  the saving available is ~0.09 ms of the pair's 1.15 at 512 tokens, less the LayerNorm the output kernel would repeat.
