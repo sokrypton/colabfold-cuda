@@ -833,3 +833,22 @@ targets; the gate's other cases are under 256 tokens and do not run these kernel
 (same seed against `--no-fp8`, pLDDT): x1 -0.98, x2 -0.55, **x4 -0.03**, x8 -0.31, x16 -1.04, every one within 0.08-0.12 A -
 small values lost below 2^-6 on one side, clipping on the other, and a smooth optimum between. The baseline's 5caj is re-recorded
 (pLDDT 89.73 -> 90.90, `--no-fp8` 90.9).
+
+## The output kernel's GATE product on e4m3 (2026-12-12): trunk another 3-4%
+
+`triOutG90K<E8M>`: bit 0 puts the gate's product (LN_in(z) W_og, under a sigmoid) on e4m3 - the raw pair fragments through
+`ln_regs8` as the input kernel's W8 does, W_og e4m3 in 8 KB blocks (`pack8K`) - and bit 1 the projection's (LN_c(X) W_o).
+The ceiling measured first (half of both f16 chains, timing only) was 140.4 / 603.8 ms at 512 / 1,024.
+
+| | trunk 512 / 1,024 | 5CAJ, six seeds, against `--no-fp8` | TIM dimer |
+|---|---|---|---|
+| neither (before) | 147.9 / 640 ms | 0.08 A, pLDDT -0.03 | 0.09 A, -0.52 |
+| **the gate (shipped where the FP8 forms are on)** | **142.4 / 611** | 0.07 A, -0.37 | 0.06 A, -0.48 |
+| the projection | 146.9 / 631 | 0.20 A, -0.88 | |
+| both (`EF2_OUT8=3`) | 139.2 / 601 | 0.28 A, -0.98 | 0.07 A, -0.51 |
+
+The gate is two thirds of the time and a third of the cost, so it alone ships (`EF2_OUT8=0` is the f16 kernel). What costs
+in the projection is its OPERAND, not its weights: W_og, W_o or both rounded through e4m3 inside the f16 kernel read
+-0.06 / -0.11 / +0.01 pLDDT at 0.12-0.14 A. The gate baseline's 5caj re-recorded again (90.90 -> 90.53; RMSD 1.897 -> 1.842).
+Whole trunk since this morning: 37.8 / 155 / 668 -> 36.0 / 143.5 / 616 ms at 256 / 512 / 1,024. Protenix-2 891 -> 882 ms
+at 512, Chai-1 758 -> 751; both within 0.04 A of their first folds.

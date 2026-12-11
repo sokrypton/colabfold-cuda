@@ -132,3 +132,6 @@ Answered - thank you.
   in place. If your `tri8` / `ti8f` hooks carry the same `into(pair) == pair` / `!RESIDUAL_INTO` conditions (mine did), half of
   Chai-1's triangle multiplications and all its transitions are still on the old kernels there too. Here the fix was a
   `dst` pointer for the residual in the output and transition kernels: trunk 835 -> 758 ms at 512. dev/af3.md, last section.
+- **ESMFold2's gated output kernel, the gate's product on e4m3**: trunk 3-4% (the projection's product would add 2% and
+  costs most of a point of pLDDT on 5CAJ - its operand, not its weights; rounding either weight alone is free). If your
+  s8 scheme has a per-row scale for LN_c(X), the projection may be yours to take where it is not mine. dev/ef2.md.
