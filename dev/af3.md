@@ -2698,3 +2698,8 @@ configuration difference, not carried state.
   (IntelliFold-2 at the range's ends, the three 512-channel INT8 kernels together: trunk 508.0 -> 499.7 ms at 128 tokens, 176,693 -> 157,825 ms at 2,048.)
   (and the 512-channel triangle output from half a block an SM, not 1.5: alone 1.11x of the f16 form at 96 tokens, 1.38x at 128; IntelliFold-2's trunk 499.7 -> 476.7 ms at 128 tokens. Both gates pass.)
 - A 64-row-block (2-warp) form of the INT8 triangle output for pairs under the 256-channel floor (2026-12-11): 0.80x of the f16 form at 96 tokens, 0.87x at 128, 0.98x at 144 - the f16 form's small-pair path (0.045 ms at 128 tokens) is not beaten. Not kept.
+- The 64-wide pair attention's geometry (2026-12-11; Chai-1, IntelliFold-2): flashGrid2R<64, 4, 32, 2, 1> - two query tiles a
+  warp over 32-key tiles - for <64, 4, 48, 1, 1>. Chai-1's trunk 128.6 -> 129.0 ms at 128 tokens, 378.1 -> 375.9 at 256,
+  1452 -> 1427 at 512, 7227 -> 6944 at 1,024, 45,010 -> 42,678 at 2,048; IntelliFold-2's 1394.8 -> 1398.3 at 256, 5476 ->
+  5448 at 512, 30,338 -> 29,920 at 1,024. Ten other geometries measured behind it (flash.cuh's comment). Not byte-identical
+  (the sums' order): Chai-1 on 5CAJ same seed 0.02 / 0.05 / 0.33 / 0.01 A, pLDDT 96.05 -> 96.07. Both gates pass.

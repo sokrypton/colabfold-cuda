@@ -156,3 +156,6 @@ measured the other block shapes; I left it.
   exp or P V) is 1% slower - almost no tile qualifies, the pair attention is diffuse; and running the attention's three
   kernels in row bands that keep q/k/v/gate in L2 is 10-38% slower, so a kernel fused a row block to save that traffic was
   not built.
+- The 64-wide pair attention (Chai-1, IntelliFold-2) on Ampere is now `flashGrid2R<64, 4, 32, 2, 1>`: two query tiles a warp
+  over 32-key tiles, 2-5% of Chai-1's trunk from 512 tokens. Your flash90 form replaces it on Hopper, but if any path there
+  still falls to flashGrid2R at D = 64 it now gets this geometry.

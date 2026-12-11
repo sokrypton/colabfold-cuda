@@ -2094,8 +2094,12 @@ inline bool flashGrid2RDirect(const half* qkvg, const half* bias, int stride, co
       flashGrid2RRun<32, 2, 48, 2, 2, false, false, OT, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops);
     return true;
   }
-  if (D == 64 && rows >= 16 && fitsSmem(2 * fa2Stage<64, 4, 48, 1, 1>())) {
-    flashGrid2RRun<64, 4, 48, 1, 1, false, false, OT, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops);
+  // (64 wide - Chai-1, IntelliFold-2: two query tiles a warp over 32-key tiles. Chai-1's trunk against <4, 48, 1, 1>: 378.1 ->
+  // 375.9 ms at 256 tokens, 1452 -> 1427 at 512, 7227 -> 6944 at 1,024; <4, 48, 2, 1> 1440 and 7054, <4, 32, 1, 1> 1447 and
+  // 7160, <2, 32, 2, 2> 1446 and 7066, <2, 48, 2, 2> 1451 and 7163; behind: <4, 64, 1, 1>, <4, 16, 2, 1>, <4, 48, 2, 2>,
+  // <2, 48, 2, 1>, <4, 32, 3, 1> and <4, 32, 4, 1>)
+  if (D == 64 && rows >= 16 && fitsSmem(2 * fa2Stage<64, 4, 32, 2, 1>())) {
+    flashGrid2RRun<64, 4, 32, 2, 1, false, false, OT, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops);
     return true;
   }
   return false;
