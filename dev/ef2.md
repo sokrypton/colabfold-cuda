@@ -863,3 +863,11 @@ three quarters of the card's 8-bit peak. What is left of it is the LayerNorm, th
 is the tensor cores' now. The sampler (146 ms at 512, as large as the trunk) is small kernels at their launch floor - 6.5 us
 for a 512 x 768 x 3,072 GEMM - and its row-local chain cannot be fused without giving up the columns' parallelism at these
 row counts (four 64-row tiles for 132 SMs).
+
+## Not taken: the sampler's down projection as an FP8 GEMM (2026-12-12)
+
+AlphaFold 3's denoiser took this for 1% of a fold (af3/src/diffusion.cuh; dev/af3.md). The same in the sampler's token blocks
+(`swigluRowsHK` writing e4m3, cuBLASLt's FP8 GEMM into `o`) is worth 1-2 ms of the sampler at any length (112.6 -> 111.6 ms at
+256 residues, 145.8 -> 144.1 at 512, 211.8 -> 210.9 at 1,024) - twelve blocks a step where AlphaFold 3 has twenty-four, and 138
+steps - and as first written it was wrong as well (the folds 167 A apart: a layout not run down). Half a percent of a fold is
+not worth an approximation in the sampler; reverted.
