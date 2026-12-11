@@ -852,3 +852,14 @@ in the projection is its OPERAND, not its weights: W_og, W_o or both rounded thr
 -0.06 / -0.11 / +0.01 pLDDT at 0.12-0.14 A. The gate baseline's 5caj re-recorded again (90.90 -> 90.53; RMSD 1.897 -> 1.842).
 Whole trunk since this morning: 37.8 / 155 / 668 -> 36.0 / 143.5 / 616 ms at 256 / 512 / 1,024. Protenix-2 891 -> 882 ms
 at 512, Chai-1 758 -> 751; both within 0.04 A of their first folds.
+
+## Where the trunk stands after the e4m3 forms (2026-12-12), so nobody measures it again
+
+At 512 / 1,024 residues the trunk is 143.5 / 616 ms: the transition 30%, the triangle's input 26%, its gated output 26%, the
+FP8 contraction 16% (cuBLASLt, 1,040 TOP/s at 1,024 - 55% of the e4m3 peak; no hand kernel tried against it). The transition
+taken apart, timing only: without its SiLU 140.2 / 601.8 (the special functions are 2%); with one of its two up chains and
+half its down products gone 129.1 / 559.6 - so its products are ~28 of its ~40 ms at 512, 412 GFLOP a call at ~1,400 TOP/s,
+three quarters of the card's 8-bit peak. What is left of it is the LayerNorm, the conversions and the residual: the kernel
+is the tensor cores' now. The sampler (146 ms at 512, as large as the trunk) is small kernels at their launch floor - 6.5 us
+for a 512 x 768 x 3,072 GEMM - and its row-local chain cannot be fused without giving up the columns' parallelism at these
+row counts (four 64-row tiles for 132 SMs).
