@@ -2872,5 +2872,10 @@ nothing; a fourth ring stage could not help. And what is left, in bytes:
   net ~150-200 MB an attention, ~0.05 ms, ~20-25 ms of a 700 ms fold at 512 tokens, to ~768 tokens (a head's K and V are 128 B
   a key). My earlier "4%, not 10%" was the right size for the wrong reason (I counted shared-memory traffic).
 - **q and k e4m3, v f16** (the emulation: q, k, v through e4m3 are 0.01-0.02 A; P is not free, so V stays): a third of
-  qkvg's bytes, written and read - ~130 MB an attention, ~15 ms a fold.
+  qkvg's bytes, written and read - ~130 MB an attention, ~15 ms a fold. Checked for whoever builds it:
+  `wgmma ... m64n64k32.f16.e4m3.e4m3` assembles and runs (flash90's f16 scores seeded from the bias can stay as they are);
+  K goes in as a 2 KB tile of 32-byte rows under the 32B swizzle (the 16-wide form's `desc32`); the two scales must
+  multiply to one because the bias seeds the accumulators unscaled - K x4 and Q x1/4 keep both in e4m3's normal range
+  (x16 on K was used in the emulation without clipping); q can stay f16 in memory and be converted in the registers where
+  its bias and scale are already applied, which is half the saving (~6 ms) for a third of the work.
 Neither built yet.
