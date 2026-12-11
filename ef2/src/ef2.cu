@@ -449,7 +449,9 @@ static int foldInput(const Opts& o, bool warm) {
       });
     };
   }
+  if (profile) { prof::start(); }               // (--profile: the sampler's kernels, a second table - the A100 branch's 4714700)
   std::vector<float> coords = sample(dn, sampler, seed, &stepsRun);
+  if (profile) { CK(cudaStreamSynchronize(STREAM)); prof::stop(25); }
   FRAME_HOOK = nullptr;
   if (!FRAMES_DIR.empty()) TAP().drain();
   mem("sampler");

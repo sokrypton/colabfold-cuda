@@ -28,6 +28,7 @@ template <int R, int NST, int D = 32> struct Lay {
   static constexpr int THREADS = R * 128 + 32;
 };
 static_assert(Lay<4, 3>::BYTES <= 232448, "flash90 shared memory");
+static_assert(Lay<2, 3, 64>::BYTES <= 232448, "flash90 shared memory, 64-wide heads");
 
 // The gate taken OUT of the attention, for a chunk whose three kernels are all Hopper's: the caller arms `want`; gin90 then writes no
 // gate quarter (a quarter of qkvg's bytes, and of its own products) and says so (`in`, leaving what the gate is made of); flash90
@@ -97,6 +98,15 @@ FL90_DEVI void mmaO(float (&d)[16], const uint32_t* a, uint64_t b) {
   asm volatile("wgmma.mma_async.sync.aligned.m64n32k16.f32.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, {%16,%17,%18,%19}, %20, 1, 1, 1, 1;\n"
                : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]),
                  "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+}
+// O[64 x 64, f32] += P[64 x 16 f16, registers] V[16 x 64 f16, N-major] (a 64-wide head: chai-1's)
+FL90_DEVI void mmaO64(float* d, const uint32_t* a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, "
+               "{%32,%33,%34,%35}, %36, 1, 1, 1, 1;\n"
+               : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]),
+                 "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]),
+                 "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
 }
 // O[64 x 16, f32] += P[64 x 16 f16, registers] V[16 x 16 f16, N-major] (a 16-wide head)
@@ -213,9 +223,9 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
       gb[et] = *reinterpret_cast<const uint32_t*>(Qs + BQ * D + (ql + 8) * D + e);
     }
     if (lane == 0) barArrive(qEmpty + (k & 1));
-    float o[16], l[4];
+    float o[D / 2 < 16 ? 16 : D / 2], l[4];
 #pragma unroll
-    for (int i = 0; i < 16; ++i) o[i] = 0.f;
+    for (int i = 0; i < (D / 2 < 16 ? 16 : D / 2); ++i) o[i] = 0.f;
 #pragma unroll
     for (int i = 0; i < 4; ++i) l[i] = 0.f;
     float mx0 = -INFINITY, mx1 = -INFINITY;
@@ -242,7 +252,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
       fenceR(S);
       wgFence();
 #pragma unroll
-      for (int ks = 0; ks < D / 16; ++ks) mmaS(S, qa[ks], D == 32 ? desc64(kS + ks * 32) : desc32(kS + ks * 32));
+      for (int ks = 0; ks < D / 16; ++ks) mmaS(S, qa[ks], D == 64 ? desc128(kS + ks * 32) : D == 32 ? desc64(kS + ks * 32) : desc32(kS + ks * 32));
       wgCommit();
       wgWait0();
       fenceR(S);
@@ -281,7 +291,8 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
       wgFence();
 #pragma unroll
       for (int kk = 0; kk < 4; ++kk) {
-        if constexpr (D == 32) mmaO(o, S + 4 * kk, desc64(vS + kk * 1024)); else mmaO16(o, S + 4 * kk, desc32(vS + kk * 512));
+        if constexpr (D == 64) mmaO64(o, S + 4 * kk, desc128(vS + kk * 2048));
+        else if constexpr (D == 32) mmaO(o, S + 4 * kk, desc64(vS + kk * 1024)); else mmaO16(o, S + 4 * kk, desc32(vS + kk * 512));
         mmaL(l, S + 4 * kk, dOnes);
       }
       wgCommit();
@@ -342,7 +353,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
     Params p;
     const std::array<uint64_t, 3> dims = { (uint64_t)4 * W, (uint64_t)n, r };
     const std::array<uint64_t, 2> strides = { (uint64_t)4 * W * 2, (uint64_t)n * 4 * W * 2 };
-    p.mq = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W, dims, strides, { (uint32_t)D, 64, 1 }, D == 32 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_32B);
+    p.mq = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W, dims, strides, { (uint32_t)D, 64, 1 }, D == 64 ? CU_TENSOR_MAP_SWIZZLE_128B : D == 32 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_32B);
     p.mg = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W, dims, strides, { (uint32_t)D, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
     p.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                       { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -361,6 +372,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
 template <class OT, int D = 32>
 void run(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows, float scale, const float* qBias,
          size_t ors, size_t ops) {
-  runR<4, 3, OT, 1, D>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops);
+  // (64-wide heads - chai-1's: an 8 KB K or V tile, two rows a block)
+  if constexpr (D == 64) runR<2, 3, OT, 1, D>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops);
+  else runR<4, 3, OT, 1, D>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops);
 }
 }  // namespace fl90

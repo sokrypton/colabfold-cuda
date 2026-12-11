@@ -2082,6 +2082,12 @@ inline bool flashGrid2RDirect(const half* qkvg, const half* bias, int stride, co
       flashGrid2RRun<32, 2, 48, 2, 2, false, false, OT, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops);
     return true;
   }
+  // (a Hopper card: flash90.cuh's 64-wide form - chai-1's warm trunk on a GH200 174 -> 164 ms at 256 tokens, 749 -> 671 at 512,
+  // 5CAJ 0.02 A from the fold beside it)
+  if (D == 64 && rows >= 64 && fl90::use(n, rows)) {
+    fl90::run<OT, 64>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops);
+    return true;
+  }
   if (D == 64 && rows >= 16 && fitsSmem(2 * fa2Stage<64, 4, 48, 1, 1>())) {
     flashGrid2RRun<64, 4, 48, 1, 1, false, false, OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops);
     return true;

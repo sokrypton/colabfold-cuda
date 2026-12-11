@@ -72,8 +72,9 @@ T90_DEVI void chainSS8(float (&acc)[32], uint64_t da, uint64_t db) {
   chainSS8_(acc, (uint32_t)da, (uint32_t)(da >> 32), (uint32_t)db, (uint32_t)(db >> 32), std::make_integer_sequence<int, KS / 2>{});
 }
 // W8: the up-projections on e4m3 operands - the LayerNorm'd tile at x16 (a byte a channel: two slabs), W1 at a power-of-two scale, a
-// slice's a rows and b rows in ONE ring slot - at twice the tensor cores' rate; the down projection stays f16
-template <bool ZB, bool W8 = false>
+// slice's a rows and b rows in ONE ring slot - at twice the tensor cores' rate; the down projection e4m3 as well (below)
+// TIK: the hidden width (1,024; chai-1's 512) - a template parameter: as a kernel argument it cost ESMFold2's trunk 1%
+template <bool ZB, bool W8 = false, int TIK = TI>
 __global__ void __launch_bounds__(NTHR, 1) transIn90K(const __grid_constant__ TParams p) {
 #if LF_TRI90
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -97,24 +98,25 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90K(const __grid_constant__ TP
     setmaxnreg_dec<24>();
     if (warp == 0 && lane == 0) {
       constexpr int PER = W8 ? 2 : 3;
-      const uint32_t total = (uint32_t)nIter * NHC * PER;
+      constexpr int NHCr = TIK / BH, TIr = TIK;
+      const uint32_t total = (uint32_t)nIter * NHCr * PER;
       for (uint32_t w = 0; w < total; ++w) {
         const int s = w % T_NSLOT; const uint32_t u = w / T_NSLOT;
         if (u > 0) mbar_wait(wEmpty + s, (u - 1) & 1);
-        const int j = (w / PER) % NHC, h = w % PER;
+        const int j = (w / PER) % NHCr, h = w % PER;
         mbar_expect(wFull + s, (W8 && h == 1) ? T_SLOT / 2 : T_SLOT);      // (W8: W2's slice is [256 n][64 k] bytes)
         uint8_t* dst = sW + s * T_SLOT;
         if constexpr (W8) {
           if (h == 0) {                                   // a's [64 n][256 k] bytes (two chunks), then b's
 #pragma unroll
             for (int ab = 0; ab < 2; ++ab) {
-              tma_load_3d(dst + ab * 16384, &p.tm_w1, wFull + s, 0, ab * TI + 64 * j, 0);
-              tma_load_3d(dst + ab * 16384 + 8192, &p.tm_w1, wFull + s, 128, ab * TI + 64 * j, 0);
+              tma_load_3d(dst + ab * 16384, &p.tm_w1, wFull + s, 0, ab * TIr + 64 * j, 0);
+              tma_load_3d(dst + ab * 16384 + 8192, &p.tm_w1, wFull + s, 128, ab * TIr + 64 * j, 0);
             }
           } else tma_load_3d(dst, &p.tm_w2, wFull + s, 64 * j, 0, 0);
         } else if (h < 2) {                                      // [64 hidden (n)][256 ch (k)] as 4 chunks of 64 k
 #pragma unroll
-          for (int kc = 0; kc < 4; ++kc) tma_load_3d(dst + kc * 8192, &p.tm_w1, wFull + s, 64 * kc, h * TI + 64 * j, 0);
+          for (int kc = 0; kc < 4; ++kc) tma_load_3d(dst + kc * 8192, &p.tm_w1, wFull + s, 64 * kc, h * TIr + 64 * j, 0);
         } else {
           tma_load_3d(dst, &p.tm_w2, wFull + s, 64 * j, 0, 0);   // [256 ch (n)][64 hidden (k)]
         }
@@ -208,7 +210,7 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90K(const __grid_constant__ TP
     fence_regs(out);                                       //  serialises every wgmma of a kernel that does)
     if constexpr (W8) {
 #pragma unroll 1
-      for (int j = 0; j < NHC; ++j, w += 2) {
+      for (int j = 0; j < TIK / BH; ++j, w += 2) {
         const int s1 = w % T_NSLOT, s2 = (w + 1) % T_NSLOT;
         const uint32_t w1 = sW_u + s1 * T_SLOT, w2 = sW_u + s2 * T_SLOT;
 #pragma unroll
@@ -260,7 +262,7 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90K(const __grid_constant__ TP
       }
     } else {
 #pragma unroll 1
-    for (int j = 0; j < NHC; ++j, w += 3) {
+    for (int j = 0; j < TIK / BH; ++j, w += 3) {
       const int s1 = w % T_NSLOT, s2 = (w + 1) % T_NSLOT, s3 = (w + 2) % T_NSLOT;
       const uint32_t w1 = sW_u + s1 * T_SLOT, w2 = sW_u + s2 * T_SLOT, w3 = sW_u + s3 * T_SLOT;
 #pragma unroll
@@ -723,7 +725,7 @@ __global__ void transW1e4K(const half* __restrict__ w, uint8_t* __restrict__ out
   out[e] = *reinterpret_cast<const uint8_t*>(&v);
 }
 // W2 [CZ (n)][TI (k)] e4m3 at `scale`, a row's k in the order the kernel lays its gated slice (pack8K's)
-__global__ void transW2e4K(const half* __restrict__ w, uint8_t* __restrict__ out, float scale, size_t n) {
+__global__ void transW2e4K(const half* __restrict__ w, uint8_t* __restrict__ out, float scale, size_t n, int TI) {
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= n) return;
   const int pos = (int)(e % TI), step = pos >> 5, ww = pos & 31, hh = ww >> 4, t = (ww >> 2) & 3, j = ww & 3;
@@ -731,7 +733,7 @@ __global__ void transW2e4K(const half* __restrict__ w, uint8_t* __restrict__ out
   const __nv_fp8_e4m3 v(__half2float(w[e - pos + k]) * scale);
   out[e] = *reinterpret_cast<const uint8_t*>(&v);
 }
-inline void transition(float* pair, size_t P, const std::string& Tn, bool allowF8 = true, float* dst = nullptr) {
+inline void transition(float* pair, size_t P, const std::string& Tn, bool allowF8 = true, float* dst = nullptr, int TI = tri90::TI) {
   static std::map<std::string, std::pair<half*, half*>> packed;
   static const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
   (void)hook;
@@ -758,7 +760,7 @@ inline void transition(float* pair, size_t P, const std::string& Tn, bool allowF
       const float mx = absMaxH(wp.second, e);
       w2.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
       w2.first = wpool<uint8_t>(e);
-      transW2e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(wp.second, w2.first, w2.second, e);
+      transW2e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(wp.second, w2.first, w2.second, e, TI);
     }
     p.tm_w2 = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w2.first, {(uint64_t)TI, (uint64_t)CZ, 1}, {(uint64_t)TI, (uint64_t)CZ * TI}, {64, 256, 1}, CU_TENSOR_MAP_SWIZZLE_64B);
     p.inv2 = 1.f / (4.f * w2.second);
@@ -778,7 +780,10 @@ inline void transition(float* pair, size_t P, const std::string& Tn, bool allowF
     if (attrs.insert((const void*)kernel).second) smemAttrNamed(kernel, (size_t)T_SMEM, "tri90::transIn90K");
     kernel<<<grid, NTHR, T_SMEM, STREAM>>>(p);
   };
-  if (w8) launch(transIn90K<true, true>); else if (PAIR16) launch(transIn90K<true>); else launch(transIn90K<false>);
+  if (TI == 512) {                                         // (chai-1; a bf16 pair)
+    if (!PAIR16) { fprintf(stderr, "tri90::transition: a 512-wide hidden needs a bf16 pair\n"); lfExit(1); }
+    if (w8) launch(transIn90K<true, true, 512>); else launch(transIn90K<true, false, 512>);
+  } else if (w8) launch(transIn90K<true, true>); else if (PAIR16) launch(transIn90K<true>); else launch(transIn90K<false>);
 }
 // ---------------------------------------------------------------- host: the triangle's output kernel (prod: [CZ][Lp][Lp] bf16; t2 [Lp Lp][CZ])
 inline void triOut(const __nv_bfloat16* prod, const half* t2, float* pair, int L, int Lp, const std::string& Tn) {

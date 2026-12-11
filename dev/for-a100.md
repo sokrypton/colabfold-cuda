@@ -135,3 +135,5 @@ Answered - thank you.
 - **ESMFold2's gated output kernel, the gate's product on e4m3**: trunk 3-4% (the projection's product would add 2% and
   costs most of a point of pLDDT on 5CAJ - its operand, not its weights; rounding either weight alone is free). If your
   s8 scheme has a per-row scale for LN_c(X), the projection may be yours to take where it is not mine. dev/ef2.md.
+- Chai-1's 64-wide pair attention is on `flash90` now (the head width was a template parameter; trunk another 10%). Nothing
+  for Ampere in it, except that Chai-1's `flashGrid2R<64, 4, 48, 1, 1>` is a quarter of its trunk on any card.
