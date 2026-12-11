@@ -1,7 +1,7 @@
 # AlphaFold 2 in CUDA
 
 A native CUDA/cuBLAS AlphaFold 2 in one binary, `cf-af2`: the five monomer models and the five AlphaFold-Multimer v3
-models. It takes a sequence (or an AlphaFold 3 job file), an optional alignment and an optional template, and writes
+models. It takes a sequence (or an AlphaFold 3 job file), an optional alignment and up to four templates, and writes
 the structure with its confidences: pLDDT (the per-residue confidence), PAE (the predicted aligned error between
 residues), pTM and, for a complex, ipTM. The input is prepared in the same process, so nothing else is installed or
 started - no Python, no Node.
@@ -68,12 +68,20 @@ carries any of them is refused by name rather than folded without it, and so are
 - `--max-msa=512`, `--max-extra=1024` - the number of cluster centres and extra rows; `--seed=N` seeds which rows
   are sampled (default: the first of the job's `modelSeeds`, else 0).
 
-**Templates.** AlphaFold 2 takes one template slot:
-- `--template=<file>:<chain>[@<query chain>][+<file>:<chain>@<query chain>...]` - a PDB or mmCIF chain aligned to
-  a query chain (0-based); `+` adds another chain's part to the same slot: `--template=1brs.pdb:A@0+1brs.pdb:D@1`
-  (or `1brs.pdb:A+D`: A onto chain 0, D onto chain 1). A monomer model takes a template on its one chain. Monomer
-  models 3-5 have no template embedder and refuse one.
-- `--template-search-chains=0,1` (with `--search`) - uses the search's best hit for each listed chain.
+**Templates.** Template-enabled models accept zero to four independent template slots per prediction.
+
+- Omit templates for a template-free prediction. To supply two conformations of the same chain, use a single
+  comma-separated argument, e.g. `--template=closed.cif:A@0,open.cif:A@0`. Each slot accepts a PDB or mmCIF
+  chain. The supplied order determines the slot order. Query chain indices start at zero. Monomer checkpoints
+  accept templates on query chain 0.
+- Within a slot, `+` joins parts covering different query chains, e.g. `--template=1brs.pdb:A@0+1brs.pdb:D@1`
+  or the shorthand `--template=1brs.pdb:A+D`.
+- In a job JSON, each protein's `templates` list supplies inline mmCIFs with optional `queryIndices` and
+  `templateIndices`. The first entry from each query chain goes into the first slot, the second into the second
+  slot, and so on. Use either the job's templates or template flags. A fifth slot is rejected.
+- `--template-search-chains=0,1` (with `--search`) adds each listed chain's best hit to the first slot.
+
+Monomer models 3–5 have no template embedder and refuse template inputs.
 
 ## Options
 
