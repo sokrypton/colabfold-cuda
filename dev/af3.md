@@ -2678,3 +2678,9 @@ configuration difference, not carried state.
 - **Chai-1's 64-wide pair attention with the speculative softmax** (SPEC): trunk 378.8 -> 378.1 ms (256), 1457 -> 1452
   (512), 7278 -> 7226 (1,024); with f16 accumulators as well 378.0 / 1452 / 7229 (not taken). 5CAJ same seed 0.02-0.06 A,
   pLDDT 96.05 -> 96.05.
+- **ti8w: the transition's widening on the INT8 tensor cores at 512 channels (IntelliFold-2)** - ti8's kernel, its geometry a
+  template. Of 65,536 rows x 2,048 hidden (transitionUpK<512, 8, 32, 1> 1.398 ms): 8 warps, 16-column chunks, two blocks an SM
+  1.000 (taken; 1.46x at 16,384 rows, 1.44x at 262,144); 8 / 32 / one block 1.019; 8 / 16 / one 1.045; 4 / 16 / two 1.095;
+  4 / 32 / one 1.096; 4 / 32 / two 1.136; 8 / 32 / two 1.154; 4 / 16 / three 1.195. Gated rows 1.06e-2 from float64 (f16
+  1.7e-3). Trunk, warm: 1616.7 -> 1530.9 ms (256), 6649.2 -> 6306.4 (512), 34786 -> 33803 (1,024, in chunks of half a wave: 108
+  blocks; 16,384-row chunks were 35238). 5CAJ same seed 0.01-0.04 A (seed to seed 0.39), pLDDT 96.41 -> 96.40.

@@ -1405,6 +1405,30 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
       ti8f::run<__nv_bfloat16>(x, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"), wq, rows, I, into(x));   // (Chai-1's parallel update: into another pair)
       return;
     }
+  // (512 channels on an A100, a bf16 pair - IntelliFold-2: the widening on the INT8 tensor cores, ti8w, 1.4x transitionUpK<512>'s;
+  // then the second GEMM into the pair as below)
+  if constexpr (std::is_same_v<T, half>) {
+    using G5 = ti8w::Geo<512, 8, 16>;
+    if (!xnGiven && PAIR16 && C == 512 && I % 16 == 0 && int8Tensor() && smHolds(2, G5::smem()) &&
+        rows >= (size_t)FUSED_WIDE_MIN_TOKENS * FUSED_WIDE_MIN_TOKENS) {
+      using B16 = __nv_bfloat16;
+      const unsigned char* wq = i8Packed(pre + ".ti8w", (size_t)(I / 16) * G5::CHUNK,
+                                         [&](unsigned char* d) { ti8w::quantiseW1<512, 16>(Wh(pre + ".transition1"), d, I); });
+      const size_t full = std::min<size_t>(std::max(rows, rowsMost) * I, (size_t)1 << 29);
+      const size_t budget = (!neverWhole && !shortPair(rows, C) && lever(rowsMost ? "tr.upWhole.msa" : "tr.upWhole", full * 2, {"tr.gated", "tr.gatedbf"})) ? full : CHUNK / 2;
+      static const int sms = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
+      const size_t wave = (size_t)sms * 2 * G5::R;                       // (whole waves of blocks a chunk)
+      size_t rowsPer = std::max<size_t>(G5::R, budget / I);
+      rowsPer = rowsPer >= wave ? rowsPer / wave * wave : rowsPer >= wave / 2 ? wave / 2 : rowsPer / G5::R * G5::R;   // (...or a block an SM)
+      B16* gated = scratch<B16>("tr.gatedbf", std::min(rowsPer, rows) * I);
+      for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
+        const size_t r = std::min(rowsPer, rows - r0);
+        ti8w::run<B16, B16, 512, 8, 16, 2>(pairRow(x, r0, C), W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"), wq, gated, r, I);
+        linear<B16, B16>(gated, reinterpret_cast<B16*>(pairRow(into(x), r0, C)), r, I, C, pre + ".transition2", false, 1.f);
+      }
+      return;
+    }
+  }
   if constexpr (std::is_same_v<T, half>) {
     // 256 channels: LN, the widening and SwiGLU in one kernel (fused256.cuh), then the second GEMM with the
     // residual as its beta - the [rows, 2I] widening never written

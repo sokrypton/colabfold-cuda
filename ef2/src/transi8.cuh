@@ -143,6 +143,149 @@ inline void quantiseW1(const half* w1h, unsigned char* q, int I) {
 }
 }  // namespace ti8
 
+// ti8's widening at any power-of-two width CW (IntelliFold-2's 512): the same kernel, its geometry a template - WARPS warps
+// of 16 rows, chunks of NC hidden columns, the rows normed XR a round into the second stage's room
+namespace ti8w {
+using ti8::absMax4; using ti8::s8x4; using ti8::mmaS8;
+template <int CW, int WARPS, int NC> struct Geo {
+  static constexpr int R = 16 * WARPS, XR = 32, ROUNDS = R / XR, LDX = CW + 8, LDW = CW + 16;
+  static constexpr size_t XS = (size_t)XR * LDX * 2, WBYTES = (size_t)2 * NC * LDW, STAGE = WBYTES + (size_t)2 * NC * 4;
+  static constexpr size_t CHUNK = (size_t)2 * NC * CW + (size_t)2 * NC * 4;
+  static constexpr size_t smem() { return STAGE + (XS > STAGE ? XS : STAGE); }
+};
+// W1q: [I / NC chunks] of CHUNK bytes (above). PT: the pair's type (bf16 under PAIR16); TG: the gated rows' (bf16 or f16)
+template <class PT, class TG, int CW, int WARPS, int NC, int MINB>
+__global__ void __launch_bounds__(WARPS * 32, MINB)
+transitionUpI8WK(const float* __restrict__ x, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
+                const unsigned char* __restrict__ W1q, TG* __restrict__ gated, size_t rows, int I) {
+  using G = Geo<CW, WARPS, NC>;
+  constexpr int C = CW, R = G::R, XR = G::XR, ROUNDS = G::ROUNDS, LDX = G::LDX, LDW = G::LDW;
+  constexpr size_t STAGE = G::STAGE, CHUNK = G::CHUNK, WBYTES = G::WBYTES;
+  static_assert(R % XR == 0 && XR % WARPS == 0 && (2 * NC * C / 16) % (WARPS * 32) == 0 && CHUNK % 16 == 0 && STAGE % 16 == 0, "whole rounds; whole pieces a thread");
+  extern __shared__ __align__(16) unsigned char smem[];
+  unsigned char* stages = smem;
+  half* Xs = (half*)(smem + STAGE);
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
+  const size_t row0 = (size_t)blockIdx.x * R;
+  const int chunks = I / NC;
+  auto issue = [&](int j, int st) {
+    // a chunk's weights are 2 * NC rows of C bytes: C / 16 pieces a row, 2 * NC * C / 16 = 1,024 pieces, four a thread
+    const unsigned char* src = W1q + (size_t)j * CHUNK;
+    unsigned char* dst = stages + st * STAGE;
+#pragma unroll
+    for (int it = 0; it < (2 * NC * C / 16) / (WARPS * 32); ++it) {
+      int piece = it * WARPS * 32 + threadIdx.x, row = piece / (C / 16), col = (piece % (C / 16)) * 16;
+      cpAsync16(dst + row * LDW + col, src + (size_t)row * C + col, true);
+    }
+    // ...and the 2 NC inverse scales, 16 pieces
+    if (threadIdx.x < 2 * NC * 4 / 16) cpAsync16(dst + WBYTES + threadIdx.x * 16, src + (size_t)2 * NC * C + threadIdx.x * 16, true);
+    cpCommit();
+  };
+  issue(0, 0);
+  uint32_t xa[C / 32][4];
+  float invA = 0.f, invB = 0.f;                     // this thread's two rows' inverse scales (rows g and g + 8 of the warp's 16)
+#pragma unroll 1
+  for (int rd = 0; rd < ROUNDS; ++rd) {
+    lnRowsToShared<C, XR, WARPS, PT>(x, [&](int r) { size_t row = row0 + rd * XR + r; return row < rows ? row : SIZE_MAX; },
+                                    lnScale, lnOffset, Xs, LDX, warp, lane);
+    __syncthreads();
+    if (warp * 16 / XR == rd) {
+      const half* ra = Xs + (warp * 16 - rd * XR + g) * LDX;
+      const half* rb = ra + 8 * LDX;
+      float ma = 0.f, mb = 0.f;
+#pragma unroll
+      for (int ks = 0; ks < C / 32; ++ks) {
+        int k = ks * 32 + tig * 4;
+        ma = fmaxf(ma, fmaxf(absMax4(ra + k), absMax4(ra + k + 16)));
+        mb = fmaxf(mb, fmaxf(absMax4(rb + k), absMax4(rb + k + 16)));
+      }
+      ma = fmaxf(ma, __shfl_xor_sync(~0u, ma, 1)); ma = fmaxf(ma, __shfl_xor_sync(~0u, ma, 2));
+      mb = fmaxf(mb, __shfl_xor_sync(~0u, mb, 1)); mb = fmaxf(mb, __shfl_xor_sync(~0u, mb, 2));
+      const float sa = ma > 0.f ? 127.f / ma : 0.f, sb = mb > 0.f ? 127.f / mb : 0.f;
+      invA = ma * (1.f / 127.f); invB = mb * (1.f / 127.f);
+#pragma unroll
+      for (int ks = 0; ks < C / 32; ++ks) {
+        int k = ks * 32 + tig * 4;
+        xa[ks][0] = s8x4(ra + k, sa); xa[ks][1] = s8x4(rb + k, sb); xa[ks][2] = s8x4(ra + k + 16, sa); xa[ks][3] = s8x4(rb + k + 16, sb);
+      }
+    }
+    __syncthreads();
+  }
+  const size_t r0 = row0 + warp * 16 + g, r1 = r0 + 8;
+  for (int j = 0; j < chunks; ++j) {
+    const int st = j & 1;
+    cpWait<0>();
+    __syncthreads();
+    if (j + 1 < chunks) issue(j + 1, st ^ 1);
+    const unsigned char* Wa = stages + st * STAGE;
+    const unsigned char* Wb = Wa + NC * LDW;
+    const float* inv = reinterpret_cast<const float*>(Wa + WBYTES);          // [a: NC][b: NC]
+    int ha[NC / 8][4] = {}, hb[NC / 8][4] = {};
+#pragma unroll
+    for (int ks = 0; ks < C / 32; ++ks) {
+#pragma unroll
+      for (int nt = 0; nt < NC / 8; ++nt) {
+        // one ldmatrix.x4 for both halves' fragments: matrix m (lanes 8m..8m+7 address its rows) is the a (m < 2) or b
+        // half, k bytes [0, 16) or [16, 32) of the step - a lane then holds column g, bytes tig*4.. of each: B fragments
+        const int m = lane >> 3;
+        const unsigned char* src = (m < 2 ? Wa : Wb) + (nt * 8 + (lane & 7)) * LDW + ks * 32 + (m & 1) * 16;
+        uint32_t f[4];
+        ldsm4(f, reinterpret_cast<const half*>(src));
+        mmaS8(ha[nt], xa[ks], f[0], f[1]);
+        mmaS8(hb[nt], xa[ks], f[2], f[3]);
+      }
+    }
+#pragma unroll
+    for (int nt = 0; nt < NC / 8; ++nt) {
+      const int cn = nt * 8 + tig * 2;
+      const float2 ia = *reinterpret_cast<const float2*>(inv + cn), ib = *reinterpret_cast<const float2*>(inv + NC + cn);
+      auto gate = [&](int e) {
+        const float ri = e < 2 ? invA : invB;
+                auto fi = [](int n) { return __uint_as_float((uint32_t)(n + 0x400000) | 0x4B000000u) - 12582912.f; };   // (float(n), |n| < 2^22)
+        const float va = fi(ha[nt][e]) * (ri * ((e & 1) ? ia.y : ia.x)), vb = fi(hb[nt][e]) * (ri * ((e & 1) ? ib.y : ib.x));
+        return va * sigmH(va) * vb;
+      };
+      const int c = j * NC + cn;
+      if constexpr (std::is_same_v<TG, half>) {
+        if (r0 < rows) *reinterpret_cast<uint32_t*>(gated + r0 * I + c) = pack2(gate(0), gate(1));
+        if (r1 < rows) *reinterpret_cast<uint32_t*>(gated + r1 * I + c) = pack2(gate(2), gate(3));
+      } else {
+        if (r0 < rows) *reinterpret_cast<__nv_bfloat162*>(gated + r0 * I + c) = __floats2bfloat162_rn(gate(0), gate(1));
+        if (r1 < rows) *reinterpret_cast<__nv_bfloat162*>(gated + r1 * I + c) = __floats2bfloat162_rn(gate(2), gate(3));
+      }
+    }
+  }
+}
+
+// W1 [C][2I] f16 (the a half's I columns, then b's) quantised into the kernel's chunks: once a weight
+template <int CW, int NC> __global__ void quantiseW1K(const half* __restrict__ w1h, unsigned char* __restrict__ q, int I) {
+  constexpr int C = CW; constexpr size_t CHUNK = (size_t)2 * NC * CW + (size_t)2 * NC * 4;
+  static_assert((CW & (CW - 1)) == 0 && CW <= 1024, "a block a column, a thread a k");
+  // a block an output column (C threads, one a k): the column's max |w| by a shared-memory reduction, then its s8 codes
+  const int col = blockIdx.x, k = threadIdx.x, h = col / I, j = (col % I) / NC, n = (col % I) % NC;
+  __shared__ float m[C];
+  const float w = __half2float(w1h[(size_t)k * 2 * I + col]);
+  m[k] = fabsf(w);
+  __syncthreads();
+  for (int s = C / 2; s > 0; s >>= 1) { if (k < s) m[k] = fmaxf(m[k], m[k + s]); __syncthreads(); }
+  const float mx = m[0], sc = mx > 0.f ? 127.f / mx : 0.f;
+  unsigned char* ch = q + (size_t)j * CHUNK;
+  ch[((size_t)h * NC + n) * C + k] = (unsigned char)(signed char)__float2int_rn(w * sc);
+  if (k == 0) reinterpret_cast<float*>(ch + (size_t)2 * NC * C)[h * NC + n] = mx / 127.f;
+}
+// W1 ([C][2I] f16 on the device: the gate half's columns, then b's) into `q` ((I / NC) * CHUNK bytes), on the device
+template <int CW, int NC> inline void quantiseW1(const half* w1h, unsigned char* q, int I) {
+  quantiseW1K<CW, NC><<<2 * I, CW, 0, STREAM>>>(w1h, q, I);
+}
+template <class PT, class TG, int CW, int WARPS, int NC, int MINB>
+inline void run(const float* x, const float* lnScale, const float* lnOffset, const unsigned char* W1q, TG* gated, size_t rows, int I) {
+  using G = Geo<CW, WARPS, NC>;
+  static LF_TLS bool attr = false;
+  if (!attr) { smemAttr((transitionUpI8WK<PT, TG, CW, WARPS, NC, MINB>), (int)G::smem()); attr = true; }
+  transitionUpI8WK<PT, TG, CW, WARPS, NC, MINB><<<(unsigned)((rows + G::R - 1) / G::R), 32 * WARPS, G::smem(), STREAM>>>(x, lnScale, lnOffset, W1q, gated, rows, I);
+}
+}  // namespace ti8w
+
 // The WHOLE transition in one kernel: pair[r] += SwiGLU(LN(pair[r]) W1) W2, the widened rows never written (they were
 // rows x I bf16 out and back in: 537 MB a call at 512 residues - a quarter of the widening kernel's time was that store, and
 // the second GEMM read it again). The rows s8 in registers leave room for the output's accumulators there too, which an

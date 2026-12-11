@@ -140,3 +140,8 @@ measured the other block shapes; I left it.
   512 and I have no better form for it on Ampere. Also measured and not taken this round: the 4,096-token contraction 16
   channels a cuBLAS call (faster alone, nothing in the fold), 2-warp blocks for the denoiser's attention, s8 for the
   denoiser's GEMMs (0.15 A on AF3), and five other geometries of the fused s8 transition (dev/af3.md, dev/ef2.md).
+- **IntelliFold-2's transition widening on s8 at 512 channels** (`ti8w`, ti8's kernel with its width a template: 8 warps, 16-column
+  chunks, two blocks an SM): 1.40-1.46x transitionUpK<512>; trunk 1617 -> 1531 ms at 256, 6649 -> 6306 at 512, 34786 -> 33803
+  at 1,024 (chunks of half a wave there - a 16,384-row chunk left it 1.3% behind). The user has asked for more radical kernel
+  changes than precision from here: first a tile skip in the pair attention (a key tile every row of which is 2^20 under its
+  running maximum takes no exp, sum or P V), then one kernel a row block for LN + q/k/v/g + attention + output.
