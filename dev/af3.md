@@ -2799,3 +2799,20 @@ weight e4m3, cuBLASLt's FP8 GEMM into the f16 widening): the diffusion 207.5 -> 
 The gate's `opendde_v2-6mrr` (whose denoiser takes both forms) moved past its RMSD tolerance - 1.86 A in the baseline, 1.885
 with the down projection alone, 1.798 with both, pLDDT 86.82 and pTM 0.8307 unmoved throughout - and the GH200 baseline is
 re-recorded for it: the first gate case to say anything about these forms, and what it says is 0.06 A nearer the crystal.
+
+## The Hopper kernels' size floors were unmeasured from below (2026-12-12)
+
+ESMFold2's "from 256 tokens" hid a 2.2-2.4x trunk under 256 residues (dev/ef2.md); AlphaFold 3's kernels said "from 192". Swept
+with one knob (`h90Min()`, common.cuh; `AF3_H90_MIN`), warm trunk ms on a GH200:
+
+| tokens | 64 | 80 | 96 | 128 | 160 |
+|---|---|---|---|---|---|
+| floor 192 (before) | 36.4 | 42.6 | 48.8 | 54.9 | 77.4 |
+| every kernel from 64 | 35.3 | 37.9 | 38.7 | 41.1 | 59.8 |
+| the exact kernels from 64 (shipped) | | | 44.6 | 47.3 | 64.9 |
+
+"Every kernel" includes tin90 / tout90, the triangle's e4m3 planes: with them the gate's glycan case (pLDDT 45.9, unfolded)
+reads 44.1 and fails, so those two stay at 192 and the exact ones (flash90, gin90, gout90, trans90, lnh90, gin256, the
+256-channel transition) go to 64: all three gates pass on unchanged baselines. A fold is 242 -> 234 ms at 128 tokens, 273 -> 260
+at 160 - the diffusion is three quarters of it there. Left on the table and measured: another 6 ms of trunk at 128 tokens
+for an approximation one unfolded case can see.

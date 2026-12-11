@@ -402,7 +402,7 @@ __global__ void __launch_bounds__(NTHR, 1) trans90K(const __grid_constant__ Para
 // the persistent blocks
 inline bool use(bool pair16, size_t rows, int Cin, int Iin) {
   static const bool hopper = hopperKernels();
-  return hopper && pair16 && Cin == C && Iin == I && rows >= (size_t)192 * 192;
+  return hopper && pair16 && Cin == C && Iin == I && rows >= (size_t)h90Min() * h90Min();
 }
 // W1 for the e4m3 up-projection: [I / 64 slices][64 a rows, then their 64 b rows][C (k)], at the largest power-of-two scale that keeps
 // it in range - made once a weight

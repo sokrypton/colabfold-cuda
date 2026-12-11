@@ -336,7 +336,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
 
 // where it runs: a compute capability 9.0 card in a build that holds the kernels, and a grid big enough to fill the persistent
 // blocks (at 70 tokens flashGrid2R's many small blocks are ahead: 13 against 15 us)
-inline bool use(int n, size_t rows) { static const bool on = hopperKernels(); return on && n >= 192 && rows >= 64; }
+inline bool use(int n, size_t rows) { static const bool on = hopperKernels(); return on && n >= h90Min() && rows >= 64; }
 
 template <int R, int NST, class OT, int MB = 1, int D = 32>
 void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows, float scale, const float* qBias,

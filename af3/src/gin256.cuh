@@ -226,7 +226,7 @@ __global__ void __launch_bounds__(NTHR, 1) gin256K(const __grid_constant__ QPara
 // where it runs: a Hopper card whose FP8 forms are on, a bf16 pair of 256 channels, 512 or 1,024 projected columns, the window from its first row, enough rows to fill the persistent blocks. Wq [CZ][NQ] and Wb [CZ][16] as the GEMMs take them
 inline bool gridIn256Use(int NQ, size_t rows, int heads) {
   static const bool on = fp8TriHopper();
-  return on && PAIR16 && (NQ == 512 || NQ == 1024) && rows >= (size_t)192 * 192 && heads <= Q_HEADS && !(rows >> 32);
+  return on && PAIR16 && (NQ == 512 || NQ == 1024) && rows >= (size_t)h90Min() * h90Min() && heads <= Q_HEADS && !(rows >> 32);
 }
 inline bool gridIn256(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, int NQ, const float* gateBias, half* out,
                       int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride, bool swap, size_t whi) {

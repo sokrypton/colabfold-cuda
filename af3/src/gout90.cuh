@@ -305,7 +305,7 @@ inline void runGate(const half* gathered, const half* Wout, const float* ob, flo
 // map: computed, never stored.)
 inline bool run(bool pair16, const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr) {
   static const bool hopper = hopperKernels();
-  if (!hopper || !pair16 || n < 64 || q0 % n || rows % n || rows < (size_t)192 * 192) return false;
+  if (!hopper || !pair16 || n < 64 || q0 % n || rows % n || rows < (size_t)h90Min() * h90Min()) return false;
   if (fl90::GATE_OUT.att) {            // (the gathered rows came ungated: the gate is made here)
     // (two warpgroups, each a ring of two stages: the chain of three kernels 0.567 -> 0.507 ms at 512 tokens; one stage each 0.520,
     // three warpgroups of one stage 0.509 - test_gate90)

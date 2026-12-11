@@ -1945,6 +1945,11 @@ inline bool hopperKernels() {
 // A Hopper card's triangle multiplication alone on e4m3 operands: the a and b planes written e4m3 by the f16-MMA input kernel (half
 // their bytes) and contracted by cuBLASLt's FP8 GEMM - the one FP8 form that gained on a GH200 (fp8Tensor's note: the contraction 43 ms
 // of a 1,024-residue fold ahead, flash8 and the e4m3 input and transition kernels behind). --no-fp8 turns it off as it does the rest
+// the Hopper pair kernels' floor in tokens (a pair of h90Min() x h90Min() rows): the EXACT ones - flash90, gin90, gout90, trans90,
+// lnh90, gin256 and the 256-channel transition. It was 192, measured only from above: on a GH200 the trunk at 96 / 128 / 160
+// tokens is 48.8 / 54.9 / 77.4 ms at 192 and 44.4 / 47.5 / 66.1 at 64, level at 64 itself. (tin90 / tout90 - the triangle's e4m3
+// planes - stay at 192: lowered too, the trunk is 38.7 / 41.1 / 59.8 ms, and the gate's glycan case, pLDDT 45.9, reads 44.1.)
+inline int h90Min() { static const int m = getenv("AF3_H90_MIN") ? atoi(getenv("AF3_H90_MIN")) : 64; return m; }
 inline bool fp8TriHopper() {
   static const bool on = !proc().noFp8 && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204 && hopperKernels();
   return on;
