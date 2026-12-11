@@ -2628,3 +2628,18 @@ On one resident server (`served_helico.py`: five jobs whose contact maps differ,
 is its cold fold to 0.000 A. 🔴 Its first run read 1-13 A on EVERY case, the first included, and was the test's fault:
 `--seed` went to the fold and not to the featuriser. A warm fold that differs from its cold one on job #1 is a
 configuration difference, not carried state.
+
+## The A100 branch (fable-52-opt-a100, 2026-12-11)
+
+- **The pair attention's P V accumulated in f16** (`flashGrid2R`'s A16, a template choice now; AF2's `LF_ACC16` did it for its own
+  binary): 16 fewer registers a thread, four blocks an SM with 48-key tiles where the 64-key f32 form held three. The kernel alone on
+  an A100 (n x n rows, f32 / f16 accumulators, ms): 256 tokens 0.136 / 0.125, 512 0.692 / 0.621, 1,024 4.51 / 4.19, 2,048 33.9 / 31.9,
+  3,072 (512 rows) 17.9 / 16.7, 4,096 (256 rows) 15.8 / 14.8; relRMS from a float64 reference 6.0e-4 against 1.8e-3 at 256 tokens and
+  3.7e-3 at 4,096 (the rounding grows with the keys - why it was AF2's alone). The heads-back-to-back block order AF2 pairs with it
+  loses at 2,048 tokens (36.9 ms) and is left off. The trunk, ms: 128 tokens 93 -> 90, 256 256 -> 253, 384 551 -> 538, 512 998 -> 972,
+  1,024 5,024 -> 4,904, 2,048 29,081 -> 28,418. The gate: every case with a structure within tolerance (6MRR 0.617 A against 0.616,
+  5CAJ+MSA 2.029 / 2.029); the two undetermined cases moved in confidence and are re-recorded (kitchen sink pLDDT 83.10 -> 84.44, glycan
+  45.77 -> 45.13, their bond scores level).
+- What the kernel waits on, by taking parts out (1,024 tokens x 1,024 rows, 4.50 ms): loads and barriers alone 2.94 (2.20 without the
+  bias tile), without Q K^T 3.95, without the exponentials 3.99, without all three products 3.59 - L2-to-shared traffic, ~3n bytes a
+  query, not the tensor pipe; s8 scores would buy a few percent at most.

@@ -1015,8 +1015,9 @@ template <int D, int WARPS, int BK, int MT = 2, int RR = 1> __host__ __device__ 
 // a T4's form (no cp.async; two stages are 39 KB, one block of 4 warps an SM there, one is three)
 // (an FP8 part runs flash8 below instead, through the pair track: e4m3 MMAs, half of these)
 // OT: the output's type - f16, or bf16 (af2's bf16 MSA, whose output projection then reads bf16)
-template <int D, int WARPS, int BK, int MT = 2, int RR = 1, bool NB = false, bool ONE = false, class OT = half, bool SPEC = false>
-__global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D == 8 && BK <= 64) ? 4 : (LF_ACC16 && !ONE && WARPS * RR == 4 && D == 32 && BK == 48 && MT == 2) ? 4 : (!ONE && WARPS * RR == 4 && WARPS * MT <= 4 && (BK <= 48 || (BK == 64 && D <= 32)) && (D <= 32 || (D == 64 && MT == 1))) ? 3 : 1) flashGrid2R(const half* __restrict__ qkvg, const half* __restrict__ bias,
+// A16: the f16 P V accumulators (LF_ACC16's, a form's own choice: AF3's pair attention takes them below ~1,800 tokens)
+template <int D, int WARPS, int BK, int MT = 2, int RR = 1, bool NB = false, bool ONE = false, class OT = half, bool SPEC = false, bool A16 = (bool)LF_ACC16>
+__global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D == 8 && BK <= 64) ? 4 : (A16 && !ONE && WARPS * RR == 4 && D == 32 && BK == 48 && MT == 2) ? 4 : (!ONE && WARPS * RR == 4 && WARPS * MT <= 4 && (BK <= 48 || (BK == 64 && D <= 32)) && (D <= 32 || (D == 64 && MT == 1))) ? 3 : 1) flashGrid2R(const half* __restrict__ qkvg, const half* __restrict__ bias,
     int biasStride, OT* __restrict__ out, int n, int heads, float scale, const float* qBias, size_t rowsTotal,
     size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride, int sw) {
   // strides in elements: a grid row's qkvg, a position's within it, and the output's - the dense layout is
@@ -1207,7 +1208,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
       }
     }
   }
-  constexpr bool ACC16 = LF_ACC16 && D == 32 && !ONE;
+  constexpr bool ACC16 = A16 && D == 32 && !ONE;
   using OA = std::conditional_t<ACC16, uint32_t, float>;
   OA o[MT][D / 8][ACC16 ? 2 : 4] = {};
   float mx[MT][2], lsum0[MT] = {}, lsum2[MT] = {};
@@ -1517,7 +1518,8 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
 #ifndef FA2_HEAD_FAST
 #define FA2_HEAD_FAST LF_ACC16
 #endif
-template <int D, int WARPS, int BK, int MT = 2, int RR = 1, bool NB = false, bool ONE = false, class OT = half, bool SPEC = false>
+inline int FA2_SW_SMALL = FA2_HEAD_FAST ? -1 : 0;      // (the blocks' order below 3,500 tokens)
+template <int D, int WARPS, int BK, int MT = 2, int RR = 1, bool NB = false, bool ONE = false, class OT = half, bool SPEC = false, bool A16 = (bool)LF_ACC16>
 void flashGrid2RRun(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows, float scale,
                     const float* qBias, size_t rowStride = 0, size_t posStride = 0, size_t outRowStride = 0,
                     size_t outPosStride = 0) {
@@ -1528,14 +1530,14 @@ void flashGrid2RRun(const half* qkvg, const half* bias, int stride, OT* out, int
   // tiles a warp overflowed it, an illegal access)
   const int bytes = std::max((ONE ? 1 : 2) * (int)fa2Stage<D, WARPS, BK, MT, RR>(), WARPS * RR * 16 * MT * (D + 8) * 2);
   static LF_TLS bool attr = false;
-  if (!attr) { smemAttr((flashGrid2R<D, WARPS, BK, MT, RR, NB, ONE, OT, SPEC>), bytes); attr = true; }
+  if (!attr) { smemAttr((flashGrid2R<D, WARPS, BK, MT, RR, NB, ONE, OT, SPEC, A16>), bytes); attr = true; }
   const size_t per = 65535 / heads * RR;     // (rows a launch: grid.y stops at 65,535, which a deep AF2 alignment reaches)
   for (size_t at = 0; at < rows; at += per) {
     const size_t r = std::min(per, rows - at);
     dim3 grid((n + BQ - 1) / BQ, (unsigned)((r + RR - 1) / RR * heads));
-    flashGrid2R<D, WARPS, BK, MT, RR, NB, ONE, OT, SPEC><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(
+    flashGrid2R<D, WARPS, BK, MT, RR, NB, ONE, OT, SPEC, A16><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(
       qkvg + at * rowStride, bias, stride, out + at * outRowStride, n, heads, scale, qBias, r,
-      rowStride, posStride, outRowStride, outPosStride, n >= 3500 ? 4 : FA2_HEAD_FAST ? -1 : 0);
+      rowStride, posStride, outRowStride, outPosStride, n >= 3500 ? 4 : FA2_SW_SMALL);
   }
 }
 // 64-key tiles for the dense 32-wide grid attention where an SM holds two of its blocks (an A100, a Hopper part): on
@@ -1940,6 +1942,8 @@ void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const floa
       fl90::run<half>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, (size_t)n * heads * D, (size_t)heads * D);
       return;
     }
+    // (AF3's family: the f16-accumulator form at every size - flashGrid2RDirect's note)
+    if constexpr (!LF_ACC16) { flashGrid2RRun<D, 2, 48, 2, 2, false, false, half, true, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias); return; }
     if (flash2RWideKeysFor(n)) flashGrid2RRun<D, 2, 64, 2, 2, false, false, half, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
     else flashGrid2RRun<D, 2, BK, 2, 2, false, false, half, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
     return;
@@ -2076,6 +2080,14 @@ inline bool flashGrid2RDirect(const half* qkvg, const half* bias, int stride, co
     return true;
   }
   if (D == 32 && fitsSmem(2 * fa2Stage<32, 2, 48, 2, 2>())) {
+    // AF3's family (no LF_ACC16): the 48-key form with f16 P V accumulators (A16), four blocks an SM where the 64-key f32 form held
+    // three. On an A100 (n x n rows, the f32 form / this one, ms): 256 tokens 0.136 / 0.125, 512 0.692 / 0.621, 1,024 4.51 / 4.19,
+    // 2,048 33.9 / 31.9, 4,096 (256 rows) 15.8 / 14.8; relRMS from a float64 reference 6.0e-4 / 1.8e-3 at 256 to 3.7e-3 at 4,096
+    // (the accumulator's rounding grows with the keys). Its order stays the default: the heads back to back (sw < 0) loses at 2,048
+    if constexpr (!LF_ACC16) {
+      flashGrid2RRun<32, 2, 48, 2, 2, false, false, OT, true, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops);
+      return true;
+    }
     if (flash2RWideKeysFor(n))
       flashGrid2RRun<32, 2, 64, 2, 2, false, false, OT, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops);
     else
