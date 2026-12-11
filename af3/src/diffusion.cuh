@@ -1347,7 +1347,6 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
 
   const float one = 1.f, zero = 0.f;
   auto algo = std::is_same_v<T, float> ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
-  uint8_t* o8 = nullptr;       // (the attention's output e4m3, where the FP8 output projection takes it)
   for (int b = 0; b < tc.nblocks; ++b) {
     std::string B = Tn + ".superBlocks." + std::to_string(b / perSuper) + ".blocks." + std::to_string(b % perSuper);
     const T* g = gNorm + (size_t)b * 4 * C; const T* z = gRaw + (size_t)b * 2 * C;
@@ -1394,20 +1393,6 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if (tc.pn16 && tc.oneBlock) refreshBlockBias(b, n);
       else if (tc.pn16 && b % perSuper == 0 && b / perSuper >= tc.kept) refreshSuperBlockBias(b / perSuper, n);
       if (shardedQ) { FLASH_QLO = sh::DLO; FLASH_QHI = sh::DLO + sh::DROWS; FLASH_BIAS_ROWS = sh::DROWS; }
-      // (AF3_OUT8=1, OFF by default: the attention's output e4m3 at x2 straight out of tok90, for an FP8 output projection below -
-      // the diffusion another 3-5 ms. 5CAJ is 0.02 A from the exact fold with it (emulated at x0.5 to x8 the same; x16 clips and
-      // loses 4.5 pLDDT), but the gate's unfolded glycan case reads pLDDT 44.8 for 45.9 and its ligand 0.020 for 0.014)
-      static const bool o8on = fp8TriHopper() && getenv("AF3_OUT8") && atoi(getenv("AF3_OUT8"));
-      o8 = nullptr;
-      if (o8on && !tok && !shardedQ && MASK_ALL_ONES && D == 48 && tc.stride % 8 == 0 && !FLASH_QHI && tk90::use(n, NS) && krows >= 64) {
-        o8 = scratch<uint8_t>("dt.o8", prows * Wd);
-        zeroOnce(o8, prows * Wd);
-        tk90::TOK90_E8 = 2.f; tk90::TOK90_RAN = false;
-        flashGrid<half>(qkvg, tc.biasHalf[b], tc.stride, nullptr, reinterpret_cast<half*>(o8), n, heads, D, 0, NS, false,
-                        1.f / sqrtf((float)D), kqNorm ? nullptr : W(B + ".qBias"));
-        tk90::TOK90_E8 = 0.f;
-        if (!tk90::TOK90_RAN) { fprintf(stderr, "diffusion: tok90 did not take the attention it was asked to write e4m3\n"); lfExit(1); }
-      } else
       if (!shardedQ || sh::DROWS)
         flashGrid<half>(qkvg, tc.biasHalf[b], tc.stride, MASK_ALL_ONES ? nullptr : maskRows, o, n, heads, D, 0, NS, false,
                         1.f / sqrtf((float)D), kqNorm ? nullptr : W(B + ".qBias"));
@@ -1436,24 +1421,6 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       gateTK<T><<<blocks(rows * Wd), 256, 0, STREAM>>>(o, qkvg, (int)rows, Wd);
     }
     // (chai has no gating query: its zero weights gate by exactly 0.5, undone here)
-    if (grows && o8) {
-      if constexpr (std::is_same_v<T, half>) {
-        static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
-        static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
-        (void)hook;
-        const half* wo = Wh(B + ".Transition2");
-        auto& w8 = packed8[wo];
-        if (!w8.first) {                                   // [C (n)][Wd (k)] e4m3 at a power of two
-          const half* km = ptc::kMajor(wo, Wd, C);
-          const size_t e = (size_t)Wd * C;
-          const float mx = tri90::absMaxH(km, e);
-          w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
-          w8.first = tri90_wpool8(e);
-          tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
-        }
-        fp8GemmTN(C, (int)grows, Wd, (ADA_RAW ? 2.f : 1.f) / (2.f * w8.second), w8.first, Wd, 0, o8, Wd, 0, att, C, 0, 1, CUDA_R_16F);
-      }
-    } else
     if (grows) linear<T, T>(at(o, Wd), at(att, C), grows, Wd, C, B + ".Transition2", false, 0.f, ADA_RAW ? 2.f : 1.f);
     bool up; std::string w1 = upGatedTransition1(B, C, I, up);
     // (a Hopper card's FP8 forms: the up projection an e4m3 GEMM too - the adaptive LayerNorm writes its output e4m3 at x16 into

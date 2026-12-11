@@ -2817,9 +2817,11 @@ reads 44.1 and fails, so those two stay at 192 and the exact ones (flash90, gin9
 at 160 - the diffusion is three quarters of it there. Left on the table and measured: another 6 ms of trunk at 128 tokens
 for an approximation one unfolded case can see.
 
-**Built and left OFF: the attention's output projection as an FP8 GEMM** (`AF3_OUT8=1`; `tok90K` writes its output e4m3 at x2 -
+**Built and not kept: the attention's output projection as an FP8 GEMM** (6f49074's `AF3_OUT8=1`; `tok90K` writes its output e4m3 at x2 -
 `TOK90_E8` - and cuBLASLt projects it). The diffusion 182.6 -> 177.6 ms at 128 tokens, 208.2 -> 204.5 at 256, 269.6 -> 266.1 at
 512, 422.3 -> 420.0 at 1,024. 5CAJ, three seeds: 0.02 A from the exact fold, pLDDT 95.23 / 95.38 / 95.30 against 95.24 / 95.34 /
 95.31 (the emulation at x0.5 to x8 said the same). But the gate's unfolded glycan case reads pLDDT 44.77 for 45.93 and its
 ligand measure 0.020 for 0.014 - the case that also kept tin90 / tout90 at their floor - and `opendde_v2-6mrr` swings back
-0.06 A. Two gate cases for 1% of a fold: off, the code kept behind the switch.
+0.06 A. Two gate cases for 1% of a fold: not taken - and not kept behind a switch either: with the switch off the dormant
+branch in tok90K's epilogue cost the diffusion ~1 ms (208.1 against 206.6-207.8 ms at 256 tokens, 269.6 against 267.3-268.1 at 512).
+The code is in 6f49074 if a card or a model ever wants it (as a template parameter, not a runtime flag).
