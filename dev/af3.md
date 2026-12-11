@@ -2660,3 +2660,6 @@ configuration difference, not carried state.
 - **gridi8 at 512 channels (IntelliFold-2)**: trunk 1741 -> 1666 ms (256 tokens), 7169 -> 6797 (512), 34857 -> 34871
   (1,024: unmoved). 5CAJ same seed 0.03 A (seed-to-seed 0.38), pLDDT 96.42 -> 96.41. Not taken at 384 (OpenDDE: trunk
   4567 -> 4591 at 512). packK's maximum now reduces any width (the halving lost an element at 384).
+- **...and their triangle output (trouti8.cuh, inside triangleOutRun at 256 channels)**: trunk Protenix-2 575 -> 564 ms
+  (256), 2161 -> 2115 (512), 10755 -> 10552 (1,024); Chai-1 405 -> 399, 1578 -> 1543, 7777 -> 7591. 5CAJ same seed against
+  the f16 build: 0.03 A and 0.07 A, pLDDT unchanged.

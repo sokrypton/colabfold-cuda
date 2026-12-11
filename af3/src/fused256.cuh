@@ -1148,6 +1148,7 @@ inline const half* triangleOutTiles(const half* Wout, int C, int NC) {
   return tiles[{Wout, NC}] = out;
 }
 
+#include "trouti8.cuh"        // (an Ampere card at 256 channels: the INT8 tensor cores)
 // the triangle's output side, launched: the bf16 tile at 16-column stages (the float tile's arm removed in 40aeaf6)
 // NCO: the output columns a weight stage holds on the bf16 tile's unbiased form (the last block): 16, or 32 (half the
 // stage barriers for twice the stage bytes - a card's choice, ef2/src/trunk.cuh)
@@ -1163,6 +1164,8 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
   if constexpr (!std::is_same_v<T2, half>)          // (an e4m3 gate: the bf16 tile's forms, below, alone take one)
     if (sizeof(TP) != 2) { fprintf(stderr, "triangleOutRun: an e4m3 gate wants the bf16 tile and product\n"); lfExit(1); }
   if (rm.J && sizeof(TP) != 2) { fprintf(stderr, "triangleOutRun: a rectangle wants the bf16 product and tile\n"); lfExit(1); }
+  if constexpr (C == 256 && std::is_same_v<TP, __nv_bfloat16>)
+    if (tc && !rm.J && !rm.T && !wtIn && !ob && to8::run<T2, 256>(prod, sc, of, Wout, t2, pair, L, Lp)) return;
   constexpr int R = 16 * WARPS;
   size_t P = (size_t)L * L;
   const half* wt = wtIn ? wtIn : triangleOutTiles(Wout, C, ob && sizeof(TP) == 4 ? 32 : 16);

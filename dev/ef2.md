@@ -793,3 +793,8 @@ compute capability 8.0 to 8.8; `--no-fp8` turns it off with the FP8 forms) is th
   556.7 -> 505.3 at 512, 2363.9 -> 2156.9 at 1,024, 11340 -> 10512 at 2,048. Six seeds of 5CAJ against `--no-fp8`: 0.05 A,
   pLDDT -0.01; `ef2/gate.py` passes on the unchanged baseline. The plain form only: the blocked (big-input) paths and
   sm_86 cards keep triIn256K.
+- **The triangle's output kernel on the INT8 tensor cores (af3/src/trouti8.cuh, 2026-12-11)**: 128-row blocks, three an SM
+  (168 registers, no spills), the gate and residual loaded ahead of each step's MMAs. `af3/test_trouti8.cu`: the update
+  8.8e-3 from the f16 form; 0.87x at 128 tokens, 1.38x at 160, 1.14x at 256, 1.28x at 512, 1.29x at 1,024 - taken from 1.5
+  blocks an SM. Trunk: 140.0 -> 134.5 ms (256), 495.3 -> 472.4 (512), 2127 -> 2016 (1,024), 10386 -> 9926 (2,048).
+  5CAJ at six seeds, same seed against the all-f16 build: 0.03 A, pLDDT +0.06. Four blocks an SM measured: 1.01x (spills).

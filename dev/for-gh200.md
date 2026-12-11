@@ -119,3 +119,9 @@ measured the other block shapes; I left it.
 - **...and IntelliFold-2's 512 channels** (gridi8 templated on the width, two blocks an SM at 255 registers): trunk
   1741 -> 1666 ms at 256 tokens, 7169 -> 6797 at 512, unmoved at 1,024. OpenDDE's 384 measured and left on cuBLAS
   (three blocks an SM: 0.57 ms against 0.45 for the GEMM, trunk unmoved).
+- **The triangle's OUTPUT kernel on s8** (`af3/src/trouti8.cuh`, hooked in `triangleOutRun` at 256 channels, so ESMFold2,
+  Protenix-2 and Chai-1 all take it): the centre-normed product rows s8, Wout's tiles s8, 128-row blocks. 1.28x the f16
+  kernel at 512 and 1,024 tokens. What decided it was NOT blocks an SM: at four (128 registers) it spilled and could not
+  hold the residual's and gate's loads ahead of the MMAs - 1.01x; at three with those loads ahead, 1.22-1.29x. ESMFold2's
+  trunk 495 -> 472 ms at 512, 10386 -> 9926 at 2,048; Protenix-2 2161 -> 2115 at 512; Chai-1 1578 -> 1543. From 1.5
+  blocks an SM (~160 tokens). All three of ESMFold2's big pair kernels are s8 now.
