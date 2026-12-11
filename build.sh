@@ -148,6 +148,8 @@ for port in "${ports[@]}"; do
   # (mfold is Qwen3 on ef2's gemm and swiglu, so their headers are its sources too; it links no featuriser)
   [ "$port" != mfold ] || { extra=("$here"/ef2/src/*.cuh); link=(); }
   [ "$port" != bioemu2 ] || extra=("$here"/ef2/src/*.cuh "$here"/ef2/src/fp8tri.cu)
+  # (af3's 256-channel models run ESMFold2's INT8 kernels on an Ampere card - pairtrack.cuh includes these)
+  [ "$port" != af3 ] || extra=("$here"/ef2/src/trii8.cuh "$here"/ef2/src/transi8.cuh "$here"/ef2/src/i8mma.cuh)
   [ "$port" != af2 ] || extra=("$here"/omm/relax/*.h "$here"/omm/relax/*.cuh "$here"/omm/relax/*.inc "$here"/omm/relax/relax_lib.cu "$here"/omm/relax/lbfgs/*)
   # (rfd4p is built on ef2's ops and af3's flash, and links its OWN featuriser object -
   # cpp/rfd4p/featurise, whose pipeline shares nothing with AF3's - so `--job=<spec>` featurises

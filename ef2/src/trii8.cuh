@@ -8,8 +8,10 @@
 #include "i8mma.cuh"
 
 namespace tri8 {
-constexpr int WARPS = 4, MT = 2, NC = 16, CH = NC / 2, R = 16 * WARPS * MT, NTH = 32 * WARPS, LDT = R + 8, XR = 16 * WARPS;
-template <int C> struct Sz {
+constexpr int MT = 2, NC = 16, CH = NC / 2;
+// WARPS: 4 (128 rows a block), or 2 for a pair too small to fill the card with those (64 rows a block)
+template <int C, int WARPS = 4> struct Sz {
+  static constexpr int R = 16 * WARPS * MT, NTH = 32 * WARPS, LDT = R + 8, XR = 16 * WARPS;
   static constexpr int LDX = C + 8, LDW = C + 16, TILES = 5 * C / NC;
   static constexpr size_t TILE = (size_t)NC * C + NC * 4;                 // global: [NC][C] s8, then [NC] f32 inverse scales
   static constexpr size_t TSM = (size_t)NC * LDW + NC * 4;                // in shared memory (rows padded)
@@ -18,16 +20,17 @@ template <int C> struct Sz {
   static constexpr size_t TAIL = (size_t)2 * CH * LDT * 2 > (size_t)WARPS * 16 * 32 * 2 ? (size_t)2 * CH * LDT * 2 : (size_t)WARPS * 16 * 32 * 2;
   static constexpr size_t smem = XS > 2 * STAGE + TAIL ? XS : 2 * STAGE + TAIL;
 };
-template <int C = 256> constexpr size_t smem() { return Sz<C>::smem; }
+template <int C = 256, int WARPS = 4> constexpr size_t smem() { return Sz<C, WARPS>::smem; }
 
-template <class PT, class TA, int C = 256>
-__global__ void __launch_bounds__(NTH, 4)
+template <class PT, class TA, int C = 256, int WARPS = 4>
+__global__ void __launch_bounds__(32 * WARPS, 4)
 triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const float* __restrict__ lnScale,
          const float* __restrict__ lnOffset, const unsigned char* __restrict__ Wq, TA* __restrict__ a, TA* __restrict__ b,
          half* __restrict__ t2, int n, int np, size_t cs) {
-  static_assert(C % 32 == 0 && (NC * C / 16) % NTH == 0 && Sz<C>::TILE % 16 == 0 && Sz<C>::TSM % 16 == 0, "whole k32 steps; whole 16-byte pieces a thread");
-  constexpr int LDX = Sz<C>::LDX, LDW = Sz<C>::LDW;
+    constexpr int LDX = Sz<C>::LDX, LDW = Sz<C>::LDW, R = Sz<C, WARPS>::R, NTH = Sz<C, WARPS>::NTH, LDT = Sz<C, WARPS>::LDT, XR = Sz<C, WARPS>::XR;
   constexpr size_t TILE = Sz<C>::TILE, TSM = Sz<C>::TSM, STAGE = Sz<C>::STAGE;
+  static_assert(CH * R / 8 == NTH, "a 16-byte piece of a and b a thread");
+  static_assert(C % 32 == 0 && (NC * C / 16) % NTH == 0 && Sz<C>::TILE % 16 == 0 && Sz<C>::TSM % 16 == 0, "whole k32 steps; whole 16-byte pieces a thread");
   extern __shared__ __align__(16) unsigned char smem[];
   half* Xs = (half*)smem;
   TA* Ta = (TA*)(smem + 2 * STAGE);
@@ -184,7 +187,6 @@ triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const f
     }
   }
 }
-static_assert(CH * (R / 8) == NTH, "a 16-byte piece of a and b a thread");
 
 // the f16 tiles (tileTriIn's at 16 columns: [tile][C][NC]) into s8 tiles, on the device: a block an output column
 template <int C>
@@ -205,9 +207,19 @@ template <int C = 256> inline void pack(const half* wt, unsigned char* q) { pack
 template <class PT, class TA, int C = 256>
 inline void run(const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const unsigned char* Wq,
                 TA* a, TA* b, half* t2, int n, int np, size_t cs) {
-  static LF_TLS bool attr = false;
-  if (!attr) { smemAttr((triInI8K<PT, TA, C>), (int)smem<C>()); attr = true; }
+  static const int sms = [] { int dev, v; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev)); return v; }();
   const size_t pp = (size_t)np * np;
-  triInI8K<PT, TA, C><<<(unsigned)((pp + R - 1) / R), NTH, smem<C>(), STREAM>>>(pair, mask, lnScale, lnOffset, Wq, a, b, t2, n, np, cs);
+  auto launch = [&](auto w) {
+    constexpr int W = decltype(w)::value;
+    static LF_TLS bool attr = false;
+    constexpr int bytes = (int)Sz<C, W>::smem;
+    if (!attr) { smemAttr((triInI8K<PT, TA, C, W>), bytes); attr = true; }
+    triInI8K<PT, TA, C, W><<<(unsigned)((pp + Sz<C, W>::R - 1) / Sz<C, W>::R), Sz<C, W>::NTH, bytes, STREAM>>>(
+      pair, mask, lnScale, lnOffset, Wq, a, b, t2, n, np, cs);
+  };
+  // a pair whose 128-row blocks would not fill the card (to ~1.25 an SM: 128 residues on an A100) in 64-row blocks -
+  // 0.095 -> 0.086 ms at 128 residues, 0.073 -> 0.063 at 96; from 160 the 128-row form is ahead (0.099 against 0.118)
+  if ((pp + 127) / 128 * 4 <= (size_t)sms * 5) launch(std::integral_constant<int, 2>{});
+  else launch(std::integral_constant<int, 4>{});
 }
 }  // namespace tri8

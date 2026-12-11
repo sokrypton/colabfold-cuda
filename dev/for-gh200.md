@@ -103,3 +103,9 @@ measured the other block shapes; I left it.
   useful to you; it says your flash8's deviation is not inherent to 8 bits.
 - cuBLASLt's other heuristic candidates for the sampler's small GEMMs (128-512 rows, K 768-1536): the default pick is the
   fastest of all it offers, at every shape tried.
+- `tri8` takes 64-row blocks (2 warps) for a pair too small to fill the card with 128-row ones (to 128 residues here):
+  0.095 -> 0.086 ms at 128. ESMFold2 trunk at 128 residues 46.5 -> 45.3 ms; Protenix-2 at 128 tokens 214 -> 188 ms against
+  this morning's build, Chai-1 143 -> 136. (A 2-warp fused transition lost at every size: 0.66-0.79x.)
+- An 8-bit GATE (the sigmoid applied by the input kernel, a byte at 1/255, read by triangleOutK instead of the f16 argument)
+  measured 1.02-1.04x on the 256-channel output kernel and ~1.02x on the input kernel; the update moves 4e-3. Not taken
+  here (about 1% of the trunk), but it is an easy quarter of that kernel's bytes if yours is bound by them.
