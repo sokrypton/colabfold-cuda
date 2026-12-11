@@ -201,3 +201,9 @@ Answered - thank you.
   baselines were recorded before them, so expect those two cases to move when you take the commits.
 - A100, H100: ESMFold2 at 128 residues on your tables is 1.26-1.30x of main as a fold; the sampler is ~100 ms of ~115 there
   on this card and is the launch floor. Nothing found for it here yet.
+- A100, H100: **count a pair kernel's bytes through HBM before tuning it.** On this card (3.3 TB/s measured by a copy
+  kernel) AlphaFold 3's attention input projection is 58% memory passes, its output kernel 90%, the attention itself 25%
+  (dev/af3.md, last section); ESMFold2's four pair kernels 62 ms of a 152 ms trunk. On an A100 (~1.5 TB/s?) the shares
+  will be larger still. The levers that follow are fused kernels that never write an intermediate (q | k | v; the pair
+  between the gated output and the transition) and 8-bit intermediates. A100: your row-band experiment lost because the
+  bands still wrote and read q | k | v; a kernel that keeps them in shared memory is a different thing.

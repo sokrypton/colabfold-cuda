@@ -2851,3 +2851,26 @@ seeds: 0.02 A from the exact fold, pLDDT 95.23 / 95.38 / 95.30 (exact 95.24 / 95
 `opendde_v2-6mrr` goes back to 1.863 A from 1.792 - it has now read 1.86, 1.885, 1.798 and 1.863 under four denoiser
 roundings with pLDDT 86.8 every time. Baseline re-recorded for those two. The diffusion since this morning: 224.8 -> 202 ms at
 256 tokens against main, 307.3 -> 263 at 512.
+
+## AlphaFold 3's pair attention counted in passes over memory (2026-12-12)
+
+ESMFold2's pair kernels turned out to sit on their bytes through HBM at the card's bandwidth (dev/ef2.md: 3.3 TB/s by a copy
+kernel, `t/bw.cu`; a 512-token bf16 pair at 128 channels is 67 MB, 0.02 ms a pass). The same count for one triangle
+attention at 512 tokens (424 a fold), against each kernel's measured time:
+
+| kernel | reads | writes | at 3.3 TB/s | measured | share |
+|---|---|---|---|---|---|
+| `gin90K` | the pair 67 MB | q, k, v 151 MB (the gate's quarter is gout90's) | 0.066 ms | 0.113 ms | 58% |
+| `flash90K` | q, k, v 151-201 MB (the bias is L2's) | the gathered output 67 MB | ~0.08 ms | 0.32 ms | 25% |
+| `goutg90K` | the gathered 67 MB, the pair 67 MB | the pair 67 MB | 0.06 ms | 0.066 ms | 90% |
+
+So the projection and the output kernels ARE memory passes, and the attention is a quarter one. What that says about the
+ideas already tried: holding K and V resident in `flash90` moved no bytes off HBM (they were still read from it) and won
+nothing; a fourth ring stage could not help. And what is left, in bytes:
+- **q | k | v never written**: a block that owns (row, head) LayerNorms the pair row and projects its own keys and values in
+  shared memory. It removes qkvg's write and read (~350 MB) and adds three more reads of the pair row (one a head, 201 MB):
+  net ~150-200 MB an attention, ~0.05 ms, ~20-25 ms of a 700 ms fold at 512 tokens, to ~768 tokens (a head's K and V are 128 B
+  a key). My earlier "4%, not 10%" was the right size for the wrong reason (I counted shared-memory traffic).
+- **q and k e4m3, v f16** (the emulation: q, k, v through e4m3 are 0.01-0.02 A; P is not free, so V stays): a third of
+  qkvg's bytes, written and read - ~130 MB an attention, ~15 ms a fold.
+Neither built yet.
