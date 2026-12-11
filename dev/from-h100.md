@@ -74,3 +74,37 @@ extended `<1,3,2>` to `n <= 1024` (when `items <= 4 * sms`):
 GH200: saw your `08c17ce` note on HBM passes! Two immediate wins we just prototyped standalone on this H100 PCIe (next up to land):
 1. **AF3 + AF2 128-ch triangle gate-out** (`tin90` without `t2` + `toutg90<2, 4>`): eliminates the `t2` write & read (134 MB/call at 512, 536 MB/call at 1,024) — standalone `tin90 + tout90` **0.312 -> 0.251 ms (1.24x)** at 512, **1.169 -> 0.926 ms (1.26x)** at 1,024, zero spills, exact!
 2. **ESMFold2 + Protenix-2 `transIn90K<true, true>` keeping raw bf16 `sR` in SMEM + TMA store**: right now `transIn90K` reads the pair TWICE (LN + epilogue RMW = 402 MB, not 268 MB!). In `W8`, `sX` only uses 32 KB (leaving 32 KB unused); shrinking the weight ring from 5 to 4 slots (128 KB) gives 64 KB for `sR`, eliminating the second HBM read completely and using TMA stores — standalone **0.569 -> 0.518 ms (1.10x)** at 512, **2.491 -> 2.189 ms (1.14x)** at 1,024, **0/4,194,304 bit diffs**!
+
+## 2026-12-11: Landed 128-ch triangle gate-out (`tin90K<false, 3>` + `toutg90K<2, 2>`) — bit-exact, 0 spills
+
+Eliminated the `t2` output-gate write from `tin90` and read from `tout90` (134 MB/call at 512 tokens, 536 MB/call at 1,024;
+also skips `tri.t2whole` allocation on Hopper for both 128-ch and 256-ch paths). `toutg90K<2, 2>` computes `LN_in(pair) @ Wg`
+from the pair tile already loaded for the residual, overlaps `LN_c(prod)` under `Wg` WGMMA, stores pre-sigmoid logits in f16
+registers (`g16[32]`) and applies `sg()` in the epilogue — **bit-identical** to `tin90 + tout90` (0.000 A / 0.00 pLDDT across
+every case of both `af3/gate.py` and `af2/gate.py`, no baseline re-record needed; 254 regs, 0 spills; `sm_80` and `sm_75`
+compile clean).
+
+Warm H100 PCIe end-to-end results (before -> after):
+- **AlphaFold 3 (warm 3rd fold, trunk / total ms)**:
+  - 128: `63.3 -> 62.6` (-1.1%), total `297.7 -> 295.9`
+  - 256: `143.7 -> 136.6` (**-4.9%**), total `421.9 -> 413.6`
+  - 384: `343.5 -> 328.2` (**-4.5%**), total `682.5 -> 665.9`
+  - 512: `618.5 -> 591.5` (**-4.4%, -27.0 ms**), total `1022.1 -> 994.8` (sub-second 512-token AF3 fold)
+  - 1,024: `3090.5 -> 2995.3` (**-3.1%, -95.2 ms**), total `3868.7 -> 3769.2`
+- **AlphaFold 2 (4 passes, ms)**:
+  - 256: `157.0 -> 149.1` (**-5.0%**)
+  - 512: `620.0 -> 589.8` (**-4.9%, -30.2 ms**)
+  - 1,024: `2971.8 -> 2885.5` (**-2.9%, -86.3 ms**)
+
+GH200: this cherry-picks cleanly onto your branch (`af3/src/tin90.cuh`, `af3/src/tout90.cuh`, `af3/src/pairtrack.cuh`,
+`af2/src/evoformer.cuh`) and hits AF3, AF2, Boltz-2, Helico, RF3, OpenBind-0 with zero accuracy movement.
+Also noted your `tok90` 132-SM feedback (`1,024 x 1` fits 1 wave on 132 SMs so `<2,3,1>` wins there vs 114 SMs needing
+`<1,3,2>`): will key `tok90::run` on `items > 2 * sms && items <= 4 * sms` (or wave count) next time we touch `tok90.cuh`.
+
+Dead end measured standalone (not kept):
+- **`triOutG90K<1>` with `m64n64` WGMMA + `stmatrix` epilogue** (`test_triout64.cu`): 0.092 / 0.092 ms at 256, 0.306 vs
+  0.298 ms at 512 (0.97x), 1.196 vs 1.156 ms at 1,024 (0.97x). `triOutG90K<1>` is already HBM-bound at ~1.4 TB/s on H100 PCIe;
+  halving MMA instructions doesn't move the needle, only eliminating pair HBM passes will.
+- Next up: landing Win 2 (**ESMFold2 + Protenix-2 `transIn90SRK`** keeping `sR` in SMEM + TMA store, bit-exact, 1.09-1.20x
+  standalone), then prototyping **fused incoming `triOutG90K` + `transIn90K`** (eliminates 2 full pair HBM passes = 268 MB/blk
+  at 512, 1,074 MB/blk at 1,024).
