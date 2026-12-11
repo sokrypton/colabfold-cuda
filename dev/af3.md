@@ -1172,7 +1172,10 @@ Hopper ones (persistent blocks, TMA, `wgmma`) and the triangle's contraction is 
   `fp8TriHopper()`. Cold folds of four passes: 256 residues 134 -> 123 ms (main: 142), 512 532 -> 458 (566), 1,024 2,474 -> 2,170
   (2,756); 6MRR x12 1,585 -> 1,393. Every folded gate case within 0.2 pLDDT, 5CAJ with its alignment 95.88 / 95.89 and 0.06 A from
   the old kernels' structure; the two unfolded cases move as they do with any change, and AF2's GH200 baseline is recorded again.
-  NOT done: the transition (`fusedTransitionK` with a ReLU and two biases: `trans90` is SwiGLU), 11% of an AF2 fold at 256.
+  And the transition: `trans90K` is a template of its form now, and form 2 is AlphaFold 2's - one up-projection of I columns, a
+  bias and a ReLU where the others have a's SiLU times b, a bias on the way out (`tr90::runRelu`): 122.5 -> 118.5 ms at 256
+  residues, 456 -> 436 at 512, 2,170 -> 2,079 at 1,024; 5CAJ the same pLDDT, 0.02 A away. AlphaFold 2 against main on this
+  card, cold: 142 -> 118.5 ms (1.20x), 566 -> 436 (1.30x), 2,756 -> 2,079 (1.33x).
 - **The family's 256-channel models on ESMFold2's Hopper triangle kernels** (2026-12-11). Tested across the family, the day's
   kernels reached the 128-channel models alone (Boltz-2, Helico, RoseTTAFold3, OpenBind-0: folds 1.15-1.3x) - Protenix-2 and
   Chai-1 have a 256-channel pair, Mol-1 448, OpenDDE 384, IntelliFold-2 512, and gained 2-7%. ESMFold2's trunk IS this pairformer

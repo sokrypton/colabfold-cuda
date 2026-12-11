@@ -829,6 +829,12 @@ inline void transition(float* x, size_t rows, int C, const std::string& T, int b
                              PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk),
                              P(T + "/transition1/bias", blk), P(T + "/transition2/bias", blk)))
     return;
+  // (a Hopper card, the bf16 pair: af3's trans90.cuh in its ReLU form - a cold fold of four passes 122.5 -> 118.5 ms at 256
+  // residues, 456 -> 436 at 512, 2,170 -> 2,079 at 1,024; 5CAJ with its alignment the same pLDDT and 0.02 A away)
+  if (FAST && tr90::runRelu(PAIR16, x, rows, C, I, P(T + "/input_layer_norm/scale", blk), P(T + "/input_layer_norm/offset", blk),
+                                      PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk),
+                                      P(T + "/transition1/bias", blk), P(T + "/transition2/bias", blk)))
+    return;
   if (FAST && fusedTransitionRaw<true>(x, rows, C, I, P(T + "/input_layer_norm/scale", blk), P(T + "/input_layer_norm/offset", blk),
                                        PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk),
                                        P(T + "/transition1/bias", blk), P(T + "/transition2/bias", blk)))
