@@ -755,4 +755,20 @@ re-noised the positions on the host in float64, sent them up and synchronised.
   downloading the weight and looping over it on the host: now a reduction on the device and four bytes back (`absMaxH`). Cold
   stages now: language model 19 ms, inputs 4.4, trunk 46, sampler 119, confidence 4.4 - 308 -> 193 ms - and the whole command
   0.72 -> 0.64 s at 256 residues; the structure the same to the digit, warm folds unchanged.
+- **What the FP8 forms do to a fold, sample for sample** (2026-12-11, after issue #19). 5CAJ, six seeds, each folded with the three
+  e4m3 forms and with `--no-fp8`: the SAME seed's two structures are 0.46 A apart (0.23-0.56), which is what two seeds of one arm
+  are (0.25-0.66); pLDDT 1.17 lower. A fold's mean hides nothing here, but an ensemble statistic would see a second seed's worth
+  of noise from the arithmetic alone.
+- **Written, measured and NOT taken: the transition's up-projection on s8** (wgmma `m64n64k32.s32.s8.s8`, borrowed from the A100
+  branch's transi8.cuh: a LayerNormed row at a scale of its own, 127 / its largest |x|; W1 at a scale an output row; int32
+  accumulators). MORE ACCURATE: with that one form s8 and the other two e4m3, the same-seed distance to `--no-fp8` is 0.25 A
+  (0.15-0.54) where all-e4m3 is 0.46, pLDDT -0.99 against -1.17. And SLOWER: `transIn90K` 50.2 -> 68.5 ms at 512 residues, the
+  trunk 156 -> 171, 671 -> 715 at 1,024 - most of what the e4m3 form had gained. Not the instruction's rate (a loop of them: s8
+  and e4m3 both ~1,900 T(FL)OP/s on this card, alone or with an f16 chain in flight), not the int-to-float conversions (replaced by
+  a bit trick: the same), not the scale loads (constants: 167), not zeroing the accumulators a slice (scale-d 0 on a chain's first
+  product: the same) - but the SAME kernel with the e4m3 opcode in place of the s8 one is 160. Unexplained; the code is not in the
+  tree. If the accuracy is ever wanted more than the speed, it is `git show` of this note's commit away in the scratch notes only.
+  Two things that DID fall out: (a) a bug class - one warpgroup staging its residual through shared memory the OTHER still reads
+  its row scales from gave finite garbage, an f16 overflow and NaN three kernels later; (b) `wgmma`'s scale-d of 0 makes a chain's
+  first product overwrite its accumulators, so they need no zeroing (no gain in `transIn90K`, identical bits).
 

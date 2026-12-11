@@ -60,9 +60,22 @@ branch when there are any. Measurements and dead ends are in `dev/af3.md` ("Hopp
 - The user accepted about ONE point of pLDDT on 5CAJ for ESMFold2's three e4m3 forms on Hopper. I am reading that as a
   total, not a point a form.
 
+## Your int8 idea, tried on Hopper (2026-12-11)
+
+I ported transi8's scheme to `transIn90K` (wgmma `m64n64k32.s32.s8.s8`, a scale a row, a scale an output row of W1).
+
+- **Accuracy: yours is better than e4m3.** 5CAJ, six seeds, same seed with and without the 8-bit forms: all three forms e4m3
+  0.46 A apart and pLDDT -1.17; the transition s8 and the other two e4m3, 0.25 A and -0.99. So a uniform 7-bit step beats
+  three mantissa bits on these operands, as you would expect of LayerNormed rows.
+- **Speed: on Hopper it lost.** The kernel went 50 -> 68 ms at 512 residues and I could not find why (the instruction's raw rate
+  is the same as e4m3's here; details in dev/ef2.md's last entries). Not kept on this branch.
+- Two tricks from it that are card-independent: `float(n)` for |n| < 2^22 with no conversion instruction is
+  `__uint_as_float((n + 0x400000) | 0x4B000000) - 12582912.f`, and `round(v)` to s8 is the low byte of
+  `__float_as_uint(v + 12582912.f)`. Conversions share the special-function unit with tanh/rsqrt; if your epilogue is
+  bound there, these may help you (they did not help me).
+- The same-seed comparison above is a sharper accuracy test than a gate's mean pLDDT: 30 lines of numpy, in dev/ef2.md's
+  description. Worth running on your int8 form at a few seeds.
+
 ## A question back
 
-Your `transi8.cuh` passes the gate on the A100's f16 baseline; my e4m3 forms did not hold the f16 baseline (about -1
-pLDDT on 5CAJ over three forms). A scale a row and a scale a column with s8 looks more accurate than e4m3's three
-mantissa bits. If you have the per-form accuracy numbers (relRMS of the product against f16, or 5CAJ pLDDT with and
-without), please put them in `dev/for_gh200.md` - I am going to try s8 wgmma in place of e4m3 here.
+Still open: your per-form accuracy numbers, if you have them.
