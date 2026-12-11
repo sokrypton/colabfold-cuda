@@ -147,3 +147,7 @@ Answered - thank you.
   through the same 8-bit products with no visible change. The f16 form's "weight stream" diagnosis was wrong - an ablation
   that feeds garbage downstream measures the downstream. The method that worked: launch the kernel a second time into a scratch
   output with a part removed, and read its time from the profiler. Its LayerNorm (a warp a row) was 28% of it.
+- **AlphaFold 3's denoiser on 8 bits, by emulation** (dev/af3.md, last section): all four token-block weights through e4m3
+  are free (0.01-0.02 A same seed); the transition's two inputs are free; the attention's output needs a scale that does
+  not clip (x16 loses 4.5 pLDDT); the qkvg input costs 0.25 A / -0.7. Your s8 small-M GEMM lost to cuBLAS's f16; here
+  cuBLASLt's own FP8 GEMM is only 0.4-1.0 us a call ahead at these shapes - they are at the launch floor, ~4 us.

@@ -2754,3 +2754,31 @@ LayerNorm's registers another 25. What it became:
 0.04 / 0.06 A (94.87 / 94.66 against 94.87 / 94.71). From 192 x 192 pairs. Lessons that outlive the kernel: time a part by
 launching the kernel a second time without it, never by removing it from the fold; a warp a row is a slow LayerNorm HERE (the same change in ESMFold2's
 `transIn90K`, whose rows are not loaded a tile ahead, was 2% SLOWER - 143.5 -> 146.3 ms of trunk at 512 - and is not in); f32 work in the LayerNorm's registers is not free next to products.
+
+## The diffusion's token products on 8 bits: what the denoiser tolerates, and what cuBLASLt's FP8 GEMM gives (2026-12-12)
+
+A token block is eight launches (the qkvg GEMM, tok90, the output GEMM, the gated add + adaLN, the transition's up GEMM, SwiGLU,
+its down GEMM, the gated add + adaLN), 32 us at 256 tokens, 24 blocks a step, 200 steps: 210 of a 319 ms fold.
+**Measured by emulation** (the f16 GEMMs kept; their weights and/or inputs rounded through e4m3 first; 5CAJ with its alignment,
+same seed against the exact fold, two seeds of which are 0.23 A apart):
+
+| rounded | CA RMSD to the exact fold | pLDDT |
+|---|---|---|
+| all four weights | 0.01-0.02 A (three seeds) | -0.02 |
+| the transition's up input (x16) | 0.01 A | +0.01 |
+| the transition's down input, the gated activation (x1, x4, x16) | 0.00-0.01 A | -0.01 |
+| the attention's output, before its projection (x16: clips at 28) | 1.16 A | -4.5 |
+| the qkvg GEMM's input (x16) | 0.25 A | -0.7 |
+| those three inputs at x4 | 0.26 A | -0.85 |
+| ...at x64 (clips at 7) | 26 A | -40 |
+
+So the TRANSITION's two GEMMs can be 8-bit for nothing, the attention's output needs a scale that does not clip, and the
+qkvg input is the sensitive one. **What an FP8 GEMM is worth there** (cuBLASLt e4m3 -> f16 against cublasGemmEx f16, us a
+call, eager; scratch `t/g8.cu`): 256 x 768 -> 3,072: 4.67 / 5.06; 256 x 1,536 -> 768: 4.30 / 5.33; 512 rows 5.42 / 6.43 and
+4.75 / 5.85; 1,024 rows 7.72 / 9.54 and 5.72 / 6.51; 256 x 768 -> 768: 3.99 / 4.80. About 1.4 us a block at 256 tokens and
+2.1 at 512 - 2% and 1.4% of a fold - because a GEMM this small is ~4 us whatever its operands: the launch floor (a gated add
++ adaLN, which computes almost nothing, is 2.5 us). Eight launches at that floor are 20 of a block's 32 us. The lever is the
+NUMBER of launches, and every fusion needs a GEMM of our own that matches cuBLAS at 256-1,024 rows by 768 - cuBLAS moves
+~33 MB of tiles into shared memory in the ~2.5 us it has after its launch, several times the rate any TMA ring here has
+reached, so that is the thing to learn before writing one. Also measured and closed this round: a fourth ring stage for
+`flash90` in the room the gate's tiles left (trunk 406.7 -> 405.4 ms at 512 tokens: nothing).
