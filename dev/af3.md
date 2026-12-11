@@ -2842,3 +2842,12 @@ at 96 tokens, 47.0 -> 41.2 at 128, 65.9 -> 58.9 at 160 (from 48.8 / 54.9 / 77.4 
 at 128 tokens. The GH200 baseline's glycan is re-recorded (45.93 -> 44.11); every other case passes unmoved, AlphaFold 2's too.
 The FP8 attention-output projection (6f49074, removed) was turned down on this same case's word and is worth a second look as
 a template variant.
+
+**...and so the FP8 attention-output projection is in after all, as a template variant** (`tok90K<.., E8>`, `TOK90_E8`;
+`AF3_OUT8=0` for f16). With the switch a template parameter the f16 arm costs nothing (205.7 ms of diffusion at 256 tokens,
+as before) and the e4m3 one is 180.3 -> 175.9 ms at 128 tokens, 205.7 -> 202.0 at 256, 268.4 -> 263.3 at 512. 5CAJ, three
+seeds: 0.02 A from the exact fold, pLDDT 95.23 / 95.38 / 95.30 (exact 95.24 / 95.34 / 95.31). The glycan case over six seeds:
+45.92 47.12 44.47 46.32 43.08 44.05 with it, 46.02 46.49 45.85 43.55 43.42 45.19 without (means 45.16 / 45.09).
+`opendde_v2-6mrr` goes back to 1.863 A from 1.792 - it has now read 1.86, 1.885, 1.798 and 1.863 under four denoiser
+roundings with pLDDT 86.8 every time. Baseline re-recorded for those two. The diffusion since this morning: 224.8 -> 202 ms at
+256 tokens against main, 307.3 -> 263 at 512.

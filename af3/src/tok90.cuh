@@ -26,9 +26,14 @@ struct Params {
   half* out; const float* qBias;
   size_t outRowStride, outPosStride;
   int n, heads, rows, items; float scale;
+  float e8;                  // > 0: the output e4m3 at that scale, a byte an element (the FP8 output projection's operand)
 };
+// (set around a call by the caller that wants e4m3 out; RAN says the kernel took it)
+inline LF_TLS float TOK90_E8 = 0.f;
+inline LF_TLS bool TOK90_RAN = false;
 
-template <int R, int NST, int MB>
+// (E8: the output e4m3 at p.e8 - a template parameter: tested at run time it cost every launch)
+template <int R, int NST, int MB, bool E8 = false>
 __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant__ Params p) {
 #if LF_FL90
   using L = Lay<R, NST>;
@@ -200,10 +205,28 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
       const int e = et * 8 + tig * 2;
       const float2 a = __half22float2(asH2(ga[et])), b = __half22float2(asH2(gb[et]));
       auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
+      if constexpr (E8) {
+        const __nv_fp8x2_e4m3 q0(make_float2(o[4 * et] * inv0 * sg(a.x) * p.e8, o[4 * et + 1] * inv0 * sg(a.y) * p.e8));
+        const __nv_fp8x2_e4m3 q1(make_float2(o[4 * et + 2] * inv1 * sg(b.x) * p.e8, o[4 * et + 3] * inv1 * sg(b.y) * p.e8));
+        *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + g * D + e) = *reinterpret_cast<const uint16_t*>(&q0);
+        *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + (g + 8) * D + e) = *reinterpret_cast<const uint16_t*>(&q1);
+        continue;
+      }
       *reinterpret_cast<half2*>(Ys + g * D + e) = __floats2half2_rn(o[4 * et] * inv0 * sg(a.x), o[4 * et + 1] * inv0 * sg(a.y));
       *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = __floats2half2_rn(o[4 * et + 2] * inv1 * sg(b.x), o[4 * et + 3] * inv1 * sg(b.y));
     }
     __syncwarp();
+    if constexpr (E8) {                    // (a row is three pieces of 16 bytes)
+#pragma unroll
+      for (int kk = 0; kk < 2; ++kk) {
+        const int uu = kk * 32 + lane, r = uu / 3, c = (uu % 3) * 16, i = q0 + warp * 16 + r;
+        if (uu < 48 && i < n)
+          *reinterpret_cast<uint4*>(reinterpret_cast<uint8_t*>(p.out) + (size_t)row * p.outRowStride + (size_t)i * p.outPosStride + h * D + c) =
+              *reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(Ys) + r * D + c);
+      }
+      __syncwarp();
+      continue;
+    }
 #pragma unroll
     for (int kk = 0; kk < 3; ++kk) {       // (a row is six pieces of 16 bytes)
       const int uu = kk * 32 + lane, r = uu / 6, c = (uu % 6) * 8, i = q0 + warp * 16 + r;
@@ -233,9 +256,15 @@ void runR(const half* qkvg, const half* bias, int stride, half* out, int n, int 
   p.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                     { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.out = out; p.qBias = qBias; p.outRowStride = (size_t)n * W; p.outPosStride = W;
-  p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale;
+  p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale; p.e8 = TOK90_E8; TOK90_RAN = true;
   const int QT = (n + BQ - 1) / BQ;
   p.items = (int)((size_t)((QT + R - 1) / R) * heads * rows);
+  if (p.e8 > 0.f) {
+    static LF_TLS bool attr8 = false;
+    if (!attr8) { CK(cudaFuncSetAttribute((tok90K<R, NST, MB, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); attr8 = true; }
+    tok90K<R, NST, MB, true><<<(unsigned)std::min(p.items, sms * MB), L::THREADS, L::BYTES, STREAM>>>(p);
+    return;
+  }
   tok90K<R, NST, MB><<<(unsigned)std::min(p.items, sms * MB), L::THREADS, L::BYTES, STREAM>>>(p);
 }
 // the shipped forms, by test_tok90 on a GH200 (us a call over 24 back to back, against flashGridHalf's 64-key form; one sample):
