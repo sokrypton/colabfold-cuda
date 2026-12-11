@@ -2796,3 +2796,6 @@ weight e4m3, cuBLASLt's FP8 GEMM into the f16 widening): the diffusion 207.5 -> 
 272.7 -> 267.8 at 512, 428.0 -> 420.9 at 1,024. 5CAJ, three seeds, same seed against the exact fold: 0.01 A each, pLDDT 95.22 /
 95.36 / 95.30 against 95.24 / 95.34 / 95.31 (the files differ from the down-only build's: it ran). With both, the diffusion is
 210.6 -> 206.3, 248.8 -> 240.6, 282.0 -> 267.8 and 431.7 -> 420.9 ms: 1.4%, 1.7%, 2.0% and 0.4% of the fold.
+The gate's `opendde_v2-6mrr` (whose denoiser takes both forms) moved past its RMSD tolerance - 1.86 A in the baseline, 1.885
+with the down projection alone, 1.798 with both, pLDDT 86.82 and pTM 0.8307 unmoved throughout - and the GH200 baseline is
+re-recorded for it: the first gate case to say anything about these forms, and what it says is 0.06 A nearer the crystal.
