@@ -2695,3 +2695,5 @@ configuration difference, not carried state.
   (255 registers, a 252-byte spill). Alone 1.21x of the f16 form at 256 tokens, 1.33x at 512, 1.40x at 1,024. Trunk 1425.2 ->
   1394.8 ms at 256 tokens, 5669 -> 5476 at 512, 31193 -> 30338 at 1,024. 5CAJ same seed 0.02 / 0.03 / 0.02 / 0.02 A, pLDDT
   96.38 -> 96.36 (96.41 on the f16 build). Both gates pass.
+  (IntelliFold-2 at the range's ends, the three 512-channel INT8 kernels together: trunk 508.0 -> 499.7 ms at 128 tokens, 176,693 -> 157,825 ms at 2,048.)
+  (and the 512-channel triangle output from half a block an SM, not 1.5: alone 1.11x of the f16 form at 96 tokens, 1.38x at 128; IntelliFold-2's trunk 499.7 -> 476.7 ms at 128 tokens. Both gates pass.)
