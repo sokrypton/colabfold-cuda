@@ -30,6 +30,7 @@ static_assert(Lay<2, 4>::SMEM <= 232448, "gin90 shared memory");
 struct Params {
   CUtensorMap mw;            // Wq K-major f16 [NQ (n)][C (k)]: dims {C, NQ, 1}, box {64, 128, 1}, 128B swizzle
   CUtensorMap mo;            // out f16 [window rows][NQ]: dims {NQ, rows, 1}, box {64, 64, 1}, 128B swizzle (the staged halves)
+  CUtensorMap mo8;           // K8: out as bytes [window rows][2 NQ]: box {128, 64, 1}, unswizzled (the keys' e4m3 block)
   CUtensorMap mwb;           // Wb K-major f16 [16 (n)][C (k)]: dims {C, 16, 1}, box {64, 16, 1}, 128B swizzle
   const __nv_bfloat16* pair; const float* gamma; const float* beta; const float* qb; half* out; half* bias;
   size_t q0, rows, wlo, wRows;
@@ -74,7 +75,9 @@ template <int XS> GIN90_DEVI void chainB(float (&acc)[8], uint64_t da, uint64_t 
 }
 #endif
 
-template <int RW, int NB>
+// K8 (with fl90::GATE_OUT, an FP8 form): the keys' block written e4m3 at x4, a byte a channel in the first half of its quarter -
+// half the bytes of that block through memory here and in flash90, whose scores take them by an e4m3 product
+template <int RW, int NB, bool K8 = false>
 __global__ void __launch_bounds__(128 * RW, 1) gin90K(const __grid_constant__ Params p) {
 #if LF_GIN90
   using namespace tr90;      // (its PTX helpers: barriers, TMA, the wgmma fences, the swizzle and the packs)
@@ -180,6 +183,23 @@ __global__ void __launch_bounds__(128 * RW, 1) gin90K(const __grid_constant__ Pa
         uint8_t* Ys = sY + cw * 16384;
         const bool gate = p.qb && blk == 3;
         const int rl = 16 * wiw + g;
+        if (K8 && blk == 1) {
+#pragma unroll
+          for (int nb = 0; nb < 16; ++nb) {
+            const int c = 8 * nb + 2 * q;
+            const __nv_fp8x2_e4m3 e0(make_float2(4.f * acc[4 * nb], 4.f * acc[4 * nb + 1])), e1(make_float2(4.f * acc[4 * nb + 2], 4.f * acc[4 * nb + 3]));
+            *reinterpret_cast<uint16_t*>(Ys + rl * 128 + c) = *reinterpret_cast<const uint16_t*>(&e0);
+            *reinterpret_cast<uint16_t*>(Ys + (rl + 8) * 128 + c) = *reinterpret_cast<const uint16_t*>(&e1);
+          }
+          asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+          barSync(1 + cw);
+          if (wiw == 0 && lane == 0) {
+            asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                         :: "l"(&p.mo8), "r"(su(Ys)), "r"(256), "r"((int)wg0), "r"(0) : "memory");
+            asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+          }
+          return;
+        }
 #pragma unroll
         for (int nb = 0; nb < 16; ++nb) {
           const int c = 8 * nb + 2 * q;
@@ -277,11 +297,20 @@ inline bool run(bool pair16, const float* pair, const float* lnScale, const floa
   p.n = n; p.heads = heads; p.stride = stride; p.tr = tr; p.swap = swap;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if (fl90::GATE_OUT.want) {            // (q, k and v alone: the gate is gout90's)
+    static const bool k8on = fp8TriHopper() && !(getenv("AF3_K8") && !atoi(getenv("AF3_K8")));
+    fl90::GATE_OUT.k8 = k8on;
     fl90::GATE_OUT.in = true; fl90::GATE_OUT.Wq = Wq; fl90::GATE_OUT.gamma = lnScale; fl90::GATE_OUT.beta = lnOffset; fl90::GATE_OUT.qb = qb;
     using L = Lay<2, 3>;
     p.tiles = (int)((rows + L::BM - 1) / L::BM);
     static LF_TLS bool attr = false;
     if (!attr) { CK(cudaFuncSetAttribute((gin90K<2, 3>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::SMEM)); attr = true; }
+    if (fl90::GATE_OUT.k8) {
+      p.mo8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, out, { (uint64_t)NQ * 2, wRows, 1 }, { (uint64_t)NQ * 2, wRows * NQ * 2 }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+      static LF_TLS bool attr8 = false;
+      if (!attr8) { CK(cudaFuncSetAttribute((gin90K<2, 3, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::SMEM)); attr8 = true; }
+      gin90K<2, 3, true><<<(unsigned)std::min(p.tiles, sms), L::NTHR, L::SMEM, STREAM>>>(p);
+      return true;
+    }
     gin90K<2, 3><<<(unsigned)std::min(p.tiles, sms), L::NTHR, L::SMEM, STREAM>>>(p);
     return true;
   }

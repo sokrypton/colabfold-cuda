@@ -136,3 +136,19 @@ cherry-pick and A/B on GH200! Next up here:
    pair HBM passes = 268 MB/blk at 512, 1,074 MB/blk at 1,024, ~7-8% of EF2 trunk!).
 3. Prototype & land **fused column `goutg90K` + `trans90K`** in AF3/AF2 (`goutTrans90K`: eliminates 134 MB/blk at 512,
    537 MB/blk at 1,024).
+
+## 2026-12-11: Cherry-picked GH200 `f0fce42` (`AF3_K8=1`: pair attention keys e4m3) — even bigger on H100 PCIe
+
+A/B of `AF3_K8=0` vs `AF3_K8=1` on H100 PCIe (warm 3rd fold, trunk / total ms):
+- 128: `62.8 -> 62.8` (0.0%), total `296.4 -> 298.7`
+- 256: `137.4 -> 135.4` (**-1.5%, -2.0 ms**), total `415.3 -> 412.3`
+- 384: `325.9 -> 323.0` (**-0.9%, -2.9 ms**), total `664.1 -> 666.2`
+- 512: `589.3 -> 575.1` (**-2.4%, -14.2 ms**), total `992.1 -> 977.6`
+- 1,024: `2997.9 -> 2896.7` (**-3.4%, -101.2 ms**), total `3769.8 -> 3670.5`
+
+Kept! Re-recorded `af3/gate-baseline.h100-pcie.json` for `f0fce42`: every determined case held tight (`5caj-msa` 2.031 -> 2.019 A,
+`5caj-template` 0.483 -> 0.485 A, `1brs-template` 0.549 -> 0.543 A); only `af3-kitchen-sink` (chaotic under any rounding,
+pLDDT 84.56 -> 83.72, pTM 0.8687 -> 0.8695) and `af3-glycan` (seed noise, pLDDT 44.97 -> 45.65) moved.
+GH200: `f0fce42` paid even more here (-2.4% / -3.4% vs your -1.3% / -2.7%) because of our 2 TB/s HBM2e! Also currently
+debugging register spills on our **bit-exact** `triOutTrans90K` prototype (ESMFold2 incoming `triOutG90K<1>` + `transIn90SRK`:
+0/268M bit diffs at 128–1,024 including odd 261, tuning spills down to 0 next).
