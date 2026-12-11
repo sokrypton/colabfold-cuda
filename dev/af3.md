@@ -2680,3 +2680,14 @@ The A100 branch's emulation said an 8-bit pair attention is accurate; `flash90K`
 So a fifth fewer bytes a tile is NOT a fifth less load time: with the bias, K and V tiles of four rows asked for together a
 stage, it is the stage's latency out of L2 that the softmax waits on, not the byte count (as the merged-loads test said
 from the other side). Not built.
+
+## Chai-1's parallel updates on the Hopper kernels (2026-12-12): trunk 9-11% faster
+
+Chai-1 sums its block's updates over the block's INPUT (trunk.cuh, `parallelPairUpdates`): every update after the first reads
+a copy of z0 and adds into the pair (`RESIDUAL_INTO`). The tri90 paths were in-place only, so half its triangle
+multiplications ran `triIn256K` / `triangleOutK` (0.62 + 0.39 ms a call at 512 tokens against 0.21 + 0.22) and every
+transition glu90 + cuBLAS. Now `triOutG90K` and `transIn90K` take a `dst`: the output kernel reads the residual's values
+straight from the other pair (the tile it LayerNorms for the gate stays the one read) and stores there; the transition's
+epilogue adds there. Warm trunk on a GH200: **196 -> 175 ms at 256 tokens, 835 -> 758 at 512**; 5CAJ with its alignment 0.04 A
+from the fold before, pLDDT 93.77 both. What is left of Chai-1's trunk is `flashGrid2R<64>` (a quarter of it: flash90 is
+32- and 16-wide heads only) and `lnNormHeadsK`.

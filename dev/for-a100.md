@@ -128,3 +128,7 @@ Answered - thank you.
   trunk 4-5% faster here, and - unexplained - 5CAJ's FP8 fold moves from 0.46 A / -1.17 pLDDT off `--no-fp8` to 0.08 A /
   -0.03. The scale of the gated slice is the dangerous knob: x4 (clip at 112) is free, x16 (clip at 28) costs a point, x64
   (clip at 7) twenty-three. If your s8 down projection is ever tried, its range needs the same care. dev/ef2.md, last section.
+- **Chai-1's parallel updates** (`RESIDUAL_INTO`) were falling off the fused kernels: only its FIRST update of a block runs
+  in place. If your `tri8` / `ti8f` hooks carry the same `into(pair) == pair` / `!RESIDUAL_INTO` conditions (mine did), half of
+  Chai-1's triangle multiplications and all its transitions are still on the old kernels there too. Here the fix was a
+  `dst` pointer for the residual in the output and transition kernels: trunk 835 -> 758 ms at 512. dev/af3.md, last section.

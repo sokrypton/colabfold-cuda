@@ -21,7 +21,7 @@ constexpr int STG_LD = 36, STG_WARP = 16 * STG_LD * 4;            // a warp's ep
 constexpr int O_SMEM = 2 * 64 * CZ * 2 + CZ * CZ * 2 + 2 * CZ * 4 + 128;   // the product tile, W_out resident, the centre norm's affine
 static_assert(O_SMEM <= 232448, "output kernel shared memory");
 
-struct TParams { CUtensorMap tm_w1, tm_w2; const void* x; const float* gamma; const float* beta; long long P; int num_tiles; float eps; float inv; float inv2; };   // inv2: W8's down projection, 1 / (4 x W2's scale)
+struct TParams { CUtensorMap tm_w1, tm_w2; const void* x; const float* gamma; const float* beta; long long P; int num_tiles; float eps; float inv; float inv2; void* dst; };   // inv2: W8's down projection, 1 / (4 x W2's scale)
 struct OParams { CUtensorMap tm_x, tm_wo; const half* t2; void* pair; const float* gamma; const float* beta; int L, Lp, tiles_j, num_tiles; float eps; };
 
 #if LF_TRI90
@@ -336,14 +336,14 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90K(const __grid_constant__ TP
         for (int v = 0; v < 4; ++v) *reinterpret_cast<float4*>(o + 4 * v) = *reinterpret_cast<const float4*>(stg + er * STG_LD + ec + 4 * v);
         const size_t at = (size_t)rowE * CZ + 32 * h + ec;
         if constexpr (ZB) {
-          __nv_bfloat16* xp = reinterpret_cast<__nv_bfloat16*>(const_cast<void*>(p.x)) + at;
+          __nv_bfloat16* xp = reinterpret_cast<__nv_bfloat16*>(p.dst ? p.dst : const_cast<void*>(p.x)) + at;
           uint4 xv[2] = {*reinterpret_cast<const uint4*>(xp), *reinterpret_cast<const uint4*>(xp + 8)};
           uint32_t* xw = reinterpret_cast<uint32_t*>(xv);
 #pragma unroll
           for (int e = 0; e < 8; ++e) xw[e] = pack_bf16(bflo(xw[e]) + o[2 * e], bfhi(xw[e]) + o[2 * e + 1]);
           *reinterpret_cast<uint4*>(xp) = xv[0]; *reinterpret_cast<uint4*>(xp + 8) = xv[1];
         } else {
-          float* xp = reinterpret_cast<float*>(const_cast<void*>(p.x)) + at;
+          float* xp = reinterpret_cast<float*>(p.dst ? p.dst : const_cast<void*>(p.x)) + at;
 #pragma unroll
           for (int v = 0; v < 4; ++v) {
             float4 x = *reinterpret_cast<const float4*>(xp + 4 * v);
@@ -467,7 +467,8 @@ constexpr int G_SLOT = 16384, G_NSLOT = 4;
 constexpr int G_OUT = 2048;                                     // a consumer warp's output staging: [16 tok][64 ch] bf16, 128-byte swizzled rows
 constexpr int G_SMEM = 2 * 64 * CZ * 2 + BMT * CZ * 2 + G_NSLOT * G_SLOT + 8 * G_OUT + 4 * CZ * 4 + 256;   // (18 barriers: 144 bytes)
 static_assert(G_SMEM <= 232448, "gated output kernel shared memory");
-struct GParams { CUtensorMap tm_x, tm_z, tm_w, tm_o; const float *gi, *bi, *go, *bo; void* pair; int nr, nc, tiles_j, num_tiles; float eps; };   // (triin90.cuh's grid())
+struct GParams { CUtensorMap tm_x, tm_z, tm_w, tm_o; const float *gi, *bi, *go, *bo; void* pair; int nr, nc, tiles_j, num_tiles; float eps;
+                 const __nv_bfloat16* dst; };   // (triin90.cuh's grid(); dst: the residual's own pair where it is not the one read - chai-1's parallel updates)
 #if LF_TRI90
 template <int OFF>
 T90_DEVI void mma32r(float (&d)[16], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
@@ -619,6 +620,15 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ GP
         ldsm_x4(r4, sZ_u + (uint32_t)(col >> 6) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)((col & 63) * 2)));
         rA[2 * h] = r4[0]; rB[2 * h] = r4[1]; rA[2 * h + 1] = r4[2]; rB[2 * h + 1] = r4[3];
       }
+      if (p.dst) {                                        // (the residual is another pair's: its values straight from memory, zeros past the grid)
+        const bool okA = i < p.nr && jA < p.nc, okB = i < p.nr && jB < p.nc;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+          const int col = 32 * b + 8 * c + 2 * q;
+          rA[c] = okA ? *reinterpret_cast<const uint32_t*>(p.dst + ((size_t)i * p.nc + jA) * CZ + col) : 0u;
+          rB[c] = okB ? *reinterpret_cast<const uint32_t*>(p.dst + ((size_t)i * p.nc + jB) * CZ + col) : 0u;
+        }
+      }
       wgmma_wait0();
       fence_regs(ag); fence_regs(ap);
       __syncwarp();
@@ -683,7 +693,7 @@ __global__ void transW2e4K(const half* __restrict__ w, uint8_t* __restrict__ out
   const __nv_fp8_e4m3 v(__half2float(w[e - pos + k]) * scale);
   out[e] = *reinterpret_cast<const uint8_t*>(&v);
 }
-inline void transition(float* pair, size_t P, const std::string& Tn, bool allowF8 = true) {
+inline void transition(float* pair, size_t P, const std::string& Tn, bool allowF8 = true, float* dst = nullptr) {
   static std::map<std::string, std::pair<half*, half*>> packed;
   static const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
   (void)hook;
@@ -695,7 +705,7 @@ inline void transition(float* pair, size_t P, const std::string& Tn, bool allowF
                  {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.tm_w2 = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wp.second, {(uint64_t)TI, (uint64_t)CZ, 1}, {(uint64_t)TI * 2, (uint64_t)CZ * TI * 2},
                  {64, 256, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.x = pair; p.gamma = TRI90_F(Tn + "inputLayerNormScale"); p.beta = TRI90_F(Tn + "inputLayerNormOffset");
+  p.x = pair; p.dst = dst == pair ? nullptr : dst; p.gamma = TRI90_F(Tn + "inputLayerNormScale"); p.beta = TRI90_F(Tn + "inputLayerNormOffset");
   p.P = (long long)P; p.num_tiles = (int)((P + T_BM - 1) / T_BM); p.eps = 1e-5f; p.inv = 1.f;
   // (the e4m3 up-projections where the card's FP8 forms are on - a bf16 pair on Hopper; --no-fp8 off)
   const bool w8 = allowF8 && PAIR16 && fp8TriHopper();
@@ -756,7 +766,8 @@ inline void triOut(const __nv_bfloat16* prod, const half* t2, float* pair, int L
   if (PAIR16) launch(triOut90K<true>); else launch(triOut90K<false>);
 }
 // ---------------------------------------------------------------- host: the gated output kernel (a bf16 pair; the input kernel then wrote no t2)
-inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, const std::string& Tn) {
+inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, const std::string& Tn, float* dst = nullptr) {
+  if (dst == pair) dst = nullptr;
   static std::map<std::string, half*> packed;
   static const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
   (void)hook;
@@ -773,7 +784,8 @@ inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
   p.tm_z = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, gd.nc, gd.nr}, {(uint64_t)CZ * 2, gd.nc * CZ * 2}, {64, BJ, BI}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.tm_w = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wp, {(uint64_t)CZ, (uint64_t)2 * CZ, 1}, {(uint64_t)CZ * 2, (uint64_t)2 * CZ * CZ * 2}, {64, 32, 1},
                 CU_TENSOR_MAP_SWIZZLE_128B);
-  p.tm_o = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, gd.nc, gd.nr}, {(uint64_t)CZ * 2, gd.nc * CZ * 2}, {64, 16, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.dst = reinterpret_cast<const __nv_bfloat16*>(dst);
+  p.tm_o = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, dst ? dst : pair, {(uint64_t)CZ, gd.nc, gd.nr}, {(uint64_t)CZ * 2, gd.nc * CZ * 2}, {64, 16, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.gi = TRI90_F(Tn + "leftNormInputScale"); p.bi = TRI90_F(Tn + "leftNormInputOffset"); p.go = TRI90_F(Tn + "centerNormScale"); p.bo = TRI90_F(Tn + "centerNormOffset");
   p.pair = pair; p.nr = (int)gd.nr; p.nc = (int)gd.nc; p.tiles_j = (int)((gd.pc + BJ - 1) / BJ); p.num_tiles = (int)((gd.pr + BI - 1) / BI) * p.tiles_j; p.eps = 1e-5f;
   const unsigned grid = (unsigned)std::min(p.num_tiles, smCount());
