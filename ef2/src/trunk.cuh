@@ -487,6 +487,27 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
       }
       return;
     }
+    // an Ampere card (int8Tensor): the whole transition in one kernel on the INT8 tensor cores (transi8.cuh's ti8f) - the
+    // widened rows never written, so no scratch and no chunks of rows either
+    // (where an SM holds two of its blocks - an A100's 164 KB; an sm_86 card's 100 KB keeps the two-kernel form below)
+    static const bool fusedI8 = [] {
+      int dev = 0, perSm = 0; CK(cudaGetDevice(&dev));
+      CK(cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
+      return (size_t)perSm >= 2 * (ti8f::smem() + 1024);
+    }();
+    if (int8Tensor() && fusedI8 && C == ti8::C && I % ti8f::NC == 0 && fitsSmem(ti8f::smem())) {
+      static std::map<std::string, const unsigned char*> wqCache;
+      static const bool wqHook = (FORGET_HOOKS.push_back([] { wqCache.clear(); }), true);
+      (void)wqHook;
+      auto qit = wqCache.find(Tn);
+      if (qit == wqCache.end()) {
+        unsigned char* d = wpool<unsigned char>(ti8f::packedBytes(I));
+        ti8f::pack(Fh(Tn + "transition1"), Fh(Tn + "transition2"), d, I);
+        qit = wqCache.emplace(Tn, d).first;
+      }
+      ti8f::run<B16>(pair, F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), qit->second, P, I);
+      return;
+    }
     B16* g = scratch<B16>("ftr.gbf", std::min(P, chunk) * I);
     // an Ampere card (int8Tensor): the widening on the INT8 tensor cores (transi8.cuh), W1 held s8 at a scale a column
     if (int8Tensor() && C == ti8::C && I % ti8::NC == 0 && fitsSmem(ti8::smem())) {

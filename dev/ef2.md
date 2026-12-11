@@ -777,3 +777,11 @@ compute capability 8.0 to 8.8; `--no-fp8` turns it off with the FP8 forms) is th
   stalled a COLD fold - trunk 262 ms against 181 with `--no-fp8` at 256 residues, confidence 22 against 9; now 180 and 9 (a warm
   trunk is 157). With the GH200 branch's cold-fold commits (the K-major packer, `warmCublas`) a cold `cf-ef2 --sequence=` of 256
   residues is 1.08 s of wall on the A100, language model 56 ms.
+
+- **The pair transition whole in one INT8 kernel on an A100** (2026-12-11, `ti8f::transitionI8K`): LN, the s8 widening, SwiGLU
+  and the down-projection (f16 MMAs, f16 accumulators) with the widened rows never leaving registers. Trunk 54.2 -> 49.2 ms at
+  128 residues, 157.6 -> 152.9 at 256, 571.4 -> 556.7 at 512, 2443.5 -> 2363.9 at 1,024, 11601 -> 11340 at 2,048. Six seeds
+  of 5CAJ against `--no-fp8`, seed for seed: 0.05 A (the widening alone 0.03; two seeds 0.35), pLDDT -0.03. `ef2/gate.py`
+  passes on the unchanged baseline. Taken where an SM holds two 76 KB blocks; an sm_86 card keeps the two-kernel form.
+  `ef2/test_transi8f.cu` is its standalone test. Measured and lost on the way: an s8 small-M GEMM for the sampler's token
+  blocks (0.24-0.62x cuBLAS f16; those GEMMs are not bound by their weights' bytes).

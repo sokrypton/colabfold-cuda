@@ -66,3 +66,12 @@ measured the other block shapes; I left it.
   - s8 for the triangle contraction's operands: only a fixed +-32 scale held pLDDT (one fold); a scale a channel or any
     clipping lost 1 to 35 pLDDT. Operands there have max ~25-38 against a channel rms of ~0.6: no room in 7 bits.
 - `cf-ef2 --profile` prints a second table for the sampler now.
+
+- **The whole transition in one s8 kernel on Ampere too** (`ti8f` in `ef2/src/transi8.cuh`, your `tri90::transition`'s idea):
+  the rows s8 in registers (32) leave room for the 16 x 256 output's f16 accumulators (64), so the gated chunk goes from its
+  int32 accumulators straight into m16n8k16 A fragments against W2's chunk. ESMFold2's trunk 54.2 -> 49.2 ms at 128 residues,
+  157.6 -> 152.9 at 256, 571.4 -> 556.7 at 512, 2443.5 -> 2363.9 at 1,024, 11601 -> 11340 at 2,048; same seed against
+  `--no-fp8` 0.05 A (0.02-0.13), pLDDT -0.03; and no [rows, I] scratch. Less than I hoped (the kernel 1.98 -> 1.85 ms on
+  262,144 rows): cuBLAS's bf16 down-projection was already at 0.65 ms, two thirds of the tensor peak, and my second stage is
+  no faster than that - what fusing saves is the 0.36 ms store of the widened rows, less a block shape that runs 12 warps an SM
+  where the widening alone ran 16 (registers). Shapes tried are in the kernel's header.
