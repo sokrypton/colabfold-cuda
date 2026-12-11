@@ -744,4 +744,15 @@ re-noised the positions on the host in float64, sent them up and synchronised.
   way at 512 residues); the host's per-step draws (skipped entirely: 146.1 against 146.2 ms - they run ahead of the queue as meant);
   the confidence head (8 ms at 512 residues: the same four pair kernels, nothing of its own above 0.4 ms). The trunk's three pair
   kernels are each bound by two consumer warpgroups' products (`triOutG90K` ~300 TFLOP/s) and a third does not fit their registers.
+- **The cold fold** (2026-12-11; every benchmark above is a warm one, and `cf-ef2 --sequence=...` is a cold one). A 256-residue
+  chain, the stages of a first fold against a warm one: language model 94.5 ms (3.7), inputs 6.5 (0.6), trunk 73.5 (38), sampler
+  125 (112), confidence 8 (2.3). Two causes, found by timestamps. (1) cuBLAS loads each of its kernel families the first time one
+  is asked for, 15-35 ms each with the queue stalled: the first cuBLASLt f16 product, the first f32 one, the first f16-to-f32, and
+  the first bfloat16 one (38 ms of the language model's pair MLP by itself). A thread of its own (`warmCublas`, ef2.cu) now asks
+  for them on handles and a stream of its own, 64 x 64 products of nothing, while the weights go up; the fold joins it first.
+  (More shapes - a tower block's, a denoiser block's - bought nothing: the load is by family, not by shape. Nor did the FP8
+  family, nor touching our own largest kernels with cudaFuncGetAttributes.) (2) The e4m3 packers took each weight's largest |w| by
+  downloading the weight and looping over it on the host: now a reduction on the device and four bytes back (`absMaxH`). Cold
+  stages now: language model 19 ms, inputs 4.4, trunk 46, sampler 119, confidence 4.4 - 308 -> 193 ms - and the whole command
+  0.72 -> 0.64 s at 256 residues; the structure the same to the digit, warm folds unchanged.
 

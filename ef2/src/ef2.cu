@@ -509,6 +509,55 @@ static bool inputsWindowFlag(const char* f) {
   INPUTS_HALF_WINDOW = w > 0 ? w / 2 : 1 << 30;
   return true;
 }
+// cuBLAS loads each of its kernel families the first time one is asked for - 15-35 ms each with the queue stalled, ~80 ms of a
+// cold fold's language model, trunk and sampler between them. A thread of its own asks for them (on handles and a stream of its
+// own, 64 x 64 products of nothing) while this one uploads the weights; the fold waits for it before its first product.
+inline std::thread warmCublas() {
+  int dev = 0; CK(cudaGetDevice(&dev));
+  return std::thread([dev] {
+    if (cudaSetDevice(dev) != cudaSuccess) return;
+    cudaStream_t st; if (cudaStreamCreate(&st) != cudaSuccess) return;
+    half* xh = nullptr; float* xf = nullptr;
+    if (cudaMalloc(&xh, 3 * 4096 * 2) != cudaSuccess || cudaMalloc(&xf, 3 * 4096 * 4) != cudaSuccess) return;
+    cudaMemsetAsync(xh, 0, 3 * 4096 * 2, st); cudaMemsetAsync(xf, 0, 3 * 4096 * 4, st);
+    cublasHandle_t h; cublasLtHandle_t lt;
+    if (cublasCreate(&h) == CUBLAS_STATUS_SUCCESS) {
+      cublasSetStream(h, st);
+      const float one = 1.f, zero = 0.f;
+      cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, 64, 64, 64, &one, xf, CUDA_R_32F, 64, xf + 4096, CUDA_R_32F, 64, &zero, xf + 8192, CUDA_R_32F, 64,
+                   CUBLAS_COMPUTE_32F_FAST_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+      cublasSgemm(h, CUBLAS_OP_N, CUBLAS_OP_N, 64, 64, 64, &one, xf, 64, xf + 4096, 64, &zero, xf + 8192, 64);
+      cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, 64, 64, 64, &one, xh, CUDA_R_16F, 64, xh + 4096, CUDA_R_16F, 64, &zero, xf + 8192, CUDA_R_32F, 64,
+                   CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+      // (bfloat16: the language model's pair MLP, the triangle contraction - 38 ms of the cold language model by itself)
+      cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, 64, 64, 64, &one, xh, CUDA_R_16BF, 64, xh + 4096, CUDA_R_16BF, 64, &zero, xh + 8192, CUDA_R_16BF, 64,
+                   CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+      cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, 64, 64, 64, &one, xh, CUDA_R_16BF, 64, xh + 4096, CUDA_R_16BF, 64, &zero, xf + 8192, CUDA_R_32F, 64,
+                   CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    }
+    if (cublasLtCreate(&lt) == CUBLAS_STATUS_SUCCESS) {
+      for (int yHalf = 0; yHalf < 2; ++yHalf) {
+        cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t a, b, c; cublasLtMatmulPreference_t pref;
+        if (cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) break;
+        cublasLtMatrixLayoutCreate(&a, CUDA_R_16F, 64, 64, 64); cublasLtMatrixLayoutCreate(&b, CUDA_R_16F, 64, 64, 64);
+        cublasLtMatrixLayoutCreate(&c, yHalf ? CUDA_R_16F : CUDA_R_32F, 64, 64, 64);
+        cublasLtMatmulPreferenceCreate(&pref);
+        size_t ws = 0; cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
+        cublasLtMatmulHeuristicResult_t res[1]; int got = 0;
+        const float one = 1.f, zero = 0.f;
+        void* y = yHalf ? (void*)(xh + 8192) : (void*)(xf + 8192);
+        if (cublasLtMatmulAlgoGetHeuristic(lt, op, a, b, c, c, pref, 1, res, &got) == CUBLAS_STATUS_SUCCESS && got)
+          cublasLtMatmul(lt, op, &one, xh, a, xh + 4096, b, &zero, y, c, y, c, &res[0].algo, nullptr, 0, st);
+        cublasLtMatmulPreferenceDestroy(pref); cublasLtMatrixLayoutDestroy(a); cublasLtMatrixLayoutDestroy(b); cublasLtMatrixLayoutDestroy(c);
+        cublasLtMatmulDescDestroy(op);
+      }
+    }
+    cudaStreamSynchronize(st);
+    if (lt) cublasLtDestroy(lt);
+    cudaFree(xh); cudaFree(xf); cudaStreamDestroy(st);
+  });
+}
+
 static int foldMain(int argc, char** argv) {
   if (argc < 2) { fprintf(stderr, "usage: ef2 <input dir> --weights=<dir> [--oracle=<dir>] [--out=fold.pdb] [--fast]\n"); return 1; }
   // the big-input paths when SHORT_PAIR_TIMES x the f32 pair does not fit the room (af3's common.cuh, shortPair)
@@ -586,6 +635,8 @@ static int foldMain(int argc, char** argv) {
   const int weightSegs = (int)M.segs.size();
   CB(cublasCreate(&H)); CB(cublasSetStream(H, STREAM));
   { void* ws; CK(cudaMalloc(&ws, 64 << 20)); CB(cublasSetWorkspace(H, ws, 64 << 20)); }   // graph capture needs it
+  struct Joined { std::thread t; ~Joined() { if (t.joinable()) t.join(); } } warmLibs;      // (joined on every way out)
+  warmLibs.t = warmCublas();
   auto tCtx = std::chrono::steady_clock::now();
   if (defaults && passes == 0) passes = RUN_DEFAULT_PASSES;
   Opts o{argv[1], oracle, out, seed, sampler, profile, stepsGiven, passes};
@@ -706,6 +757,7 @@ static int foldMain(int argc, char** argv) {
   M.load(argv[1]);
   if (!oracle.empty()) M.load(oracle);
   printf("loaded in %.2f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count());
+  if (warmLibs.t.joinable()) warmLibs.t.join();
   int rc = foldInput(o, false);
   if (DETACH && rc == 0) { printf("ef2: done\n"); fflush(stdout); fflush(stderr); fclose(stdout); }
   finish(rc);

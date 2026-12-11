@@ -559,6 +559,23 @@ __global__ void pack8K(const half* __restrict__ packed, uint8_t* __restrict__ ou
   const __nv_fp8_e4m3 v(__half2float(packed[e - pos + k]) * scale);
   out[e] = *reinterpret_cast<const uint8_t*>(&v);
 }
+// the largest |w| of a weight, on the device (four bytes come back where the whole weight did, to a host loop over it: an e4m3
+// packing a block of a cold fold's first pass)
+__global__ void absMaxHK(const half* __restrict__ w, size_t n, unsigned* __restrict__ out) {
+  float m = 0.f;
+  for (size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x; e < n; e += (size_t)gridDim.x * blockDim.x) m = fmaxf(m, fabsf(__half2float(w[e])));
+  if (m > 0.f) atomicMax(out, __float_as_uint(m));       // (non-negative floats order as their bits)
+}
+inline float absMaxH(const half* w, size_t n) {
+  static LF_TLS unsigned* d = nullptr;
+  if (!d) CK(cudaMalloc(&d, 4));
+  CK(cudaMemsetAsync(d, 0, 4, STREAM));
+  absMaxHK<<<(unsigned)std::min<size_t>((n + 255) / 256, 1024), 256, 0, STREAM>>>(w, n, d);
+  unsigned bits = 0;
+  CK(cudaMemcpyAsync(&bits, d, 4, cudaMemcpyDeviceToHost, STREAM)); CK(cudaStreamSynchronize(STREAM));
+  float f; memcpy(&f, &bits, 4);
+  return f;
+}
 // ---------------------------------------------------------------- host
 // The token grid the kernels tile, 2 rows x 64 tokens at a time: the pair as n rows of n with its planes as np rows of np - or, where n is a
 // multiple of 8 (the planes then unpadded: np == n, n * n a multiple of 64), both as n * n / 64 rows of 64, the same memory viewed flat, so a
@@ -611,9 +628,7 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
     w8 = &packed8[Tn];
     if (!w8->first) {
       const size_t e = (size_t)NAB * 64 * CZ;
-      std::vector<half> h(e);
-      CK(cudaMemcpyAsync(h.data(), wp, e * 2, cudaMemcpyDeviceToHost, STREAM)); CK(cudaStreamSynchronize(STREAM));
-      float mx = 0.f; for (half v : h) mx = std::max(mx, fabsf(__half2float(v)));
+      const float mx = absMaxH(wp, e);
       const float scale = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
       w8->first = wpool<uint8_t>(e); w8->second = scale;
       pack8K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(wp, w8->first, scale, e);
