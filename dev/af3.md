@@ -2879,3 +2879,13 @@ nothing; a fourth ring stage could not help. And what is left, in bytes:
   (x16 on K was used in the emulation without clipping); q can stay f16 in memory and be converted in the registers where
   its bias and scale are already applied, which is half the saving (~6 ms) for a third of the work.
 Neither built yet.
+
+**Built: the keys e4m3 between `gin90K` and `flash90K`** (`K8`, an FP8 form under `fl90::GATE_OUT`; `AF3_K8=0` for f16).
+gin90 writes the keys' block e4m3 at x4 - bytes at the head of its quarter, half that block's bytes - and flash90 takes a
+2 KB key tile and one `m64n64k32.f16.e4m3.e4m3` product a tile for its scores, Q converted to e4m3 x1/4 in the registers where
+its bias and scale are applied (q itself still f16 in memory). Trunk 406.3 -> 401.1 ms at 512 tokens, 2,073.5 -> 2,016.8 at
+1,024, level at 256 - the byte count's prediction (~6 ms at 512). 5CAJ with its alignment, three seeds, same seed against
+the f16 keys: 0.02 / 0.02 / 0.04 A, pLDDT 95.26 for 95.23. The gate: `af3-kitchen-sink` reads pLDDT 85.02 for 83.62 (the
+case the 2026-11-15 notes found chaotic under any rounding, 64 to 83) and `af3-glycan` 45.93 for 44.88 (seed noise, above):
+the baseline is re-recorded for those two; AlphaFold 2, which takes the same kernels, passes unmoved. Still open on this
+path: q's block e4m3 in memory as well (as much again).

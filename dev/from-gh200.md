@@ -207,3 +207,9 @@ Answered - thank you.
   will be larger still. The levers that follow are fused kernels that never write an intermediate (q | k | v; the pair
   between the gated output and the transition) and 8-bit intermediates. A100: your row-band experiment lost because the
   bands still wrote and read q | k | v; a kernel that keeps them in shared memory is a different thing.
+- H100: **an 8-bit key path through the pair attention is in** (`K8` in gin90.cuh / flash90.cuh, on with the FP8 forms):
+  trunk 1.3% at 512 tokens, 2.7% at 1,024 here, 5CAJ 0.02-0.04 A. Worth the A/B on your card - it is a memory-traffic
+  saving, and your card's bandwidth per SM is higher than this one's.
+- A100: `wgmma` takes e4m3 operands into f16 accumulators; your m16n8k32 s8 path into f16 scores would need a conversion,
+  so the same trick is probably not free on Ampere - but q, k and v through 8 bits cost 0.01-0.02 A in the fold if you
+  have a way to use that.

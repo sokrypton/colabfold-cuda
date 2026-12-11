@@ -37,6 +37,7 @@ static_assert(Lay<2, 3, 64>::BYTES <= 232448, "flash90 shared memory, 64-wide he
 // run its Hopper form leaves its flag down: the caller checks the chain is whole.
 struct GateOut {
   bool want = false, in = false, att = false, out = false;
+  bool k8 = false;           // (gin90 wrote the keys e4m3 at x4, bytes at the head of their quarter; flash90 must take them so)
   const half* Wq = nullptr; const float* gamma = nullptr; const float* beta = nullptr; const float* qb = nullptr;
 };
 inline LF_TLS GateOut GATE_OUT;
@@ -44,6 +45,7 @@ inline LF_TLS GateOut GATE_OUT;
 struct Params {
   CUtensorMap mq;            // qkvg f16 [rows][n][4W]: dims {4W, n, rows}, box {32, 64, 1}, 64B swizzle
   CUtensorMap mb;            // bias f16 [heads][n][stride]: dims {stride, n, heads}, box {64, 64, 1}, 128B swizzle
+  CUtensorMap mk8;           // K8: qkvg as bytes, box {32, 64, 1}, 32B swizzle: a head's e4m3 keys
   CUtensorMap mg;            // qkvg again, box {32, 64, 1} unswizzled: a work item's q and gate tiles, read by plain loads
   void* out; const float* qBias;
   size_t outRowStride, outPosStride;
@@ -86,6 +88,13 @@ FL90_DEVI uint64_t desc64(uint32_t a) { return (uint64_t)((a >> 4) & 0x3fffu) | 
 // ...and of 32 bytes (a 16-wide head's), the 32B swizzle
 FL90_DEVI uint64_t desc32(uint32_t a) { return (uint64_t)((a >> 4) & 0x3fffu) | ((uint64_t)(16 >> 4) << 16) | ((uint64_t)(256 >> 4) << 32) | ((uint64_t)3 << 62); }
 FL90_DEVI uint64_t desc128(uint32_t a) { return (uint64_t)((a >> 4) & 0x3fffu) | ((uint64_t)(16 >> 4) << 16) | ((uint64_t)(1024 >> 4) << 32) | ((uint64_t)1 << 62); }
+// S[64 x 64, f16] += A[64 x 32 e4m3, registers] B[32 x 64 e4m3, K-major rows of 32 bytes] (K8)
+FL90_DEVI void mmaS8(uint32_t (&d)[16], const uint32_t* a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n64k32.f16.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, {%16,%17,%18,%19}, %20, 1, 1, 1;\n"
+               : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]), "+r"(d[8]), "+r"(d[9]), "+r"(d[10]),
+                 "+r"(d[11]), "+r"(d[12]), "+r"(d[13]), "+r"(d[14]), "+r"(d[15])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+}
 // S[64 x 64, f16] += A[64 x 16 f16, registers] B[16 x 64 f16, K-major]
 FL90_DEVI void mmaS(uint32_t (&d)[16], const uint32_t* a, uint64_t b) {
   asm volatile("wgmma.mma_async.sync.aligned.m64n64k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, {%16,%17,%18,%19}, %20, 1, 1, 1, 0;\n"
@@ -125,7 +134,8 @@ FL90_DEVI void ldsm4x(uint32_t (&r)[4], uint32_t a) {
 }
 #endif
 
-template <int R, int NST, class OT, int MB = 1, int D = 32>
+// K8 (D 32, no gate): the keys e4m3 from gin90's K8 - a 2 KB tile, one k32 product for the scores, Q e4m3 x1/4 in registers
+template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false>
 __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_constant__ Params p) {
 #if LF_FL90
   using L = Lay<R, NST, D>;
@@ -176,11 +186,12 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
           const int s = u % NST;
           if (u >= NST) barWait(empty + s, ((u / NST) - 1) & 1);
           const uint32_t st = su(smem) + s * L::STAGE;
-          barExpect(full + s, L::STAGE);
+          barExpect(full + s, K8 ? L::STAGE - R * (KV_B - 2048) : L::STAGE);
           tma3(st, &p.mb, full + s, t * BK, q0, h);
 #pragma unroll
           for (int r = 0; r < R; ++r) {
-            tma3(st + BIAS_B + r * 2 * KV_B, &p.mq, full + s, Wd + h * D, t * BK, row0 + r);
+            if constexpr (K8) tma3(st + BIAS_B + r * 2 * KV_B, &p.mk8, full + s, 2 * Wd + h * D, t * BK, row0 + r);
+            else tma3(st + BIAS_B + r * 2 * KV_B, &p.mq, full + s, Wd + h * D, t * BK, row0 + r);
             tma3(st + BIAS_B + r * 2 * KV_B + KV_B, &p.mq, full + s, 2 * Wd + h * D, t * BK, row0 + r);
           }
         }
@@ -210,10 +221,22 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
       return pack2(f.x * qs, f.y * qs);
     };
     uint32_t qa[D / 16][4];
+    if constexpr (K8) {            // (a register four k of one row: position 16 hh + 4 tig + j of the 32)
+      auto q8 = [&](int r, int e0) -> uint32_t {
+        const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(Qs + r * D + e0)), f1 = __half22float2(*reinterpret_cast<const half2*>(Qs + r * D + e0 + 2));
+        float v[4] = {f0.x, f0.y, f1.x, f1.y};
+        if (p.qBias) { for (int j = 0; j < 4; ++j) v[j] += p.qBias[h * D + e0 + j]; }
+        const float s4 = qs * 0.25f;
+        const __nv_fp8x2_e4m3 a(make_float2(v[0] * s4, v[1] * s4)), b(make_float2(v[2] * s4, v[3] * s4));
+        return (uint32_t)(*reinterpret_cast<const uint16_t*>(&a)) | ((uint32_t)(*reinterpret_cast<const uint16_t*>(&b)) << 16);
+      };
+      qa[0][0] = q8(ql, 4 * tig); qa[0][1] = q8(ql + 8, 4 * tig); qa[0][2] = q8(ql, 16 + 4 * tig); qa[0][3] = q8(ql + 8, 16 + 4 * tig);
+    } else {
 #pragma unroll
     for (int ks = 0; ks < D / 16; ++ks) {
       const int e = ks * 16 + tig * 2;
       qa[ks][0] = q2(ql, e); qa[ks][1] = q2(ql + 8, e); qa[ks][2] = q2(ql, e + 8); qa[ks][3] = q2(ql + 8, e + 8);
+    }
     }
     uint32_t ga[D / 8], gb[D / 8];
 #pragma unroll
@@ -251,8 +274,12 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
       const uint32_t kS = st + BIAS_B + wg * 2 * KV_B, vS = kS + KV_B;
       fenceR(S);
       wgFence();
+      if constexpr (K8) {
+        mmaS8(S, qa[0], desc32(kS));
+      } else {
 #pragma unroll
-      for (int ks = 0; ks < D / 16; ++ks) mmaS(S, qa[ks], D == 64 ? desc128(kS + ks * 32) : D == 32 ? desc64(kS + ks * 32) : desc32(kS + ks * 32));
+        for (int ks = 0; ks < D / 16; ++ks) mmaS(S, qa[ks], D == 64 ? desc128(kS + ks * 32) : D == 32 ? desc64(kS + ks * 32) : desc32(kS + ks * 32));
+      }
       wgCommit();
       wgWait0();
       fenceR(S);
@@ -362,6 +389,17 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
     p.noGate = false;
     if constexpr (D == 32 && std::is_same_v<OT, half>) { if (GATE_OUT.in) { p.noGate = true; GATE_OUT.att = true; } }
     p.items = (int)(((size_t)n + BQ - 1) / BQ * ((r + R - 1) / R) * heads);
+    if constexpr (D == 32 && std::is_same_v<OT, half> && R == 4 && NST == 3 && MB == 1) {
+      if (p.noGate && GATE_OUT.k8) {       // (the keys e4m3: their bytes at the head of the k quarter)
+        const std::array<uint64_t, 3> dims8 = { (uint64_t)8 * W, (uint64_t)n, r };
+        const std::array<uint64_t, 2> strides8 = { (uint64_t)8 * W, (uint64_t)n * 8 * W };
+        p.mk8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
+        static LF_TLS bool attr8 = false;
+        if (!attr8) { CK(cudaFuncSetAttribute((flash90K<4, 3, OT, 1, 32, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); attr8 = true; }
+        flash90K<4, 3, OT, 1, 32, true><<<(unsigned)std::min(p.items, sms), L::THREADS, L::BYTES, STREAM>>>(p);
+        continue;
+      }
+    }
     flash90K<R, NST, OT, MB, D><<<(unsigned)std::min(p.items, sms * MB), L::THREADS, L::BYTES, STREAM>>>(p);
   }
 }
