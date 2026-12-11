@@ -664,7 +664,7 @@ __global__ void transW1e4K(const half* __restrict__ w, uint8_t* __restrict__ out
   const __nv_fp8_e4m3 v(__half2float(w[e]) * scale);
   out[e] = *reinterpret_cast<const uint8_t*>(&v);
 }
-inline void transition(float* pair, size_t P, const std::string& Tn) {
+inline void transition(float* pair, size_t P, const std::string& Tn, bool allowF8 = true) {
   static std::map<std::string, std::pair<half*, half*>> packed;
   static const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
   (void)hook;
@@ -679,7 +679,7 @@ inline void transition(float* pair, size_t P, const std::string& Tn) {
   p.x = pair; p.gamma = TRI90_F(Tn + "inputLayerNormScale"); p.beta = TRI90_F(Tn + "inputLayerNormOffset");
   p.P = (long long)P; p.num_tiles = (int)((P + T_BM - 1) / T_BM); p.eps = 1e-5f; p.inv = 1.f;
   // (the e4m3 up-projections where the card's FP8 forms are on - a bf16 pair on Hopper; --no-fp8 off)
-  const bool w8 = PAIR16 && fp8TriHopper();
+  const bool w8 = allowF8 && PAIR16 && fp8TriHopper();
   if (w8) {
     static std::map<std::string, std::pair<uint8_t*, float>> packed8;
     static const bool hook8 = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
