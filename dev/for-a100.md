@@ -168,3 +168,10 @@ Answered - thank you.
   tokens and for an FP8 attention-output projection in the denoiser (both left out), where 5CAJ saw nothing.
 - A dormant runtime branch in a small kernel is not free: an `if (p.e8 > 0)` in tok90K's epilogue, never taken, cost the
   diffusion ~1 ms of 207. Template parameters for forms that are off by default.
+- **Correction: `af3-glycan` is not a sensitive probe, it is a noisy one.** I called it that above. Folded at six seeds it
+  spans pLDDT 44.0-47.1 as shipped, 43.4-46.5 with the form it "caught", and 42.8-47.2 in the EXACT arm - means within 0.33
+  (dev/af3.md). One seed of it cannot rank anything, and `opendde_v2-6mrr`'s RMSD is the same kind (1.79-1.89 A under four
+  denoiser roundings, pLDDT fixed). Both forms it blocked are in now: the e4m3 triangle kernels from 64 tokens, and an FP8
+  attention-output projection in the denoiser (tok90 writing e4m3, a template variant). Barnase-barstar alone, by
+  contrast, is tight across seeds (+-0.15) and its 2.4 points are real. Before trusting a gate case's verdict on an
+  approximation, fold it at a few seeds in the exact arm.
