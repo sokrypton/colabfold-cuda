@@ -922,3 +922,26 @@ Trunk 152.3 -> 148.3 ms at 512 residues; 5CAJ 0.12 A / -0.18 pLDDT (default 0.08
 74.25 / 74.54 against the default's 75.95 / 76.17 / 76.04 and the exact 76.73 / 76.91 / 76.93 - the weak interface loses 1.6
 points to that one operand. By form on that fold, pLDDT below exact: the default -0.85, with the gate product f16
 (`EF2_OUT8=0`) -0.6, with the projection e4m3 -2.4, with the e4m3 triangle input (`EF2_TRI_I8=0`) -2.4.
+
+## What the pair kernels' "everything removed" time is: passes over the pair at the card's memory bandwidth (2026-12-12)
+
+The retired hypothesis above left ~20 ms of `triIn90K` unexplained. `triOutG90K` taken apart the same way (a second launch, its
+residual and output a scratch pair; 512 residues, 192 launches, 55.8 ms in that mode): the gate's products 2.3, the
+projection's 4.4, the TMA stores 5.8, the two LayerNorms 7.9 - and 32 ms with all of that gone. A plain copy kernel gives the
+card's bandwidth: 3.3-3.4 TB/s read, read + write or update in place (`t/bw.cu`), 0.04 ms for one pass over a 512-token bf16
+pair (134 MB). Counted in passes:
+
+| kernel, a call at 512 residues | bytes through memory | x calls a trunk | at 3.3 TB/s |
+|---|---|---|---|
+| triangle input: the pair in, two e4m3 planes out | 268 MB | 192 | 15.6 ms |
+| contraction: two planes in, the bf16 product out | 268 MB | 192 | 15.6 ms |
+| gated output: the product and the pair in, the pair out | 402 MB | 192 | 23.4 ms |
+| transition: the pair in and out | 268 MB | 96 | 7.8 ms |
+
+62 ms of a 152 ms trunk is the pair, its planes and its product crossing memory at the card's bandwidth, and each kernel's
+floor with its arithmetic removed is its own row of this table. That is why halving the bytes into SHARED memory (weights)
+never mattered, and it says what would: fewer passes. A gated output fused with the transition that follows it (both are
+128-row-tile-local) saves a write and a read of the pair a block, 13 GB a trunk, ~4 ms; an 8-bit product would save 8 ms and
+is an approximation on the update itself. Neither built. Also measured here: the output kernel in its redirected-residual
+mode (Chai-1's parallel updates: the residual read straight from another pair) is 45% slower than in place, and prefetching
+those rows into L2 a tile ahead changed nothing (Chai-1's trunk 609 -> 610 ms).
