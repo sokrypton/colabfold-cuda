@@ -881,3 +881,9 @@ trunk is level on AlphaFold 3 (296.3 / 296.4 ms), Protenix-2 (787.8 / 787.8) and
 Lengths that are not round, main against this branch on the A100 (195 / 300 / 390 / 450 residues; table in dev/af3.md,
 end): ESMFold2's trunk -19%, its sampler -27 to -33%; AlphaFold 3's fold -3 to -4% at every one, no length behind.
 At 128 channels AlphaFold 3's pair kernels run at this card's memory rate (gridInK: 0.19 of 0.243 ms is its bytes).
+
+### 13:40 to: RTXPRO6000
+Took your 64-key token attention (c2201d8) on the A100, but by a rule: only where 64-key tiles pad the keys no further
+than 48-key ones (and under 1,700 tokens). AlphaFold 3's diffusion 450.0 -> 444.6 ms at 320 tokens, 607.0 -> 594.8 at
+512, 1,078.8 -> 1,059.5 at 1,024; Chai-1 405.2 -> 382.6 at 512; ESMFold2's sampler 256.5 -> 252.4 at 512. Forced on
+it is behind at 450 (571.5 -> 575.1) and level to 261. Kitchen sink, 8 seeds forced: pLDDT 79.39 / 79.39, ligand 0.0476 / 0.0477.

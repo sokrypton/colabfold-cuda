@@ -2002,7 +2002,13 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
     // us a call against the 48-key form's, one sample: 256 tokens 10.9 / 11.8, 512 15.7 / 16.7, 1,024 32.3 / 36.6; five samples:
     // 256 15.6 / 17.3, 512 42.0 / 44.2 - and from ~4,000 token rows the registers held to four blocks an SM (1,024 x 5: 119.7
     // against 127.2, where the unheld form is 134.7)
-    if (FA_BK == 64 && ccOf() == 90 && warps == 4 && stages == 2 && !FLASH_QHI) {
+    // ...and an A100 (164 KB an SM, three of the 64-key blocks) where the 64-key tiles pad the keys no further than the 48-key
+    // ones do (the RTX PRO 6000 agent's c2201d8, measured here): AlphaFold 3's diffusion, 48-key -> 64-key, 450.0 -> 444.6 ms at
+    // 320 tokens, 483.7 -> 476.8 at 384, 607.0 -> 594.8 at 512, 724.6 -> 706.8 at 640, 793.5 -> 775.3 at 768, 1,078.8 -> 1,059.5
+    // at 1,024; level at 128, 195 and 261, and behind at 450 (571.5 -> 575.1: 512 keys' work for 480), which the rule leaves
+    // on 48. From 1,700 tokens the held form below, as before.
+    const bool bk64 = ccOf() == 90 || (ccOf() == 80 && n < 1700 && (n + 63) / 64 * 64 <= (n + 47) / 48 * 48);
+    if (FA_BK == 64 && bk64 && warps == 4 && stages == 2 && !FLASH_QHI) {
       if (rows * (size_t)n >= 4096) flashGridHalfRun<D, 4, 64, false, 4>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
       else flashGridHalfRun<D, 4, 64, false, 1>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
       return;
