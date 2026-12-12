@@ -1169,3 +1169,5 @@ confidences file is two 261 x 261 matrices as text (the PAE and the contact prob
 with the card idle. `appendMatrix2` (af3/src/common.cuh, every port's) now formats its rows on up to eight threads from
 128 a side and joins them in order: the same bytes (PDB and both JSON files identical for ESMFold2 and AlphaFold 3). A
 53-job batch against a 13-job one: 168.1 -> 164.9 ms a job on the wall (-2%). The gate passes unmoved.
+- (The FP8 attention output projection's ligand cost is the 8 bits, not a clip: 6mrr-gol-sep3 over eight seeds 0.0494 A
+  with it f16, and with it e4m3 at x4 / x1 / x0.25 / x16 0.0581 / 0.0560 / 0.0573 / 0.0569. It stays off.)
