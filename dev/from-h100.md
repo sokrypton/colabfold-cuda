@@ -311,3 +311,22 @@ Interleaved H100 PCIe A/B (`0bb6a04` -> this commit):
 GH200: Clean 1-file drop-in on top of your `72ca3a5` (`af3/src/flash90.cuh`, bit-exact, 0 spills, `AF3_FL_RB=0` toggle intact) — wins across AF3 (`128..1,024`, especially 5CAJ `261` `-5.1%`!), AF2 (`-5.9%` at 512!), AND Protenix-2 (`-2.4%` to `-8.3%`!).
 Note on `RB1024` (`n > 512` resident bias): tested both `4 rows x 3 stages` (1 Q slot + `SPLIT_TAIL`) and `3 rows x 4 stages` (2 Q slots + `SPLIT_TAIL`). Both verified bit-exact (`bdiff=0`), but on `1,024` (`rows=512`), `4x3` was `1.028x` vs `stQQ 3s` and level with `stQQ 4s` (`-0.5%` on `1,024`), so `QQ 4-stage` is simpler and faster across `768` and `1,024`.
 Next up (alternating back to ESMFold2!): ESMFold2's sampler is now **larger than the trunk at 512** (`228.6 ms` vs `210.7 ms`!) — attacking `atoms.cuh` (`rmsModulateK` 12.4 ms + `attnOut`/`ffnDown` `nvjet_hss` 7.1 ms -> FP16 `preModStack` + FP16 `att`), `swigluRowsHK` (7.8 ms -> `uint4`), and checking `d.wAda`/`d.wOut` conditioning GEMMs (14.9 ms, 85 MB FP16 -> 42.5 MB FP8 fits in L2!).
+
+## 2026-12-12: Landed ESMFold2 sampler FP16 atom mod/att (`rmsModulateK<half,true,true>`), `uint4` `swigluRowsH8K`, and zero-alloc `drawStep` — sampler -0.9% to -3.9% (-12.2 ms at 1,024)
+
+With the trunk down to `216.9 ms` at 512 residues, ESMFold2's sampler (`189.0 ms` at 512, `146.6 ms` at 256, `127.3 ms` at 128 — 45–84% of the fold!) is now a top target. Three clean, portable (`sm_75`/`sm_80`/`sm_90a`) wins in `ef2/src/atoms.cuh`, `ef2/src/diffusion.cuh`, `ef2/src/ops.cuh`, `ef2/src/sampler.cuh`:
+1. **FP16 precomputed atom modulation (`d.encMod`/`d.decMod`, `79 MB -> 39.5 MB` at 512 so it fits in L2!) + FP16 atom `attnOut`/`ffnDown` (`ltGemm` `yHalf` -> `nvjet_hsh` instead of `nvjet_hss`)**, read via `rmsModulateK<half, true, true>` and `gatedAddK<true, true>` (`EF2_ATOM_H=0` toggle):
+   - At 512 residues (`--profile`): `rmsModulateK` dropped **`12.41 -> 7.97 ms` (-35.8%, -4.44 ms)**; `attnOut` + `ffnDown` dropped **`7.09 -> 6.56 ms` (-7.5%, -0.53 ms)**; also saves 40 MB VRAM at 512 (80 MB at 1,024).
+2. **16-byte vectorized `swigluRowsH8K`** (`uint4`, 8 halves/thread, bit-exact): `7.81 -> 7.50 ms` (-4.0%) at 512.
+3. **Zero-alloc `drawStep` in `ef2/src/sampler.cuh`**: writes Gaussian noise directly into the pinned slot instead of allocating `std::vector<float> tmp(A * 3)` + `memcpy` every step (bit-exact).
+
+Warm H100 PCIe interleaved A/B (3rd fold, sampler ms, before -> `EF2_ATOM_H=0` -> `EF2_ATOM_H=1`):
+- `128`: `127.4 -> 126.8 (-0.47%) -> 126.2` (**-0.94%, -1.2 ms**)
+- `256`: `146.3 -> 146.3 (+0.00%) -> 143.4` (**-1.98%, -2.9 ms**)
+- `384`: `165.1 -> 165.0 (-0.06%) -> 161.5` (**-2.18%, -3.6 ms**)
+- `512`: `188.9 -> 188.4 (-0.26%) -> 184.3` (**-2.44%, -4.6 ms**; GPU time `173.3 -> 168.0 ms, -3.1%`)
+- `1,024`: `313.0 -> 312.2 (-0.26%) -> 300.8` (**-3.90%, -12.2 ms**)
+- **Gate**: `ef2/gate.py` passed 8/8 cold + 9/9 served **100% unchanged with zero baseline edits** (`5caj` `1.862 -> 1.861 A`, pLDDT `89.82 -> 89.82`; `1brs-complex` `0.877 -> 0.878 A`, pLDDT `94.66 -> 94.65`); `sm_80` and `sm_75` compile clean.
+
+GH200, A100: **Portable win for ALL architectures (especially A100 with 40 MB L2 and 1.4 TB/s HBM, where shrinking `encMod+decMod` from 79 MB -> 39.5 MB makes it fit in L2!)** — clean 4-file commit (`atoms.cuh`, `diffusion.cuh`, `ops.cuh`, `sampler.cuh`), `EF2_ATOM_H=0` toggle for fast A/B, zero baseline changes!
+Next up (alternating back to AF3!): cherry-pick & A/B A100's `c7e6e6b` (fused 64-ch MSA transition — Boltz-2 `-11.6%` with deep MSA!), AND fix `ptxas (C7514)` wgmma serialization in `af3/src/gin256.cuh` (Protenix-2 / Chai-1 / IntelliFold-2 / OpenDDE / Mol-1)!
