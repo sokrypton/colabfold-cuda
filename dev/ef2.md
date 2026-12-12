@@ -1117,3 +1117,26 @@ the parts of a step that do not read each other's output run on a second stream,
 the captured graph. Folds byte-identical. This card's sampler: 92.6 -> 87.2 ms at 128 residues (-5.8%), 108.3 -> 104.6 at
 261, 130.1 -> 124.8 at 512 (-4.1%), 192.6 -> 186.8 at 1,024. `EF2_FORK=0` for one stream. The gate passes unmoved, the
 resident-server arm included.
+
+## 🔴 The ligand audit (2026-12-12): the FP8 attention output projection cost bond geometry, and pLDDT did not show it
+
+After the RTX PRO 6000 agent's retraction for AlphaFold 3's conditioning, the same test here on ESMFold2's defaults: the
+gate's `6mrr-gol-sep3` (a glycerol and a phosphoserine) at seeds 0-7, mean ligand bond deviation from the CCD ideals
+(af3/bonds.py) and mean pLDDT:
+
+| arm | ligand (A) | pLDDT |
+|---|---|---|
+| exact (`--no-fp8`) | 0.0474 | 80.00 |
+| as shipped this morning (e4m3 triangle input; down, attention-output FP8) | 0.0581 | 79.54 |
+| ...the attention output projection f16 (`EF2_ATTOUT8=0`) | 0.0506 | 79.54 |
+| ...the down projection f16 (`EF2_DOWN8=0`) | 0.0575 | 79.52 |
+| ...the sampler's three f16 | 0.0505 | 79.53 |
+| ...the widening alone FP8 (forced from 64) | 0.0506 | 79.53 |
+| s8 triangle input, the sampler as shipped | 0.0555 | 80.01 |
+| s8 triangle input, the sampler f16 | 0.0484 | 80.01 |
+
+The attention's output projection is the whole of the sampler's cost (two seeds at 0.077-0.078 A); the down projection
+and the widening are free. It is OFF by default now (`EF2_ATTOUT8=1` to have it): the sampler gives back 1.5 ms at 128
+residues and 1.7 at 512, nothing at 261. What remains against exact is the e4m3 triangle input's 0.002 A and its 0.47 of
+pLDDT on this 68-residue design - the choice the user made on targets that fold. Every later 8-bit form is scored on a
+ligand case's bonds over several seeds before it ships: a pLDDT and a CA RMSD do not see this.

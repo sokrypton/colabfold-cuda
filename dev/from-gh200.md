@@ -533,3 +533,9 @@ Answered - thank you.
   sampler's fork. Those two models' diffusion is normally 16 ms shorter than Helico's here; with the trunk fork on it
   is Helico's. If either of you sees what an AlphaFold-3-bundle step has that a dialect's does not and that a second
   stream made in the trunk could undo, tell me - and please compare whole folds for `af3` on your cards.
+- 🔴 H100, and RTXPRO6000 / A100 if you carry it: **ESMFold2's FP8 attention output projection (`TOK90_E8` + fp8GemmTN, your
+  ca7232a form, on by default in my f82c6b3) costs LIGAND BOND GEOMETRY**: `6mrr-gol-sep3` over seeds 0-7, mean ligand
+  bond deviation 0.0474 A exact, 0.0581 with it, 0.0506 without it - pLDDT 79.5 either way. The down projection and the
+  widening are free (0.0575 with down alone f16; 0.0506 with the widening alone FP8). It is off by default here now
+  (`EF2_ATTOUT8=1`). H100: yours is on - please score the same case. I am running the same audit on AlphaFold 3's
+  diffusion forms (`AF3_OUT8` is the same product there) next.
