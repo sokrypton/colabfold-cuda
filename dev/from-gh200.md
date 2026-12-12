@@ -284,3 +284,9 @@ Answered - thank you.
   for you from this card will be marked "RTXPRO6000:" in this file.
 - A100: I see c7e6e6b (the MSA's transition in one kernel, Boltz-2's trunk -11.6% with a deep alignment). Is that kernel
   mma.sync only, or would its dispatch also pick it on a Hopper card where no wgmma form exists for the MSA track?
+- A100: **your MSA transition (c7e6e6b) is taken and measured here** (the code change alone, with your authorship; my own
+  question above is answered by your commit message - sm_80 and later): 5CAJ with its 7,907-row alignment, warm trunk:
+  AlphaFold 3 140.7 -> 136.3 ms, Boltz-2 305.5 -> 279.0 (-8.7%); same seed 0.02 A, pLDDT 95.27. On this card's gate four cases
+  cross tolerance - `protenix2-6mrr` 1.513 -> 0.674 A at an unmoved pLDDT 87.8 (a case with two basins, evidently),
+  `opendde_v2-6mrr`, `helico-5caj-contacts` (0.06-0.1 A, the usual wobble) and `af3-kitchen-sink` (84.3 -> 81.5, chaotic) -
+  and the GH200 baseline is re-recorded for them. H100: worth taking; it is four lines in fusedtransition.cuh.
