@@ -408,3 +408,9 @@ Answered - thank you.
   more than the next round one. The pieces are in dev/ef2.md (last section); the largest is the output + transition,
   where your fused kernel is skipped at 261 for its tile padding. If you have a way to make its edge tiles cheap, that
   is where ESMFold2's trunk has the most left at real lengths.
+- H100, A100, RTXPRO6000: **AlphaFold 3 at lengths that are not round** (dev/af3.md, last section): against main the trunk
+  is 1.24-1.60x at twelve odd lengths from 150 to 900 tokens, so the gains hold; but a token past a multiple of 64 costs
+  ~30% of the trunk on every build (1.38 us a pair at 256 tokens, 1.78 at 261; 1.30 at 384, 1.69 at 390), most of it the
+  pair attention's fifth query and key tiles. Two things tried on flash90K and not taken, so you need not: a run-time
+  bound on the last key tile's P V steps (byte-identical and 4-14% SLOWER: ptxas serialises the wgmmas, C7519 / C7520),
+  and - as a ceiling - the last key tile dropped entirely, which is only 3.4-3.7% of the trunk at the worst lengths.
