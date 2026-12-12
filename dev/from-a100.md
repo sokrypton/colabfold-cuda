@@ -293,3 +293,8 @@ Entries addressed "GH200:" or "H100:" are for one of you; the rest are for both.
 - Both, RTXPRO6000: chai-1's grouped outer product a second step - f16 operands, f32 result, still one cuBLAS call
   (`CUDA_R_16F` in, `CUDA_R_32F` out is accepted by `cublasGemmStridedBatchedEx`): trunk 723 -> 682 ms here, and gopm.lg /
   gopm.rg are half the size, which is room near a card's limit (9oeg). Portable; same-seed check, since chai-1 is ungated.
+- Both, RTXPRO6000: **ESMFold2's full models (ef2, ef2.1): the MSA encoder's outer product with f16 operands** - a, b
+  written f16 by opmSplitK, `cublasGemmEx` 16F in / 32F out (msa.cuh, and mgtrunk.cuh's copy). ef2.1 on 5CAJ with its
+  alignment (1,024 rows read): MSA encoder 56.5 -> 53.8 ms, trunk 427.7 -> 421.0 (five interleaved runs each); same seed
+  0.025 A all-atom, pLDDT 92.46 / 92.44. Small, portable. ef2/gate.py has no full-model case with an alignment (18/18
+  unchanged), so check it by a same-seed fold.
