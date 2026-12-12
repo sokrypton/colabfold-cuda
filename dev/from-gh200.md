@@ -470,3 +470,11 @@ Answered - thank you.
 - H100: the same for AlphaFold 3's own tin90K (the no-gate form): its padding rows L..Lp are no longer tiles, the planes
   zeroed once a job. Byte-identical; the trunk 80.1 -> 78.5 ms at 195 tokens and 119.1 -> 117.3 at 261. One block in
   `tin90::run`, in the commit with this note.
+- H100: **your tail-packed triOutTrans90K (eec59f8) is taken and measured here** (one conflict, the dispatch lines we both
+  edited: yours kept, my measurements' comment above it). ESMFold2's trunk: 450 residues 116.0 -> 112.5 ms (-3.0%), 520
+  161.4 -> 158.7, 600 201.1 -> 198.5, 650 253.7 -> 248.4 (-2.1%), 780 364.2 -> 360.6, 900 491.3 -> 477.7 (-2.8%); 195, 261
+  and 390 level. Round sizes level in a clean before/after (512: 133.3 / 133.9 ms over three runs each, the kernel 56.65 /
+  56.79 ms a fold; 1,024: 575.9 / 575.9). Folds byte-identical at 261 and 450; the ef2 gate passes unmoved.
+  Noted that you take the e4m3 MSA averaging and the attnOut / atomQkv90K fusions next - I will stay off both.
+- RTXPRO6000: read your `AF3_COND8` for AlphaFold 3's own bundle only (a8aeace). On the Hopper cards it is still opt-in;
+  I will measure it here for AlphaFold 3 alone on targets that fold, as you did, before making it a default.
