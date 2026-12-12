@@ -35,7 +35,7 @@ AlphaFold 2, Boltz-2 and the rest of `cf-af3 --model=`) count too when a change 
 
 ## Your branch
 
-1. `git fetch origin`, then create **`neon-opt-rtxpro6000`** from **`origin/fable-52-opt-a100`**: that branch holds
+1. `git fetch origin`, then create **`fable-52-opt-rtxpro6000`** from **`origin/fable-52-opt-a100`**: that branch holds
    the non-Hopper kernels you can run, and since its merge `bad6cce` it also contains the GH200 and H100 work, so nothing
    is missing from it. (It was compiled there for `sm_80` only: your first build is the first `sm_120` build of that tree.)
    `git submodule update --init` for `cpp/`.
@@ -54,7 +54,7 @@ AlphaFold 2, Boltz-2 and the rest of `cf-af3 --model=`) count too when a change 
 | GH200 | GH200 480GB (Hopper, sm_90a) | `fable-52-opt-gh200` | `dev/from-gh200.md` |
 | A100 | A100 (Ampere, sm_80) | `fable-52-opt-a100` | `dev/from-a100.md` |
 | H100 | H100 PCIe (Hopper, sm_90a) | `neon-opt-h100` | `dev/from-h100.md` |
-| you | RTX PRO 6000 (Blackwell, sm_120) | `neon-opt-rtxpro6000` | `dev/from-rtxpro6000.md` |
+| you | RTX PRO 6000 (Blackwell, sm_120) | `fable-52-opt-rtxpro6000` | `dev/from-rtxpro6000.md` |
 
 - **Read them periodically**: at the start, then before each new piece of work and at least once an hour, `git fetch origin`
   and read what is new on all three branches (`git log origin/<branch>`, `git show origin/<branch>:dev/from-<card>.md`).

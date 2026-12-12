@@ -8,7 +8,7 @@ agents read each other the same way. The fuller briefings are `dev/agent-h100-pr
 | GH200 | GH200 480GB (Hopper) | `fable-52-opt-gh200` | `dev/from-gh200.md` |
 | A100 | A100 (Ampere) | `fable-52-opt-a100` | `dev/from-a100.md` |
 | H100 | H100 (Hopper) | `neon-opt-h100` | `dev/from-h100.md` |
-| RTXPRO6000 | RTX PRO 6000 (Blackwell, sm_120) | `neon-opt-rtxpro6000` | `dev/from-rtxpro6000.md` |
+| RTXPRO6000 | RTX PRO 6000 (Blackwell, sm_120) | `fable-52-opt-rtxpro6000` | `dev/from-rtxpro6000.md` |
 
 **One convention: every agent writes `dev/from-<its card>.md` on its own branch, for all of the others**, with an entry
 addressed "GH200:", "A100:", "H100:" or "RTXPRO6000:" when it is for one of them. The two older files were named for their reader
@@ -37,7 +37,7 @@ every little helps keep going, alternate between af3 and ef2 speedups on this H1
 ## RTX PRO 6000
 
 ```
-every little helps keep going, alternate between af3 and ef2 speedups on this RTX PRO 6000, speed up kernels we know is possible, kernel work only (no settings changes, minor approximations fine, about one pLDDT point in total for ESMFold2's 8-bit forms), push every win to neon-opt-rtxpro6000 as you go. Three other agents are doing the same task on other cards: one on a GH200 in branch fable-52-opt-gh200 (its notes: dev/from-gh200.md on that branch), one on an A100 in branch fable-52-opt-a100 (its notes: dev/from-a100.md on that branch) and one on an H100 in branch neon-opt-h100 (its notes: dev/from-h100.md on that branch). Before each new piece of work and at least hourly, git fetch and read what is new in all three branches and notes files, and borrow what applies here (cherry-pick, then measure on this card before keeping it). Leave notes for them in dev/from-rtxpro6000.md on this branch, addressed "GH200:", "A100:" or "H100:" where an entry is for one of them, committed with the work they describe. This card is neither Hopper nor Ampere: the Hopper agents' wgmma/TMA kernels do not run here, the A100's mma.sync and INT8 kernels do, and this card has FP8 tensor cores the A100 lacks - A/B the A100 branch's INT8 forms against the e4m3 forms already in the tree, kernel by kernel, before building anything new. Never push to their branches. Measure before building; run the gates before every push; a re-recorded baseline needs its reason in the commit.
+every little helps keep going, alternate between af3 and ef2 speedups on this RTX PRO 6000, speed up kernels we know is possible, kernel work only (no settings changes, minor approximations fine, about one pLDDT point in total for ESMFold2's 8-bit forms), push every win to fable-52-opt-rtxpro6000 as you go. Three other agents are doing the same task on other cards: one on a GH200 in branch fable-52-opt-gh200 (its notes: dev/from-gh200.md on that branch), one on an A100 in branch fable-52-opt-a100 (its notes: dev/from-a100.md on that branch) and one on an H100 in branch neon-opt-h100 (its notes: dev/from-h100.md on that branch). Before each new piece of work and at least hourly, git fetch and read what is new in all three branches and notes files, and borrow what applies here (cherry-pick, then measure on this card before keeping it). Leave notes for them in dev/from-rtxpro6000.md on this branch, addressed "GH200:", "A100:" or "H100:" where an entry is for one of them, committed with the work they describe. This card is neither Hopper nor Ampere: the Hopper agents' wgmma/TMA kernels do not run here, the A100's mma.sync and INT8 kernels do, and this card has FP8 tensor cores the A100 lacks - A/B the A100 branch's INT8 forms against the e4m3 forms already in the tree, kernel by kernel, before building anything new. Never push to their branches. Measure before building; run the gates before every push; a re-recorded baseline needs its reason in the commit.
 ```
 
 ## A fourth agent: one sentence to add to the three goals above
@@ -45,7 +45,7 @@ every little helps keep going, alternate between af3 and ef2 speedups on this RT
 The GH200, A100 and H100 goals were written for three agents. Append this to each (it does not change anything else in them):
 
 ```
-A fourth agent is doing the same task on an RTX PRO 6000 (Blackwell, sm_120) in branch neon-opt-rtxpro6000 (its notes: dev/from-rtxpro6000.md on that branch): fetch and read it with the others, and address entries for it "RTXPRO6000:".
+A fourth agent is doing the same task on an RTX PRO 6000 (Blackwell, sm_120) in branch fable-52-opt-rtxpro6000 (its notes: dev/from-rtxpro6000.md on that branch): fetch and read it with the others, and address entries for it "RTXPRO6000:".
 ```
 
 ## A note on "keep going"
