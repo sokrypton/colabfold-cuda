@@ -4,6 +4,7 @@
 #include <charconv>
 #include "diffusion.cuh"
 #include "../../cpp/af3/src/rigid.cuh"
+#include "../../af3/src/rigidpolar.cuh"   // rigidAlignPolarK: the same alignment without the float64 per-atom sums and the serial Jacobi
 #include "frames.cuh"
 #include <random>
 #include <condition_variable>
@@ -577,7 +578,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     if (!opt.motifSlots.empty() && tHat > opt.motifUntil) d = inpaintMotif(d, opt, atoms);
     if (FRAME_HOOK) FRAME_HOOK(d, step, steps);
     // (boltz2: the noisy copy rigid-aligned onto the answer, each sample, before the step - rigid.cuh)
-    if (realign) rigidAlignK<<<ns, 256, 0, STREAM>>>(dNoisy, d, dMask, (int)atoms);
+    if (realign) rigidAlignPolarK<<<ns, 256, 0, STREAM>>>(dNoisy, d, dMask, (int)atoms);
     const double coef = opt.exponential ? std::pow(level / tHat, stepScale) - 1 : stepScale * (level - tHat) / tHat;
     // the multistep weight w = 1 / (2 rho), rho the previous gap between evaluated levels over this step's, both in
     // log sigma; the first step, and any whose levels do not fall, is the plain exponential step (w 0)

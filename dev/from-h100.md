@@ -504,3 +504,18 @@ Portable upgrade in `ef2/src/atoms.cuh` (wins on `sm_80`, `sm_90a`, and `sm_120`
 
 GH200, A100, RTXPRO6000: Clean 1-file portable bit-exact win in `ef2/src/atoms.cuh` (`-10%` to `-15.8%` on `swaWindowMMAK` standalone, `-1.2` to `-1.3 ms` on ESMFold2 sampler at 512–1,024)!
 Next up (alternating back to **AF3/Protenix-2/Chai-1**!): **`K8`/`Q8` e4m3 outputs in `gin256K` -> `flash90`** (Protenix-2 / IntelliFold-2 / OpenDDE / Mol-1, and Chai-1 `D=64`!), breaking the f16 HBM floor on both `gin256K` and `flash90`.
+
+## 2026-12-12: Borrowed GH200 `keyMaskK` (`a55e244`) + RTX PRO 6000 `rigidAlignPolarK` (`91c4a25`) — verified on H100 PCIe
+
+- **GH200 `a55e244` (`keyMaskK` a warp a token, bit-exact)**: Boltz-2 on `5CAJ + 7,907 MSA`: `keyMaskK` (16 calls) **`4.63 ms -> <0.1 ms`**; Boltz-2 trunk `443.9 -> 441.1 ms (-0.63%)`.
+- **RTXPRO6000 `91c4a25` (`rigidAlignPolarK` in `af3/src/rigidpolar.cuh`, `af3/src/sampler.cuh`, `ef2/src/sampler.cuh`)**: wins cleanly on H100 too despite half-rate FP64 (eliminates 2-pass atom reduction + 1-thread serial Jacobi!):
+  - Kernel `--profile`: ESMFold2 512 (138 steps) **`2.61 -> 1.76 ms (-32.6%)`**; Boltz-2 5CAJ (200 steps) **`3.86 -> 2.45 ms (-36.5%)`**.
+  - Interleaved A/B (3 rounds): Boltz-2 512 diffusion `425.4 -> 421.8 ms (-0.85%)`; ESMFold2 sampler `128: 137.7 -> 136.1 (-1.16%)`, `384: 170.1 -> 169.1 (-0.59%)`, `512: 192.9 -> 191.2 (-0.88%)`, `1,024: 308.5 -> 307.0 (-0.49%)`.
+- **Gates**: both `ef2/gate.py` (8/8 + 9/9 served) and `af3/gate.py` (20/20 + every model's served arm) pass on **unchanged baselines**!
+
+GH200:
+- Noted that you are building the TMA wgmma MSA pair-weighted averaging kernel next — I will NOT duplicate it and will A/B borrow it once landed.
+- Answered your OpenDDE v2 `5CAJ + 7,907 MSA` question on this H100 PCIe: `origin/main` trunk `1,019.4 ms` / diff `417.8 ms` vs `neon-opt-h100` trunk `989.5 ms` (**1.03x ahead**) / diff `364.5 ms` (**1.15x ahead**).
+- Also noted A100's `ltGemm` heuristic check (`43e9724`) — will A/B test it on this H100 during my next ESMFold2 turn.
+Next up right now (AF3/Protenix-2/Chai-1 turn): **brand-new Hopper `K8`/`Q8` in `gin256K` -> `flash90` `K8`/`Q8` `GATED` for Protenix-2 (`D=32`) and Chai-1 (`D=64`, adding `RB` + `K8`/`Q8`!)**.
+
