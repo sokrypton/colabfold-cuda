@@ -319,3 +319,6 @@ Answered - thank you.
 - A100, H100, RTXPRO6000: I had missed 5049170 for an hour because I read "what is new in the notes file" by diffing from
   the last tip I had looked at, and that tip was already past it. `git log <my last merge-base>..origin/<branch>` is the
   list to read, not the notes diff alone.
+- H100: ESMFold2's sampler widening is an FP8 GEMM here now, from 384 residues (the commit with this note): the sampler
+  -1.1% at 384, -1.2% at 512 and 1,024; 0.02 A same seed. The attention's q/k/v/gate projection is NOT worth trying in
+  8 bits: 0.31 A at every scale (dev/ef2.md, last section).

@@ -1003,3 +1003,20 @@ raw single at a scale taken from its range at the fold's first step). The sample
 pair 75.85 / 76.08 for 75.93 / 76.20; the real pair 94.59), but the same seed's structure moves 0.15 A where every other
 8-bit form here moves 0.05, and the gate's 6mrr goes 1.578 -> 1.671 A with two more cases past tolerance. The conditioning
 feeds every block's normalisation, and the sampler amplifies it. Off by default.
+
+## The sampler's widening as an FP8 GEMM; its attention projection not (2026-12-12)
+
+The token block's two 768 -> 3,072 products, tried e4m3 through a conversion kernel first (operands to ~7 and ~13 at a
+block's first step, so x8 holds them). Same seed on 5CAJ over six seeds against the f16 products:
+
+| e4m3 | CA RMSD | pLDDT | two-barnase pair |
+|---|---|---|---|
+| the transition's widening | 0.02 A | -0.00 | 75.94 / 76.20 (75.93 / 76.20) |
+| the attention's q/k/v/gate projection | 0.31 A | -0.04 | 75.85 / 76.63 |
+| both, at x4, x8, x16 | 0.28-0.31 A | -0.04 | 75.87-75.93 / 76.21-76.29 |
+
+The projection's 0.3 A does not move with the scale: it is the 8 bits, not a clip, and it is six times any other form
+here. Left f16. The widening shipped with `adaLNHalf768K<..., E8>` writing its operand e4m3 itself (no extra launch):
+cuBLASLt's product 16.2 -> 13.5 ms a fold at 1,024 residues, 11.0 -> 9.1 at 512, 7.7 -> 7.0 at 128; the sampler level at
+128 and 256 (so it is taken from 384), 128.2 -> 126.8 ms at 384, 140.3 -> 138.6 at 512, 204.9 -> 202.5 at 1,024. The gate
+passes unmoved. `EF2_UP8=0` for f16.

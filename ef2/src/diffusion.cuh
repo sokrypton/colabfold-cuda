@@ -953,12 +953,13 @@ inline void singleProjections(const Denoiser& d) {
                          CUDA_R_32F, C, &zero, (void* const*)(d.ptrs + 2 * d.entries), CUDA_R_32F, d.entries * C,
                          d.entries, ct, FAST ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT));
 }
-template <bool HAS_O, bool GH = false, bool TANH = false, bool OH = false>
+// (E8: the output e4m3 at x e8, a byte an element where `out` points - the FP8 widening's operand)
+template <bool HAS_O, bool GH = false, bool TANH = false, bool OH = false, bool E8 = false>
 __global__ void __launch_bounds__(192, 8)
 adaLNHalf768K(float* __restrict__ a, const float* __restrict__ g, const float* __restrict__ gb,
               const float* __restrict__ sh, half* __restrict__ out, int ld,
               const float* __restrict__ o = nullptr, const float* __restrict__ og = nullptr,
-              const float* __restrict__ ogb = nullptr) {
+              const float* __restrict__ ogb = nullptr, float e8 = 0.f) {
   __shared__ float2 warpStat[6];
   size_t row = blockIdx.x;
   float* xr = a + row * 768;
@@ -997,6 +998,12 @@ adaLNHalf768K(float* __restrict__ a, const float* __restrict__ g, const float* _
   float y1 = TANH ? __fadd_rn(((x4.y - mean) * inv) * sg(g4.y + gb4.y), sh4.y) : __fadd_rn(((x4.y - mean) * inv) / (1.f + expf(-(g4.y + gb4.y))), sh4.y);
   float y2 = TANH ? __fadd_rn(((x4.z - mean) * inv) * sg(g4.z + gb4.z), sh4.z) : __fadd_rn(((x4.z - mean) * inv) / (1.f + expf(-(g4.z + gb4.z))), sh4.z);
   float y3 = TANH ? __fadd_rn(((x4.w - mean) * inv) * sg(g4.w + gb4.w), sh4.w) : __fadd_rn(((x4.w - mean) * inv) / (1.f + expf(-(g4.w + gb4.w))), sh4.w);
+  if constexpr (E8) {
+    const __nv_fp8x2_e4m3 q0(make_float2(y0 * e8, y1 * e8)), q1(make_float2(y2 * e8, y3 * e8));
+    reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(out) + row * 768)[tid] =
+        (uint32_t)(*reinterpret_cast<const uint16_t*>(&q0)) | ((uint32_t)(*reinterpret_cast<const uint16_t*>(&q1)) << 16);
+    return;
+  }
   __half2 h0 = __floats2half2_rn(y0, y1);
   __half2 h1 = __floats2half2_rn(y2, y3);
   reinterpret_cast<uint2*>(out + row * 768)[tid] =
@@ -1005,7 +1012,7 @@ adaLNHalf768K(float* __restrict__ a, const float* __restrict__ g, const float* _
 // adaLN: sigmoid(LN(s; scale) @ gate + gateBias) * LN(a) + LN(s; scale) @ shift, the projections from G
 template <class TY = float>
 inline void adaLN(const Denoiser& d, float* a, TY* out, int e, const std::string& B,
-                  const float* o = nullptr, const float* og = nullptr, const float* ogb = nullptr, bool oHalf = false) {
+                  const float* o = nullptr, const float* og = nullptr, const float* ogb = nullptr, bool oHalf = false, float e8 = 0.f) {
   int T = d.T, C = d.Ct, ld = d.entries * C;
   if constexpr (std::is_same_v<TY, half>) {
     if (C == 768) {
@@ -1015,7 +1022,8 @@ inline void adaLN(const Denoiser& d, float* a, TY* out, int e, const std::string
         // (TANH: the two sigmoids as (1 + tanh(v / 2)) / 2, one special-function instruction each where 1 / (1 + e^-v) is an exponential
         // and a division - the sampler 119.3 -> 117.2 ms at 256 residues, 153.5 -> 151.5 at 512, 224.2 -> 222.5 at 1,024; 5CAJ over
         // four seeds the same to 0.01 pLDDT and 0.004 A. A warp a row with six float4s a lane, measured first, was 25 ms BEHIND.)
-        if (o && oHalf) adaLNHalf768K<true, true, true, true><<<(unsigned)T, 192, 0, STREAM>>>(a, hp(d.G + (size_t)e * C), F(B + "gateBias"), hp(d.G + (size_t)(e + 1) * C), out, ld, o, hp(og), ogb);
+        if (o && oHalf && e8 > 0.f) adaLNHalf768K<true, true, true, true, true><<<(unsigned)T, 192, 0, STREAM>>>(a, hp(d.G + (size_t)e * C), F(B + "gateBias"), hp(d.G + (size_t)(e + 1) * C), out, ld, o, hp(og), ogb, e8);
+        else if (o && oHalf) adaLNHalf768K<true, true, true, true><<<(unsigned)T, 192, 0, STREAM>>>(a, hp(d.G + (size_t)e * C), F(B + "gateBias"), hp(d.G + (size_t)(e + 1) * C), out, ld, o, hp(og), ogb);
         else if (o) adaLNHalf768K<true, true, true><<<(unsigned)T, 192, 0, STREAM>>>(a, hp(d.G + (size_t)e * C), F(B + "gateBias"), hp(d.G + (size_t)(e + 1) * C), out, ld, o, hp(og), ogb);
         else adaLNHalf768K<false, true, true><<<(unsigned)T, 192, 0, STREAM>>>(a, hp(d.G + (size_t)e * C), F(B + "gateBias"), hp(d.G + (size_t)(e + 1) * C), out, ld);
         return;
@@ -1072,16 +1080,42 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
     if (ohS) mg::allGather(*ohS, (size_t)EF2_QLO * C * 2, (size_t)EF2_QROWS * C * 2);   // (every rank's query rows)
     if (oH) ltGemm(oh, Fh(B + "attention/outWeights"), o, true, T, C, C, nullptr, false, 0.f);
     else gemmHPre(oh, Fh(B + "attention/outWeights"), o, T, C, C);
-    adaLN<half>(d, a, xh, 4 * b + 2, B + "transition/adaln/",
-                o, d.G + (size_t)(4 * nb + 2 * b) * C, F(B + "attention/outGateBias"), oH);
     int Hd = (int)dimOf("f/" + B + "transition/outWeights", 0);
+    // (a Hopper card's FP8 forms: the transition's WIDENING an e4m3 GEMM too - its operand, the adaptive LayerNorm's output,
+    // written e4m3 at x8 by that kernel (it runs to ~7 at a block's first step; 448 / 8 = 56 holds it). 5CAJ over six seeds
+    // 0.02 A from the f16 product, pLDDT -0.00; the two-barnase pair 75.94 / 76.20 for 75.93 / 76.20. 🔴 NOT the attention's
+    // q/k/v/gate projection, the same shape from the same kind of operand: 0.31 A at every scale tried (4, 8, 16) - the
+    // attention's scores want their bits. EF2_UP8=0 for f16)
+    static const bool up8on = fp8TriHopper() && gHalf(d) && !(getenv("EF2_UP8") && !atoi(getenv("EF2_UP8")));
+    // (from 384 residues: the sampler level below - 98.2 / 98.5 ms at 128, 110.0 / 109.8 at 256 - then 139.7 -> 138.8 at 512
+    // and 204.7 -> 201.3 at 1,024)
+    const bool up8 = up8on && oH && C == 768 && (Hd & 7) == 0 && T >= 384;
+    adaLN<half>(d, a, xh, 4 * b + 2, B + "transition/adaln/",
+                o, d.G + (size_t)(4 * nb + 2 * b) * C, F(B + "attention/outGateBias"), oH, up8 ? 8.f : 0.f);
     float* w = scratch<float>("tb.wide", (size_t)T * 2 * Hd);
     half* gh = scratch<half>("tb.gatedh", (size_t)T * Hd);
     // (the widening f16 from its GEMM and SwiGLU from f16, where it was f32 rows: half their bytes - the sampler 167.6 -> 165.8 ms at
     // 512 residues, 254.8 -> 248.8 at 1,024; pLDDT to the digit)
     if ((Hd & 7) == 0 && (C & 7) == 0) {
       half* wh = reinterpret_cast<half*>(w);
-      ltGemm(xh, Fh(B + "transition/swishWeights"), wh, true, T, C, 2 * Hd, nullptr, false, 0.f);
+      if (up8) {
+        static std::map<const half*, std::pair<uint8_t*, float>> packedUp;      // (by the weight: forgotten with it)
+        static const bool hookUp = (FORGET_HOOKS.push_back([] { packedUp.clear(); }), true);
+        (void)hookUp;
+        const half* w1 = Fh(B + "transition/swishWeights");
+        auto& w8 = packedUp[w1];
+        if (!w8.first) {                                   // [2 Hd (n)][C (k)] e4m3 at a power of two
+          const half* km = tri90::transposed(w1, C, 2 * Hd);
+          const size_t e = (size_t)2 * Hd * C;
+          const float mx = tri90::absMaxH(km, e);
+          w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+          w8.first = wpool<uint8_t>(e);
+          tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
+        }
+        fp8GemmTN(2 * Hd, (int)T, C, 1.f / (8.f * w8.second), w8.first, C, 0, reinterpret_cast<const uint8_t*>(xh), C, 0, wh, 2 * Hd, 0, 1, CUDA_R_16F);
+      } else {
+        ltGemm(xh, Fh(B + "transition/swishWeights"), wh, true, T, C, 2 * Hd, nullptr, false, 0.f);
+      }
       // (a Hopper card's FP8 forms: the down projection an e4m3 GEMM, as AlphaFold 3's denoiser has it - the SwiGLU writes its
       // gated output e4m3, the weight e4m3, cuBLASLt multiplies them. 🔴 The scale is 1/32: this sampler's gated activations run
       // to the thousands, and at AlphaFold 3's x4 (a clip at 112) the fold flew apart - 162 A from the f16 one on 5CAJ; x1 82 A,
