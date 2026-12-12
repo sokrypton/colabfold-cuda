@@ -2977,3 +2977,35 @@ two streams, the gate and the output). Folds byte-identical (AlphaFold 3, Boltz-
 (Boltz-2 279.7-281.8 ms for 279.9). Both are still 3-4x off the card's bandwidth for their bytes: the real fix is the
 averaging reading the values where the projection wrote them, which the A100's `msapwa.cuh` does with mma.sync and loses
 here - a wgmma form of that is the open item.
+
+## Deep alignments on the GH200 (2026-12-12): where the trunk goes, and three things measured
+
+The user's steer: a deep alignment is the real use, not single sequence. 5CAJ (261 tokens) with its 7,907-row alignment,
+warm, `main` -> this branch (whole fold; trunk in brackets): AlphaFold 3 430.8 -> 359.2 ms (185.2 -> 133.7), Boltz-2 652.7 ->
+533.4 (363.2 -> 272.8), Chai-1 707.6 -> 440.3 (512.2 -> 263.0), Protenix-2 737.2 -> 589.7 (462.4 -> 342.4), Mol-1 1,012.0 ->
+958.7 (724.2 -> 698.6), OpenDDE v2 1,428.0 -> 1,368.1 (980.5 -> 993.9: its trunk is BEHIND main), ESMFold2 (ef2.1) trunk
+202.3 -> 149.9. Against the same sequence alone the alignment adds 40 ms to AlphaFold 3's trunk (1,024 rows drawn), ~155 to
+Boltz-2's (7,721 rows), ~120 to Chai-1's and ~160 to Protenix-2's: half of those trunks.
+
+Boltz-2's extra kernels, ms a fold: the averaging's three (msaVToHeadsV 9.6, cuBLAS's batched product 19.8, msaFromHeadsV
+14.2), the transition 14.2 (the A100's `fusedTransitionK`), the value/gate projection 12.9, the output projection 10.8, the
+outer product 6.8 + 9.6, LayerNorm 4.5, keyMaskK 4.2. Protenix-2's: `fusedTransitionK<128>` 27.2, the batched product 11.2.
+
+- **The averaging's intermediates are 256 channels wide, not 64** (8 heads of 32): v, the gate, the head-major copy, the
+  product and the gated result are 1 GB each at 7,721 rows. So `msaVToHeadsV` (0.60 ms) and `msaFromHeadsV` (0.89 ms) ARE
+  at this card's bandwidth for their bytes - a plain x *= sigmoid(gate) over the same bytes takes the same 0.83 ms in the
+  fold. (I had them at "3-4x off" two sections up: wrong, from taking the width as 64.) What is left is not to
+  materialise them: ~9 GB of passes a call for a 0.5 GB update.
+- **Not taken: the product batched over the rows on v as written** (no layout passes; `cublasGemmStridedBatchedEx`, 7,721
+  products of 32 x 261 x 261 a head). Right answer, 10x slower: cuBLAS runs it on a 32 x 32 WMMA kernel, 191 ms a fold.
+  Boltz-2's trunk 270 -> 433 ms.
+- **Not taken: the value projection a GEMM a head from a token-major copy of the normalised rows**, written straight into
+  the head-major planes (no `msaVToHeadsV`). Byte-identical folds, and level: Boltz-2 268.7-271.6 -> 268.9-270.8 ms,
+  AlphaFold 3 the same, Protenix-2 339-340 -> 353. cuBLAS's 32-column products cost what the layout pass saved.
+- **TMA takes a permuted view.** A tensor map over v [s][j][c] with dims (c, s, j) and strides (row, token) - not nested -
+  encodes and loads [j][s][e] tiles exactly (`t/perm.cu`, 16 KB boxes, 0 mismatches): a [K][N] tile of 64 = 2 rows x 32
+  channels in 128-byte rows, which is what flash90's transposed-B product (`mmaO64`, `desc128`) reads. So a wgmma kernel
+  can take W_h resident, stream v where the projection wrote it, and write the gated result where the output projection
+  reads it - the averaging's three kernels in one. Not built yet; its ceiling is ~25 ms of Boltz-2's 270.
+- **Taken: `keyMaskK` a warp a token** (a lane every 32nd row, a shuffle maximum) where a thread walked 7,721 rows of
+  dependent loads: 0.26 ms a call -> under the profile's floor, bit-identical. The warm trunk moves inside its noise.

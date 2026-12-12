@@ -1781,10 +1781,14 @@ __global__ void msaWeightsK(const float* flat, const float* keyMask, float* w, i
     for (int j = threadIdx.x; j < n; j += blockDim.x) out[j] *= inv;
   }
 }
+// (a WARP a token, a lane every 32nd row: a thread a token walked the S rows one dependent load after another - 0.26 ms a
+// call with 7,721 rows, 4.2 ms of a Boltz-2 fold for n floats. The same maximum, so the same bits)
 __global__ void keyMaskK(const float* msaMask, float* keyMask, int S, int n) {
-  int j = blockIdx.x * blockDim.x + threadIdx.x; if (j >= n) return;
-  float m = 0; for (int s = 0; s < S; ++s) m = fmaxf(m, msaMask[(size_t)s * n + j]);
-  keyMask[j] = m;
+  const int j = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31; if (j >= n) return;
+  float m = 0; for (int s = lane; s < S; s += 32) m = fmaxf(m, msaMask[(size_t)s * n + j]);
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
+  if (lane == 0) keyMask[j] = m;
 }
 template <class T>
 __global__ void msaVToHeadsK(const T* v, T* out, int S, int n, int heads, int d, int np) {
@@ -1916,7 +1920,7 @@ void msaAttentionSharded(Trunk& t, const std::string& pre) {
   }
   float* keyMask = scratch<float>("msaatt.keymask", n);
   if (M.flag("trunk.dialect.chaiMsaFeatures")) { fprintf(stderr, "a sharded pair: not chai-1's MSA features\n"); lfExit(1); }
-  keyMaskK<<<blocks(n, 128), 128, 0, STREAM>>>(t.msaMask, keyMask, S, n);
+  keyMaskK<<<blocks((size_t)n * 32, 128), 128, 0, STREAM>>>(t.msaMask, keyMask, S, n);
   const int ldw = std::is_same_v<T, float> ? n : (n + 7) / 8 * 8;
   float* w = (std::is_same_v<T, float> || n > 4096) ? scratch<float>("msaatt.w", (size_t)heads * std::max(ni, 1) * n) : nullptr;
   T* wT = std::is_same_v<T, float> ? reinterpret_cast<T*>(w) : scratch<T>("msaatt.wh", (size_t)heads * std::max(ni, 1) * ldw);
@@ -2022,7 +2026,7 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   // chai: the logits masked by the TOKEN pair mask, not by the alignment's coverage; the values zeroed instead
   const bool chaiMask = M.flag("trunk.dialect.chaiMsaFeatures");
   const float* keyMask = chaiMask ? t.seqMask : scratch<float>("msaatt.keymask", n);
-  if (!chaiMask) keyMaskK<<<blocks(n, 128), 128, 0, STREAM>>>(t.msaMask, const_cast<float*>(keyMask), S, n);
+  if (!chaiMask) keyMaskK<<<blocks((size_t)n * 32, 128), 128, 0, STREAM>>>(t.msaMask, const_cast<float*>(keyMask), S, n);
   float* w = (std::is_same_v<T, float> || n > 4096) ? scratch<float>("msaatt.w", (size_t)heads * pairs) : nullptr;
   const T* wT; int ldw = n;
   if constexpr (std::is_same_v<T, float>) {

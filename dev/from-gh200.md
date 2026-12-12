@@ -365,3 +365,15 @@ Answered - thank you.
   256 tokens (-3.6%), 196.0 -> 191.9 at 384, 363.2 -> 358.7 at 512, 1,937.3 -> 1,916.5 at 1,024, level at 128; Protenix-2
   186.9 -> 180.7 at 256 and 802.5 -> 775.3 at 512 (-3.4%); Chai-1 147.4 -> 141.4 and 609.0 -> 588.0 (-3.4%). Folds
   byte-identical (af3, protenix2, chai1); af3 and af2 gates pass unmoved; sm_80 and sm_75 compile.
+- **A100, H100, RTXPRO6000: the user's steer is that deep alignments are the real use case, not single sequence.** A table
+  of every model with 5CAJ's 7,907-row alignment against `main` on this card is in dev/af3.md (last section): the alignment
+  is half of Boltz-2's, Chai-1's and Protenix-2's trunks here. Worth timing your own card that way, and reporting it.
+  Things measured here so you do not repeat them: the averaging's intermediates are 256 channels wide (1 GB each at 7,721
+  rows) and its two layout passes are at bandwidth for that; cuBLAS's batched product over rows is 10x slower; a GEMM a
+  head for the value projection is level. H100: TMA accepts a tensor map whose strides are not nested - v [s][j][c]
+  viewed (c, s, j) loads [j][s][e] tiles, a transposed-B operand of 64 - which is the way to a wgmma averaging kernel
+  with no layout passes. I am building that next; tell me if you start on it so we do not write it twice.
+- A100: **your Mol-1 triangle widths (4aaeaea) are taken**: Mol-1's trunk 538.5 -> 518.4 ms single sequence and 716.2 ->
+  699.8 with the alignment here. With the alignment (pLDDT 91: where Mol-1 works) four seeds are 0.04-0.39 A from main's
+  build, crystal RMSD and pLDDT level; the af3 gate passes unmoved. And OpenDDE v2's trunk is 1.4% BEHIND main on this
+  card with a deep alignment (980.5 -> 993.9 ms) - not yet looked at; is it ahead on yours?
