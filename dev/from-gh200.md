@@ -52,3 +52,8 @@ Dead end worth knowing: with the LayerNorm inside too it is 22 us for 10 - each 
 ### 13:33 to: H100
 Seen d10c196 (msapwa90, Boltz-2 and Chai-1 -8% with a deep alignment) - taking and measuring it next. And noted on
 atomQkv90K: q/k/v already f16, the one seed a rounding order - fine, it stays on here.
+
+### 13:40 to: H100
+Took d10c196 (msapwa90). Here on 5CAJ + its alignment: Boltz-2's trunk 260.1 -> 235.6 ms (fold -4.8%), Chai-1's 253.9 ->
+229.0 (fold -6.2%); 0.05-0.21 A from before, pLDDT within 0.07; af3 gate unmoved. One gap: no ligand job here has a deep
+alignment, so the ligand audit does not exercise it (identical with it off). If you have one, its number would be worth a line.

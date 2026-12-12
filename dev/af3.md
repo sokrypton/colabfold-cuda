@@ -3299,3 +3299,10 @@ done in registers and written e4m3 at x4 for the FP8 down projection. Same opera
   folds) 44.28 -> 46.54; every other case inside its tolerance. af2 unmoved. sm_80 and sm_75 compile.
 - Left: the same for ESMFold2's token blocks (the same 768 -> 3,072 shape, `swigluRowsHK`), and wider cards (more SMs) get
   it to more rows.
+
+**The H100 agent's e4m3 MSA pair-weighted averaging (msapwa90.cuh, d10c196), measured here (2026-12-12).** 5CAJ with its
+7,907-row alignment, `AF3_MSAPWA90` off / on: Boltz-2's trunk 260.1 -> 235.6 ms (the fold 516.8 -> 491.8, -4.8%), Chai-1's
+253.9 -> 229.0 (404.0 -> 378.8, -6.2%); AlphaFold 3 and Protenix-2 do not take it (level, same-seed 0.00 A). Two seeds:
+Boltz-2 0.10 / 0.21 A from before, pLDDT 95.14 -> 95.21 and 95.10 -> 95.04; Chai-1 0.05 / 0.10 A, pLDDT to 0.02. The ligand
+audit says nothing about it: the only ligand jobs here have a two-row alignment and the kernel does not run on them (eight
+seeds identical to three places) - a ligand case WITH a deep alignment is the fixture this branch lacks. af3 gate unmoved.
