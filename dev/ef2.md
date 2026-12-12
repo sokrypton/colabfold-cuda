@@ -1097,3 +1097,6 @@ cost elsewhere). `EF2_LP32=0` for 16. The gate passes unmoved.
 float4 with the index in 32 bits (e is innermost on both sides): 54 us a call, 1.9 ms a fold; the MSA encoder 15.7 -> 14.7
 ms. Byte-identical folds (ef2 and ef2.1 with the alignment); the gate, which has no full-model alignment case, unmoved.
 For the record, that real case on this card now: language model 14.1 ms, MSA encoder 14.7, trunk 139, sampler 108.
+- (Not it: the count product `mask mask^T` moved to f16 operands on a guess that it was the encoder's 297 us TF32
+  `align1` GEMM. Byte-identical and no change - that GEMM is the outer product's f32 projection over all S T rows, which
+  is real work; the count is too small to show. Reverted.)
