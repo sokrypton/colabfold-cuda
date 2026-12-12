@@ -1340,7 +1340,22 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     if constexpr (std::is_same_v<T, half>) {
       // (OFF unless AF3_COND8=1: AlphaFold 3 itself is 0.03-0.04 A from its fold with it and its gate cases hold, but the
       // family's do not all - boltz2-5caj-template 0.285 -> 0.370 A, three 6mrr cases 0.05-0.12 A - for 1-2% of the diffusion)
-      static const bool on = fp8TriHopper() && getenv("AF3_COND8") && atoi(getenv("AF3_COND8"));
+      // (an RTX Blackwell card, AlphaFold 3 ITSELF: on. There the two products are 9% of the diffusion in f16 - 72 us each at
+      // 384 tokens - and AlphaFold 3 does not move with them e4m3: 5CAJ with its alignment 0.034-0.043 A from the exact fold
+      // over six seeds where it was 0.024-0.038, its kitchen-sink case pLDDT 80.9 / 81.2 / 77.4 over eight seeds (as shipped /
+      // with them / exact). Protenix-2, Boltz-2 and Chai-1 move 0.1-0.7 A, and five other dialects' 6mrr cases cross their
+      // tolerance, so only the model with no dialect flag but translateConformers - a bundle that gains one falls back to f16.)
+      static int af3Own = -1;
+      static const bool ownHook = (FORGET_HOOKS.push_back([] { af3Own = -1; }), true);
+      (void)ownHook;
+      if (af3Own < 0) {
+        af3Own = 1;
+        for (auto& kv : M.index)
+          if (kv.first.rfind("trunk.dialect.", 0) == 0 && kv.second.value != 0 && kv.first != "trunk.dialect.translateConformers") { af3Own = 0; break; }
+      }
+      static const int c8env = getenv("AF3_COND8") ? atoi(getenv("AF3_COND8")) : -1;
+      static const bool blackwell8 = fp8Tensor() && ccMajor() == 12;
+      const bool on = c8env >= 0 ? c8env != 0 && (fp8TriHopper() || blackwell8) : blackwell8 && af3Own == 1;
       if (on && !tok && held >= 64 && (Ca & 7) == 0) {
         const int Kp = (Ca + 31) / 32 * 32;
         static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
