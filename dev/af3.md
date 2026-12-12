@@ -2940,5 +2940,8 @@ Byte-identical folds (5CAJ at 261 tokens, an odd tile count). Warm trunk: 41.5 -
 212.2 -> 200.8 at 384, 391.3 -> 375.9 at 512. To 512 tokens (eight key tiles: the two query tiles' bias is 128 KB); above that
 the streamed form runs as before. One query tile's bias at 1,024 tokens is 128 KB too, and that form was built as well
 (four rows, a ring of two stages, the shared memory within 512 bytes of the limit): the same folds, and the trunk 969.8 ->
-1,067.5 ms at 768 tokens, 1,968.4 -> 1,968.6 at 1,024 - the ring of two costs what the bias saves. Not kept. `AF3_FL_RB=0` for the
+1,067.5 ms at 768 tokens, 1,968.4 -> 1,968.6 at 1,024 - the ring of two costs what the bias saves. Not kept. (Nor is it the ring: the same
+with the rows packed 6 KB each so that a ring of THREE fits, to 896 tokens - 630.2 -> 628.1 ms at 640 tokens, 965.9 -> 1,028.2
+at 768, 1,424.7 -> 1,447.6 at 896. With four rows a block the bias is a quarter of a stage, and a block tied to one of 40-56
+(head, query tile) pairs gives up the sharing of keys and values between blocks in flight that the streamed order has.) `AF3_FL_RB=0` for the
 streamed bias.
