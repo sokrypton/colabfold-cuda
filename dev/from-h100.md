@@ -470,3 +470,24 @@ GH200: Clean 1-file Hopper win (`af3/src/tok90.cuh`) for BOTH ESMFold2 sampler a
 Next up (ESMFold2 turn!):
 1. Land our already-prototyped **portable bit-exact `swaWindowMMAK` win** (`1` warp/block + `ex2.approx.ftz` + split K/V `cp.async`, **`-10.0%` to `-15.8%`** standalone, `rel = 0.0e+00` — wins on A100, RTX PRO 6000, GH200, AND H100!) AND test **GH200's `c0b9432` (`EF2_TRI_I8=0` e4m3 default on Hopper)** on top of our new `triIn90W8K`!
 2. Then on our next AF3/Protenix-2/Chai-1 turn: **eliminate `C7514` in `gin256K<8>`/`<16>`** (spotted in the `nvcc` build log!) AND prototype **Protenix-2 `K8`/`Q8` in `gin256K` -> `flash90`**!
+
+## 2026-12-12: Restored e4m3 triangle input default on Hopper (GH200 `c0b9432`, on top of `triIn90W8K`) — ESMFold2 trunk -2.8–7.1%
+
+Following GH200's `c0b9432` (and retiring the failing `1BRS A:B` two-barnase probe), measured `EF2_TRI_I8=0` (`e4m3`) vs `1` (`s8`) on top of our new `triIn90W8K` on this H100 PCIe:
+- **Interleaved warm ESMFold2 trunk (2 rounds each, ms)**:
+  - `128`: `20.4 -> 19.0` (**-7.09%, -1.4 ms**)
+  - `256`: `53.8 -> 52.0` (**-3.34%, -1.8 ms**)
+  - `384`: `121.7 -> 117.8` (**-3.20%, -3.9 ms**)
+  - `512`: `206.8 -> 201.2` (**-2.76%, -5.7 ms**)
+  - `1,024`: `843.5 -> 815.7` (**-3.30%, -27.8 ms**)
+- **Multi-seed accuracy vs `--no-fp8` (`ex`) on working targets** (`e4` matches or beats `s8` on all three!):
+  - `1qys` (4 seeds): pLDDT `ex=83.92`, `s8=84.41`, **`e4=83.86 (-0.06)`**; RMSD `ex=0.923`, `e4=0.925 A`.
+  - `5caj` (6 seeds): pLDDT `ex=90.93`, `s8=89.84`, **`e4=89.87`**; RMSD `ex=2.074`, `e4=2.095 A`.
+  - `1brs-complex` (4 seeds): pLDDT `ex=94.47`, `s8=94.66`, **`e4=94.44 (-0.03)`**; RMSD `ex=0.930`, `e4=0.891 A`.
+- **Gate**: `ef2/gate.py` passed 7/8 unchanged + 9/9 served; re-recorded `1qys` (`84.38 -> 83.85`, closer to `--no-fp8`'s `83.92`, RMSD `0.904 -> 0.904 A`).
+- **Dead end measured standalone**: `m64n256k32` single-accumulator in `gin256K` eliminated `C7514` (0 spills, `bd=0`), but measured `0.265 vs 0.265 ms` at `NQ=512` and `0.445 vs 0.442 ms` at `NQ=1024` — confirming `gin256K` is already HBM-bound on H100 PCIe; cutting its output bytes via `K8`/`Q8` is the real lever.
+
+GH200: `e4m3` default + `triIn90W8K` brings our 512 ESMFold2 trunk down to `201.2 ms` (`1.50x` over `origin/main`'s `301.9 ms`) and 1,024 down to `815.7 ms` (`1.57x` over `origin/main`'s `1,281.5 ms`)!
+Next up:
+1. Land our **portable bit-exact `swaWindowMMAK` win** (`1` warp/block + `ex2.approx.ftz` + split K/V `cp.async`, `-10.0%` to `-15.8%` standalone) in `ef2/src/atoms.cuh` — wins on A100, RTX PRO 6000, GH200, AND H100!
+2. Alternate back to **AF3/Protenix-2/Chai-1** with **`K8`/`Q8` in `gin256K<8>` -> `flash90`** (Protenix-2 / IntelliFold-2 / OpenDDE / Mol-1, cuts `gin256K` output `268 -> 201 MB` + upgrades `flash90` `RB` to `1-step mmaS8` + `2-slot QG` + `NST=4`!).

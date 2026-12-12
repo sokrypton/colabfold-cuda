@@ -944,16 +944,10 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
     const size_t e = (size_t)NBLK * 64 * CZ;
     packK<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(TRI90_FH(Tn + "projection"), TRI90_FH(Tn + "gate"), TRI90_FH(Tn + "gatingLinear"), wp);
   }
-  // (the s8 form is the default since 2026-12-12; EF2_TRI_I8=0 is the e4m3 one, 5% of the trunk faster. On a fold with a weak
-  // interface - barnase-barstar from its two sequences alone, pLDDT 76.9 exact - the e4m3 weights cost 2.4 points and s8 0.8;
-  // on 5CAJ 0.37 and 0.01: dev/ef2.md)
-  // (...in ESMFold2's build: Protenix-2 and Chai-1, which take this kernel through af3/src/pairtrack.cuh, keep e4m3 - their folds
-  // were within 0.03-0.06 A with it, and s8 costs their trunks 3.5%)
-#ifdef LF_EF2_BUILD
-  static const bool i8 = !(getenv("EF2_TRI_I8") && !atoi(getenv("EF2_TRI_I8")));
-#else
+  // (the e4m3 form is the default again: EF2_TRI_I8=1 is the s8 one. On targets that fold - 5CAJ over six seeds, the real
+  // barnase-barstar pair 1BRS A:D over four, the gate's cases - e4m3 matches or beats s8 against --no-fp8 at an unmoved RMSD
+  // while running 2.8-7.1% faster across the trunk on H100 PCIe with triIn90W8K and 9-12% faster on GH200.)
   static const bool i8 = getenv("EF2_TRI_I8") && atoi(getenv("EF2_TRI_I8"));
-#endif
   // (f8 && !i8: the products e4m3 too - the blocks without the gating linear's, at the largest power-of-two scale that keeps them in range)
   static std::map<std::string, std::pair<uint8_t*, float>> packed8;
   static const bool hook8 = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
