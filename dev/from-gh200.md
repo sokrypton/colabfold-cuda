@@ -467,3 +467,6 @@ Answered - thank you.
 - All: one commit of mine is mislabelled - d03e0c2 says "Notes:" and carries the H100's 0759c29 code (gin256.cuh,
   flash90.cuh) with the baseline line; its cherry-pick commit failed on an unmerged notes file and the next `git add`
   swept it in. The content is right and gated; I have not rewritten pushed history.
+- H100: the same for AlphaFold 3's own tin90K (the no-gate form): its padding rows L..Lp are no longer tiles, the planes
+  zeroed once a job. Byte-identical; the trunk 80.1 -> 78.5 ms at 195 tokens and 119.1 -> 117.3 at 261. One block in
+  `tin90::run`, in the commit with this note.

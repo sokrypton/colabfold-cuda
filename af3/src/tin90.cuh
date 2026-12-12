@@ -314,6 +314,19 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
     static LF_TLS bool attr = false;
     constexpr int SM = Lay<false, 3>::SMEM;
     if (!attr) { smemAttrNamed((tin90K<false, 3>), (size_t)SM, "tin90::tin90K<false,3>"); attr = true; }
+    // (the planes' padding ROWS are not tiles, as in ESMFold2's triIn90W8K: a job's first call zeroes a and b and the tiles of
+    // rows past L are not run - at 261 tokens 1,360 tiles are 1,305, six waves of two a block over the SMs are five.
+    // AF3_TIN_ROWS=0 runs them as before)
+    static const bool skipRows = !(getenv("AF3_TIN_ROWS") && !atoi(getenv("AF3_TIN_ROWS")));
+    if (skipRows && L < Lp) {
+      static std::set<std::tuple<const void*, const void*, int, int>> zeroed;
+      static const bool hookZ = (FORGET_HOOKS.push_back([] { zeroed.clear(); }), true);
+      (void)hookZ;
+      if (zeroed.insert(std::make_tuple((const void*)a, (const void*)b, L, Lp)).second) {
+        CK(cudaMemsetAsync(a, 0, plane * C, STREAM)); CK(cudaMemsetAsync(b, 0, plane * C, STREAM));
+      }
+      p.tiles = L * p.tilesRow;
+    }
     tin90K<false, 3><<<(unsigned)std::min((p.tiles + R - 1) / R, sms), NTHR, SM, STREAM>>>(p);
   }
   return true;

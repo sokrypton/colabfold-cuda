@@ -3097,3 +3097,9 @@ The diffusion, warm: AlphaFold 3 200.7 -> 199.1 ms at 256 tokens, 259.7 -> 255.9
 ALL the weights (four chunks of 48 KB), so 33 blocks each fill 190 KB and 99 SMs sit idle. The form that would use them: a
 block an (atom tile, chunk), read-only on act (the attention's add deferred to the next block's normalisation as the
 transition's already is - adaLn2K has the `prevAtt` operands), four partial outputs summed there. Not built yet.
+
+**tin90K's padding rows are not tiles either (2026-12-12)**, as in ESMFold2's triIn90W8K: a job's first call zeroes the a
+and b planes and the tiles of rows L..Lp are not run (the form without the gating linear only: the one AlphaFold 3 and
+Boltz-2 take). Folds byte-identical. The trunk, three runs each: 195 tokens 80.1 -> 78.5 ms, 261 119.1 -> 117.3, 150 level
+(58.5 / 58.1). `AF3_TIN_ROWS=0` runs them. af3 and af2 gates unmoved. It takes the row half of this kernel's step at an
+odd length; the column half (five tiles of 64 a row for 261 tokens) is the retiling described above.
