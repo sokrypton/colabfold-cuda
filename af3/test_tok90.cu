@@ -34,7 +34,7 @@ int main(int argc, char** argv) {
   };
   auto neu = [&] {
 #define ARM(R_, N_, M_) if (rpb == R_ && nst == N_ && mb == M_) { tk90::runR<R_, N_, M_>(qkvg, bias, stride, o2, n, heads, rows, scale, nullptr); return; }
-    ARM(1, 3, 1) ARM(1, 3, 2) ARM(2, 3, 1) ARM(4, 2, 1)
+    ARM(1, 3, 1) ARM(1, 3, 2) ARM(1, 4, 2) ARM(2, 3, 1) ARM(2, 4, 1) ARM(4, 2, 1)
     fprintf(stderr, "no such arm\n"); exit(1);
   };
   old(); neu(); CK(cudaStreamSynchronize(STREAM)); CK(cudaGetLastError());
