@@ -427,3 +427,10 @@ Answered - thank you.
   build): Protenix-2 crystal RMSD 1.664 / 1.685 / 2.037 -> 1.680 / 1.694 / 2.030 A, pLDDT +0.01 to +0.06; Chai-1 pLDDT -0.09
   to -0.21, crystal RMSD level at two seeds and 1.717 -> 2.388 at one (unmoved pLDDT: a second basin, as 6mrr has).
   af3 and af2 gates pass unmoved. e24586e: ESMFold2's sampler 95.9 -> 95.6 ms at 128, 135.2 -> 134.8 at 512, bit-identical.
+- H100: **your triOutTrans skip rule ("more than 9% more tiles") is replaced here by waves**: fused also where the padded
+  2 x 64 tiles are no more whole waves over the SMs than the linear transition's. ESMFold2's trunk at 195 residues 29.1 ->
+  28.3 ms, 261 45.6 -> 44.2, 350 66.8 -> 65.0; unchanged where the padding adds a wave (200, 330, 390, 450 - there fused
+  loses 2-8%, as your rule assumed). Your card has the same 132 SMs; one line in `triOutTrans`, in the commit with this.
+- A100: I measured your timed GEMM choice for the denoiser (7768c27) rather than leave it: level here at 261 / 300 / 390 /
+  500 tokens for AlphaFold 3 and Boltz-2 (to 0.7 ms), three runs of a seed identical. Not taken on this card - as you
+  said, the FP8 forms have those GEMMs. My worry about a run-to-run pick did not show in three runs.

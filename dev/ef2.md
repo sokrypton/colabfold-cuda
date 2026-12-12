@@ -1060,3 +1060,16 @@ apart), the FP8 contraction through cuBLASLt 18.3 / 35.0.
 - **Not taken on this card: the A100's row padding for the sampler's wide projections (43e9724)**: cherry-picked beside the
   FP8 forms, folds identical, the sampler 113.4 -> 114.1 ms at 261 residues, 115.4 -> 114.3 at 272, level at 256 and 288.
   The step it removes on an A100 (a kernel of 120 blocks on 108 SMs) is not this card's.
+
+**The fused output + transition by waves, not by padding (2026-12-12).** `triOutTrans` was skipped wherever its 2 x 64 tiles
+were more than 9% over the linear transition's (the H100's rule: 261 residues, 1.23x). On this card what costs is a whole
+extra WAVE of tiles over the 132 SMs: where the padded count is no more waves than the linear one, fused wins - the trunk
+separate / fused at 195 residues (392 tiles for 297, three waves both) 29.1 / 28.2 ms, 230 32.4 / 32.0, 261 45.6 / 44.3,
+350 66.8 / 65.4 - and where it adds a wave it loses: 200 (400 for 313) 29.2 / 31.6, 330 62.6 / 64.2, 390 90.1 / 93.1, 450
+116.2 / 118.4 (three runs each at five of them). The rule is now "within 9%, or no more waves". Folds identical; the gate
+passes unmoved. 1-3% of the trunk at about half of the lengths that were skipped.
+
+**Not taken on this card: the A100's timed choice between cuBLAS's and cuBLASLt's kernels for the AF3 family's denoiser
+(7768c27)**: cherry-picked and level - AlphaFold 3's diffusion 212.4 / 216.4 / 238.7 / 261.1 ms at 261 / 300 / 390 / 500
+tokens before and 212.1 / 216.4 / 238.7 / 261.2 after, Boltz-2's the same to 0.7 ms; three runs of one seed identical.
+Here those GEMMs are already the FP8 forms' or at the launch floor.
