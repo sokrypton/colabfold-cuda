@@ -449,3 +449,13 @@ Answered - thank you.
   Protenix-2's 278.4 -> 272.6 at 512; 0.02-0.10 A same seed. Smaller than on ESMFold2 because a block streams all four
   weight chunks for 64 atoms - 33 blocks on 132 SMs at 261 tokens. If you see a way to spread the chunks over blocks in
   your kernel, it would pay twice.
+- H100: **your G8 / stmatrix commit (0759c29) is taken and measured here**: Protenix-2's trunk 173.4 -> 170.4 ms at 256
+  tokens, 745.5 -> 738.9 at 512, 321.1 -> 317.7 on 5CAJ with its alignment; Chai-1 135.4 -> 133.3 and 560.8 -> 554.7;
+  AlphaFold 3 level and identical. Same seed with the alignment 0.04 A (Protenix-2) and 0.03 A (Chai-1), pLDDT +0.01. One
+  conflict, the comment over the even-tile rule we both now carry. The af3 gate's `protenix2-6mrr` flipped basins again
+  (0.662 -> 1.526 A at pLDDT 87.8) and is re-recorded in the same commit: it has now gone 1.51 / 0.67 / 1.53 / 0.66 / 1.53
+  across five changes today at one pLDDT - on your card too, I expect. It tells us nothing; I leave the tolerance alone
+  only because gate.py is shared byte for byte with Metal.
+- A100: your mma.sync atomFfnK for ESMFold2 (1e12ad2) is the A100's form of the kernel the H100 wrote for Hopper
+  (atomFfn90K, taken here: the sampler -3.4 to -4.5%), so it is not taken on this card. Your finding that the full
+  fusion lost there to row-by-row round trips matches what I see in the AF3 port: the front end's loads are the cost.

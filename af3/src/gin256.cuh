@@ -178,43 +178,70 @@ __global__ void __launch_bounds__(NTHR, 1) gin256K(const __grid_constant__ QPara
         wgmma_commit();
       };
       auto release = [&](uint32_t wi) { __syncwarp(); if (lane == 0) mbar_arrive(wEmpty + wi % Q_NSLOT); };
-      auto epilogue = [&](float (&acc)[32], int b) {
+      auto epilogue8 = [&](float (&acc)[32], int b, auto isGTag) {
+        constexpr bool IS_G = decltype(isGTag)::value;
+        fence_regs(acc);
+        uint8_t* sbuf = sStage + cw * 24576 + (eb % 3) * 8192;
+        ++eb;
+        const uint32_t sb_u = smem_u32(sbuf);
+        const bool isK = !IS_G && (b >= NB / 4);
+        const float sc = IS_G ? (p.inv * 16.f) : (isK ? p.invK : p.invQ);
+        uint32_t pA[4], pB[4];
+#pragma unroll
+        for (int c = 0; c < 8; c += 2) {
+          float b0 = 0.f, b1 = 0.f, b2 = 0.f, b3 = 0.f;
+          if constexpr (IS_G) {
+            if (p.qb) {
+              const float2 bv0 = *reinterpret_cast<const float2*>(p.qb + (64 * b - p.gate0) + 8 * c + 2 * q);
+              const float2 bv1 = *reinterpret_cast<const float2*>(p.qb + (64 * b - p.gate0) + 8 * (c + 1) + 2 * q);
+              b0 = bv0.x * 16.f; b1 = bv0.y * 16.f; b2 = bv1.x * 16.f; b3 = bv1.y * 16.f;
+            }
+          }
+          const uint32_t eA0 = cvt_e4x2_q(fmaf(acc[4 * c], sc, b0), fmaf(acc[4 * c + 1], sc, b1));
+          const uint32_t eB0 = cvt_e4x2_q(fmaf(acc[4 * c + 2], sc, b0), fmaf(acc[4 * c + 3], sc, b1));
+          const uint32_t eA1 = cvt_e4x2_q(fmaf(acc[4 * (c + 1)], sc, b2), fmaf(acc[4 * (c + 1) + 1], sc, b3));
+          const uint32_t eB1 = cvt_e4x2_q(fmaf(acc[4 * (c + 1) + 2], sc, b2), fmaf(acc[4 * (c + 1) + 3], sc, b3));
+          pA[c >> 1] = eA0 | (eA1 << 16);
+          pB[c >> 1] = eB0 | (eB1 << 16);
+        }
+        const int src0 = (lane & ~3) | ((q & 1) << 1);
+        const uint32_t sel = (q & 2) ? 0x7632u : 0x5410u;
+        auto pack4 = [&](uint32_t v) {
+          const uint32_t u0 = __shfl_sync(0xffffffffu, v, src0);
+          const uint32_t u1 = __shfl_sync(0xffffffffu, v, src0 | 1);
+          return __byte_perm(u0, u1, sel);
+        };
+        const int mtx = lane >> 3, srow = 16 * wiw + (lane & 7) + 8 * (mtx & 1);
+        const uint32_t sw = ((uint32_t)srow >> 1) & 3u;
+#pragma unroll
+        for (int c2 = 0; c2 < 2; ++c2) {
+          const uint32_t gran = (uint32_t)(2 * c2 + (mtx >> 1));
+          stsm_x4(sb_u + (uint32_t)srow * 64u + ((gran ^ sw) << 4),
+                  pack4(pA[2 * c2]), pack4(pB[2 * c2]), pack4(pA[2 * c2 + 1]), pack4(pB[2 * c2 + 1]));
+        }
+        fence_proxy_async();
+        if (elect) asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
+        named_bar_sync(bar, 128);
+        const int col8 = IS_G ? (3 * NB * 32 + 64 * (b - 3 * NB / 4)) : (isK ? (NB * 32 + 64 * (b - NB / 4)) : (64 * b));
+        if (elect) { tma_store_3d(&p.tm_o8, sbuf, col8, (int)wg0, 0); tma_commit(); }
+      };
+      auto epilogue16 = [&](float (&acc)[32], int b, auto checkGateTag) {
+        constexpr bool CHECK_GATE = decltype(checkGateTag)::value;
         fence_regs(acc);
         // (three buffers in turn: this one's last store, three blocks back, was waited for a block ago - below. With two, each block
         // waited for the store just before it to read its buffer, and that wait was most of the kernel outside its products)
         uint8_t* sbuf = sStage + cw * 24576 + (eb % 3) * 8192;
         ++eb;
-        if constexpr (K8Q8) {
-          if (b < NB / 2) {
-            // Q (b < NB/4) and K (NB/4 <= b < NB/2) as e4m3 bytes: 64 rows x 64 bytes under SWIZZLE_64B -> 4 KB TMA store
-            const bool isK = (b >= NB / 4);
-            const float sc = isK ? p.invK : p.invQ;
-            const int rl = 16 * wiw + g;
-            const uint32_t sw = ((uint32_t)rl >> 1) & 3u;
-#pragma unroll
-            for (int c = 0; c < 8; ++c) {
-              const uint32_t off = ((((uint32_t)(c >> 1)) ^ sw) << 4) + ((uint32_t)(c & 1) << 3) + 2u * q;
-              const uint16_t eA = (uint16_t)cvt_e4x2_q(acc[4 * c] * sc, acc[4 * c + 1] * sc);
-              const uint16_t eB = (uint16_t)cvt_e4x2_q(acc[4 * c + 2] * sc, acc[4 * c + 3] * sc);
-              *reinterpret_cast<uint16_t*>(sbuf + (uint32_t)rl * 64u + off) = eA;
-              *reinterpret_cast<uint16_t*>(sbuf + (uint32_t)(rl + 8) * 64u + off) = eB;
-            }
-            fence_proxy_async();
-            if (elect) asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
-            named_bar_sync(bar, 128);
-            const int col8 = isK ? (NB * 32 + 64 * (b - NB / 4)) : (64 * b);
-            if (elect) { tma_store_3d(&p.tm_o8, sbuf, col8, (int)wg0, 0); tma_commit(); }
-            return;
-          }
-        }
         const uint32_t sb_u = smem_u32(sbuf);
-        const bool gate = p.qb && 64 * b >= p.gate0;
+        const bool gate = CHECK_GATE && p.qb && 64 * b >= p.gate0;
         uint32_t hA[8], hB[8];
 #pragma unroll
         for (int c = 0; c < 8; ++c) {
           const int col = 8 * c + 2 * q;
           float b0 = 0.f, b1 = 0.f;
-          if (gate) { const float2 bv = *reinterpret_cast<const float2*>(p.qb + (64 * b - p.gate0) + col); b0 = bv.x; b1 = bv.y; }
+          if constexpr (CHECK_GATE) {
+            if (gate) { const float2 bv = *reinterpret_cast<const float2*>(p.qb + (64 * b - p.gate0) + col); b0 = bv.x; b1 = bv.y; }
+          }
           hA[c] = pack_h2(fmaf(acc[4 * c], p.inv, b0), fmaf(acc[4 * c + 1], p.inv, b1));
           hB[c] = pack_h2(fmaf(acc[4 * c + 2], p.inv, b0), fmaf(acc[4 * c + 3], p.inv, b1));
         }
@@ -253,23 +280,58 @@ __global__ void __launch_bounds__(NTHR, 1) gin256K(const __grid_constant__ QPara
       float acc0[32], acc1[32];
       if (row0 < p.wRows) {
         issue(acc0, w);
+        if constexpr (K8Q8) {
 #pragma unroll 1
-        for (int b = 0; b < NB - 2; b += 2, w += 2) {
+          for (int b = 0; b < NB / 2; b += 2, w += 2) {
+            issue(acc1, w + 1);
+            wgmma_wait1(); release(w); epilogue8(acc0, b, std::false_type{});
+            issue(acc0, w + 2);
+            wgmma_wait1(); release(w + 1); epilogue8(acc1, b + 1, std::false_type{});
+          }
+#pragma unroll 1
+          for (int b = NB / 2; b < 3 * NB / 4; b += 2, w += 2) {
+            issue(acc1, w + 1);
+            wgmma_wait1(); release(w); epilogue16(acc0, b, std::false_type{});
+            issue(acc0, w + 2);
+            wgmma_wait1(); release(w + 1); epilogue16(acc1, b + 1, std::false_type{});
+          }
+#pragma unroll 1
+          for (int b = 3 * NB / 4; b < NB - 2; b += 2, w += 2) {
+            issue(acc1, w + 1);
+            wgmma_wait1(); release(w); epilogue8(acc0, b, std::true_type{});
+            issue(acc0, w + 2);
+            wgmma_wait1(); release(w + 1); epilogue8(acc1, b + 1, std::true_type{});
+          }
           issue(acc1, w + 1);
-          wgmma_wait1(); release(w); epilogue(acc0, b);
-          issue(acc0, w + 2);
-          wgmma_wait1(); release(w + 1); epilogue(acc1, b + 1);
-        }
-        issue(acc1, w + 1);
-        wgmma_wait1(); release(w); epilogue(acc0, NB - 2);
-        if (p.bias) {
-          issue(acc0, w + 2);
-          wgmma_wait1(); release(w + 1); epilogue(acc1, NB - 1);
-          wgmma_wait0(); release(w + 2); w += 3;
-          storeBias(acc0);
+          wgmma_wait1(); release(w); epilogue8(acc0, NB - 2, std::true_type{});
+          if (p.bias) {
+            issue(acc0, w + 2);
+            wgmma_wait1(); release(w + 1); epilogue8(acc1, NB - 1, std::true_type{});
+            wgmma_wait0(); release(w + 2); w += 3;
+            storeBias(acc0);
+          } else {
+            wgmma_wait0(); release(w + 1); epilogue8(acc1, NB - 1, std::true_type{});
+            w += 2;
+          }
         } else {
-          wgmma_wait0(); release(w + 1); epilogue(acc1, NB - 1);
-          w += 2;
+#pragma unroll 1
+          for (int b = 0; b < NB - 2; b += 2, w += 2) {
+            issue(acc1, w + 1);
+            wgmma_wait1(); release(w); epilogue16(acc0, b, std::true_type{});
+            issue(acc0, w + 2);
+            wgmma_wait1(); release(w + 1); epilogue16(acc1, b + 1, std::true_type{});
+          }
+          issue(acc1, w + 1);
+          wgmma_wait1(); release(w); epilogue16(acc0, NB - 2, std::true_type{});
+          if (p.bias) {
+            issue(acc0, w + 2);
+            wgmma_wait1(); release(w + 1); epilogue16(acc1, NB - 1, std::true_type{});
+            wgmma_wait0(); release(w + 2); w += 3;
+            storeBias(acc0);
+          } else {
+            wgmma_wait0(); release(w + 1); epilogue16(acc1, NB - 1, std::true_type{});
+            w += 2;
+          }
         }
       } else if (p.bias) {
         issue(acc0, w); wgmma_wait0(); release(w); ++w;
