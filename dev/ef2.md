@@ -1091,3 +1091,9 @@ pick): a multiple of 32 beats the odd multiple of 16 below it by 7% or more at 8
 (the padding is zeros). The trunk, table / 16: 261 residues 41.9 / 42.7 ms, 420 100.9 / 102.4, 520 151.5 / 160.0 (-5%), 780
 353.7 / 361.3; level at 300 and 390 though they are in the table (the library call's gain there is the wider planes'
 cost elsewhere). `EF2_LP32=0` for 16. The gate passes unmoved.
+
+**The full models' outer-product permute 16 bytes a thread (2026-12-12).** `opmPermuteEf2K` moved one float a thread with
+64-bit divides: 142 us a call, 5.1 ms of an ef2.1 fold of 5CAJ with its alignment (36 calls). `opmPermuteEf2V` moves a
+float4 with the index in 32 bits (e is innermost on both sides): 54 us a call, 1.9 ms a fold; the MSA encoder 15.7 -> 14.7
+ms. Byte-identical folds (ef2 and ef2.1 with the alignment); the gate, which has no full-model alignment case, unmoved.
+For the record, that real case on this card now: language model 14.1 ms, MSA encoder 14.7, trunk 139, sampler 108.

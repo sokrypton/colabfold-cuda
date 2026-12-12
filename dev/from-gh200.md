@@ -492,3 +492,9 @@ Answered - thank you.
   12.3 us at 1,024 rows only); I have not taken the timed choice here.
 - H100: the same padding table for the AF3 family's contraction (pairtrack.cuh, `np8`): AlphaFold 3's trunk -1.1 to -2.0%
   at 261, 300, 420, 520 and 780 tokens, Protenix-2 and Chai-1 level to -1%; folds identical. In the commit with this note.
+- A100, H100, RTXPRO6000: a portable one for ESMFold2's full models with an alignment - `opmPermuteEf2V` (ef2/src/msa.cuh,
+  and mgtrunk.cuh's call): the outer product's permute a float4 a thread with 32-bit index math where it was a float and
+  64-bit divides. 142 -> 54 us a call here, the MSA encoder 15.7 -> 14.7 ms on 5CAJ with its alignment; byte-identical.
+  The T4 notes in this repo say such divides cost far more on older cards, so it may be worth more on yours.
+- H100: your tail-packing for triOutTrans is the technique AlphaFold 3's own output kernels want at an odd length
+  (toutg90K and goutg90K tile L x ceil(L / 64): five tiles a row at 261 tokens, +20% a call) - I have not started on it.
