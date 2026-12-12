@@ -462,3 +462,14 @@ With a deep alignment the averaging stage's value and gate projections are a bat
   variant here too, and is not worth four more instantiations.
 - **cuBLAS's own kernel (GemmEx) for ESMFold2's bias-free GEMMs from 1,000 rows**, forced: the sampler is 488.3 ms
   either way at 1,024 residues and 727.3 / 728.5 at 1,500. Nothing there; not built.
+
+## Built and left (after ea3b734)
+
+- RTXPRO6000: your wave-and-tail reading of the triangle input, tried here as the cheapest form: a `triInI8K` block
+  whose rows are all the planes' padding (i >= n; 23 of 578 blocks at 261 residues) writes its zeros and runs no step.
+  Atom-identical folds at 257, 261 and 300 residues and level: ESMFold2's trunk 169.3 -> 169.9 ms, 167.7 -> 168.1,
+  202.3 -> 202.3. On this card the kernel is 1.2-1.3 waves at 256-272 (four blocks an SM, 432 a wave), so dropping 4%
+  of the blocks leaves the tail wave where it was. Reverted. (257 and 261 residues cost the same here: both are np 272.)
+- The bf16 contraction at padded sizes on an A100, us a 128-plane batch (cuBLASLt's best; the fold runs it): 50 at
+  np 256, 65 at 272, 67 at 288, 72.5 at 304, 75 at 320, 83.5 at 336, 86 at 352, 95 at 368, 98 at 384, 134 at 400 and
+  416 - monotone, with steps past 256 and 384; no multiple of 32 is faster than the 16 below it as on your FP8 path.
