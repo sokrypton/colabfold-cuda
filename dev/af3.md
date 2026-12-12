@@ -2851,3 +2851,32 @@ seeds: 0.02 A from the exact fold, pLDDT 95.23 / 95.38 / 95.30 (exact 95.24 / 95
 `opendde_v2-6mrr` goes back to 1.863 A from 1.792 - it has now read 1.86, 1.885, 1.798 and 1.863 under four denoiser
 roundings with pLDDT 86.8 every time. Baseline re-recorded for those two. The diffusion since this morning: 224.8 -> 202 ms at
 256 tokens against main, 307.3 -> 263 at 512.
+
+## 2026-12-12 (H100 PCIe): Hopper e4m3 MSA pair-weighted averaging (`af3/src/msapwa90.cuh`)
+
+Replaces `layerNorm + vg GEMM + scaleRows + msaVToHeads + batched W_h V_h GEMM + msaFromHeads + outputProjection` on
+Hopper (`sm_90a`, `heads == 8 && d == 32 && (Cm == 64 || Cm == 128) && S >= 32`, `AF3_MSAPWA90=0` off) with three
+`wgmma`/TMA kernels over 1-byte head-major intermediates (`3 B/elem` vs `10 B/elem`):
+1. `msaVg8K<CM, FROM_LN, HAS_MASK>`: persistent 2-WG CTA with resident `W_v`/`W_g` in SMEM (`W_v` columns pre-scaled on
+   device by `colScaleV[c] = clamp(16 / std(gamma * W_v[:,c]), 0.25, min(256, 64 / max|W_v[:,c]|))`), fusing optional
+   LayerNorm and `chaiMask`, writing `v8` `[8][S*32][n_pad]` (`e4m3`, 32B-aligned `n_pad`) and `sig8` `[8][S][n][32]`
+   (`uint8` `round(255 * sigmoid(gate))`).
+2. `pwa90ResV_K` (`n <= 1024`, resident `V` in SMEM) / `pwa90StreamK` (`n > 1024`): 2D TMA `SWIZZLE_128B` +
+   `wgmma.m64n128k32.f32.e4m3.e4m3` over `w8` (`256 * softmax`) and `v8`, overlapping `sig8` loads before `wgmma_wait0`,
+   writing contiguous `out8` `[8][S][n][32]` (`e4m3`, 111 regs, 0 spills, 0 `C751x`).
+3. `msaOut8K<CM>`: persistent 2-WG CTA reading contiguous `out8`, `wgmma.e4m3` against `W_out / colScaleV` (`1747 GB/s`,
+   72 regs, 0 spills), residual-adding into `t.msa` (f32).
+
+Interleaved warm median-of-3 whole-fold A/B on H100 PCIe (`5CAJ`, 261 tokens, `fixtures/5caj-a.a3m` 7,907 rows):
+- **Boltz-2**: trunk `440.8 -> 373.7 ms (-15.2%, -67.1 ms)`, whole fold `785.7 -> 719.6 ms (-8.4%, -66.1 ms)`.
+- **Chai-1**: trunk `449.4 -> 388.7 ms (-13.5%, -60.7 ms)`, whole fold `655.3 -> 598.7 ms (-8.6%, -56.6 ms)`.
+- **RoseTTAFold3** (1,024 MSA rows): trunk `246.1 -> 235.4 ms (-4.4%, -10.7 ms)`, whole fold `530.3 -> 520.6 ms (-1.8%, -9.7 ms)`.
+
+Accuracy & checks:
+- 4-seed `5CAJ + 7,907 MSA` (exact `--no-fp8` / old / new):
+  - Boltz-2: pLDDT `95.19 / 95.19 / 95.19`, CA(old, new) `0.190 A`, CA(new, exact) `0.378 A` (old vs exact `0.443 A`).
+  - Chai-1: pLDDT `93.69 / 93.56 / 93.58`, CA(old, new) `0.059 A`, CA(new, exact) `0.489 A` (old vs exact `0.483 A`).
+  - RoseTTAFold3: pLDDT `87.77 / 87.78 / 87.70`, CA(old, new) `0.102 A`, CA(new, exact) `0.157 A` (old vs exact `0.219 A`).
+- 8-seed Boltz-2 (`5CAJ + 7,907 MSA + ATP`) ligand bond RMS (`af3/bonds.py`): exact `0.0476 A`, old `0.0490 A`, new `0.0507 A`.
+- `pwa90StreamK` (`n = 1088, S = 64` Boltz-2): verified clean (`pLDDT 55.04 -> 55.49`).
+- `af3/gate.py` passed 20/20 cold + all 10 served checks (`0.0000 A`) on unchanged baselines; `sm_80` and `sm_75` compile clean.

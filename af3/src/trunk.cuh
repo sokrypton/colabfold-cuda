@@ -2,6 +2,7 @@
 // Transcribed from src/af3/trunk/{embedder,template,msa,pairformer,trunk}-reference.js.
 #pragma once
 #include "pairtrack.cuh"
+#include "msapwa90.cuh"
 #include "sharded.cuh"
 #include "constraints.cuh"
 #include "../../cpp/featurise/msa_draw.h"
@@ -1988,12 +1989,14 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   // whole; chai-1's 11,431 rows at 839 tokens wanted 9.8 GB for msaatt.vg alone) - decided against the most rows a pass
   // reads (t.Smax), and then the LayerNorm too is taken a block at a time (Mol-1's 16,383 x 1,456 x 192 is 9 GB), except
   // under chai-1's parallel transition, which reads the normalised MSA whole
+  const bool use90 = std::is_same_v<T, half> && mpwa90::enabled(S, n, Cm, heads, d);
   const size_t ldwPlan = std::is_same_v<T, float> ? (size_t)n : (size_t)(n + 7) / 8 * 8;
   const size_t wholeBytes = (size_t)t.Smax * ((size_t)4 * n + ldwPlan) * Wd * sizeof(T);
   // (held to the trunk's end, so the weight caches that the later blocks make must fit beside it)
   const bool blocked = shortPair(pairs, C) || !roomFor(wholeBytes + FOLD_CACHE_BYTES, {"msaatt.vg"});
-  const bool lnBlocked = blocked && !lnGiven && parallelTransition.empty()
-                         && !roomFor((size_t)t.Smax * n * Cm * sizeof(T), {"msaatt.ln"});
+  const bool lnBlocked = (use90 && !lnGiven && parallelTransition.empty())
+                         || (blocked && !lnGiven && parallelTransition.empty()
+                             && !roomFor((size_t)t.Smax * n * Cm * sizeof(T), {"msaatt.ln"}));
   T* ln = lnGiven;
   if (!lnGiven && !lnBlocked) {
     ln = scratch<T>("msaatt.ln", rows * Cm);
@@ -2027,6 +2030,17 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   const bool chaiMask = M.flag("trunk.dialect.chaiMsaFeatures");
   const float* keyMask = chaiMask ? t.seqMask : scratch<float>("msaatt.keymask", n);
   if (!chaiMask) keyMaskK<<<blocks((size_t)n * 32, 128), 128, 0, STREAM>>>(t.msaMask, const_cast<float*>(keyMask), S, n);
+  if constexpr (std::is_same_v<T, half>) {
+    if (use90) {
+      const size_t np90 = (size_t)((n + 31) & ~31);
+      const size_t whole90 = (size_t)t.Smax * (np90 + (size_t)2 * n) * Wd;
+      const bool blk90 = shortPair(pairs, C) || !roomFor(whole90 + FOLD_CACHE_BYTES, {"msaatt.v8"});
+      int Sc90 = blk90 ? (int)std::max<size_t>(1, std::min<size_t>(S, CHUNK / (np90 * Wd))) : S;
+      mpwa90::run(t.msa, ln, t.msaMask, chaiMask, flat, keyMask, headMajor, S, n, Cm, Sc90, pre);
+      if (shortPair(pairs, C)) releaseScratch({ "msaatt." });
+      return;
+    }
+  }
   float* w = (std::is_same_v<T, float> || n > 4096) ? scratch<float>("msaatt.w", (size_t)heads * pairs) : nullptr;
   const T* wT; int ldw = n;
   if constexpr (std::is_same_v<T, float>) {
