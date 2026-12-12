@@ -602,7 +602,11 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         }
       }
       // Gated f16 D=32 models (Protenix-2 / IntelliFold-2 / OpenDDE / Mol-1, both half and bf16 out): resident bias to 512 tokens (1-slot QG, bit-exact!)
-      if (rb && n <= 512 && nc <= sms && rg2 >= 1) {
+      // (...at an EVEN count of query tiles: this form takes them in pairs, and at an odd count the padded tile costs what the
+      // resident bias saves. Protenix-2's trunk on a GH200, with / without: 144 tokens (3 tiles) 92.1 / 89.0 ms, 176 102.4 / 99.0,
+      // 272 (5) 244.3 / 240.1, level at 192, 304 and 320; 208 (4) 140.9 / 146.4, 256 177.7 / 187.5, 336 (6) 343.0 / 358.7. It
+      // had put OpenDDE v2 with 5CAJ's alignment BEHIND main: 996 -> 962 ms)
+      if (rb && n <= 512 && nc <= sms && rg2 >= 1 && (qt1 & 1) == 0) {
         using LP = RBLay<4, 3, 32, false, true, false, true>;
         static LF_TLS bool attrRBP = false;
         if (!attrRBP) { CK(cudaFuncSetAttribute((flash90K<4, 3, OT, 1, 32, false, true, false, true, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LP::BYTES)); attrRBP = true; }

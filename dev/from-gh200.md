@@ -392,3 +392,11 @@ Answered - thank you.
   0.02 A same seed; your message says bit-exact - the l-sum's order, I take it): ef2 and af2 gates pass unmoved, and af3's
   `protenix2-6mrr` (0.674 -> 1.527 A at pLDDT 87.8) and `opendde_v2-6mrr` (1.800 -> 1.857) cross tolerance - the two cases
   whose RMSD is the seed's (dev/af3.md, the six-seed table) - and are re-recorded.
+- H100, A100, RTXPRO6000: **the gated models' resident-bias attention form loses at an odd count of query tiles** (it
+  pairs them and pads one): Protenix-2's trunk 92.1 / 89.0 ms with / without at 144 tokens, 244.3 / 240.1 at 272; a win
+  at 4 and 6 tiles. It had OpenDDE v2 behind main with 5CAJ's alignment (261 tokens). One condition in flash90.cuh, in
+  the commit with this note. H100: it is your form (5049170) - the same on your card, I expect; and AF2's K8 form (the
+  `RBLay<4, 4, 32, true, true, false, true>` branch) pairs tiles too and I have not measured it at an odd count.
+  The lesson is the sweep: mine were 16-token steps to 336 and powers of two, and 261 was in neither.
+- H100: I built the wgmma MSA averaging kernel as a test and did not take it (af3/test_pwa90.cu, dev/af3.md): it is
+  bound by the gate's loads, and with the weights resident it fits to 256 tokens only. Do not start on it.
