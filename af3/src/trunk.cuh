@@ -1385,6 +1385,7 @@ __global__ void opmLeftToICS(const half* lt, half* out, int S, int L, int O) {
 constexpr int OPM_SHALLOW = 128;
 // T: the projections and the contraction's inputs (f16 on the fast path, tensor cores, f32
 // accumulation); the contraction's output, the mask normaliser and the residual stay f32.
+#include "gopmin.cuh"
 template <class T>
 void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
   int n = t.n, S = t.S, Cm = t.Cm, C = t.C;
@@ -1402,9 +1403,20 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
   const bool lnBlocked = !lnGiven && !roomFor((size_t)t.Smax * n * Cm * sizeof(T) + 2 * (size_t)t.Smax * n * O * sizeof(T)
                                               + contractBytes, {"opm.ln", "opm.lr", "opm.Pt", "opm.Pp", "opm.X"});
   const size_t brows = lnBlocked ? std::max<size_t>(n, std::min(rows, (size_t)CHUNK / Cm / n * n)) : rows;
-  T* ln = lnGiven ? lnGiven : scratch<T>("opm.ln", brows * Cm);
+  // (64 MSA channels to 32 + 32, f16: the LayerNorm, the stacked projection and the mask in one kernel - gopmin.cuh)
+  bool fusedIn = false;
+  if constexpr (std::is_same_v<T, half>)
+    fusedIn = !lnGiven && gopm::hasPlain(Cm, O) && !hasW(pre + ".leftProjectionBias");
+  T* ln = lnGiven || fusedIn ? lnGiven : scratch<T>("opm.ln", brows * Cm);
   T* lr = scratch<T>("opm.lr", 2 * rows * O); T* L = lr; T* R = lr + rows * O;
-  {
+  if (fusedIn) {
+    if constexpr (std::is_same_v<T, half>) {
+      std::string w = concatColumns(pre + ".lr~stack", 1, {{pre + ".leftProjection", Cm * O, false},
+                                                           {pre + ".rightProjection", Cm * O, false}});
+      gopm::runPlain(t.msa, W(pre + ".layerNormInputScale"), W(pre + ".layerNormInputOffset"), Wh(w), Wh(w) + (size_t)Cm * O,
+                     t.msaMask, L, R, rows);
+    }
+  } else {
     std::string w = concatColumns(pre + ".lr~stack", 1, {{pre + ".leftProjection", Cm * O, false},
                                                          {pre + ".rightProjection", Cm * O, false}});
     const void* Wp; if constexpr (std::is_same_v<T, float>) Wp = W(w); else Wp = Wh(w);
@@ -1422,7 +1434,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
     biasRowsK<T><<<blocks(rows * O), 256, 0, STREAM>>>(L, W(pre + ".leftProjectionBias"), rows, O);
     biasRowsK<T><<<blocks(rows * O), 256, 0, STREAM>>>(R, W(pre + ".rightProjectionBias"), rows, O);
   }
-  scaleRows<T>(L, t.msaMask, rows, O, R);
+  if (!fusedIn) scaleRows<T>(L, t.msaMask, rows, O, R);
   // norm[i][j] = sum_s mask[s][i] mask[s][j]
   float* norm = scratch<float>("opm.norm", (size_t)n * n);
   const float one = 1.f, zero = 0.f;
@@ -1613,7 +1625,6 @@ __global__ void groupMajorDualRowsK(const float* __restrict__ L, const float* __
   size_t dst = (((size_t)g * S + s0 + s) * n + i) * K + k;
   Lg[dst] = __float2half(L[t] * m); Rg[dst] = __float2half(R[t] * m);
 }
-#include "gopmin.cuh"
 inline void groupedOuterProduct(Trunk& t, const std::string& pre) {
   int n = t.n, S = t.S, Cm = t.Cm, C = t.C;
   int O = (int)M.meta(pre + ".outerChannels"), G = (int)M.meta(pre + ".groups"), K = O / G, per = G * K * K;

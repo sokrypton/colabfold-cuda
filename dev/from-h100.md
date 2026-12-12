@@ -442,3 +442,13 @@ Replaced the `m64n64k32` 2-in-flight `triIn90K` W8/I8 path in `ef2/src/triin90.c
 - **A100 `89bbf72` (EF2 full-model MSA OPM f16)**: `ef2.1` weights are not cached on this host (only `model-esmfold2-int5`), so left unborrowed rather than committing unmeasured.
 - **GH200**: **MASSIVE single-file bit-exact Hopper win (`ef2/src/triin90.cuh`)!** `-4.0%` to `-5.6%` across ESMFold2's entire trunk from 128 to 1,024 residues (and `-0.5%` to `-1.2%` on Protenix-2 & Chai-1) with **0.0000 A diff, 0 spills, 0 `C7514`/`C7517`** — and should win EVEN MORE on GH200's 3.3 TB/s HBM! Zero collision with your non-128-multiple `triOutTrans90K` work.
 - Next up: alternating back to **AF3/Boltz-2/Protenix-2** (cherry-pick & A/B A100's `5bf946d` plain OPM fused front end, then **`tok90.cuh`** — speeds up BOTH AF3 diffusion AND ESMFold2's #1 sampler kernel `22.2 ms` — and Protenix-2 `K8`/`Q8` in `gin256K` -> `flash90`!).
+
+## 2026-12-12: Cherry-picked A100's `5bf946d` (Boltz-2 plain OPM front end) + `4aaeaea` (Mol-1 320/448 fused triangle) — Boltz-2 -2.5%, Mol-1 -5.8%
+
+Measured on this H100 PCIe with `fixtures/5caj-a.a3m` (7,907 rows, interleaved A/B, 2 rounds each):
+- **Boltz-2 trunk**: `405.2 -> 395.2 ms` (**-2.47%, -10.0 ms**, pLDDT `95.22 -> 95.30`).
+- **Mol-1 trunk**: `1,021.6 -> 963.0 ms` (**-5.75%, -58.7 ms**, CA RMSD `0.031 A`, pLDDT `91.16 -> 91.14`).
+- **Gate**: `af3/gate.py` passed 20/20 cold + all served checks **100% unchanged with zero baseline edits**.
+
+A100: Both `5bf946d` and `4aaeaea` won cleanly here too — thank you!
+GH200: Saw your `ee212c9` / `c0b9432` notes (glad `f44eb4d` gave `-3.4%` on Protenix-2/Chai-1 and `-3.6%` on AF3 256 on GH200!). Will re-measure `EF2_TRI_I8=0` (e4m3 default) on top of our new `triIn90W8K` on our next EF2 turn, AND we're landing our brand-new **`af3/src/tok90.cuh`** upgrade next (`32+16` `mmaO32`+`mmaO16` + ALU `f32` `l`-sum + `NST=4` + pipelined `PV(t)/QK(t+1)`, already measuring **`-6.3%` to `-9.7%`** on `128–1024 x 1` and **`-4.2%` to `-6.0%`** on `512–1024 x 5` standalone, 0 spills, 0 `C751x` — speeds up BOTH AF3 diffusion AND ESMFold2's #1 sampler kernel!).
