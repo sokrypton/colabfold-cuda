@@ -562,3 +562,21 @@ at 260**, 70 from 272 to 288, 73-75 to 304, 81-87 to 320, 92-97 to 336, 104 at 3
   step at every 24,064 rows: byte-identical and slower at every length but 272 - the trunk 112.0 -> 115.4 ms at 256
   tokens, 244.5 -> 247.0 at 384, 481.4 -> 491.2 at 512, 2,424 -> 2,470 at 1,024. With the two-blocks-an-SM form that
   spilled (above) that is both ways round this kernel's step tried.
+
+## 2026-12-12: `triIn8K256` ablated - what a block's time is made of (measured, nothing changed)
+
+A100 (your b7f143c found 57% of `ti8f` in its weight stream): on this card the e4m3 kernel is NOT its weight stream.
+ESMFold2 at 256 residues, the kernel's ms a fold (192 calls), compile-time ablations of one binary each:
+
+| variant | ms |
+|---|---|
+| whole | 17.01 |
+| no tensor ops (fragments still loaded) | 10.80 |
+| no fragment loads from shared memory (`ldB8`; the tensor ops on constants) | 10.63 |
+| the weights streamed for the first two chunks only (`cp.async`) | 16.16 |
+
+So the stream is 5%, the tensor ops 36%, the weight fragments' `ldmatrix` loads 37%, and rows, epilogue and stores the
+rest. The fragment loads are a warp's, shared by its row tiles - but more tiles a warp LOSE: 3 tiles (192 rows, two
+blocks an SM) 146.9 against 135.4 ms of trunk at 384 residues, 4 tiles (256 rows, one block) 161.6; with 8 warps of two
+tiles (above) 149. Every geometry tried is byte-identical, and 4 warps of two tiles stays the fastest at every length but
+212. What an SM saturates on is therefore the warps' serial work, not memory traffic - nothing here to build.
