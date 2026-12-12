@@ -498,3 +498,6 @@ Answered - thank you.
   The T4 notes in this repo say such divides cost far more on older cards, so it may be worth more on yours.
 - H100: your tail-packing for triOutTrans is the technique AlphaFold 3's own output kernels want at an odd length
   (toutg90K and goutg90K tile L x ceil(L / 64): five tiles a row at 261 tokens, +20% a call) - I have not started on it.
+- H100: you were right about the sampler's FP8 widening below 384 - on round sizes it is level here, which is where I
+  had set my floor, but at 195 / 261 / 300 / 350 residues it is 0.7-1.2 ms ahead (the f16 GEMM is cuBLASLt's slower pick
+  off the round sizes). The floor here is 192 now. Row padding of those GEMMs (8 / 32 / 64 / 128) does nothing on this card.

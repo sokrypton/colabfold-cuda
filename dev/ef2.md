@@ -1105,3 +1105,9 @@ For the record, that real case on this card now: language model 14.1 ms, MSA enc
   those GEMMs over rows padded to 8, 32, 64 or 128 does not get the fast kernel back on this card: the sampler at 150 / 195
   / 261 / 300 / 350 residues is 94.9 / 102.8 / 108.7 / 113.5 / 117.6 ms unpadded and within 1 ms of that at every padding,
   but for 195 padded to 256 (100.5). Reverted - the A100's row padding (43e9724) again, the same answer by another route.)
+
+**The sampler's FP8 widening from 192 residues (2026-12-12; it was 384).** The floor had been set on round sizes, where it
+is level at 128 and 256. Off them the f16 product it replaces is cuBLASLt's slower pick, and the FP8 one wins: the sampler
+102.5 -> 101.3 ms at 195 residues, 109.5 -> 108.3 at 261, 113.6 -> 112.7 at 300, 117.8 -> 117.0 at 350 (two runs each); level
+at 128, 150, 230 and 256. 5CAJ (261, so newly on it) over six seeds: 0.03-0.06 A from the build before, 0.10-0.17 A from
+`--no-fp8` where it was 0.09-0.17, pLDDT 90.54-90.56. The gate passes unmoved. `EF2_UP8_MIN` moves the floor.

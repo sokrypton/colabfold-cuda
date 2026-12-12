@@ -1114,7 +1114,11 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
     static const bool up8on = fp8TriHopper() && gHalf(d) && !(getenv("EF2_UP8") && !atoi(getenv("EF2_UP8")));
     // (from 384 residues: the sampler level below - 98.2 / 98.5 ms at 128, 110.0 / 109.8 at 256 - then 139.7 -> 138.8 at 512
     // and 204.7 -> 201.3 at 1,024)
-    const bool up8 = up8on && oH && C == 768 && (Hd & 7) == 0 && T >= 384;
+    // (...from 192 since the odd lengths were measured: the f16 product it replaces is cuBLASLt's slower pick off the round
+    // sizes - the sampler 102.5 -> 101.3 ms at 195 residues, 109.5 -> 108.3 at 261, 113.6 -> 112.7 at 300, 117.8 -> 117.0 at 350;
+    // level at 128, 150, 230 and 256. EF2_UP8_MIN moves the floor)
+    static const int up8Min = getenv("EF2_UP8_MIN") ? atoi(getenv("EF2_UP8_MIN")) : 192;
+    const bool up8 = up8on && oH && C == 768 && (Hd & 7) == 0 && T >= up8Min;
     adaLN<half>(d, a, xh, 4 * b + 2, B + "transition/adaln/",
                 o, d.G + (size_t)(4 * nb + 2 * b) * C, F(B + "attention/outGateBias"), oH, up8 ? 8.f : 0.f);
     float* w = scratch<float>("tb.wide", (size_t)T * 2 * Hd);
