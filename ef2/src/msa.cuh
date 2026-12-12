@@ -46,6 +46,20 @@ __global__ void opmPermuteEf2K(const float* P, float* Pp, int bi, int T, int Hh)
   int e = (int)(t % Hh); size_t r = t / Hh; int c = (int)(r % Hh); r /= Hh; int j = (int)(r % T); int i = (int)(r / T);
   Pp[t] = P[(((size_t)i * Hh + c) * T + j) * Hh + e];
 }
+// ...16 bytes a thread (Hh a multiple of 4; e is innermost on both sides), the index decomposed in 32 bits where it fits:
+// the element-wise form's 64-bit divides an element held it at twice its bytes' time on a GH200 (142 us a call for 227 MB)
+__global__ void opmPermuteEf2V(const float* __restrict__ P, float* __restrict__ Pp, int bi, int T, int Hh) {
+  const unsigned H4 = (unsigned)Hh >> 2;
+  const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (unsigned)bi * T * Hh * H4) return;
+  const unsigned e4 = t % H4; unsigned r = t / H4; const unsigned c = r % Hh; r /= Hh; const unsigned j = r % T, i = r / T;
+  reinterpret_cast<float4*>(Pp)[t] = reinterpret_cast<const float4*>(P)[(((size_t)i * Hh + c) * T + j) * H4 + e4];
+}
+inline void opmPermuteEf2(const float* P, float* Pp, int bi, int T, int Hh) {
+  const size_t g = (size_t)bi * T * Hh * (Hh >> 2);
+  if ((Hh & 3) == 0 && g < (1ull << 32)) opmPermuteEf2V<<<blocks(g), 256, 0, STREAM>>>(P, Pp, bi, T, Hh);
+  else opmPermuteEf2K<<<blocks((size_t)bi * T * Hh * Hh), 256, 0, STREAM>>>(P, Pp, bi, T, Hh);
+}
 // pair[(i0 + i) j] += (X + b) / max(count, 1)
 __global__ void opmAddClampedK(float* pair, const float* X, const float* b, const float* count, int i0, int bi, int T, int C) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -77,7 +91,7 @@ inline void msaOuterProductMean(float* pair, const float* m, const float* mask, 
     // row-major P [(i, c)][(j, e)] = sum_s a[s, i, c] b[s, j, e]; col-major P^T = b (T*H x S) a_blk^T
     CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_T, T * Hh, bi * Hh, S, &one, b, CUDA_R_16F, T * Hh, a + (size_t)i0 * Hh, CUDA_R_16F,
                     T * Hh, &zero, P, CUDA_R_32F, T * Hh, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-    opmPermuteEf2K<<<blocks((size_t)bi * T * Hh * Hh), 256, 0, STREAM>>>(P, Pp, bi, T, Hh);
+    opmPermuteEf2(P, Pp, bi, T, Hh);
     gemm(Pp, F(Bn + "output"), X, (size_t)bi * T, Hh * Hh, C);
     opmAddClampedK<<<blocks((size_t)bi * T * C), 256, 0, STREAM>>>(pair, X, F(Bn + "outputBias"), count, i0, bi, T, C);
   }

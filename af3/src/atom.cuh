@@ -873,9 +873,41 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
   }
   T* wide = scratch<T>("ab.wide", qRows * (up ? 3 : 2) * I) + r0 * (up ? 3 : 2) * I;
   T* gated = scratch<T>("ab.gated", qRows * I) + r0 * I;
-  linear<T, T>(tn, wide, R, C, up ? 3 * I : 2 * I, w1);
-  swiglu<T>(wide, gated, R, I, up);
-  linear<T, T>(gated, projected, R, I, C, B + ".ffwTransition2");
+  // (the two GEMMs and SwiGLU in one kernel where it fits: ESMFold2's atomFfnK, fusedtransition.cuh; boltz2's up-gated
+  // form through its three-tile variant)
+  bool fused = false;
+  if constexpr (std::is_same_v<T, half>) {
+    // (an RTX PRO 6000's SM holds 101 KB, not the 115.7 these ask for: one stage fewer there - 91.1 KB, 82.9 up-gated - and
+    // only from 3,584 atom rows (~450 tokens of protein), since with a stage less in flight it LOSES below that: the
+    // diffusion, without / with it everywhere, AlphaFold 3 215.3 / 218.3 ms at 128 tokens, 264.6 / 266.7 at 256, level at 384,
+    // 383.2 / 381.8 at 512, 661.6 / 656.1 at 1,024; Boltz-2 425.6 / 422.6 at 512, 757.2 / 747.3 at 1,024; Chai-1 439.7 / 434.2
+    // at 1,024. AF3_AFFN=0 never, =2 at every size.)
+    static const int affnEnv = getenv("AF3_AFFN") ? atoi(getenv("AF3_AFFN")) : 1;
+    const bool whole = fitsSmem(AFFN_BYTES<true>);
+    const bool less = !whole && affnEnv && (affnEnv == 2 || R >= 3584) && fitsSmem(AFFN_BYTES<false, true>);
+    if (C == 128 && I % AFFN_NC == 0 && ccMajor() >= 8 && (whole || less)) {
+      const unsigned nb = (unsigned)((R + 63) / 64);
+      const half* w2 = Wh(B + ".ffwTransition2");
+#define AFFN_GO(UP_, LESS_, w1t_) do { \
+        static LF_TLS bool attr = false; \
+        if (!attr) { smemAttr((atomFfnK<UP_, LESS_>), (AFFN_BYTES<UP_, LESS_>)); attr = true; } \
+        atomFfnK<UP_, LESS_><<<nb, 128, AFFN_BYTES<UP_, LESS_>, STREAM>>>(tn, w1t_, w2, projected, (int)R, I); } while (0)
+      if (up) {
+        const half* w1t = upW1Tiles(Wh(w1), C, I, AFFN_NC);
+        if (whole) { AFFN_GO(true, false, w1t); } else { AFFN_GO(true, true, w1t); }
+      } else {
+        const half* w1t = transitionW1Tiles<false>(Wh(w1), C, I, AFFN_NC);
+        if (whole) { AFFN_GO(false, false, w1t); } else { AFFN_GO(false, true, w1t); }
+      }
+#undef AFFN_GO
+      fused = true;
+    }
+  }
+  if (!fused) {
+    linear<T, T>(tn, wide, R, C, up ? 3 * I : 2 * I, w1);
+    swiglu<T>(wide, gated, R, I, up);
+    linear<T, T>(gated, projected, R, I, C, B + ".ffwTransition2");
+  }
   }
   if (!deferAdd) {
     if (st.noResidual) addSigmoidGated<T>(act, attention, zg, R * C, q1 * C, postMask, C, projected, tg);

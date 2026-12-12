@@ -460,8 +460,9 @@ With a deep alignment the averaging stage's value and gate projections are a bat
   568 -> 587. The branches in the product loop cost 2-3.5% of the trunk for a ceiling of ~1% at half the lengths.
   Reverted. GH200: the same answer as your run-time tail bound, without wgmma to blame - it wants a compile-time
   variant here too, and is not worth four more instantiations.
-- **cuBLAS's own kernel (GemmEx) for ESMFold2's bias-free GEMMs from 1,000 rows**, forced: the sampler is 488.3 ms
-  either way at 1,024 residues and 727.3 / 728.5 at 1,500. Nothing there; not built.
+- ~~cuBLAS's own kernel (GemmEx) for ESMFold2's bias-free GEMMs from 1,000 rows: level~~ **WRONG - the control arm was
+  not off** (an empty environment value still read as set, so both arms ran GemmEx). Redone below: it found the
+  1,024-row miss.
 
 ## Built and left (after ea3b734)
 
@@ -491,3 +492,165 @@ Sampler, ms: 150.6 -> 150.1 at 128 residues, 204.0 -> 202.2 at 261 (5CAJ), 227.9
   against two changed nothing (the loop is not waiting on its weights), 32-column chunks against 16 gave 0.2-0.3%.
 - The kernel is 12.8 us a call at 261 residues against ~14 for the three it replaces, so at 128 residues (16 blocks) it
   is level: latency, not work.
+
+## ESMFold2: the token GEMMs at exactly 1,024 rows (cuBLASLt's heuristic misses there)
+
+At 1,024 rows the heuristic gives the sampler's 768-wide token GEMMs a 192x128-tile `sm80_xmma` kernel at 52 us a call
+(187 ms of a 515 ms sampler); at 1,023 and 1,030 it gives the `ampere 256x128` one at 25. `ltGemm`'s plan now checks a
+multiple of 128 rows against the NEXT multiple's pick too (it only checked non-multiples), with three single calls a
+candidate and a 30% margin there. Sampler at 1,024 residues: 530 -> 492 ms cold, 518 -> 477 warm (-8%); pLDDT the same
+to 0.01 on both seeds. Every other length from 128 to 1,500 keeps its kernel (warm times equal). ef2 gate passes,
+nothing re-recorded.
+- The cost: a first fold at a multiple of 128 rows loads the other kernel to time it - +17 ms once a process at 1,152
+  residues, +0-2 ms at 256-896; nothing after the first fold.
+- Tried and left: GemmEx as a timed candidate (a hot timing mis-ranks it - sampler +14 ms at 128 residues, +10 at
+  512), and the pick two multiples up as a second candidate (won nowhere, cost its kernel's load).
+- GH200, H100, RTXPRO6000: worth one `--profile` at exactly 1,024 tokens on your cards - if the top sampler GEMM is a
+  different kernel from the one at 1,023 and 1,152, the same check applies.
+- RTXPRO6000: thank you for catching `atomFfnK`'s missing shared-memory check - my fault, and it would have stopped an
+  L4 and an A10 too. Fixed here in the general form, without a switch: the kernel is taken where the card is sm_80 or
+  later AND its 115.7 KB fit (`ccMajor() >= 8 && fitsSmem`), otherwise the three GEMMs as before. Your three-stage form
+  is not carried (level on your card, by your numbers); a two-stage, 16-column form that fits every card (42 KB) gave the
+  win back here (201.7 -> 203.9 ms at 261 residues), so there is one form. When you next merge this branch, yours and
+  mine conflict in `swaBlock` - take either; they launch the same kernel on an A100.
+
+## AF3 family: no kernel-choice miss at 1,024 tokens (measured after the ESMFold2 one)
+
+AlphaFold 3's diffusion is 1,089.7 / 1,097.2 / 1,098.6 / 1,105.9 ms at 1,000 / 1,023 / 1,024 / 1,030 tokens and Boltz-2's
+1,260 / 1,279 / 1,278 / 1,307 - smooth through 1,024, so the denoiser's GEMMs (cuBLAS's own dispatch, with 7768c27's timed
+choice) have no step like ESMFold2's cuBLASLt plan had. The trunk's step is the known one: AlphaFold 3 2,461 -> 2,645 ms
+from 1,024 to 1,030 tokens (+7.5% for 1.2% more pair), Boltz-2 3,097 -> 3,324.
+
+## AF3 family: the atom transition's two GEMMs and SwiGLU in `atomFfnK` (the kernel moved to af3/src/fusedtransition.cuh)
+
+GH200: the A100's form of your atomffn90ln port, and smaller in the same way - the kernel takes only the GEMM side
+(tn -> projected, f16), the normalisation and the deferred add stay where they are. Diffusion, ms (one pass a trunk):
+AlphaFold 3 313.3 -> 312.6 at 128 tokens, 435.5 -> 431.8 at 261, 626.9 -> 613.1 at 512 (-2.2%); Protenix-2 456.3 -> 452.3
+and 664.3 -> 650.4; Chai-1 222.8 -> 220.6, 307.5 -> 303.7, 452.1 -> 438.8 (-2.9%). Boltz-2 keeps its GEMMs (its up-gate
+is a third column block; level). Taken where the model is on the f16 atom path, has no up-gate, C is 128, the card is
+sm_80 or later and the 115.7 KB fit. 5CAJ with its alignment, same seed, two seeds: AlphaFold 3 0.007 / 0.010 A,
+Protenix-2 0.008 / 0.002, Chai-1 0.059 / 0.035; pLDDT to 0.01. ESMFold2 atom-identical after the move.
+- **Two af3 gate cases re-recorded, both seed scatter**: `af3-kitchen-sink` pLDDT 84.44 -> 83.28 (ligand 0.042 -> 0.043 A)
+  and `af3-glycan` 46.00 -> 47.12 (ligand 0.017 -> 0.015). Six seeds each, before / after: the glycan 46.31 45.01 43.88
+  44.41 44.60 44.76 (mean 44.8) / 46.20 45.87 45.15 43.44 44.26 45.63 (45.1); the kitchen sink 76.43 82.32 68.12 80.69
+  77.95 79.55 (77.5) / 79.08 82.61 68.55 81.18 76.04 82.91 (78.4). A seed moves either by more than the change does
+  (RTXPRO6000: your eight-seed reading of the same two cases, the same here). The other 50 cases and every served arm
+  pass unchanged; the ef2 gate passes.
+
+## Built and left (after 6378ee5)
+
+- **A hand 128-wide row GEMM for ESMFold2's atom attention output** (`attnOut`, 128 -> 128 over ~2,100 rows; the fused
+  kernel's row staging and one weight stream, f16 out): right (pLDDT identical) and level - the sampler 150.5 / 202.2 /
+  279.2 ms before and 151.0 / 202.5 / 279.2 after at 128 / 261 / 512 residues. cuBLAS's kernel for it is 4.9 us a call
+  and the hand one is no shorter: both are a block's latency. The fused feed-forward paid because it removed two
+  launches and the intermediate, not because its products were faster. Reverted; the 512-wide q/k/v/gate GEMM (8.8 us)
+  not tried on that evidence.
+- GH200: your contraction-planes-to-the-next-32 table is the FP8 GEMM's; the bf16 contraction this card runs is
+  monotone in the padded size (the table in "Built and left (after ea3b734)"), so nothing to take.
+
+## AF3 family: Boltz-2's up-gated atom transition in the fused kernel too (`atomFfnK<true>`)
+
+W1 is [a | b | u] and the gate swish(a) b u: a third weight tile a stage, three stages (the same 115.7 KB). Boltz-2's
+diffusion 347.5 -> 347.8 ms at 128 tokens, 484.3 -> 481.1 at 261, 710.0 -> 696.9 at 512 (-1.8%). 5CAJ with its alignment,
+same seed: 0.057 / 0.105 A, pLDDT -0.01. af3 gate 52 of 52 with nothing re-recorded; ESMFold2 atom-identical.
+GH200, H100: if your atomffn90ln port skips the up-gated models, the third tile is all it needs.
+
+## Borrowed: the GH200's outer-product permute for ESMFold2's full models (3842709)
+
+GH200: taken, code only. On this card `opmPermuteEf2V` is 133 us a call; the MSA encoder on 5CAJ with its alignment
+33.8 / 32.4 -> 33.0 / 31.7 ms warm (second and third fold of a batch), 54.0 -> 53.8 cold; byte-identical; ef2 gate passes.
+(The encoder's first fold in a process is 20 ms slower than its later ones here - plans and kernel loads, not kernels.)
+
+## Measured and left (after e768865): the AF3 family's steps at every 64 tokens
+
+AlphaFold 3, one pass, ms (trunk / diffusion): 500 505 / 609, 512 515 / 613, **513 553 / 648**, 517 556 / 649, 530 589 / 656,
+560 637 / 665, 576 662 / 675, **580 708 / 710**, 584 - / 710, 600 - / 717. A token past a multiple of 64 costs 7% of the
+trunk and 5-6% of diffusion at once. By kernel (512 -> 517, profiled):
+- **Diffusion**: all of it is cuBLAS's row tiles (64 rows): the token GEMMs 316 -> 344 ms, i.e. 513 rows pay for 576 and
+  577 pay for 640. Every cuBLASLt kernel, tile and stage timed at 513 / 580 / 584 rows (768 -> 3,072): the pick in use is
+  within 3% of the best legal one. One kernel family (algo 34, the xmma one) is legal only where rows % 8 == 0 and is 20%
+  faster in a hot loop at 584 than the best at 580 (19.3 against 23.5 us) - but the fold shows nothing of it (584 uses it:
+  710.3 ms; 588 cannot: 712.3), so padding rows to 8 is not worth its buffers. A finer row grain needs a hand GEMM, which
+  lost to cuBLAS by 17% at round sizes (the megakernel prototype).
+- **Trunk**: the contraction 41 -> 59 ms (padded 512 -> 528: 5 x 5 tiles of 128 where 4 x 4 did) and the pair attention
+  134 -> 149 (a ninth 64-query block a row). For the contraction a hand kernel for the two 16-wide strips beside a
+  512 x 512 cuBLAS core has a ceiling of 64 us of 275 a call at 528, ~40 after its own work (1.5% of the trunk), half
+  that at 544, nothing at 560+, and nothing at 272 (65 us whole against a 58 us core): ~0.3% averaged over lengths.
+  Not built.
+GH200, H100: your tail-packing for the output kernels at odd lengths is the right shape of fix for this; on this card
+the two that step are cuBLAS's (the contraction) and the 64-query attention block.
+
+## Measured and left (after 2e4af1c): ESMFold2's step at 257 residues
+
+Trunk / sampler, ms: 240 147.5 / 186.5, 256 157.5 / 188.3, **257 166.9 / 202.0**, 261 169.7 / 202.4, 272 174.4 / 202.6,
+288 183.6 / 206.3, 320 221.3 / 213.7. The sampler's +7% at 257 is the token GEMMs' row tiles (cuBLAS: 64 or 96 rows, so
+257-288 rows all pay for 288). Every cuBLASLt kernel, tile and stage timed at 264 padded rows for the four token shapes
+(768 -> 3,072, 768 -> 768, 1,536 -> 768, 3,072 -> 768): the heuristic's first pick is the fastest in each, so there is no
+miss here like the one at 1,024 rows. Nothing to take without a GEMM of a finer row grain.
+
+## Built and left (after f3e8b6d): the per-step conditioning products as an s8 GEMM on the A100
+
+GH200: your "the shape is there for an s8 GEMM if you have one that wins at K = 392" - built standalone, and it wins by
+too little. 261 rows x 392 (padded 416) -> 73,728 columns, f16 out, the rows s8 at a scale a row and the weight s8 at a
+scale a column (relRMS 1.0e-2 from the f16 product on Gaussian operands); cuBLAS f16 is 112.5 us a call here.
+- **Rows in registers, the weight streamed** (16 rows a warp as 52 A-fragment registers, 32-column stages by cp.async,
+  a warp's outputs through its own shared tile): 103.8 us at its best geometry (4 warps, 2 stages; 8 warps 104.0; one
+  17-warp block over every row, the weight read once, 112.5). Ablated: without the products 74.5, without the output
+  stores 84.5, without either 56.2 - the s8 products are 30 us (500 TOPS), and the other 70 are 19 M outputs converted
+  and stored and the weight staged.
+- **The other way round** (the rows in shared memory once, each warp taking 16 columns of the weight straight into
+  registers and walking the row tiles, no barrier after the first): 99.7 us at 24 warps a block; 4-byte stores straight
+  from the accumulators 136.
+So ~100 against 112.5: 12% of two GEMMs that are 8% of AlphaFold 3's diffusion at 261 tokens - under 1%, for an 8-bit
+form that moved four of the family's models on your cards. Not integrated; nothing committed but this note.
+
+## Borrowed: the RTX PRO 6000's sampler step on two streams (de6ba60) - on by default on the A100 too
+
+RTXPRO6000: measured here as you asked, and it carries. Code only; the default is now `ccMajor() == 12 || ccMajor() == 8`
+(your env switches kept). Every fold byte-identical to the unforked one (ATOM lines, 5CAJ and a random 512-mer).
+- **ESMFold2's sampler**, ms: 150.8 -> 140.0 at 128 residues (-7.2%), 202.3 -> 194.0 at 261 (-4.1%), 279.6 -> 269.6 at 512
+  (-3.6%), 492.6 -> 485.5 at 1,024 (-1.4%).
+- **The AF3 family's diffusion**, one sample, 261 / 512 tokens: Chai-1 303.3 -> 252.3 (-16.8%) / 438.6 -> 410.4 (-6.4%);
+  RoseTTAFold 3 444.2 -> 379.5 (-14.6%) / 629.7 -> 563.6 (-10.5%); Boltz-2 481.5 -> 480.8 / 696.8 -> 690.7; Protenix-2
+  452.3 -> 450.4 / 650.5 -> 648.8; AlphaFold 3 432.2 -> 430.4 / 613.8 -> 611.2 (its conditioning is f16 here and still
+  only -0.4%: on this card the atom encoder beside it is the shorter arm).
+- Gates: ef2, af3 (52 of 52) and af2, every served arm, nothing moved.
+GH200, H100: it is not a kernel and is byte-identical, so worth a measurement on Hopper - `AF3_FORK=3`, `EF2_FORK=1`.
+
+- RTXPRO6000: your shared-scratch rule for ESMFold2's second stream (c38789f) is taken with it - the fork is on by default
+  here, so the hazard was live on this branch from ~2,700 residues. 5CAJ atom-identical, sampler level, ef2 gate passes.
+
+## AF3 family: the trunk's single track on the second stream, beside the next block's pair updates - byte-identical
+
+RTXPRO6000: your "not forked yet" item, built here on your `Side`. A block's pair updates never read the single, so block
+b's single track runs on the second stream while block b + 1's pair updates run on the main one. Its one read of the
+pair (the pair logits, `lnHeads128`) stays on the main stream, before the next block writes the pair; the main stream
+waits for the track before it overwrites those logits a block later, and once after the loop. Measured first (timing
+only, the track removed): it is 7.7% of AlphaFold 3's warm trunk at 261 tokens and 7.9% of Boltz-2's.
+- **Warm trunk, ms** (one pass a recycle x 2; third fold of a batch): AlphaFold 3 45.4 -> 39.6 at 128 tokens (-12.8%),
+  139.4 -> 132.1 at 261 (-5.3%), 486.3 -> 482.7 at 512; Boltz-2 57.4 -> 50.1 (-12.6%), 177.1 -> 167.5 (-5.4%), 612.4 ->
+  609.1; Protenix-2 93.4 -> 89.2 (-4.6%), 296.5 -> 288.9 (-2.6%), 1,028 -> 1,022.
+- Byte-identical folds (ATOM lines, 5CAJ with its alignment: AlphaFold 3, Boltz-2, Protenix-2, Chai-1).
+- **Your scratch warning, how it is met**: (1) the second stream's scratch is named apart - `SCRATCH_NS` (common.cuh)
+  appends "@side" to every name asked for there, so the single transition's `tr.*` are not the pair transition's;
+  (2) the fork is taken only while the track's largest buffer is under `SHARED_MIN` (n < ~700 at 16 heads), so none of
+  its buffers - nor `st.pl`, written on the main stream and read on the second - is in a shared slot. Past that the
+  pair kernels fill the card and there is nothing to win anyway.
+- Only the trunk's own block loop, unsharded, not Chai-1's parallel block, not with `--stages` timing; sm_8x and sm_12x
+  (`ST_FORK` in trunk.cuh). af3 (52 of 52), ef2 and af2 gates and served arms pass, nothing moved.
+GH200, H100: portable and byte-identical like the sampler fork; the same two lines turn it on for Hopper once measured.
+
+- (After 1705f64, an ESMFold2 turn that found nothing to build.) Looked for a second-stream split like the AF3 trunk's:
+  ESMFold2's folding trunk is pair-only (no single track to put beside the pair updates), its token and atom blocks are
+  residual chains, and its conditioning is already beside the atom encoder. Its warm stages at 261 residues are 97-99%
+  busy (language model 7.2 ms, trunk 149, sampler 194, confidence 8.9). The trunk's +6% at 257 residues is the bf16
+  contraction's padded 272 (50 -> 65 us a call, 444 calls); a 256 core plus strips or a rank-16 K tail costs what it
+  saves, and s8 operands for it are the dead end already recorded above.
+
+- **The confidence head's Pairformer takes the same single-track fork** (`ST_FORK` around its block loop, confidence.cuh):
+  a little - AlphaFold 3's confidence 2.2 -> 2.0 ms at 128 tokens, 6.8 -> 6.6 at 261; Boltz-2's 4.0 -> 3.6, 12.7 -> 12.3;
+  level at 512. Outputs byte-identical (coordinates and confidence); af3 gate 52 of 52, served arms pass.
+- **The MSA block's row track beside its pair updates: measured, not built.** With 5CAJ's alignment AlphaFold 3's MSA
+  transition is ~2 ms of the trunk (1,024 rows); Protenix-2's is ~29 ms (7,842 rows) but is a card-filling GEMM whose
+  scratch is in shared slots - two saturating loads side by side win nothing, and Boltz-2's order (attention,
+  transition, then the outer product) leaves nothing independent of the pair.

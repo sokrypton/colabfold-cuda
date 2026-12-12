@@ -1264,8 +1264,8 @@ inline void denoiseAtLevel(const Denoiser& d, const float* xNoisy, float* xDenoi
   // step - on a SECOND STREAM (af3/src/common.cuh's Side) beside the atom encoder, which reads none of it; the two meet
   // where the tokens take the single. The same kernels on the same numbers: the fold is byte-identical. On an RTX PRO 6000
   // the sampler 104.5 -> 96.2 ms at 128 residues, 130.5 -> 120.0 at 256, 150.2 -> 142.2 at 384, 182.9 -> 170.2 at 512,
-  // 298.6 -> 285.8 at 1,024. On by default on sm_12x - measured there only; EF2_FORK=0/1 on any card.
-  static const int forkOn = getenv("EF2_FORK") ? atoi(getenv("EF2_FORK")) : ccMajor() == 12 ? 1 : 0;
+  // 298.6 -> 285.8 at 1,024. On by default on sm_12x and sm_8x (measured on an RTX PRO 6000 and an A100); EF2_FORK=0/1 on any card.
+  static const int forkOn = getenv("EF2_FORK") ? atoi(getenv("EF2_FORK")) : (ccMajor() == 12 || ccMajor() == 8) ? 1 : 0;
   const bool fork = sideForCapture(forkOn && !check && GEMM16 && Ct == 768 && gHalf(d));
   if (fork) {
     CK(cudaEventRecord(sideStream().ev[0], STREAM));

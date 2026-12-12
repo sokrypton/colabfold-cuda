@@ -2163,8 +2163,8 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   // at 128 tokens, 203.3 -> 172.4 at 256, 239.0 -> 198.2 at 384, 306.3 -> 250.8 at 512, 542.1 -> 446.8 at 1,024;
   // RoseTTAFold 3 232.3 -> 199.8, 296.1 -> 236.6, 342.4 -> 284.0, 439.1 -> 348.1, 766.3 -> 607.5; Boltz-2 1.5-2% and
   // Protenix-2 ~1% (the first form alone); AlphaFold 3 level (its conditioning is e4m3 and short there).
-  // On by default on sm_12x - measured there only; AF3_FORK=0/1/2/3 chooses the forms on any card.
-  static const int forkOn = getenv("AF3_FORK") ? atoi(getenv("AF3_FORK")) : ccMajor() == 12 ? 3 : 0;
+  // On by default on sm_12x and sm_8x (measured on an RTX PRO 6000 and an A100); AF3_FORK=0/1/2/3 chooses the forms on any card.
+  static const int forkOn = getenv("AF3_FORK") ? atoi(getenv("AF3_FORK")) : (ccMajor() == 12 || ccMajor() == 8) ? 3 : 0;
   // (only in the captured step: the eager first one times its GEMM kernels, alone on the card)
   const bool sideOk = sideForCapture(forkOn != 0 && DIFF_HALF && !tok && !needTap && sh::DLO < 0);
   const bool fork = (forkOn & 1) && sideOk;
