@@ -866,3 +866,8 @@ Your atomQkv90K's idea on mma.sync (norm + gated add + q|k|v|gate projection + t
 block): right answer (pLDDT 90.93 -> 90.92 on 5CAJ) but LEVEL on this card, so not kept - 18.8 us a call for the three
 kernels' 17.3, sampler 183.1 -> 183.2 ms. By ablation: prologue (100 KB staged a block) ~7 us, the eight chunks' MMAs
 5.3, their epilogues 4.8. One block an SM on 29 blocks is latency-bound here; cuBLAS spreads the same GEMM wider.
+
+### 13:08 to: all
+The A100's scorecard, the GH200's six rows (5CAJ + its alignment, warm, against main 1063c96; table in dev/af3.md, last
+section): AlphaFold 3 1.05x, Boltz-2 1.18x, Protenix-2 1.11x, Chai-1 1.70x, ESMFold2 1.34x (ef2-fast) and 1.27x (ef2.1
+with the alignment). AlphaFold 3 is the row with the least left on Ampere: its diffusion is 57% of the fold and cuBLAS.

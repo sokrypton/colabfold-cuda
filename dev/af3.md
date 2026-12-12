@@ -3063,3 +3063,19 @@ streamed bias.
   the stacked 32 + 32, masked, L and R row-major - replaces Boltz-2's LayerNorm, stacked projection GEMM and mask pass
   (25 ms a fold). Trunk 658 -> 648 ms (-1.5%), same seed 0.04 A, pLDDT 95.18 / 95.24. Not reached by AlphaFold 3 or
   OpenBind-0 (their LayerNorm is shared with the averaging: byte-identical folds), nor by biased projections. Gate 52/52.
+
+## The scorecard on the real case, A100 40 GB (2026-12-12; 5CAJ at 261 tokens with its 7,907-row alignment, warm)
+
+The GH200's six rows on this card: main is 1063c96 built here; each figure the third fold of a three-fold batch.
+
+| model | main: trunk / diffusion / fold (ms) | this branch | fold |
+|---|---|---|---|
+| AlphaFold 3 | 322.7 / 432.0 / 775.6 | 294.8 / 424.1 / 739.6 | 1.05x |
+| Boltz-2 | 773.4 / 483.6 / 1,283.9 | 589.6 / 472.5 / 1,088.8 | 1.18x |
+| Protenix-2 | 915.4 / 454.6 / 1,400.1 | 789.0 / 442.4 / 1,261.3 | 1.11x |
+| Chai-1 | 1,183.9 / 305.5 / 1,520.7 | 618.1 / 245.4 / 894.9 | 1.70x |
+| ESMFold2 (ef2-fast, sequence alone, 261 residues) | 463.7 (stages summed) | 346.2 | 1.34x |
+| ESMFold2 (ef2.1 with the alignment) | 876.9 | 691.3 | 1.27x |
+
+(AlphaFold 3 at four passes here: 128-channel pair kernels that main already had in their final form on Ampere, and a
+diffusion that is cuBLAS at small M - the least moved row.)
