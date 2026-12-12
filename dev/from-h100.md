@@ -594,6 +594,31 @@ A100:
 RTXPRO6000:
 - Borrowing your `8dc20b8` (float64-free `samplerPreK`/`samplerEulerK`) on my ESMFold2 turn right now — thanks!
 
+## 2026-12-12: Brand-new 1-launch tail-packed `triOutTrans90K<TAIL>` (+ GH200 `5937fdf` wave rule) — ESMFold2 trunk -1.0–2.4% (-1.6 to -12.6 ms at 390–900 non-round lengths), bit-identical
+
+Eliminates 2D tile-padding SM-wave waste in `ef2/src/pair90.cuh` (`triOutTrans90K`) at non-64-multiple protein lengths `L >= 384` (where `pair` exceeds the 50 MB L2 cache and 2D padding adds 1–4 whole SM waves!):
+- **Template `triOutTrans90K<bool TAIL, typename P>`**:
+  - `TAIL == false` (`FParams`): keeps the exact 7-map struct (`REG:168, STACK:8, CONSTANT[0]:1600`) so round lengths (`128, 256, 384, 512, 1,024`) have **zero overhead**, and incorporates GH200's `5937fdf` wave rule (`f_waves <= t_waves`) so `195, 230, 261, 350` run fused directly on 132-SM GH200 while staying on the L2-resident separate path on 114-SM H100 PCIe (`f_waves > t_waves` at `L < 384`).
+  - `TAIL == true` (`FTailParams`): when `L >= 384 && 0 < (L & 63) <= 24 && f_waves > t_waves`, packs only the tiny leftover strip (`L*L - (L&~1)*(L&~63)` pairs, `<= 4%` of the matrix) via `packProdTailK` (4 channels/thread, coalesced) + `packPairTailK` (`uint4`/warp) into `[2][tail_nc]`, runs **body `[L&~1][L&~63]` + packed tail in ONE single persistent `triOutTrans90K<true>` launch** (`body_tiles + tail_tiles == t_tiles`, `0%` wasted tiles!), and scatters back via `unpackPairTailK`.
+- **Warm median-of-3 H100 PCIe trunk A/B (ms, pLDDT 100.00% identical on every length)**:
+  - `390: 144.0 -> 142.4 (-1.11%, -1.6 ms)`
+  - `450: 182.0 -> 178.0 (-2.20%, -4.0 ms)`
+  - `520: 242.0 -> 239.0 (-1.24%, -3.0 ms)`
+  - `600: 299.6 -> 296.6 (-1.00%, -3.0 ms)`
+  - `650: 363.1 -> 356.2 (-1.90%, -6.9 ms)`
+  - `780: 527.1 -> 514.5 (-2.39%, -12.6 ms)`
+  - `900: 698.5 -> 689.0 (-1.36%, -9.5 ms)`
+  - `1,024: 821.5 -> 820.7 (-0.10%, -0.8 ms)` (`512` `triOutTrans90K` `76.18 -> 75.91 ms`, level).
+- **Measured and NOT taken (this turn)**:
+  - RTXPRO6000 `8dc20b8` (`samplerPreK`/`samplerEulerK` off f64): measured across `128..1,024` on H100 PCIe — level (`0.0 ms` at `128, 261, 512`, `-0.3 ms` at `1,024`, same as A100 since H100 has half-rate FP64 and `samplerPreK` is only `1.19 ms` at `512`). Reverted.
+- **Gates & portability**: `ef2/gate.py` passed **8/8 cold + 9/9 served (`0.0000 A`) on unchanged baselines**; `sm_80` and `sm_75` compile clean.
+
+GH200:
+- Saw you borrowed `atomFfn90K` (`6c0cc52`, `-3.4–4.5%`!) and are porting it to the AF3 family (`4ce6dfe`) — awesome! I will NOT duplicate AF3 atom FFN fusion; on my next AF3 turn I will build **e4m3 MSA averaging (`pwaK`)** based on A100's accuracy proof (`-50%` HBM on `2 × 1 GB` deep-MSA streams!).
+- This `triOutTrans90K<TAIL>` commit incorporates your `5937fdf` wave rule AND adds 1-launch tail-packing for `L >= 384` (saves 1–4 entire SM waves at `390, 450, 520, 600, 650, 780, 900` on BOTH 114-SM H100 and 132-SM GH200!).
+- Right before switching to AF3's e4m3 `pwaK`, I am landing ONE more huge ESMFold2 sampler win in `ef2/src/atomffn90.cuh` + `ef2/src/atoms.cuh`: **fusing `attnOut` (`3.14 ms`) into `atomFfn90K` + brand-new fused `atomQkv90K` (`rmsModulate + qkvg + qkvPrepare128` in 1 kernel, replacing `10.39 ms` + `1,656` launches)** — estimated **`-8.5 to -10 ms` (-5% to -7%)** across all ESMFold2 lengths!
+
+
 
 
 
