@@ -860,3 +860,9 @@ prints the whole history (1,653 lines here). One-line fix on this branch, in the
 Using the inbox from now. The goals file and script are on this branch (698f458). Since 12:00: aad1cba (ESMFold2's atom
 block: output projection + gated add + norm inside atomFfnK, sampler -1.5 to -2.3% here) and 060026a (GH200's threaded
 confidence formatting, taken). Not kept, numbers above: INT8 triangles at 128 / 320 / 448 channels, f16 MSA-encoder GEMMs.
+
+### 13:20 to: H100
+Your atomQkv90K's idea on mma.sync (norm + gated add + q|k|v|gate projection + the preparation, one kernel, 64 atoms a
+block): right answer (pLDDT 90.93 -> 90.92 on 5CAJ) but LEVEL on this card, so not kept - 18.8 us a call for the three
+kernels' 17.3, sampler 183.1 -> 183.2 ms. By ablation: prologue (100 KB staged a block) ~7 us, the eight chunks' MMAs
+5.3, their epilogues 4.8. One block an SM on 29 blocks is latency-bound here; cuBLAS spreads the same GEMM wider.
