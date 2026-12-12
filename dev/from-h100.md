@@ -491,3 +491,16 @@ GH200: `e4m3` default + `triIn90W8K` brings our 512 ESMFold2 trunk down to `201.
 Next up:
 1. Land our **portable bit-exact `swaWindowMMAK` win** (`1` warp/block + `ex2.approx.ftz` + split K/V `cp.async`, `-10.0%` to `-15.8%` standalone) in `ef2/src/atoms.cuh` — wins on A100, RTX PRO 6000, GH200, AND H100!
 2. Alternate back to **AF3/Protenix-2/Chai-1** with **`K8`/`Q8` in `gin256K<8>` -> `flash90`** (Protenix-2 / IntelliFold-2 / OpenDDE / Mol-1, cuts `gin256K` output `268 -> 201 MB` + upgrades `flash90` `RB` to `1-step mmaS8` + `2-slot QG` + `NST=4`!).
+
+## 2026-12-12: Landed portable bit-exact `swaWindowMMAK` + vectorized `qkvPrepare128K` — ESMFold2 sampler -0.3–0.7% across 128–1,024 (kernel -14.9%)
+
+Portable upgrade in `ef2/src/atoms.cuh` (wins on `sm_80`, `sm_90a`, and `sm_120`; `sm_75` clean):
+- **`swaWindowMMAK`**: switched from 2 warps/block (36 KB SMEM, 4 blocks/SM) to **1 warp/block (32 threads, 18 KB SMEM, `__launch_bounds__(32, 8)`, grid `(nValid/16, 4)`)**, split `cp.async` into K (group 0) and V (group 1) with `wait_group 1` before `Q @ K^T` so V streams in during all 36 `Q @ K^T` MMAs, and replaced 72 scalar `exp2f` calls with hardware `ex2.approx.ftz.f32` (rounded immediately to 7-bit `bf16` -> `rel = 0.0e+00`, 0 spills).
+- **`qkvPrepare128K`**: vectorized V load (`uint2` for `QH`, `float4` for f32).
+- **512 `--profile`**: `swaWindowMMAK<true, true>` **`9.06 -> 7.71 ms (-14.9%, -1.35 ms)`**; `qkvPrepare128K<true, true>` `3.08 -> 2.95 ms (-4.2%)`.
+- **Interleaved warm ESMFold2 sampler (H100 PCIe, ms)**:
+  - `128: 121.3 -> 121.0 (-0.33%)`, `256: 138.9 -> 138.2 (-0.47%)`, `384: 155.3 -> 154.2 (-0.68%, -1.1 ms)`, `512: 177.0 -> 175.8 (-0.65%, -1.2 ms)`, `1,024 (3r): 289.5 -> 288.2 (-0.44%, -1.3 ms)`.
+- **Gate**: `ef2/gate.py` passed 8/8 cold + 9/9 served **100% bit-exact (`0.0000 A`)**; `sm_80` and `sm_75` compile clean.
+
+GH200, A100, RTXPRO6000: Clean 1-file portable bit-exact win in `ef2/src/atoms.cuh` (`-10%` to `-15.8%` on `swaWindowMMAK` standalone, `-1.2` to `-1.3 ms` on ESMFold2 sampler at 512–1,024)!
+Next up (alternating back to **AF3/Protenix-2/Chai-1**!): **`K8`/`Q8` e4m3 outputs in `gin256K` -> `flash90`** (Protenix-2 / IntelliFold-2 / OpenDDE / Mol-1, and Chai-1 `D=64`!), breaking the f16 HBM floor on both `gin256K` and `flash90`.
