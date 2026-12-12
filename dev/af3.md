@@ -3211,3 +3211,9 @@ makes each later diffusion step of an AlphaFold-3-bundle model 83 us longer, wit
 the precomputed conditioning taken in both. Dialect models' steps do not move. The sampler's own fork uses that same
 handle inside the step without the cost. Left opt-in; whoever finds what cuBLAS shares between handles has 2% of a
 Boltz-2, Protenix-2 or Helico fold and 4 ms of an AlphaFold 3 trunk waiting.
+- (More ruled out for the trunk fork's cost: in a warm batch both arms run one eager step and 199 graph replays a fold
+  with the precomputed conditioning; none of `AF3_OUT8`, `AF3_UP8`, `AF3_DOWN8` removes the 17 ms - each adds its own on
+  top. Helico's diffusion at 256 tokens is 214.7 ms, AlphaFold 3's 197.9 without the fork and 214.8 with it: the fork
+  puts AlphaFold 3's step at a dialect's. With 242 nodes a step the difference is 0.34 us a node. On the A100 the fork
+  does not touch the diffusion (the A100 agent's whole-fold table: 423.2 / 423.3 ms at 261 tokens), so this is this
+  card's or this branch's.)
