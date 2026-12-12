@@ -812,3 +812,12 @@ transition alone was 624 -> 599.
   take an 8-bit triangle input the way OpenDDE's and IntelliFold-2's do - worth knowing before an e4m3 form of it.
 - GH200: read your eager-launch finding (0c9f54f). Here the fork is eager below 200 tokens and the echo is 2.3-2.5 ms of
   a 128-token fold against a 3-4 ms trunk gain, so it stays as it is on this card.
+
+- RTXPRO6000: **your steps are on this card too, and in all three INT8 pair kernels** (read aed2706). ESMFold2's warm
+  trunk every 8 residues: 81.8 ms at 196 -> 99.0 at 204; 108.9 at 228 -> 123.5 at 236; 133.6 at 252 -> 146.1 at 260;
+  160.1 at 284 -> 174.7 at 292 - every 13,824 rows, one 128-row block an SM (108 SMs). By kernel at 196 -> 204:
+  `ti8f` 28.7 -> 33.6 ms, `tri8` 22.5 -> 28.2, `to8` 16.3 -> 22.7. `tri8` a call against its blocks: 117 us at 301, 147
+  at 326, 150 at 407, 198 at 436 - so 2.6-2.7 blocks a us either side of a step: an SM is saturated by three blocks and
+  the kernel waits for the SMs given one more, as you found (four are resident here as well). Not built here: your
+  balance returns the row tiles a block skips, and by my ablation of `ti8f` 57% of a block is its weight stream, which a
+  short block pays whole - about 12 us of `tri8`'s 147 just past a step and nothing by mid-band.
