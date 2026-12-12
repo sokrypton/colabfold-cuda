@@ -492,3 +492,38 @@ trunk's rounding.
   e4m3 - its input is a NORMED vector at x4, three mantissa bits on values of order one - and the gates' product that can.
 - Gates: ef2 18, af2 17, af3 52 and the served arms pass, nothing moved; ef2.cu compiles for sm_80, sm_75, sm_90a.
   Measured on this card only.
+
+## 2026-12-12: the trunk's STEPS at lengths that are not round are waves of blocks - and `gridInK` was one block an SM
+
+AlphaFold 3's warm trunk on this card, every 4 tokens: 116 ms from 248 to 256, 128 from 260 to 268, 144 from 272 to 288,
+151-157 to 308, 171-174 from 312 to 320, 187-192 to 336; 235 at 376, 249-251 at 380-384, 278-287 from 388; 492 at 512,
+544-557 from 516. It is a staircase, +10% a step, and a real protein pays for the next round size. By kernel (`--profile`
+on each side of a step):
+
+| step | what steps |
+|---|---|
+| 256 -> 260 (the padded plane 256 -> 272) | the FP8 contraction 15.9 -> 29.7 us a call (cuBLASLt's tile 128x128 -> 64x128), `flash8` +31% (a fifth 64-key tile and query tile) |
+| 268 -> 272, 308 -> 312, 376 -> 380 | `gridInK` +15 us a call and `pairTransition8K` +21 us a call: one more WAVE of blocks |
+| 320 -> 324 | `flash8` +21%, the diffusion's GEMM kernels change |
+
+- **A100, GH200, H100 - check your own `fitBlocks`:** `gridInK<128, 512, 8>` asks 55.3 KB a block and is compiled for two an
+  SM, but this card's SM holds 101 KB, so it ran ONE block an SM: a wave of 24,064 rows at ~14 us, and a step of that at
+  every 24,064 rows more (n = 155, 219, 269, 310, 347, 380 ...). At 32-column weight stages it is 45.1 KB and two fit:
+  half the waves at 1.75x the latency. Taken where that is fewer waves' worth - past three old waves, and where one new
+  wave replaces two (`GI_NC32=0` never, `=2` always). Byte-identical. Warm trunk, ms:
+
+  | tokens | 160 | 200 | 256 | 272 | 312 | 352 | 384 | 512 | 520 | 1,024 |
+  |---|---|---|---|---|---|---|---|---|---|---|
+  | before | 65.2 | 80.1 | 112.0 | 142.0 | 171.1 | 212.9 | 251.9 | 493.2 | 549.5 | 2,485 |
+  | after | 63.4 | 78.7 | 111.9 | 139.5 | 167.1 | 206.9 | 244.6 | 481.5 | 534.4 | 2,426 |
+
+  Boltz-2's trunk 316 -> 305 ms at 384 tokens and 616 -> 601 at 512; AlphaFold 3's fold 582 -> 575, 906 -> 896, 3,253 ->
+  3,196. Any card with ~100 KB an SM (an L4, an A10) has the same one-block wave; an A100's 164 KB holds two already.
+- **Not taken: `pairTransition8K<8>` two blocks an SM.** Its 49.2 KB fits twice, but 1,024 threads an SM leave 64
+  registers a thread and it spills: the trunk 112 -> 140 ms at 256 tokens, 245 -> 301 at 384. Left at one.
+- **Not taken: ESMFold2's `triIn8K256` in rounds** (`ROUNDS16`, 256 rows a block, one wave where the 4-warp form takes
+  two from 269 residues): slower at every length from 256 to 512 (64.5 against 62.0 ms at 257, 150.5 / 135.2 at 384).
+- The contraction's step is the library's tile and stays: at 272 a 128x128 tile would be 9 tiles a plane where 64x128 is
+  15 half-tiles, and splitting off the 256x256 corner costs two more launches than it saves.
+- Gates: ef2 18, af2 17, af3 52 and the served arms pass, nothing moved; both units compile for sm_80, sm_75, sm_90a.
+  Measured on this card only.

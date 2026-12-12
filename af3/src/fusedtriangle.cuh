@@ -1018,7 +1018,7 @@ constexpr size_t gridInSmem(int warps, int nc = 64, int C = 128) {
 }
 template <int C, int NQ, int WARPS, class PT = float, int NCI = 64, int MT = 1,
           int MINB = (WARPS == 4 && NCI == 64 && MT == 1 && (C == 128 || C == 64)) ? 3
-                   : (((WARPS == 8 && NCI == 64 && MT == 1) || (WARPS == 4 && NCI == 32 && MT == 2)) && (C == 128 || C == 64)) ? 2 : 1>
+                   : (((WARPS == 8 && (NCI == 64 || NCI == 32) && MT == 1) || (WARPS == 4 && NCI == 32 && MT == 2)) && (C == 128 || C == 64)) ? 2 : 1>
 __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, NCI, C))) gridInK(const float* __restrict__ pair, const float* __restrict__ lnScale,
     const float* __restrict__ lnOffset, const half* __restrict__ Wq, half* __restrict__ out, int n, size_t q0,
     size_t rows, bool tr, const half* __restrict__ Wb, half* __restrict__ bias, int heads, int stride, bool swap,
@@ -1944,6 +1944,24 @@ inline void gridInRaw(const float* pair, const float* lnScale, const float* lnOf
   // ldsm4t weight reads per row)
   if (GI_T4_NC && ccMajor() < 8 && (rows + 127) / 128 >= (size_t)MIN_BLOCKS && fitsSmem(gridInSmem(4, GI_T4_NC, C))) {
     gridInAt<4, GI_T4_NC, C, 2>(pair, lnScale, lnOffset, Wq, qb, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo, whi);
+    return;
+  }
+  // A card whose SM holds ONE of the 8-warp blocks at 64-column stages and TWO at 32-column ones (55.3 KB against 45.1: an
+  // RTX PRO 6000's 101 KB): the kernel is a wave of blocks at a block's latency each, so one block an SM is a wave of 24,064
+  // rows and every 24,064 more a step - AlphaFold 3's trunk 130.9 -> 143.4 ms from 268 to 272 tokens, 159.4 -> 172.0 from 308
+  // to 312. Two blocks an SM halve the waves at 1.75x the latency: taken where that is fewer waves' worth - past three of the
+  // old waves, and where one new wave replaces two. The trunk, 64- / 32-column: 141.9 / 139.0 ms at 272 tokens, 171.1 / 167.1
+  // at 312, 212.9 / 206.9 at 352, 251.9 / 244.6 at 384, 493.2 / 481.5 at 512, 549.5 / 534.4 at 520, 2,485 / 2,426 at 1,024;
+  // 112.1 / 115.0 at 256 and 128.6 / 132.2 at 268, where the 64-column form stays. Byte-identical. GI_NC32=0 never, =2 always.
+  static const int nc32 = getenv("GI_NC32") ? atoi(getenv("GI_NC32")) : 1;
+  static const size_t wave64 = [] {
+    int dev = 0, sms = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+    return (size_t)sms * 128;                    // (one 8-warp block an SM, 128 rows each)
+  }();
+  // (sm_12x only: measured there. smemLimit is a block's limit, which on these cards is an SM's whole shared memory less 1 KB)
+  const bool twoFit = C == 128 && ccMajor() == 12 && gridInSmem(8, 64, C) * 2 > smemLimit() && gridInSmem(8, 32, C) * 2 <= smemLimit();
+  if (nc32 && twoFit && (nc32 == 2 || rows > 3 * wave64 || (rows > wave64 && rows <= 2 * wave64))) {
+    gridInAt<8, 32, C>(pair, lnScale, lnOffset, Wq, qb, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo, whi);
     return;
   }
   switch (warpsFitting(warpsFor(rows, {GI_WARPS, 4, 2}), {GI_WARPS, 4, 2}, [](int w) { return gridInSmem(w, 64, C); })) {
