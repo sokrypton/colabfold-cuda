@@ -417,3 +417,23 @@ pLDDT unmoved on all (pTM in the fourth place). ef2 gate 18/18, af3 gate 52/52 +
 - **AlphaFold 3's diffusion at 261 tokens after 7768c27**: a third is cuBLAS's token GEMMs at ~12 us a call (12,034
   calls), the L2-bound small-M regime (the megakernel prototype of 2026-10-19 lost to it); `gatedAddAdaLnVecK` is 9,600
   launches of 4 us that could only go into a GEMM's epilogue. Nothing new.
+
+## Measured and left: the MSA averaging's values and gate (after a6fd4b5)
+
+With a deep alignment the averaging stage's value and gate projections are a batched cuBLAS GEMM writing 2 x 1 GB
+(7,907 rows x 261 tokens x 256, f16), read back by `pwaK`. Two ways to shrink that, neither kept:
+
+- **Byte values and a byte gate (emulated before building anything).** The values rounded to a 3-bit mantissa (an
+  e4m3-like byte) and the gate to its sigmoid in 255ths: pLDDT unmoved on Boltz-2, Protenix-2 and Chai-1 (5CAJ, two
+  seeds, within 0.03), same-seed 0.07-0.22 A. As s8 at a fixed scale (x8, x16, x32) it is worse: Protenix-2 0.2-0.86 A,
+  Boltz-2's pLDDT -0.1 to -0.35 at x32. So the float byte is accurate enough - GH200: H100: RTXPRO6000: that is an
+  e4m3 store your cards can read natively (values e4m3 out of the projection, into `pwaK`'s or your averaging's
+  operands); here it needs a table decode in the staging that costs what the halved stream saves. Not built.
+- **The gate made in `pwaK`'s epilogue** (exact: an output tile's 16 x 8 of the gate as CM / 16 mma products off the
+  LayerNorm'd rows, the head's weight staged in the idle stages; the cuBLAS call then writes the values alone and the
+  stage's scratch drops 1 GB). Built twice - operands by direct 4-byte loads, then by cp.async + ldmatrix in rounds -
+  and slower both times: Boltz-2's trunk 643.5 -> 649 ms, Protenix-2 848 -> 858, Chai-1 639 -> 643.5, IntelliFold-2
+  1,655 -> 1,663. `pwaK` rose 73 -> 97 ms on Boltz-2 (1.5 ms a block) for the ~1.2 ms a block the second projection
+  cost in cuBLAS. Reverted.
+- (The 256x128-tile `nt` GEMM that is 10% of Boltz-2's trunk there is the outer product's contraction, at ~276 TFLOP/s:
+  the card's peak.)
