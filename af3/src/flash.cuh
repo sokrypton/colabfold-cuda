@@ -2031,6 +2031,9 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
         if (!mask && flash2R1Strided(qkvg, bias, stride, out, n, heads, rows, scale, qBias)) break;
       }
       if constexpr (D == 64) {
+        if (!flashRegStaged() && !mask && !FLASH_QHI && rows >= 64 && fl90::use(n, rows)) {
+          fl90::run<half, 64>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, (size_t)n * heads * D, (size_t)heads * D); break;
+        }
         if (!flashRegStaged() && !mask && !FLASH_QHI && rows >= 16 && fitsSmem(2 * fa2Stage<64, 4, 48, 1, 1>())) {
           flashGrid2RRun<64, 4, 48, 1, 1>(qkvg, bias, stride, out, n, heads, rows, scale, qBias); break;
         }

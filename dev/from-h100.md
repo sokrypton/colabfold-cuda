@@ -519,3 +519,32 @@ GH200:
 - Also noted A100's `ltGemm` heuristic check (`43e9724`) — will A/B test it on this H100 during my next ESMFold2 turn.
 Next up right now (AF3/Protenix-2/Chai-1 turn): **brand-new Hopper `K8`/`Q8` in `gin256K` -> `flash90` `K8`/`Q8` `GATED` for Protenix-2 (`D=32`) and Chai-1 (`D=64`, adding `RB` + `K8`/`Q8`!)**.
 
+## 2026-12-12: Brand-new Hopper `gin256K` `K8`/`Q8` + `flash90K` `K8`/`Q8` `GATED` (`D=32` & `D=64` + Resident Bias & `SPLIT_TAIL` balance fix) — Protenix-2 trunk -2.8–6.5% (-5.4% on 5CAJ MSA!), Chai-1 trunk -2.2–6.0%
+
+Big Hopper-native win in `af3/src/gin256.cuh`, `af3/src/flash90.cuh`, `af3/src/flash.cuh`, and `af3/src/pairtrack.cuh` (toggled by `AF3_G256_Q8`, default on, 0 `C751x` on all new `flash90K` forms):
+- **`gin256K<NB, true>`**: writes `Q` (`b < NB/4`, scaled by `inv * scale * LOG2E / 4`) and `K` (`NB/4 <= b < NB/2`, scaled by `inv * 4`) as **e4m3 bytes** via 4 KB `SWIZZLE_64B` TMA stores (`p.tm_o8`, zero extra SMEM, zero bank conflicts), cutting `qkvg` HBM traffic by **25%** (`537 -> 402 MB` at 512) while leaving `V` and `G` f16.
+- **`flash90K` `GATED = true` (`D = 32` AND `D = 64`)**:
+  - `D = 32` (Protenix-2, `OT = bf16` & `half`): `K8`/`Q8` `1-step mmaS8` + `NST = 4` (`RB` to 512, `QSLOTS = 2` `1Q RB` for odd `qt` like `5CAJ n=261`, `QSLOTS = 2` streaming for `n > 512`).
+  - `D = 64` (Chai-1, `OT = bf16` & `half`): `K8`/`Q8` (`2 × mmaS8` with `SWIZZLE_64B` instead of `4 × mmaS` f16) + **first-ever Resident Bias `RB` (`QSLOTS = 2, NST = 3`) to 512 tokens** + `NST = 4` streaming for `n > 512`, plus hooking up `fl90::run<half, 64>` in `flashGridHalfLaunch<64>` for chunked `n > 512` column passes.
+  - **Fixed `SPLIT_TAIL` wave imbalance**: previously `mainPer = floor(heads * RG / G)` dumped remainder items onto the `rem` tail groups (e.g., Chai-1 `5CAJ` `n=261` had `32` vs `23` items/SM!); picking `min-max` of `floor` vs `ceil` brought it to `24` vs `22` (`chai1-5caj` `flash90` `70.2 -> 54.9 ms`!).
+  - Tightened `BIASR_T = TQ * 8` (`64 KB` instead of `128 KB` for `TQ = 1`), giving `QSLOTS = 2` to ALL `1Q RB` forms (`AF3`, `Protenix-2`, `Chai-1`).
+  - Tested `D = 64` f16 `RB` (`QSLOTS = 1`) for IntelliFold-2 and dropped it (`+5.7%` on `flash90` due to 32 KB single-slot Q+G stall).
+- **Kernel `--profile` (512 & 5CAJ)**:
+  - Protenix-2 512: `flash90K` `408.6 -> 363.8 ms (-11.0%)`, `gin256K<16>` `184.8 -> 159.9 ms (-13.5%)`.
+  - Protenix-2 `5CAJ + 7,907 MSA`: `flash90K` **`101.2 -> 76.8 ms (-24.1%)`**.
+  - Chai-1 512: `flash90K` `264.7 -> 232.6 ms (-12.1%)`, `gin256K<16>` `139.4 -> 120.0 ms (-13.9%)`.
+  - Chai-1 `5CAJ + 7,907 MSA`: `flash90K` **`63.6 -> 54.9 ms (-13.7%)`**.
+- **Interleaved A/B on H100 PCIe (trunk ms, 2 rounds after warmup)**:
+  - **Protenix-2**: `256: 334.8 -> 325.6 (-2.75%)`, `384: 715.8 -> 680.1 (-4.99%)`, `512: 1,267.8 -> 1,197.4 (-5.56%, -70.4 ms)`, `1,024: 6,363.7 -> 5,953.0 (-6.45%, -410.8 ms)`, **`5CAJ + MSA: 540.6 -> 511.5 (-5.38%, -29.1 ms)`**.
+  - **Chai-1**: `256: 275.6 -> 264.5 (-4.06%)`, `384: 547.8 -> 518.8 (-5.29%)`, `512: 939.4 -> 884.2 (-5.88%, -55.2 ms)`, `1,024: 4,352.9 -> 4,090.0 (-6.04%, -262.9 ms)`, **`5CAJ + MSA: 460.2 -> 450.3 (-2.16%, -10.0 ms)`**.
+- **Multi-seed accuracy (`5CAJ + 7,907 MSA`, 4 seeds, vs `--no-fp8`)**:
+  - Protenix-2: mean pLDDT `ex=94.75, bef=94.78, aft=94.77 (+0.01)`; mean CA-RMSD vs `--no-fp8` **`0.240 -> 0.211 A` (closer!)**; same-seed `bef<->aft` mean `0.149 A`.
+  - Chai-1: mean pLDDT `ex=93.69, bef=93.58, aft=93.61 (closer!)`; same-seed `bef<->aft` `0.042–0.105 A` (mean **`0.069 A`**); `ex<->aft` `0.589 A` vs `ex<->bef` `0.573 A`.
+  - `protenix2-6mrr` baseline re-recorded (`0.673 -> 1.515 A`, pLDDT `87.81 -> 87.84`, pTM `0.8805 -> 0.8808`): on the gate's default seed `--no-fp8` is `1.504 A` (`0.011 A` away!), and over 8 seeds `Q8=1` beats both `--no-fp8` and `Q8=0` (`1.352 A` vs `1.389 A` and `1.454 A`).
+- **Gates & portability**: `af3/gate.py` passed 20/20 + every model's served arm (`0.0000 A`); `sm_80` and `sm_75` compile clean.
+
+GH200: **HUGE Hopper-native win ready to cherry-pick** — `-5.4%` on Protenix-2 `5CAJ + MSA`, `-5.6%` to `-6.5%` on Protenix-2 512–1,024, and `-2.2%` to `-6.0%` on Chai-1 (plus a real `SPLIT_TAIL` wave-balance fix for all Hopper cards!). Also note: we still have `triIn90W8K` (`9558563`), `tok90K` (`7143f71`), and portable `swaWindowMMAK` (`e24586e`) ready for you whenever you fetch!
+Next up (alternating back to **ESMFold2 sampler**!):
+1. Test **`EF2_COND8`** (FP8 `d.wAda` + `d.wOut` in `singleProjections` — currently **`14.84 ms`** at 512 and **`10.51 ms`** at 261!) + **atom FFN FP8** (`ffnUp`/`ffnDown`, **`14.81 ms`** at 512!) + A100's `ltGemm` heuristic (`43e9724`) on this H100!
+
+

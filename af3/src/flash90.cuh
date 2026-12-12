@@ -144,22 +144,24 @@ FL90_DEVI void ldsm4x(uint32_t (&r)[4], uint32_t a) {
 // all tiles >= 2 KB aligned) lets RB run NST = 4 stages for both AF3 (Q8) and AF2 (f16 Q, noGate), and 1-slot QG lets gated
 // D = 32 models (Protenix-2 / IntelliFold-2 / OpenDDE / Mol-1) run RB too. SPLIT_TAIL handles odd query-tile counts (QQ = false,
 // e.g. 5CAJ n = 261, qt = 5) with 4-head lockstep + tail-steal so zero padded query tiles are computed.
-template <int R, int NST, int D, bool K8, bool QQ, bool Q8, bool RB>
+template <int R, int NST, int D, bool K8, bool QQ, bool Q8, bool RB, bool GATED = false>
 struct RBLay {
   static constexpr int KV_B = BK * D * 2;
-  static constexpr int K_B = K8 ? 2048 : KV_B;
+  static constexpr int K_B = K8 ? (BK * D) : KV_B;
   static constexpr int KV_ROW = K_B + KV_B;
   static constexpr int RR = QQ ? R / 2 : R;
   static constexpr int TQ = QQ ? 2 : 1;
   static constexpr int STG = (RB ? 0 : TQ * BIAS_B) + RR * KV_ROW;
-  static constexpr int QSTR = Q8 ? 2048 : (K8 ? KV_B : 2 * KV_B);
+  static constexpr int Q_B = Q8 ? (BQ * D) : KV_B;
+  static constexpr int QSTR = (GATED || !K8) ? (Q_B + KV_B) : Q_B;
   static constexpr int QGB = R * QSTR;
-  static constexpr int QSLOTS = (RB && ((!QQ && R >= 4) || !K8)) ? 1 : 2;
+  static constexpr int QSLOTS = (RB && (!K8 || (QQ ? GATED : (NST >= 4)))) ? 1 : 2;
   static constexpr int O_ONES = NST * STG;
   static constexpr int O_QGS = O_ONES + 2048;
   static constexpr int O_YS = O_QGS + QSLOTS * QGB;
   static constexpr int O_BIASR = O_YS + R * BQ * D * 2;
-  static constexpr int O_BARS = RB ? O_BIASR + 16 * BIAS_B : O_BIASR;
+  static constexpr int BIASR_T = TQ * 8;
+  static constexpr int O_BARS = RB ? O_BIASR + BIASR_T * BIAS_B : O_BIASR;
   static constexpr int BYTES = O_BARS + (2 * NST + 2 * QSLOTS + 2) * 8;
   static constexpr int THREADS = R * 128 + 32;
 };
@@ -169,11 +171,16 @@ static_assert(RBLay<4, 4, 32, true, true, true, false>::BYTES <= 232448, "flash9
 static_assert(RBLay<4, 4, 32, true, true, false, true>::BYTES <= 232448, "flash90 RB 4s (AF2) smem");
 static_assert(RBLay<4, 4, 32, true, true, false, false>::BYTES <= 232448, "flash90 QQ 4s (AF2) smem");
 static_assert(RBLay<4, 3, 32, false, true, false, true>::BYTES <= 232448, "flash90 RB (D=32 gated) smem");
+static_assert(RBLay<4, 4, 32, true, true, true, true, true>::BYTES <= 232448, "flash90 RB 4s (D=32 Q8 gated) smem");
+static_assert(RBLay<4, 3, 32, true, false, true, true, true>::BYTES <= 232448, "flash90 RB 1Q 3s 2Q (D=32 Q8 gated) smem");
+static_assert(RBLay<4, 4, 32, true, true, true, false, true>::BYTES <= 232448, "flash90 QQ 4s (D=32 Q8 gated) smem");
+static_assert(RBLay<2, 3, 64, true, false, true, true, true>::BYTES <= 232448, "flash90 RB 3s 2Q (D=64 Q8 gated) smem");
+static_assert(RBLay<2, 4, 64, true, false, true, false, true>::BYTES <= 232448, "flash90 4s (D=64 Q8 gated) smem");
 
-template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false>
+template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false>
 __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_constant__ Params p) {
 #if LF_FL90
-  using L = RBLay<R, NST, D, K8, QQ, Q8, RB>;
+  using L = RBLay<R, NST, D, K8, QQ, Q8, RB, GATED>;
   constexpr int KV_B = L::KV_B, K_B = L::K_B, KV_ROW = L::KV_ROW;
   constexpr int RR = L::RR, TQ = L::TQ, STG = L::STG, QSTR = L::QSTR, QGB = L::QGB, QSLOTS = L::QSLOTS;
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -205,7 +212,11 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
   const int grp = SPLIT_TAIL ? ((int)blockIdx.x / QT) : 0;
   const int Q = SPLIT_TAIL ? (G / p.heads) : 1;
   const int rem = SPLIT_TAIL ? (G - Q * p.heads) : 0;
-  const int mainPer = (SPLIT_TAIL && rem > 0) ? (int)(((long long)p.heads * RG) / G) : 0;
+  const int mainPerF = (SPLIT_TAIL && rem > 0) ? (int)(((long long)p.heads * RG) / G) : 0;
+  const int mainPerC = (SPLIT_TAIL && rem > 0) ? ((mainPerF + 1 <= RG / Q) ? (mainPerF + 1) : mainPerF) : 0;
+  const int tailMaxF = (SPLIT_TAIL && rem > 0) ? (p.heads * (RG - Q * mainPerF) + rem - 1) / rem : 0;
+  const int tailMaxC = (SPLIT_TAIL && rem > 0) ? (p.heads * (RG - Q * mainPerC) + rem - 1) / rem : 0;
+  const int mainPer = (SPLIT_TAIL && rem > 0) ? ((mainPerC > tailMaxC ? mainPerC : tailMaxC) < (mainPerF > tailMaxF ? mainPerF : tailMaxF) ? mainPerC : mainPerF) : 0;
   const int mainEnd = (SPLIT_TAIL && rem > 0) ? (Q * mainPer) : RG;
   const int tailPerH = (SPLIT_TAIL && rem > 0) ? (RG - mainEnd) : 0;
   const int tailTot = (SPLIT_TAIL && rem > 0) ? (p.heads * tailPerH) : 0;
@@ -265,12 +276,14 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
         const int qs = (QSLOTS == 1) ? 0 : (int)(kk & 1);
         if (kk >= (uint32_t)QSLOTS) barWait(qEmpty + qs, ((kk / (uint32_t)QSLOTS) - 1u) & 1u);
         const uint32_t qg = su(smem) + L::O_QGS + qs * QGB;
-        barExpect(qFull + qs, Q8 ? R * 2048 : (K8 || p.noGate) ? R * KV_B : R * 2 * KV_B);
+        barExpect(qFull + qs, (GATED || (!K8 && !p.noGate)) ? R * (L::Q_B + KV_B) : R * L::Q_B);
 #pragma unroll
         for (int r = 0; r < R; ++r) {
           if constexpr (Q8) tma3(qg + r * QSTR, &p.mq8, qFull + qs, h * D, q0 + (r / RR) * BQ, row0 + r % RR);
           else tma3(qg + r * QSTR, &p.mg, qFull + qs, h * D, q0 + (r / RR) * BQ, row0 + r % RR);
-          if constexpr (!K8) {
+          if constexpr (GATED) {
+            tma3(qg + r * QSTR + L::Q_B, &p.mg, qFull + qs, 3 * Wd + h * D, q0 + (r / RR) * BQ, row0 + r % RR);
+          } else if constexpr (!K8) {
             if (!p.noGate) tma3(qg + r * QSTR + KV_B, &p.mg, qFull + qs, 3 * Wd + h * D, q0 + (r / RR) * BQ, row0 + r % RR);
           }
         }
@@ -350,12 +363,18 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
       if (p.qBias) { f.x += p.qBias[h * D + e]; f.y += p.qBias[h * D + e + 1]; }
       return pack2(f.x * qs, f.y * qs);
     };
-    uint32_t qa[D / 16][4];
-    if constexpr (K8) {            // (a register four k of one row: position 16 hh + 4 tig + j of the 32)
-      if constexpr (Q8) {          // (the bytes as gin90 wrote them: a register four k of one row)
+    uint32_t qa[K8 ? (D / 32) : (D / 16)][4];
+    if constexpr (K8) {            // (a register four k of one row: position 16 hh + 4 tig + j of each 32-byte chunk)
+      if constexpr (Q8) {          // (the bytes as gin90 / gin256 wrote them: a register four k of one row)
         const uint8_t* Q8s = reinterpret_cast<const uint8_t*>(Qs);
-        qa[0][0] = *reinterpret_cast<const uint32_t*>(Q8s + ql * D + 4 * tig); qa[0][1] = *reinterpret_cast<const uint32_t*>(Q8s + (ql + 8) * D + 4 * tig);
-        qa[0][2] = *reinterpret_cast<const uint32_t*>(Q8s + ql * D + 16 + 4 * tig); qa[0][3] = *reinterpret_cast<const uint32_t*>(Q8s + (ql + 8) * D + 16 + 4 * tig);
+#pragma unroll
+        for (int ks = 0; ks < D / 32; ++ks) {
+          const int e0 = ks * 32 + 4 * tig;
+          qa[ks][0] = *reinterpret_cast<const uint32_t*>(Q8s + ql * D + e0);
+          qa[ks][1] = *reinterpret_cast<const uint32_t*>(Q8s + (ql + 8) * D + e0);
+          qa[ks][2] = *reinterpret_cast<const uint32_t*>(Q8s + ql * D + e0 + 16);
+          qa[ks][3] = *reinterpret_cast<const uint32_t*>(Q8s + (ql + 8) * D + e0 + 16);
+        }
       } else {
         auto q8 = [&](int r, int e0) -> uint32_t {
           const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(Qs + r * D + e0)), f1 = __half22float2(*reinterpret_cast<const half2*>(Qs + r * D + e0 + 2));
@@ -365,7 +384,11 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
           const __nv_fp8x2_e4m3 a(make_float2(v[0] * s4, v[1] * s4)), b(make_float2(v[2] * s4, v[3] * s4));
           return (uint32_t)(*reinterpret_cast<const uint16_t*>(&a)) | ((uint32_t)(*reinterpret_cast<const uint16_t*>(&b)) << 16);
         };
-        qa[0][0] = q8(ql, 4 * tig); qa[0][1] = q8(ql + 8, 4 * tig); qa[0][2] = q8(ql, 16 + 4 * tig); qa[0][3] = q8(ql + 8, 16 + 4 * tig);
+#pragma unroll
+        for (int ks = 0; ks < D / 32; ++ks) {
+          const int e0 = ks * 32 + 4 * tig;
+          qa[ks][0] = q8(ql, e0); qa[ks][1] = q8(ql + 8, e0); qa[ks][2] = q8(ql, e0 + 16); qa[ks][3] = q8(ql + 8, e0 + 16);
+        }
       }
     } else {
 #pragma unroll
@@ -375,13 +398,14 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
       }
     }
     uint32_t ga[D / 8], gb[D / 8];
-    if constexpr (!K8) {
-      if (!p.noGate) {
+    if constexpr (GATED || !K8) {
+      if (GATED || !p.noGate) {
+        const half* Gs = reinterpret_cast<const half*>(reinterpret_cast<const uint8_t*>(Qs) + L::Q_B);
 #pragma unroll
         for (int et = 0; et < D / 8; ++et) {
           const int e = et * 8 + tig * 2;
-          ga[et] = *reinterpret_cast<const uint32_t*>(Qs + BQ * D + ql * D + e);
-          gb[et] = *reinterpret_cast<const uint32_t*>(Qs + BQ * D + (ql + 8) * D + e);
+          ga[et] = *reinterpret_cast<const uint32_t*>(Gs + ql * D + e);
+          gb[et] = *reinterpret_cast<const uint32_t*>(Gs + (ql + 8) * D + e);
         }
       }
     }
@@ -420,7 +444,8 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
       fenceR(S);
       wgFence();
       if constexpr (K8) {
-        mmaS8(S, qa[0], desc32(kS));
+#pragma unroll
+        for (int ks = 0; ks < D / 32; ++ks) mmaS8(S, qa[ks], D == 64 ? desc64(kS + ks * 32) : desc32(kS));
       } else {
 #pragma unroll
         for (int ks = 0; ks < D / 16; ++ks) mmaS(S, qa[ks], D == 64 ? desc128(kS + ks * 32) : D == 32 ? desc64(kS + ks * 32) : desc32(kS + ks * 32));
@@ -489,14 +514,14 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
         if constexpr (std::is_same_v<OT, half>) return __floats2half2_rn(x, y); else return __floats2bfloat162_rn(x, y);
       };
       using OT2 = decltype(cv(0.f, 0.f));
-      if constexpr (K8) {
+      if constexpr (K8 && !GATED) {
         *reinterpret_cast<OT2*>(Ys + g * D + e) = cv(o[4 * et] * inv0, o[4 * et + 1] * inv0);
         *reinterpret_cast<OT2*>(Ys + (g + 8) * D + e) = cv(o[4 * et + 2] * inv1, o[4 * et + 3] * inv1);
       } else {
         // (the gate's sigmoid one special-function operation, (1 + tanh(g / 2)) / 2, where 1 / (1 + e^-g) is two: the softmax's
         // exponentials have that unit to themselves otherwise, and a 64-key tile's worth of them is what a block's gates cost)
         auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
-        if (p.noGate) {
+        if (!GATED && p.noGate) {
           *reinterpret_cast<OT2*>(Ys + g * D + e) = cv(o[4 * et] * inv0, o[4 * et + 1] * inv0);
           *reinterpret_cast<OT2*>(Ys + (g + 8) * D + e) = cv(o[4 * et + 2] * inv1, o[4 * et + 3] * inv1);
         } else {
@@ -601,12 +626,71 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           continue;
         }
       }
+      // Gated Q8/K8 D=32 models (Protenix-2 / IntelliFold-2 / OpenDDE / Mol-1 from gin256K<8, true>, both half and bf16 out)
+      if (!p.noGate && GATE_OUT.k8 && GATE_OUT.q8) {
+        if (qBias || fabsf(scale * LOG2E - GATE_OUT.qs) > 1e-6f * GATE_OUT.qs) { fprintf(stderr, "flash90: gated e4m3 queries written for another scale or under a query bias\n"); lfExit(1); }
+        GATE_OUT.att = true;
+        const std::array<uint64_t, 3> dims8 = { (uint64_t)8 * W, (uint64_t)n, r };
+        const std::array<uint64_t, 2> strides8 = { (uint64_t)8 * W, (uint64_t)n * 8 * W };
+        p.mk8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
+        p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+        if (rb && n <= 512) {
+          const int g1 = std::min(heads * rg4, sms / qt1);
+          if ((qt1 & 1) && qt1 >= 3 && g1 >= heads && heads * rg4 >= g1) {
+            using LG1 = RBLay<4, 3, 32, true, false, true, true, true>;
+            static LF_TLS bool attrG1 = false;
+            if (!attrG1) { CK(cudaFuncSetAttribute((flash90K<4, 3, OT, 1, 32, true, false, true, true, true, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LG1::BYTES)); attrG1 = true; }
+            flash90K<4, 3, OT, 1, 32, true, false, true, true, true, true><<<(unsigned)(g1 * qt1), LG1::THREADS, LG1::BYTES, STREAM>>>(p);
+            continue;
+          }
+          if (nc <= sms && rg2 >= 1) {
+            using LG4 = RBLay<4, 4, 32, true, true, true, true, true>;
+            static LF_TLS bool attrG4 = false;
+            if (!attrG4) { CK(cudaFuncSetAttribute((flash90K<4, 4, OT, 1, 32, true, true, true, true, false, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LG4::BYTES)); attrG4 = true; }
+            flash90K<4, 4, OT, 1, 32, true, true, true, true, false, true><<<(unsigned)std::min((long long)nc * rg2, (long long)sms), LG4::THREADS, LG4::BYTES, STREAM>>>(p);
+            continue;
+          }
+        }
+        p.items = qtp * rg2 * heads;
+        using LGS = RBLay<4, 4, 32, true, true, true, false, true>;
+        static LF_TLS bool attrGS = false;
+        if (!attrGS) { CK(cudaFuncSetAttribute((flash90K<4, 4, OT, 1, 32, true, true, true, false, false, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LGS::BYTES)); attrGS = true; }
+        flash90K<4, 4, OT, 1, 32, true, true, true, false, false, true><<<(unsigned)std::min(p.items, sms), LGS::THREADS, LGS::BYTES, STREAM>>>(p);
+        continue;
+      }
       // Gated f16 D=32 models (Protenix-2 / IntelliFold-2 / OpenDDE / Mol-1, both half and bf16 out): resident bias to 512 tokens (1-slot QG, bit-exact!)
       if (rb && n <= 512 && nc <= sms && rg2 >= 1) {
         using LP = RBLay<4, 3, 32, false, true, false, true>;
         static LF_TLS bool attrRBP = false;
         if (!attrRBP) { CK(cudaFuncSetAttribute((flash90K<4, 3, OT, 1, 32, false, true, false, true, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LP::BYTES)); attrRBP = true; }
         flash90K<4, 3, OT, 1, 32, false, true, false, true, false><<<(unsigned)std::min((long long)nc * rg2, (long long)sms), LP::THREADS, LP::BYTES, STREAM>>>(p);
+        continue;
+      }
+    }
+    if constexpr (D == 64 && R == 2 && NST == 3 && MB == 1) {
+      static const bool rb = !(getenv("AF3_FL_RB") && !atoi(getenv("AF3_FL_RB")));
+      const int qt1 = (n + BQ - 1) / BQ, rg2 = (int)((r + 1) / 2);
+      if (!p.noGate && GATE_OUT.k8 && GATE_OUT.q8) {
+        if (qBias || fabsf(scale * LOG2E - GATE_OUT.qs) > 1e-6f * GATE_OUT.qs) { fprintf(stderr, "flash90: gated D=64 e4m3 queries written for another scale or under a query bias\n"); lfExit(1); }
+        GATE_OUT.att = true;
+        const std::array<uint64_t, 3> dims8 = { (uint64_t)8 * W, (uint64_t)n, r };
+        const std::array<uint64_t, 2> strides8 = { (uint64_t)8 * W, (uint64_t)n * 8 * W };
+        p.mk8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_64B);
+        p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+        if (rb && n <= 512) {
+          const int g1 = std::min(heads * rg2, sms / qt1);
+          if (g1 >= heads && heads * rg2 >= g1) {
+            using L64R = RBLay<2, 3, 64, true, false, true, true, true>;
+            static LF_TLS bool attr64R = false;
+            if (!attr64R) { CK(cudaFuncSetAttribute((flash90K<2, 3, OT, 1, 64, true, false, true, true, true, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L64R::BYTES)); attr64R = true; }
+            flash90K<2, 3, OT, 1, 64, true, false, true, true, true, true><<<(unsigned)(g1 * qt1), L64R::THREADS, L64R::BYTES, STREAM>>>(p);
+            continue;
+          }
+        }
+        using L64S = RBLay<2, 4, 64, true, false, true, false, true>;
+        static LF_TLS bool attr64S = false;
+        if (!attr64S) { CK(cudaFuncSetAttribute((flash90K<2, 4, OT, 1, 64, true, false, true, false, false, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L64S::BYTES)); attr64S = true; }
+        flash90K<2, 4, OT, 1, 64, true, false, true, false, false, true><<<(unsigned)std::min(p.items, sms), L64S::THREADS, L64S::BYTES, STREAM>>>(p);
         continue;
       }
     }
