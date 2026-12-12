@@ -135,7 +135,9 @@ FL90_DEVI void ldsm4x(uint32_t (&r)[4], uint32_t a) {
 #endif
 
 // K8 (D 32, no gate): the keys e4m3 from gin90's K8 - a 2 KB tile, one k32 product for the scores, Q e4m3 x1/4 in registers
-template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false>
+// QQ (with K8, four warpgroups): two rows x two query tiles a block where it was four rows x one - a stage is then two bias tiles
+// and two rows' keys and values, 28 KB where it was 32: the kernel sits on what it streams into shared memory (dev/af3.md)
+template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false>
 __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_constant__ Params p) {
 #if LF_FL90
   using L = Lay<R, NST, D>;
@@ -147,7 +149,8 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
   uint64_t* qFull = empty + NST;
   uint64_t* qEmpty = qFull + 2;
   const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31, n = p.n;
-  const int QT = (n + BQ - 1) / BQ, RG = (p.rows + R - 1) / R;
+  constexpr int RR = QQ ? 2 : R, TQ = QQ ? 2 : 1;      // rows and query tiles an item
+  const int QT = ((n + BQ - 1) / BQ + TQ - 1) / TQ, RG = (p.rows + RR - 1) / RR;
   const int tiles = (n + BK - 1) / BK, Wd = p.heads * D;
   if (tid == 0) {
     for (int s = 0; s < NST; ++s) { barInit(full + s, 1); barInit(empty + s, 4 * R); }
@@ -168,31 +171,32 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
       // an item's queries and gates are asked for a whole item ahead (they come from HBM: the ring's two tiles of notice left
       // every item waiting on them)
       auto issueQG = [&](int item, uint32_t kk) {
-        const int qt = item % QT, rest = item / QT, row0 = (rest % RG) * R, h = rest / RG, q0 = qt * BQ;
+        const int qt = item % QT, rest = item / QT, row0 = (rest % RG) * RR, h = rest / RG, q0 = qt * TQ * BQ;
         if (kk >= 2) barWait(qEmpty + (kk & 1), ((kk >> 1) - 1) & 1);
         const uint32_t qg = su(smem) + L::QGS + (kk & 1) * L::QG;
         barExpect(qFull + (kk & 1), p.noGate ? L::QG / 2 : L::QG);
 #pragma unroll
         for (int r = 0; r < R; ++r) {
-          tma3(qg + r * 2 * KV_B, &p.mg, qFull + (kk & 1), h * D, q0, row0 + r);
+          tma3(qg + r * 2 * KV_B, &p.mg, qFull + (kk & 1), h * D, QQ ? q0 + (r >> 1) * BQ : q0, QQ ? row0 + (r & 1) : row0 + r);
           if (!p.noGate) tma3(qg + r * 2 * KV_B + KV_B, &p.mg, qFull + (kk & 1), 3 * Wd + h * D, q0, row0 + r);
         }
       };
       if ((int)blockIdx.x < p.items) issueQG(blockIdx.x, 0);
       for (int item = blockIdx.x; item < p.items; item += gridDim.x, ++k) {
-        const int qt = item % QT, rest = item / QT, row0 = (rest % RG) * R, h = rest / RG, q0 = qt * BQ;
+        const int qt = item % QT, rest = item / QT, row0 = (rest % RG) * RR, h = rest / RG, q0 = qt * TQ * BQ;
         if (item + (int)gridDim.x < p.items) issueQG(item + gridDim.x, k + 1);
         for (int t = 0; t < tiles; ++t, ++u) {
           const int s = u % NST;
           if (u >= NST) barWait(empty + s, ((u / NST) - 1) & 1);
           const uint32_t st = su(smem) + s * L::STAGE;
-          barExpect(full + s, K8 ? L::STAGE - R * (KV_B - 2048) : L::STAGE);
-          tma3(st, &p.mb, full + s, t * BK, q0, h);
+          barExpect(full + s, QQ ? TQ * BIAS_B + RR * (2048 + KV_B) : K8 ? L::STAGE - R * (KV_B - 2048) : L::STAGE);
 #pragma unroll
-          for (int r = 0; r < R; ++r) {
-            if constexpr (K8) tma3(st + BIAS_B + r * 2 * KV_B, &p.mk8, full + s, 2 * Wd + h * D, t * BK, row0 + r);
-            else tma3(st + BIAS_B + r * 2 * KV_B, &p.mq, full + s, Wd + h * D, t * BK, row0 + r);
-            tma3(st + BIAS_B + r * 2 * KV_B + KV_B, &p.mq, full + s, 2 * Wd + h * D, t * BK, row0 + r);
+          for (int tq = 0; tq < TQ; ++tq) tma3(st + tq * BIAS_B, &p.mb, full + s, t * BK, q0 + tq * BQ, h);
+#pragma unroll
+          for (int r = 0; r < RR; ++r) {
+            if constexpr (K8) tma3(st + TQ * BIAS_B + r * 2 * KV_B, &p.mk8, full + s, 2 * Wd + h * D, t * BK, row0 + r);
+            else tma3(st + TQ * BIAS_B + r * 2 * KV_B, &p.mq, full + s, Wd + h * D, t * BK, row0 + r);
+            tma3(st + TQ * BIAS_B + r * 2 * KV_B + KV_B, &p.mq, full + s, 2 * Wd + h * D, t * BK, row0 + r);
           }
         }
       }
@@ -208,8 +212,9 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
   half* Ys = reinterpret_cast<half*>(smem + L::YS) + (size_t)(wg * 4 + warp) * 16 * D;
   uint32_t u = 0, k = 0;
   for (int item = blockIdx.x; item < p.items; item += gridDim.x, ++k) {
-    const int qt = item % QT, rest = item / QT, row0 = (rest % RG) * R, h = rest / RG, q0 = qt * BQ;
-    const bool live = row0 + wg < p.rows;
+    const int wr = QQ ? (wg & 1) : wg, wq = QQ ? (wg >> 1) : 0;        // this warpgroup's row and query tile of the item
+    const int qt = item % QT, rest = item / QT, row0 = (rest % RG) * RR, h = rest / RG, q0 = (qt * TQ + wq) * BQ;
+    const bool live = row0 + wr < p.rows;
     const int i0 = q0 + warp * 16 + g, i1 = i0 + 8;
     // the queries (scaled: the A operand of Q K^T) and the gates, out of the item's slot
     barWait(qFull + (k & 1), (k >> 1) & 1);
@@ -260,7 +265,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
 #pragma unroll
       for (int nb = 0; nb < 8; nb += 2) {
         uint32_t r4[4];
-        ldsm4x(r4, st + brow * 128 + ((((nb + bkb) ^ (brow & 7))) << 4));
+        ldsm4x(r4, st + (QQ ? (uint32_t)((wg >> 1) * BIAS_B) : 0u) + brow * 128 + ((((nb + bkb) ^ (brow & 7))) << 4));
         S[2 * nb] = r4[0]; S[2 * nb + 1] = r4[1]; S[2 * nb + 2] = r4[2]; S[2 * nb + 3] = r4[3];
       }
       if (t == tiles - 1) {                 // keys past n: -inf
@@ -271,7 +276,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
           if (jg + 1 >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
         }
       }
-      const uint32_t kS = st + BIAS_B + wg * 2 * KV_B, vS = kS + KV_B;
+      const uint32_t kS = st + TQ * BIAS_B + (QQ ? (wg & 1) : wg) * 2 * KV_B, vS = kS + KV_B;
       fenceR(S);
       wgFence();
       if constexpr (K8) {
@@ -353,7 +358,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
     for (int kk = 0; kk < D / 16; ++kk) {       // (a row is D / 8 pieces of 16 bytes)
       const int uu = kk * 32 + lane, r = uu / (D / 8), c = (uu % (D / 8)) * 8, i = q0 + warp * 16 + r;
       if (live && i < n)
-        *reinterpret_cast<uint4*>(reinterpret_cast<OT*>(p.out) + (size_t)(row0 + wg) * p.outRowStride + (size_t)i * p.outPosStride + h * D + c) =
+        *reinterpret_cast<uint4*>(reinterpret_cast<OT*>(p.out) + (size_t)(row0 + wr) * p.outRowStride + (size_t)i * p.outPosStride + h * D + c) =
             *reinterpret_cast<const uint4*>(Ys + r * D + c);
     }
     __syncwarp();
@@ -396,6 +401,14 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         p.mk8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
         static LF_TLS bool attr8 = false;
         if (!attr8) { CK(cudaFuncSetAttribute((flash90K<4, 3, OT, 1, 32, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); attr8 = true; }
+        static const bool qq = !(getenv("AF3_FL_QQ") && !atoi(getenv("AF3_FL_QQ")));
+        if (qq) {                          // (two rows x two query tiles an item)
+          p.items = (int)((((size_t)n + BQ - 1) / BQ + 1) / 2 * ((r + 1) / 2) * heads);
+          static LF_TLS bool attrQ = false;
+          if (!attrQ) { CK(cudaFuncSetAttribute((flash90K<4, 3, OT, 1, 32, true, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); attrQ = true; }
+          flash90K<4, 3, OT, 1, 32, true, true><<<(unsigned)std::min(p.items, sms), L::THREADS, L::BYTES, STREAM>>>(p);
+          continue;
+        }
         flash90K<4, 3, OT, 1, 32, true><<<(unsigned)std::min(p.items, sms), L::THREADS, L::BYTES, STREAM>>>(p);
         continue;
       }

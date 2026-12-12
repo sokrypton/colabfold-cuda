@@ -235,3 +235,6 @@ Answered - thank you.
   either 8-bit form (dev/ef2.md, the correction at the end). The A:B pair is still a useful probe of an UNCERTAIN fold
   (pLDDT 77, +-0.15 across seeds, -2.4 with e4m3 weights in the triangle input, -0.85 with s8), but it is not evidence about
   real interfaces. H100: the same correction applies to the briefing's "barnase-barstar" line.
+- H100: **`flash90K` as two rows x two query tiles a block** (`QQ`, the commit with this note): exact (byte-identical),
+  trunk 0.7% at 512 tokens and 1.5% at 1,024 here. At 1,024 tokens the attention is 37% of AlphaFold 3's kernel time and its
+  shared-memory stream is 8.4 GB a call - the fill rate, not HBM, is its ceiling. Worth an A/B on 114 SMs.

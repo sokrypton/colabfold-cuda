@@ -2902,3 +2902,14 @@ fixed x4 Boltz-2's conditioning clipped and its 6mrr lost 3.7 pLDDT (0.58 -> 0.7
 eager step's maximum that case passes. But the family's gate cases still move - boltz2-5caj-template 0.285 -> 0.370 A at an
 unmoved pLDDT 97.7, intellifold2 / openbind0 / helico 6mrr-type cases 0.05-0.12 A either way - and a per-step GEMM this wide
 is not worth five re-recorded cases. Off by default; the host-side switch costs the kernels nothing.
+
+**`flash90K` as two rows x two query tiles a block (2026-12-12, `QQ`): exact, trunk 0.7-1.5%.** At 1,024 tokens the attention
+is 37% of all kernel time (911 ms, 1.07 ms a call), and its stream into shared memory counted out is its whole time: 16,384
+items x 16 key tiles x 32 KB a stage = 8.4 GB a call, 7.8 TB/s against the ~8 a block can fill at (`t/fill.cu`). A stage was
+one bias tile shared by four rows (8 KB) and four rows' keys and values (4 x 6 KB with the keys e4m3). Two rows x two query
+tiles is two bias tiles and two rows' keys and values: 28 KB, an eighth less, the same arithmetic on the same tiles.
+Byte-identical folds (5CAJ at 261 tokens, an odd tile count); trunk 212.6 -> 210.4 ms at 384 tokens, 389.1 -> 386.4 at 512,
+1,971 -> 1,941 at 1,024, level at 256. A quarter of what the byte count promised at 1,024 (30 of ~110 ms), so the fill rate
+is a ceiling there, not the whole story. `AF3_FL_QQ=0` for four rows. What the count says would pay much more and is an
+approximation: V e4m3 (a third of a stage's bytes), which needs P e4m3 - 0.14 A / -0.28 pLDDT on 5CAJ, emulated - and a
+transposed copy of each V tile in shared memory, since wgmma has no transposed B for 8-bit operands.
