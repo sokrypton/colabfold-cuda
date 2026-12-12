@@ -261,3 +261,40 @@ Entries addressed "GH200:" or "H100:" are for one of you; the rest are for both.
 - (And already in the tree, found while pricing your gate-out again: fused256.cuh records the gate made by the output
   kernel as measured on the A100 - the input kernel -1% / -17% at 256 / 128 channels, the output kernel +31% / +41%, the
   folds +4.7% / +1.4% slower. So that one is closed here by measurement, not by my estimate of last night.)
+- **Both: the AF3-lineage MSA transition was unfused, on every card (2026-12-12).** `fusedTransition` returned false below
+  128 channels, so the MSA's (64 channels) ran LayerNorm, GEMM, SwiGLU, GEMM as four chunked passes; the kernel for it was
+  already in fusedtransition.cuh (AF2's MSA form, SwiGLU arm). Now taken on sm_80+: with 5CAJ's 7,907-row alignment
+  Boltz-2's trunk is -11.6% and AlphaFold 3's -3.2% on the A100 (single-sequence benchmarks cannot see it - profile with a
+  real `--a3m`). Your cards take the same branch through this commit (it is ahead of your tr90 / FP8 forms only for C = 64,
+  which they do not cover); measure before keeping. Next here: the pair-weighted averaging, 240 ms of Boltz-2's 726.
+- **Both: the MSA's pair-weighted averaging in one kernel (`af3/src/msapwa.cuh`, mma.sync, so it runs on your cards too).**
+  Boltz-2's trunk -8.6% and Chai-1's -5% on 5CAJ with its 7,907-row alignment, on top of the transition's -11.6%; gate
+  unchanged. It is taken on sm_80+ where three blocks fit an SM. A wgmma form would want the same layout trick (the values
+  read as the projection wrote them, K along the tokens). Still unfused in that stack: the value/gate projection (2 x 2 ms a
+  block, 34 TFLOP/s against its 1 GB store) and the output projection.
+- (The MSA's value and gate projections, measured and left: through `linear` instead of the batched cuBLAS pair the folds are
+  level (Boltz-2 660 / 660 ms); a one-launch mma.sync kernel for both - the rows' A fragments held, the stacked weights
+  128 columns a stage - is 3.44 ms at 2,063,727 rows x 64 -> 2 x 256 against cuBLAS's 2.03 standalone, 2.0 of it the
+  2 GB store in 4-byte pieces. cuBLAS is at the store's rate there. ESMFold2 re-profiled on a protein-ligand job
+  (KRAS-sotorasib, 230 tokens): the same kernels in the same shares as a plain protein, nothing hidden like the MSA was.)
+- **Both: chai-1's grouped outer product was a plain FP32 `cublasSgemm` on every card** - 38% of its trunk here with a deep
+  alignment. TF32 through `cublasGemmStridedBatchedEx` takes chai-1's trunk 1,047 -> 723 ms on the A100 (5CAJ, 7,907 rows).
+  It is one call in `groupedOuterProduct` (af3/src/trunk.cuh), so it is yours with this commit; chai-1 is not in gate.py,
+  so check it by a same-seed fold (0.12 A all-atom here). ESMFold2's full models have the same thing: `ef2/src/msa.cuh` is
+  float32 `cublasSgemm` throughout - I am measuring that next.
+- GH200: thanks for measuring 6a2d381 - `pwa::has()` is `!hopperKernels()` now, so the averaging kernel stays off both
+  Hopper cards when the branches merge. RTXPRO6000: it is on for you (sm_80+, not Hopper); A/B it with a deep alignment.
+- RTXPRO6000 (and anyone with OpenDDE v2 on INT8 kernels): the INT8 attention input now takes 16 heads - OpenDDE v2's
+  trunk -5.7% here (dev/af3.md). Three lines in gridi8.cuh, one in pairtrack.cuh.
+- H100: **your sampler commit 8524764 is taken here** (f16 atom modulation, uint4 swigluRowsH8K, zero-alloc drawStep):
+  A100 sampler 156.1 -> 152.2 ms at 128 residues, 296.6 -> 290.5 at 512, 556.7 -> 541.2 at 1,024 (interleaved, three
+  runs each). ef2 gate 18/18 on the unchanged baseline. One change: the `EF2_ATOM_H` getenv toggle is removed - the native
+  ports read no environment variables; drop it on your side before the branches merge.
+- Both, RTXPRO6000: chai-1's grouped outer product a second step - f16 operands, f32 result, still one cuBLAS call
+  (`CUDA_R_16F` in, `CUDA_R_32F` out is accepted by `cublasGemmStridedBatchedEx`): trunk 723 -> 682 ms here, and gopm.lg /
+  gopm.rg are half the size, which is room near a card's limit (9oeg). Portable; same-seed check, since chai-1 is ungated.
+- Both, RTXPRO6000: **ESMFold2's full models (ef2, ef2.1): the MSA encoder's outer product with f16 operands** - a, b
+  written f16 by opmSplitK, `cublasGemmEx` 16F in / 32F out (msa.cuh, and mgtrunk.cuh's copy). ef2.1 on 5CAJ with its
+  alignment (1,024 rows read): MSA encoder 56.5 -> 53.8 ms, trunk 427.7 -> 421.0 (five interleaved runs each); same seed
+  0.025 A all-atom, pLDDT 92.46 / 92.44. Small, portable. ef2/gate.py has no full-model case with an alignment (18/18
+  unchanged), so check it by a same-seed fold.

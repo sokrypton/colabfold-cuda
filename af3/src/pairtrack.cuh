@@ -2066,7 +2066,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   // (Each chunk reads its own rows or columns of the live pair, which only that chunk writes - as the stream form below.)
   bool i8In = false;
   if constexpr (std::is_same_v<T, half>)
-    i8In = !g256 && !streamNorm && gi8::width(C) && PAIR16 && heads <= 8 && (4 * Wd) % 32 == 0 && !mg::splitting(pair) && int8Tensor() &&
+    i8In = !g256 && !streamNorm && gi8::width(C) && PAIR16 && heads <= 16 && (4 * Wd) % 32 == 0 && !mg::splitting(pair) && int8Tensor() &&
            gi8::byWidth(C, [&](auto c) { constexpr int CW = decltype(c)::value;       // (a pair that fills the card with its blocks)
              return smHolds(gi8::minBlocks<CW>(), gi8::smem<CW>()) && gi8::fills<CW>(pairs); });
   const unsigned char* wq8 = nullptr;

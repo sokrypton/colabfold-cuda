@@ -3020,3 +3020,36 @@ the streamed form runs as before. One query tile's bias at 1,024 tokens is 128 K
 (four rows, a ring of two stages, the shared memory within 512 bytes of the limit): the same folds, and the trunk 969.8 ->
 1,067.5 ms at 768 tokens, 1,968.4 -> 1,968.6 at 1,024 - the ring of two costs what the bias saves. Not kept. `AF3_FL_RB=0` for the
 streamed bias.
+- **The MSA's transition in one kernel (2026-12-12)**: the 64-channel MSA transition took the general path - LayerNorm, the
+  widening GEMM, SwiGLU, the second GEMM, four passes over [rows, 64..512] in chunks - where fusedtransition.cuh already held
+  a 64-channel form (`fusedTransitionK<64, 4, RELU, 1, 16>`, AF2's MSA kernel, its SwiGLU arm unused). `fusedTransition`
+  takes it now on sm_80 and later (float MSA, not under a redirected residual). 5CAJ with its 7,907-row alignment on an
+  A100, the four kernels 153 ms -> 23.5: Boltz-2's trunk 821 -> 726 ms (-11.6%), AlphaFold 3's 372 -> 360 (-3.2%),
+  Protenix-2 unchanged (793). Same seed: 0.06-0.07 A all-atom from the four-pass folds, pLDDT within 0.01. Gate: 51 of 52
+  unchanged; af3-glycan's pLDDT 45.13 -> 46.00 (pTM 0.4028 -> 0.4129, its ligand bonds 0.017 both) re-recorded - the
+  accumulation order of a 46-pLDDT fold's MSA update, nothing else moved. With a real alignment Boltz-2's MSA stack was
+  45% of its trunk here: the pair-weighted averaging (the value/gate GEMM, two permutes, a cuBLAS product at ~56 TFLOP/s
+  on its strided operand, the output projection) is the 240 ms that is left.
+- **The MSA's pair-weighted averaging in one kernel (`msapwa.cuh`, 2026-12-12)**: the values' permute to head-major, a
+  cuBLAS product a head (~56 TFLOP/s on its strided operand) and the permute back with the gate were 8.9 ms a block at
+  7,907 rows x 261 tokens; `pwa::pwaK<D>` (a block one head, 64 tokens, 256 / D rows; the values read where the projection
+  wrote them, ldmatrix.trans) is 4.6. 5CAJ with its alignment, A100, trunk: Boltz-2 725 -> 663 ms, Chai-1 1,101 -> 1,047,
+  Protenix-2 792 -> 784, AlphaFold 3 level (361; its 8-wide heads and 1,024 rows). Same seed: 0.17 A (Boltz-2) and 0.11 A
+  (Chai-1) all-atom from the cuBLAS folds, pLDDT within 0.05. Gate 52 of 52 on the unchanged baseline. Two [rows, tokens,
+  heads D] scratch tensors (msaatt.vh, msaatt.oh) are no longer allocated. Standalone: the arithmetic 1.9 ms, the operand
+  stream 1.0, the gate read and the store 1.3 - additive, so more overlap (or the output projection fused) is what is left.
+- **Chai-1's grouped outer product on the tensor cores (2026-12-12)**: its product over the alignment's rows was
+  `cublasSgemmStridedBatched` - the plain FP32 kernel, ~17 TFLOP/s, 16.5 ms a call and 38% of chai-1's trunk at 7,907 rows x
+  261 tokens. As TF32 (`cublasGemmStridedBatchedEx`, CUBLAS_COMPUTE_32F_FAST_TF32: the operands' mantissas rounded to 10
+  bits inside the product, the sum and P f32) it is 2.9 ms: trunk 1,047 -> 723 ms on an A100 (-31%). Same seed 0.12 A
+  all-atom from the FP32 fold, pLDDT 93.69 / 93.70; three more seeds' pLDDT within 0.03. Chai-1 is not in gate.py (52 of 52
+  unchanged there, none of them reach this). An f16 form (half the operands' bytes, the f16 kernels' rate) is the next step.
+- **The INT8 attention input at 16 heads (2026-12-12)**: `gi8::rowsI8K` wrote the bias of at most 8 heads (the first 8 of
+  its 16-column bias tile), so OpenDDE v2 - 512 channels, 16 heads of 32 - took the f16 path: lnNormHeads, a 512 -> 2,048
+  f16 GEMM (275 ms a fold at 261 tokens) and the transposed gather. The tile's second 8 columns read as well, its trunk
+  is 1,659 -> 1,564 ms (-5.7%, 5CAJ with its alignment, A100). Same seed 0.014 A all-atom, pLDDT 93.09 / 93.08. Gate 52/52
+  unchanged. (OpenDDE's 384 with 12 heads and Mol-1's 448 / 320 stay on the GEMM: no INT8 form at those widths.)
+- **...and its operands in f16 (2026-12-12)**: the group-major L and R written as f16 (groupMajorDualK), the product
+  `cublasGemmStridedBatchedEx` with f16 operands and an f32 P - standalone 2.6 ms against TF32's 5.9 at 261 tokens x 7,907
+  rows, and the two whole buffers half their bytes (the "gopm.whole" lever with them). Chai-1's trunk 723 -> 682 ms (-5.7%;
+  1,047 before either step). Same seed 0.20 A all-atom from the FP32 fold, pLDDT 93.70 / 93.70. Gate 52/52 unchanged.
