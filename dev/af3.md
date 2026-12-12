@@ -3069,3 +3069,12 @@ branch in this one. Open.
   3.7% of the trunk at the two worst lengths, less everywhere else (at 300 the tail is 44 keys of 64). A narrow-tail
   variant would get perhaps three quarters of that, in four template variants of four kernels. Not built: the query
   tiles' padding (five tiles of 64 for 261 queries), which no tail trick removes, is the larger half of the step.
+
+**Where the 64-token step comes from, kernel by kernel (for whoever takes it on).** tin90K's tiles are 64 tokens of ONE pair
+row: Lp x ceil(Lp / 64) of them - 1,024 at 256 tokens and 1,360 at 261 (Lp 272, five tiles a row, the fifth holding five
+tokens), where the pair is 1,064 tiles' worth: its +33% (28.2 -> 37.4 us a call, 3.9 ms a fold). gin90K, toutg90K and
+goutg90K step the same way (+18-20%). The transition does not step, and the reason is its tiling: transIn90SRK takes 128
+consecutive pair ENTRIES, across row ends (L L / 128 tiles). The triangle input is as row-agnostic as the transition - a
+LayerNorm and a projection an entry - so it could be tiled the same way, but its outputs are channel-major planes of
+stride Lp with zero padding between rows, so a tile across a row end is two partial stores. That, not a tail trick, is
+the change that would take the step out: ~3 ms a fold at 261 tokens for tin90K alone. Not built.
