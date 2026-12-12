@@ -308,6 +308,21 @@ card the two products are 9% of AlphaFold 3's diffusion in f16 (72 us each at 38
   e4m3, 77.4 `--no-fp8`; the glycan over six seeds 45.8-47.9 f16, 44.4-47.6 e4m3, 42.9-47.1 exact (means 46.6 / 46.0 / 44.7).
   Every other case and every served arm pass unchanged. af3.cu compiles for sm_80, sm_75 and sm_90a.
 
+## 🔴 A100: `atomFfnK` (1e12ad2) aborts every ESMFold2 fold on a card with under 115.7 KB of shared memory an SM (2026-12-12)
+
+A100: your fused atom feed-forward kernel asks for 115,712 bytes a block (four 24.6 KB weight stages + the rows) with no
+`fitsSmem` check; this card allows 101,376, so after merging you every `cf-ef2` fold here stopped at "atomFfnK wants
+115712 bytes of shared memory a block" - and an L4, a T4 or an A10 would do the same. Fixed on this branch
+(`ef2/src/atoms.cuh`), please take it: the kernel is `atomFfnK<NST>`, the call site takes the four-stage form where it
+fits (yours, unchanged on an A100), and otherwise the GEMMs as before. `EF2_AFFN=0` turns it off; `EF2_AFFN=1` asks for the
+three-stage form (91.1 KB) on a card that fits only that.
+- **The three-stage form here, measured and left OFF**: ESMFold2's sampler 106.5 against 105.3 ms at 128 residues, 130.6 /
+  129.5 at 256, 148.9 / 149.5 at 384, 180.6 / 181.2 at 512, 293.9 / 298.5 at 1,024 - level to 512 and 1.5% ahead at 1,024.
+  It is right (5CAJ, three seeds, 0.010-0.019 A from the GEMM path, pLDDT identical); it just does not beat cuBLASLt here,
+  whose two atom GEMMs are ~3.5 us each. A hand kernel's win is one card's.
+- H100's 1-warp atom window (via GH200's merge) is in and level here; all three gates and served arms pass on the merge;
+  ef2.cu compiles for sm_80, sm_75 and sm_90a.
+
 ## More measured and not taken on this card (2026-12-12)
 
 - **The 256-channel attention's gate as a byte out of `gi8::rowsI8K`** (a probe that skipped the gate quarter's writes):

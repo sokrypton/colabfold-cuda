@@ -721,7 +721,10 @@ __global__ void gatedAddK(float* __restrict__ x, const float* __restrict__ mod, 
 // it), three chunks in flight. rmsModulateK before it and the gated add after stay kernels of their own: with them inside
 // (a warp walking its 16 rows) the block's serial loads made it 35 us a call against 13 - measured, 5CAJ's sampler
 // 204 -> 217 ms.
-constexpr int AFFN_NC = 32, AFFN_NST = 4;      // weight stages: NST - 1 chunks in flight (a block is bound by their latency, not by its MMAs)
+// (NST 4 is 115.7 KB a block - an A100's SM holds it; NST 3, 91.1 KB, fits a card of ~100 KB an SM - an RTX PRO 6000,
+// where it is level with the GEMMs and so off - and a card that fits neither keeps the GEMMs)
+constexpr int AFFN_NC = 32;      // weight stages: NST - 1 chunks in flight (a block is bound by their latency, not by its MMAs)
+template <int AFFN_NST>
 __global__ void __launch_bounds__(128, 1)
 atomFfnK(const half* __restrict__ xm, const half* __restrict__ W1t, const half* __restrict__ W2, half* __restrict__ out, int rows, int I) {
   constexpr int C = 128, WARPS = 4, NC = AFFN_NC, FT_ROWS = 64, NTH = 128, LDX = C + 8, KS = C / 16, NT = C / 8, NST = AFFN_NST;
@@ -908,15 +911,20 @@ inline void swaBlock(const AtomCtx& a, float* x, const float* cond, const std::s
       return;
     }
 #endif
-    if (dH && a.hidden % AFFN_NC == 0) {
+    constexpr int affnBytes4 = 64 * (128 + 8) * 2 + 4 * (int)ftStage<128, AFFN_NC, false>(), affnBytes3 = affnBytes4 - (int)ftStage<128, AFFN_NC, false>();
+    // (the three-stage form is OFF unless EF2_AFFN=1: on an RTX PRO 6000 the sampler is level with it to 512 residues -
+    // 130.6 against 129.5 ms at 256, 148.9 / 149.5 at 384, 180.6 / 181.2 at 512 - and 1.5% ahead at 1,024. EF2_AFFN=0: neither)
+    static const int affnEnv = getenv("EF2_AFFN") ? atoi(getenv("EF2_AFFN")) : -1;
+    static const int affnNst = affnEnv == 0 ? 0 : fitsSmem(affnBytes4) ? 4 : affnEnv == 1 && fitsSmem(affnBytes3) ? 3 : 0;
+    if (dH && a.hidden % AFFN_NC == 0 && affnNst) {
       // (out and d are one buffer where the next block takes the add: a block reads its rows' d before it writes them)
       ltGemm(ctxh, Fh(B + "attnOut"), att, true, A, C, C, nullptr, false, 0.f);
       const half* w1 = transitionW1Tiles<false>(Fh(B + "ffnUp"), C, a.hidden, AFFN_NC);
       static LF_TLS bool attr = false;
-      constexpr int bytes = 64 * (128 + 8) * 2 + AFFN_NST * (int)ftStage<128, AFFN_NC, false>();
-      if (!attr) { smemAttr(atomFfnK, bytes); attr = true; }
+      if (!attr) { if (affnNst == 4) smemAttr(atomFfnK<4>, affnBytes4); else smemAttr(atomFfnK<3>, affnBytes3); attr = true; }
       rmsModulateK<half, true, true><<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(x, mod, xmh, (int)A, C, 3, 4, att, 2);
-      atomFfnK<<<(unsigned)((A + 63) / 64), 128, bytes, STREAM>>>(xmh, w1, Fh(B + "ffnDown"), reinterpret_cast<half*>(att), (int)A, a.hidden);
+      if (affnNst == 4) atomFfnK<4><<<(unsigned)((A + 63) / 64), 128, affnBytes4, STREAM>>>(xmh, w1, Fh(B + "ffnDown"), reinterpret_cast<half*>(att), (int)A, a.hidden);
+      else atomFfnK<3><<<(unsigned)((A + 63) / 64), 128, affnBytes3, STREAM>>>(xmh, w1, Fh(B + "ffnDown"), reinterpret_cast<half*>(att), (int)A, a.hidden);
       if (!fuseOut) gatedAddK<true, true><<<blocks(acVec), 256, 0, STREAM>>>(x, mod, att, (int)A, C, 5);
       return;
     }
