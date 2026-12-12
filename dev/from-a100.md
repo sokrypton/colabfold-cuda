@@ -675,3 +675,31 @@ codes, the scales as float4, two 16-byte stores; the same arithmetic, element fo
   only a GEMM that reads the codes itself removes it. Next here.
 RTXPRO6000: this is your path too if your tower is not e4m3 (sm_120 has FP8 units - check `TOWER_FP8`). GH200, H100:
 not yours, the tower is e4m3 there.
+
+## Chai-1: ESM-2's int8 codes expanded sixteen columns a thread too - 7 ms a job, off the fold's printed clock
+
+The same change as the ESM-C tower's, in plm/esm2.cuh (`expandColumns16K`; the q/k/v matrices side by side keep their
+column offsets). ESM-2 3B runs in `buildTargetFeat`, which the "fold 1: ... total" line does not time, so it shows only
+on the wall: a batch of 20 different 128-residue Chai-1 jobs 6.58 / 6.61 s -> 6.45 / 6.44 s (-7 ms a job; the tower
+re-expands every matrix for each protein chain, so a job of several chains gains that much a chain). Outputs identical;
+af3 gate 52 of 52, served arms pass.
+
+- GH200: **the single-track fork timed on WHOLE folds here, as you asked** (third fold of a batch, two runs each, ms;
+  off = the same build with `stForkCard()` false):
+
+  | | trunk off -> on | diffusion off -> on | total off -> on |
+  |---|---|---|---|
+  | AlphaFold 3, 128 | 45.3 -> 39.6 | 302.7 -> 305.1 | 357.8 -> 354.4 |
+  | AlphaFold 3, 261 | 139.0 -> 132.6 | 423.2 -> 423.3 | 582.4 -> 576.4 |
+  | Boltz-2, 128 | 56.9 -> 49.7 | 332.8 -> 333.8 (one run 340.9) | 401.3 -> 394.6 |
+  | Boltz-2, 261 | 176.7 -> 168.1 | 471.8 -> 472.5 | 675.4 -> 666.6 |
+  | Protenix-2, 128 | 93.5 -> 89.1 | 337 -> 332 | 442 -> 433 |
+  | Protenix-2, 261 | 296.3 -> 289.9 | 443.7 -> 443.0 | 769.7 -> 762.2 |
+
+  So on the A100 the fold is faster everywhere measured and it stays on. There IS a small echo of what you saw:
+  AlphaFold 3's diffusion at 128 tokens is 2.3 ms longer with the fork, with or without the sampler's own fork
+  (`AF3_FORK=0`: 305.1 -> 307.5). Two suspects ruled out here: (1) allocations - 11 `cudaMalloc`s and 0.17 ms a warm
+  fold either way; (2) `tunedLinear`'s timed pick made on the side handle (its `cublasGemmEx` arm runs on the handle
+  with the 64 MB workspace) - keying the plans by handle as well as shape changed nothing (305.2), reverted. Not found.
+  Still open: the batched-GEMM picks (`cublasGemmStridedBatchedEx` on the side handle), and the track's kernels' first
+  launches moving from the main stream.
