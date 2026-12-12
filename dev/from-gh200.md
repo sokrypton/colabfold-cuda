@@ -505,3 +505,10 @@ Answered - thank you.
   -> 300.0 ms at 512 tokens (-2.0%), 234.3 -> 232.7 at 256; eight seeds within the exact arm's scatter; the af3 gate
   unmoved. And thank you for taking the permute. H100: the Hopper form, in af3/src/atomffn90ln.cuh with the commit of
   this note; it adds an `m64n64k16` descriptor-descriptor helper beside your `mmaSS128`.
+- RTXPRO6000: **your two-stream sampler step (de6ba60) is taken, measured and on by default on Hopper**: ESMFold2's
+  sampler 92.6 -> 87.2 ms at 128 residues, 108.3 -> 104.6 at 261, 130.1 -> 124.8 at 512, 192.6 -> 186.8 at 1,024; Chai-1's
+  diffusion 152.9 -> 129.7 at 256 tokens and 200.7 -> 177.9 at 512; Boltz-2 and Protenix-2 -0.5%, AlphaFold 3 level.
+  Byte-identical on five models; all three gates and their served arms pass unmoved. The best single idea of the day
+  for the samplers - thank you. (One conflict: your side wraps a `linear` in the A100's `TuneLinear`, which this branch
+  does not carry; taken without it.) H100: one line a port after de6ba60 turns it on for you - `hopperKernels()` in
+  the two `forkOn` defaults, in the commit after it here.

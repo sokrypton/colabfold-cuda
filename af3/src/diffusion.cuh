@@ -2150,7 +2150,9 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   // RoseTTAFold 3 232.3 -> 199.8, 296.1 -> 236.6, 342.4 -> 284.0, 439.1 -> 348.1, 766.3 -> 607.5; Boltz-2 1.5-2% and
   // Protenix-2 ~1% (the first form alone); AlphaFold 3 level (its conditioning is e4m3 and short there).
   // On by default on sm_12x - measured there only; AF3_FORK=0/1/2/3 chooses the forms on any card.
-  static const int forkOn = getenv("AF3_FORK") ? atoi(getenv("AF3_FORK")) : ccMajor() == 12 ? 3 : 0;
+  // (...and on a Hopper card: a GH200's diffusion for Chai-1 152.9 -> 129.7 ms at 256 tokens and 200.7 -> 177.9 at 512; Boltz-2
+  // and Protenix-2 -0.5%; AlphaFold 3 level (196.7 / 197.5, 252.6 / 253.5); folds byte-identical)
+  static const int forkOn = getenv("AF3_FORK") ? atoi(getenv("AF3_FORK")) : (ccMajor() == 12 || hopperKernels()) ? 3 : 0;
   // (only in the captured step: the eager first one times its GEMM kernels, alone on the card)
   const bool sideOk = sideForCapture(forkOn != 0 && DIFF_HALF && !tok && !needTap && sh::DLO < 0);
   const bool fork = (forkOn & 1) && sideOk;

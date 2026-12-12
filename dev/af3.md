@@ -3129,3 +3129,9 @@ product beside the gate / value one, three stages for four (208 KB). Boltz-2's d
 the GEMM path: pLDDT -0.04 mean (-0.12 to +0.01; the exact arm is +-0.09 from either), crystal RMSD within 0.07 A at every
 seed, same-seed 0.05-0.68 A (Boltz-2 on this target moves that much under any rounding change). af3 and af2 gates
 unmoved; sm_80 and sm_75 compile. `AF3_AFFN90_UP=0` keeps the GEMMs for these models.
+
+**The denoiser step on two streams (2026-12-12; the RTX PRO 6000 agent's de6ba60, on by default on Hopper too).** Folds
+byte-identical (AlphaFold 3, Chai-1, Boltz-2, Protenix-2 on 5CAJ with its alignment). The diffusion on this card: Chai-1
+152.9 -> 129.7 ms at 256 tokens (-15%) and 200.7 -> 177.9 at 512 (-11%) - its no-residual blocks are the form that forks
+most; Boltz-2 and Protenix-2 -0.5%; AlphaFold 3 level (196.7 / 197.5, 252.6 / 253.5). `AF3_FORK=0..3` chooses the forms.
+af3 and af2 gates unmoved, served arms included.

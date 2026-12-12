@@ -1111,3 +1111,9 @@ is level at 128 and 256. Off them the f16 product it replaces is cuBLASLt's slow
 102.5 -> 101.3 ms at 195 residues, 109.5 -> 108.3 at 261, 113.6 -> 112.7 at 300, 117.8 -> 117.0 at 350 (two runs each); level
 at 128, 150, 230 and 256. 5CAJ (261, so newly on it) over six seeds: 0.03-0.06 A from the build before, 0.10-0.17 A from
 `--no-fp8` where it was 0.09-0.17, pLDDT 90.54-90.56. The gate passes unmoved. `EF2_UP8_MIN` moves the floor.
+
+**The sampler step on two streams (2026-12-12; the RTX PRO 6000 agent's de6ba60, on by default here too).** Not a kernel:
+the parts of a step that do not read each other's output run on a second stream, forked and joined by events inside
+the captured graph. Folds byte-identical. This card's sampler: 92.6 -> 87.2 ms at 128 residues (-5.8%), 108.3 -> 104.6 at
+261, 130.1 -> 124.8 at 512 (-4.1%), 192.6 -> 186.8 at 1,024. `EF2_FORK=0` for one stream. The gate passes unmoved, the
+resident-server arm included.
