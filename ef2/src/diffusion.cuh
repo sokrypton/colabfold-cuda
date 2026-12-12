@@ -581,9 +581,11 @@ __global__ void buildAdaOutWeightsK(const void* const* __restrict__ ptrs, half* 
 
 // Fused LayerNorm(single) + stepNorm + raw half copy for C == 768 (1 warp per row):
 // writes snH [T, 768], snStepH [T, 768], singleH [T, 768] (only 3 copies instead of 26).
+// (E8: also the first copy at x s0 and the raw one at x s2 as e4m3 bytes, [2][T][768] - the FP8 conditioning products' operands)
+template <bool E8 = false>
 __global__ void __launch_bounds__(256, 2)
 singlePrep3HK(const float* __restrict__ single, const float* __restrict__ stepScale,
-              const float* __restrict__ stepOffset, half* __restrict__ outH, int T) {
+              const float* __restrict__ stepOffset, half* __restrict__ outH, int T, uint8_t* __restrict__ out8 = nullptr, float s0 = 0.f, float s2 = 0.f) {
   int row = blockIdx.x * 8 + (threadIdx.x >> 5);
   if (row >= T) return;
   int lane = threadIdx.x & 31;
@@ -602,6 +604,10 @@ singlePrep3HK(const float* __restrict__ single, const float* __restrict__ stepSc
     __half2 h0 = __floats2half2_rn(v.x, v.y);
     __half2 h1 = __floats2half2_rn(v.z, v.w);
     rawDst4[idx] = make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
+    if constexpr (E8) {
+      const __nv_fp8x2_e4m3 e0(make_float2(v.x * s2, v.y * s2)), e1(make_float2(v.z * s2, v.w * s2));
+      reinterpret_cast<uint32_t*>(out8 + (size_t)(T + row) * 768)[idx] = (uint32_t)(*reinterpret_cast<const uint16_t*>(&e0)) | ((uint32_t)(*reinterpret_cast<const uint16_t*>(&e1)) << 16);
+    }
   }
   #pragma unroll
   for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(~0u, s, off);
@@ -626,6 +632,10 @@ singlePrep3HK(const float* __restrict__ single, const float* __restrict__ stepSc
     __half2 nh0 = __floats2half2_rn(n0, n1);
     __half2 nh1 = __floats2half2_rn(n2, n3);
     snDst4[idx] = make_uint2(*reinterpret_cast<const unsigned*>(&nh0), *reinterpret_cast<const unsigned*>(&nh1));
+    if constexpr (E8) {
+      const __nv_fp8x2_e4m3 e0(make_float2(n0 * s0, n1 * s0)), e1(make_float2(n2 * s0, n3 * s0));
+      reinterpret_cast<uint32_t*>(out8 + (size_t)row * 768)[idx] = (uint32_t)(*reinterpret_cast<const uint16_t*>(&e0)) | ((uint32_t)(*reinterpret_cast<const uint16_t*>(&e1)) << 16);
+    }
     float4 sc = __ldg(stepSc4 + idx);
     float4 of = __ldg(stepOf4 + idx);
     __half2 sh0 = __floats2half2_rn(n0 * sc.x + of.x, n1 * sc.y + of.y);
@@ -865,7 +875,51 @@ inline void singleProjections(const Denoiser& d) {
   int T = d.T, C = d.Ct, n = 2 * d.tokenBlocks;
   const float one = 1.f, zero = 0.f;
   if (GEMM16 && C == 768 && d.wAda && d.wOut) {
-    singlePrep3HK<<<(unsigned)((T + 7) / 8), 256, 0, STREAM>>>(
+    // (a Hopper card's FP8 forms: the step's two conditioning products - every block's adaLN parameters, 768 -> 36,864 and
+    // 18,432 columns, the largest GEMMs of a step - as e4m3 GEMMs. The normed copy at x4; the raw single at a scale from its
+    // own range, measured at the fold's first (eager) step with a factor of eight to spare. OFF unless EF2_COND8=1: the sampler
+    // is 1.6-2.5% faster with it and pLDDT does not move, but the same seed's structure does - 0.15 A on 5CAJ where the other
+    // 8-bit forms are 0.05 - and three gate cases cross their tolerance (6mrr 1.578 -> 1.671 A))
+    static const bool c8on = fp8TriHopper() && getenv("EF2_COND8") && atoi(getenv("EF2_COND8"));
+    if (c8on && gHalf(d) && T >= 64) {
+      static std::map<const half*, std::pair<uint8_t*, float>> packed8;
+      static std::map<const half*, float> rawScale;
+      static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); rawScale.clear(); }), true);
+      (void)hook;
+      auto pack = [&](const half* w, int N) -> std::pair<uint8_t*, float>& {
+        auto& w8 = packed8[w];
+        if (!w8.first) {                                   // [N (n)][C (k)] e4m3 at a power of two
+          const half* km = tri90::transposed(w, C, N);
+          const size_t e = (size_t)N * C;
+          const float mx = tri90::absMaxH(km, e);
+          w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+          w8.first = wpool<uint8_t>(e);
+          tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
+        }
+        return w8;
+      };
+      float& s2 = rawScale[d.wAda];
+      cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+      CK(cudaStreamIsCapturing(STREAM, &cap));
+      if (s2 == 0.f && cap == cudaStreamCaptureStatusNone) {
+        singlePrep3HK<false><<<(unsigned)((T + 7) / 8), 256, 0, STREAM>>>(
+            d.single, F("diffusion/stepNorm/scale"), F("diffusion/stepNorm/offset"), d.snScaledH, T);
+        const float mx = tri90::absMaxH(d.snScaledH + (size_t)2 * T * C, (size_t)T * C);
+        s2 = mx > 0 ? exp2f(floorf(log2f(56.f / mx))) : 1.f;
+        pack(d.wAda, 2 * n * C); pack(d.wOut, n * C);
+      }
+      if (s2 > 0.f) {
+        auto& wa = pack(d.wAda, 2 * n * C); auto& wo = pack(d.wOut, n * C);
+        uint8_t* c8 = scratch<uint8_t>("dn.cond8", (size_t)2 * T * C);
+        singlePrep3HK<true><<<(unsigned)((T + 7) / 8), 256, 0, STREAM>>>(
+            d.single, F("diffusion/stepNorm/scale"), F("diffusion/stepNorm/offset"), d.snScaledH, T, c8, 4.f, s2);
+        half* gh = reinterpret_cast<half*>(d.G);
+        fp8GemmTN(2 * n * C, T, C, 1.f / (4.f * wa.second), wa.first, C, 0, c8, C, 0, gh, d.entries * C, 0, 1, CUDA_R_16F);
+        fp8GemmTN(n * C, T, C, 1.f / (s2 * wo.second), wo.first, C, 0, c8 + (size_t)T * C, C, 0, gh + (size_t)2 * n * C, d.entries * C, 0, 1, CUDA_R_16F);
+        return;
+      }
+    }
+    singlePrep3HK<false><<<(unsigned)((T + 7) / 8), 256, 0, STREAM>>>(
         d.single, F("diffusion/stepNorm/scale"), F("diffusion/stepNorm/offset"), d.snScaledH, T);
     if (gHalf(d)) {
       half* gh = reinterpret_cast<half*>(d.G);

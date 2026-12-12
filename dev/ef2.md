@@ -995,3 +995,11 @@ forms are on (`swigluRowsHK<true>`, cuBLASLt; `EF2_DOWN8=0` for f16): six seeds 
 against `--no-fp8` 0.10 A / -0.04; the two-barnase pair 75.93 / 76.20 for 75.95 / 76.17 and the real pair 94.56 unchanged;
 the gate passes unmoved. The sampler 101.1 -> 99.2 ms at 128 residues, 112.4 -> 111.2 at 256, 145.2 -> 142.3 at 512, 211.6 ->
 210.3 at 1,024. Small - and the fourth time a clipped 8-bit operand passed for something else.
+
+**Built, opt-in (`EF2_COND8=1`): the sampler's two per-step conditioning products as FP8 GEMMs** (768 -> 36,864 and 18,432
+columns: every token block's adaLN parameters; `singlePrep3HK<true>` writes both operands e4m3 beside its f16 copies, the
+raw single at a scale taken from its range at the fold's first step). The sampler 99.2 -> 97.6 ms at 128 residues, 111.3 ->
+108.7 at 256, 142.9 -> 140.2 at 512, 210.0 -> 204.7 at 1,024. pLDDT does not move (5CAJ +0.03 over six seeds; the two-barnase
+pair 75.85 / 76.08 for 75.93 / 76.20; the real pair 94.59), but the same seed's structure moves 0.15 A where every other
+8-bit form here moves 0.05, and the gate's 6mrr goes 1.578 -> 1.671 A with two more cases past tolerance. The conditioning
+feeds every block's normalisation, and the sampler amplifies it. Off by default.
