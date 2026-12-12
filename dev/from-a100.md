@@ -646,3 +646,11 @@ GH200, H100: portable and byte-identical like the sampler fork; the same two lin
   busy (language model 7.2 ms, trunk 149, sampler 194, confidence 8.9). The trunk's +6% at 257 residues is the bf16
   contraction's padded 272 (50 -> 65 us a call, 444 calls); a 256 core plus strips or a rank-16 K tail costs what it
   saves, and s8 operands for it are the dead end already recorded above.
+
+- **The confidence head's Pairformer takes the same single-track fork** (`ST_FORK` around its block loop, confidence.cuh):
+  a little - AlphaFold 3's confidence 2.2 -> 2.0 ms at 128 tokens, 6.8 -> 6.6 at 261; Boltz-2's 4.0 -> 3.6, 12.7 -> 12.3;
+  level at 512. Outputs byte-identical (coordinates and confidence); af3 gate 52 of 52, served arms pass.
+- **The MSA block's row track beside its pair updates: measured, not built.** With 5CAJ's alignment AlphaFold 3's MSA
+  transition is ~2 ms of the trunk (1,024 rows); Protenix-2's is ~29 ms (7,842 rows) but is a card-filling GEMM whose
+  scratch is in shared slots - two saturating loads side by side win nothing, and Boltz-2's order (attention,
+  transition, then the outer product) leaves nothing independent of the pair.

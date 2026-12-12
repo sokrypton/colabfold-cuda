@@ -2526,6 +2526,7 @@ inline cudaEvent_t stEvent(int k) {
   if (!ev[k]) CK(cudaEventCreateWithFlags(&ev[k], cudaEventDisableTiming));
   return ev[k];
 }
+inline bool stForkCard() { return ccMajor() == 8 || ccMajor() == 12; }      // (measured on an A100; the samplers' rule)
 inline void singleTrackJoin() {
   if (ST_PENDING) CK(cudaStreamWaitEvent(STREAM, stEvent(1), 0));
   ST_PENDING = false;
@@ -2907,7 +2908,7 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
     onSeam("single", t.single, (size_t)t.n * t.Cs);
     return;
   }
-  ST_FORK = !sharded(t) && (ccMajor() == 8 || ccMajor() == 12);
+  ST_FORK = !sharded(t) && stForkCard();
   for (int k = 0; k < blocks_; ++k) pairformerBlock<T>(t, k);
   ST_FORK = false; singleTrackJoin();
   PAIR16 = false;

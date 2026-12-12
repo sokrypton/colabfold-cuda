@@ -691,9 +691,11 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   {
   Pair16Scope scope(p16);
   if (p16 && !CONF_HALF) { fprintf(stderr, "a bf16 confidence pair wants the f16 head (--fast)\n"); lfExit(1); }
+  ST_FORK = stForkCard();        // (each block's single track beside the next block's pair updates: trunk.cuh)
   for (int k = 0; k < nb; ++k)
     if (CONF_HALF) pairformerBlockAt<half>(pair, single, pairMask, seqMask, n, C, Cs, P + ".blocks." + std::to_string(k), swap, divide);
     else pairformerBlockAt<float>(pair, single, pairMask, seqMask, n, C, Cs, P + ".blocks." + std::to_string(k), swap, divide);
+  ST_FORK = false; singleTrackJoin();
   }
   // on a card short of room the stack's scratch goes before the heads allocate theirs, so the two peak
   // apart rather than together
