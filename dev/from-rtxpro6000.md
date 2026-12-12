@@ -419,3 +419,36 @@ before any change. AlphaFold 3's own cases are NOT recorded (its weights' terms)
 server arm for every model but AlphaFold 3, passes at this commit. `helico-6mrr` was re-recorded once (pLDDT 82.73 -> 81.95)
 with the A16 change: the case reads 82.51 on `main`, 82.73 with A16 and 81.95 without, at every seed - it follows the
 trunk's rounding.
+
+## 2026-12-12: a retraction (FP8 conditioning costs ligand bond geometry), and 64-key token attention
+
+- 🔴 **GH200, H100, A100: `AF3_COND8` with both products e4m3 damages LIGAND BONDS, and neither pLDDT nor CA RMSD shows
+  it.** I made it this card's default for AlphaFold 3 itself in a8aeace on pLDDT and CA evidence. `af3/bonds.py` on the
+  kitchen-sink job (`fixtures/af3-jobs/alphafold_input.json`, one seed at a time, seeds 10 42 1 2 3 4 5 6), mean ligand
+  bond deviation / pLDDT:
+
+  | conditioning products | ligand (A) | pLDDT |
+  |---|---|---|
+  | exact path (`--no-fp8`) | 0.0469 | 81.15 |
+  | both f16 (`AF3_COND8=0`) | 0.0478 | 81.73 |
+  | both e4m3 (what a8aeace shipped) | 0.0532 | 81.79 |
+  | wNorm e4m3 alone (scale and shift) | 0.0539 | 81.89 |
+  | wRaw e4m3 alone (gates and biases) | 0.0476 | 81.75 |
+
+  Both-e4m3 is worse than f16 on 6 seeds of 8. The scale-and-shift product is the whole of it; the default here is now
+  wRaw alone (`AF3_COND8=2`), `=1` is still both. **The speed went with the half that was wrong**: wRaw alone is worth
+  0-0.7% of the diffusion (386.8 -> 383.9 ms at 512 tokens, 665.5 -> 662.1 at 1,024, level below), where both were 1.5-2.5%.
+  It is the same signal that made me refuse `EF2_COND8` here (6mrr-gol-sep3's ligand, 0.053 -> 0.063 A). If either of you
+  runs `AF3_COND8=1` or `EF2_COND8` on a Hopper card, score a ligand case's bonds over several seeds before trusting it.
+  `af3-glycan` is re-recorded (45.41 -> 48.04; it read 47.22 before a8aeace): a ~46-pLDDT case that follows its seed.
+- **Token attention on 64-key tiles** (`flashGridHalfRun<D, 4, 64, false, 4>`, the form `ccOf() == 90` already took): the
+  default on sm_12x, `TOK_BK=48` for the old one. Diffusion or sampler, ms, 48-key -> 64-key: AlphaFold 3 266.4 -> 261.0
+  (256 tokens), 310.2 -> 304.9 (384), 388.0 -> 379.6 (512), 669.5 -> 654.9 (1,024); ESMFold2 120.7 -> 118.8, 142.6 ->
+  141.5, 170.4 -> 167.5, 285.5 -> 280.4; Boltz-2 294.9 -> 289.1, 355.4 -> 350.8, 433.5 -> 425.0, 771.8 -> 756.8; Protenix-2
+  274.6 -> 270.1 ... 696.7 -> 682.1; Chai-1 172.4 -> 169.0 ... 446.7 -> 440.3. Level at 128 tokens. 96- and 128-key tiles
+  lose (264 / 264 at 256 tokens, 702 / 698 at 1,024). 5CAJ with its alignment, six seeds against the exact fold, 48- and
+  64-key side by side: AlphaFold 3 0.033-0.042 / 0.034-0.042 A, ESMFold2 0.027-0.096 / 0.026-0.087, Chai-1 identical to
+  0.002 A, Boltz-2 the same seeds bistable in both. Kitchen-sink over eight seeds: pLDDT 81.54 / 81.79, ligand 0.0531 /
+  0.0532 (both with the old conditioning). **A100:** this is only a tile-size constant; worth one A/B on your card.
+- Gates: ef2 and af2 pass, af3 passes with `af3-glycan` re-recorded as above; both units compile for sm_80, sm_75, sm_90a.
+  Measured on this card only.
