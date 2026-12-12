@@ -32,11 +32,12 @@ __global__ void msaEmbedEf2K(const int* rows, const float* del, const float* mas
   m[t] = v + fromInputs[(size_t)token * C + c];
 }
 // x [rows][a | b] (2H) times the row's mask, split into a [rows][H] and b [rows][H]
-__global__ void opmSplitK(const float* x, const float* mask, float* a, float* b, size_t rows, int Hh) {
+// (a, b in f16: the product's operands on the f16 tensor-core kernel, its sum over the alignment and P f32)
+__global__ void opmSplitK(const float* x, const float* mask, half* a, half* b, size_t rows, int Hh) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * Hh) return;
   size_t r = t / Hh; int c = (int)(t % Hh); float k = mask[r];
-  a[t] = x[r * 2 * Hh + c] * k; b[t] = x[r * 2 * Hh + Hh + c] * k;
+  a[t] = __float2half(x[r * 2 * Hh + c] * k); b[t] = __float2half(x[r * 2 * Hh + Hh + c] * k);
 }
 // P [(i, c)][(j, e)] -> Pp [(i, j)][(c, e)]
 __global__ void opmPermuteEf2K(const float* P, float* Pp, int bi, int T, int Hh) {
@@ -61,7 +62,7 @@ inline void msaOuterProductMean(float* pair, const float* m, const float* mask, 
   layerNorm(m, ln, rows, Cm, F(Bn + "normScale"), F(Bn + "normOffset"));
   float* x = scratch<float>("msa.opmx", rows * 2 * Hh);
   gemm(ln, F(Bn + "projection"), x, rows, Cm, 2 * Hh);
-  float* a = scratch<float>("msa.opma", rows * Hh); float* b = scratch<float>("msa.opmb", rows * Hh);
+  half* a = scratch<half>("msa.opma", rows * Hh); half* b = scratch<half>("msa.opmb", rows * Hh);
   opmSplitK<<<blocks(rows * Hh), 256, 0, STREAM>>>(x, mask, a, b, rows, Hh);
   const float one = 1.f, zero = 0.f;
   float* count = scratch<float>("msa.count", (size_t)T * T);      // count[i][j] = sum_s mask[s][i] mask[s][j]
@@ -74,8 +75,8 @@ inline void msaOuterProductMean(float* pair, const float* m, const float* mask, 
   for (int i0 = 0; i0 < T; i0 += Bi) {
     int bi = std::min(Bi, T - i0);
     // row-major P [(i, c)][(j, e)] = sum_s a[s, i, c] b[s, j, e]; col-major P^T = b (T*H x S) a_blk^T
-    CB(cublasSgemm(H, CUBLAS_OP_N, CUBLAS_OP_T, T * Hh, bi * Hh, S, &one, b, T * Hh, a + (size_t)i0 * Hh, T * Hh, &zero,
-                   P, T * Hh));
+    CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_T, T * Hh, bi * Hh, S, &one, b, CUDA_R_16F, T * Hh, a + (size_t)i0 * Hh, CUDA_R_16F,
+                    T * Hh, &zero, P, CUDA_R_32F, T * Hh, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     opmPermuteEf2K<<<blocks((size_t)bi * T * Hh * Hh), 256, 0, STREAM>>>(P, Pp, bi, T, Hh);
     gemm(Pp, F(Bn + "output"), X, (size_t)bi * T, Hh * Hh, C);
     opmAddClampedK<<<blocks((size_t)bi * T * C), 256, 0, STREAM>>>(pair, X, F(Bn + "outputBias"), count, i0, bi, T, C);
