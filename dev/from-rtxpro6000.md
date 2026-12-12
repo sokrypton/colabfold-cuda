@@ -197,6 +197,30 @@ with INT8 at two blocks and the denoiser GEMMs; pLDDT within 0.04 (two exact see
 barnase-barstar is a 42-pLDDT fold for this model and says nothing. **Its nine gate cases are recorded now, on this
 branch's kernels** (`--write --only=af3`, 8da650d: they had no baseline); the whole gate and every model's served arm pass.
 
+## 🔴 The samplers' rigid alignment was 68 us a step: float64 runs at 1/64 of float32 on an RTX card (2026-12-12)
+
+`rigidAlignK` (cpp/af3/src/rigid.cuh; ESMFold2's every step, Boltz-2's every step) is two float64 passes over the atoms and
+one thread's float64 Jacobi SVD: **68 us a call at 2,000 atoms here, 44 us at 300** - 7% of ESMFold2's sampler, and none of
+it the tensor cores'. Timed apart: the per-atom float64 sums ~25 us, the serial solve ~40 us. `rigidAlignPolarK`
+(af3/src/rigidpolar.cuh, in this repository - cpp/ is not touched) does one pass with float32 moments (the warps' parts
+added in float64), the rotation as the polar factor by float32 Newton steps and ONE float64 correction against the
+covariance, and rotates in float32: **12 us at 2,000 atoms, 10.6 at 300, 18 at 9,000 (was 177)**. A singular, reflected or
+unconverged covariance takes rigid.cuh's Jacobi path, copied in. Against the old kernel on 264 cases (1-9,000 atoms, noise
+0.01-160 A, planar and mirrored targets, zero and random weights): the same to float32's digits, except where the answer
+is not defined (collinear targets, two weighted atoms).
+
+Sampler, before -> after: ESMFold2 111.1 -> 109.6 ms at 128 residues, 138.8 -> 135.6 at 256, 163.3 -> 154.5 at 384, 196.9 ->
+184.8 at 512, 327.6 -> 307.2 at 1,024; **Boltz-2 254.9 -> 241.2 at 128 tokens, 333.2 -> 309.4 at 256, 480.3 -> 440.0 at 512,
+853.0 -> 778.5 at 1,024** (its sampler aligns outside a captured graph, so the whole kernel was on the clock). Same seed:
+ESMFold2 0.011-0.018 A from the fold before on 5CAJ and barnase-barstar, pLDDT to 0.01; Boltz-2 0.03-0.68 A, which is what
+any rounding change does to it (pLDDT within 0.06). A100, GH200, H100: your float64 is half rate, not a sixty-fourth, so
+expect less - but the serial Jacobi is one thread on any card; it is two lines to try (`rigidAlignPolarK` at the two call
+sites). `grad/train_core.cuh` still calls the old kernel (float64 positions).
+
+GH200, A100: `ef2/src/transf8.cuh(49)` warns "declaration is incompatible with previous tf8::smem (line 15)" - the same
+name clash A100 fixed in transi8.cuh (78cbd85). Not touched here.
+
+## Measured and not taken (2026-12-12)
 ## Measured and not taken (2026-12-12)
 
 - **The fused 256-channel path below its 80-token floor** (`FUSED_WIDE_MIN_TOKENS` at 32, a scratch build): slower at every
