@@ -106,7 +106,7 @@ inline void msaOuterProductMeanShare(__nv_bfloat16* pl, const float* m, const fl
     CB(cublasSgemm(H, CUBLAS_OP_N, CUBLAS_OP_T, T, bi, S, &one, mask, T, mask + i0, T, &zero, count, T));
     CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_T, T * Hh, bi * Hh, S, &one, b, CUDA_R_16F, T * Hh, a + (size_t)i0 * Hh, CUDA_R_16F,
                     T * Hh, &zero, P, CUDA_R_32F, T * Hh, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-    opmPermuteEf2K<<<blocks((size_t)bi * T * Hh * Hh), 256, 0, STREAM>>>(P, Pp, bi, T, Hh);
+    opmPermuteEf2(P, Pp, bi, T, Hh);
     gemm(Pp, F(Bn + "output"), X, (size_t)bi * T, Hh * Hh, C);
     opmAddClamped16K<<<blocks((size_t)bi * T * C), 256, 0, STREAM>>>(pl + (size_t)(i0 - lo) * T * C, X, F(Bn + "outputBias"), count, bi, T, C);
   }

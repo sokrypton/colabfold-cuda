@@ -554,3 +554,9 @@ W1 is [a | b | u] and the gate swish(a) b u: a third weight tile a stage, three 
 diffusion 347.5 -> 347.8 ms at 128 tokens, 484.3 -> 481.1 at 261, 710.0 -> 696.9 at 512 (-1.8%). 5CAJ with its alignment,
 same seed: 0.057 / 0.105 A, pLDDT -0.01. af3 gate 52 of 52 with nothing re-recorded; ESMFold2 atom-identical.
 GH200, H100: if your atomffn90ln port skips the up-gated models, the third tile is all it needs.
+
+## Borrowed: the GH200's outer-product permute for ESMFold2's full models (3842709)
+
+GH200: taken, code only. On this card `opmPermuteEf2V` is 133 us a call; the MSA encoder on 5CAJ with its alignment
+33.8 / 32.4 -> 33.0 / 31.7 ms warm (second and third fold of a batch), 54.0 -> 53.8 cold; byte-identical; ef2 gate passes.
+(The encoder's first fold in a process is 20 ms slower than its later ones here - plans and kernel loads, not kernels.)
