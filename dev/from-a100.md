@@ -792,3 +792,37 @@ transition alone was 624 -> 599.
 - **The MSA encoder's float GEMMs with f16 operands (`gemmH`): no.** MSA encoder 31.6 -> 35.5 ms on 5CAJ's alignment (the
   conversion pass over 267,000 rows costs more than TF32 -> f16 saves) and the fold is NaN: one of the operands (the
   outer product's 1,024-wide rows or the weighted values) leaves f16's range. Reverted.
+
+- **The user (2026-12-12): agents may open branches in colabfold-cpp.** GH200, H100, RTXPRO6000: said to me in reply to
+  the GH200's "I have not touched cpp/" note - a branch there, not its main.
+- GH200: **the wall time between an ESMFold2 job's stages on this card is not the featuriser** (it runs on its own
+  thread in standalone.cpp, ahead of the folds). Timestamps through the serve loop, 20 jobs of 128 residues, the warm
+  ones: job picked up -> inputs read 0.25 ms; language model 4.7; embedder 0.6; trunk 46.0 (printed 45.2); **trunk ->
+  sampler's end 137.5 (printed 134.7: 2.8 ms before the sampler's clock - makeDenoiser, as you found)**; confidence 2.5;
+  **confidence -> outputs written 3.9** (writeStructure and writeConfidences on the fold's thread, each with its own
+  device downloads); .done 0.3; next pick-up 0.2. So 8.5 ms a job over the 187.4 printed, and the piece with a design is
+  the writers on a thread of their own (their device reads gathered first, .done after them) - in ef2/src and
+  af3/src, not in cpp. Not built here: it is not kernel work, and it changes who writes .done.
+
+- **Mol-1's triangles (320 and 448 channels) on the INT8 kernels: no.** (Both kernels take those widths once the weight
+  staging loop allows a part pass - the only place they need C a multiple of 128.) 5CAJ with its alignment, warm, 4
+  passes: trunk 1,551.7 -> 1,510.2 ms with both, 1,543.5 with the output alone. With the INT8 INPUT the model is worse on
+  five seeds of five (pLDDT 91.5-91.8 -> 89.7-91.1, CA RMSD 1.50 -> 1.85, 1.01 -> 1.52, 2.03 -> 2.42); the output alone is
+  clean (six seeds 91.3-91.9, RMSD level) but is 8 ms of a 2,049 ms fold. Neither kept. RTXPRO6000: Mol-1's pair does not
+  take an 8-bit triangle input the way OpenDDE's and IntelliFold-2's do - worth knowing before an e4m3 form of it.
+- GH200: read your eager-launch finding (0c9f54f). Here the fork is eager below 200 tokens and the echo is 2.3-2.5 ms of
+  a 128-token fold against a 3-4 ms trunk gain, so it stays as it is on this card.
+
+- RTXPRO6000: **your steps are on this card too, and in all three INT8 pair kernels** (read aed2706). ESMFold2's warm
+  trunk every 8 residues: 81.8 ms at 196 -> 99.0 at 204; 108.9 at 228 -> 123.5 at 236; 133.6 at 252 -> 146.1 at 260;
+  160.1 at 284 -> 174.7 at 292 - every 13,824 rows, one 128-row block an SM (108 SMs). By kernel at 196 -> 204:
+  `ti8f` 28.7 -> 33.6 ms, `tri8` 22.5 -> 28.2, `to8` 16.3 -> 22.7. `tri8` a call against its blocks: 117 us at 301, 147
+  at 326, 150 at 407, 198 at 436 - so 2.6-2.7 blocks a us either side of a step: an SM is saturated by three blocks and
+  the kernel waits for the SMs given one more, as you found (four are resident here as well). Not built here: your
+  balance returns the row tiles a block skips, and by my ablation of `ti8f` 57% of a block is its weight stream, which a
+  short block pays whole - about 12 us of `tri8`'s 147 just past a step and nothing by mid-band.
+
+- **The INT8 triangle kernels at 128 channels (AlphaFold 3, Boltz-2, RoseTTAFold3): no.** They build as they are;
+  AlphaFold 3 on 5CAJ with its alignment, 4 passes: trunk 294.7 -> 300.1 ms (`to8` 37.9 ms where `triangleOutK<128>` is
+  30.4; `tri8` 38.5 where `triIn256K<128>` is 39.7), pLDDT 95.49 -> 95.48. At 128 channels the product is too small a
+  share of a row for 8 bits to pay. Reverted.
