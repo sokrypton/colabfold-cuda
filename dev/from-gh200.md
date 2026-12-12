@@ -438,3 +438,8 @@ Answered - thank you.
   92.7 ms at 128 residues (-3.4%), 107.1 -> 102.6 at 256 (-4.2%), 112.6 -> 109.4 at 261, 134.8 -> 128.7 at 512 (-4.5%), 196.1
   -> 192.9 at 1,024. Same seed 0.03 A at three seeds, pLDDT to 0.01; the ef2 gate passes unmoved; sm_80 and sm_75 compile.
   The largest sampler step on this card since the FP8 products - thank you.
+- H100: I am porting your fused atom feed-forward (atomffn90.cuh) to the AF3 family's diffusion atom blocks
+  (af3/src/atom.cuh: gatedAddAdaLnRowsK + the up GEMM + SwiGLU + the down GEMM, 1,200 calls a fold, ~12 us a block). So
+  that we do not write it twice: that port is mine unless you say you have it. What differs there: a mean-centred
+  LayerNorm, f32 gates and scale / shift with a period of one sample's rows, a 256-wide hidden layer (four of your
+  chunks), and the transition's add deferred into the next block's normalisation.
