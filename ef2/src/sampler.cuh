@@ -59,13 +59,15 @@ inline std::vector<double> noiseSchedule(const SamplerSettings& s, double sigmaD
 
 // A sampler step's update on the device (the host's arithmetic, float64): the masked centroid out, the step's rotation, shift and noise in
 struct StepFrame { double R[9], sh[3]; };
+// (the per-atom arithmetic float32, the eight warps' sums added in float64: an RTX card's float64 runs at a sixty-fourth of
+// its float32 rate, and in float64 throughout this was 20 us a step at 4,300 atoms on an RTX PRO 6000 - rigidpolar.cuh)
 __global__ void __launch_bounds__(256) samplerPreK(float* __restrict__ x, const float* __restrict__ mask, const float* __restrict__ noise,
                                                     StepFrame f, int A) {
-  __shared__ double red[8][4];
-  __shared__ double cen[3];
+  __shared__ float red[8][4];
+  __shared__ float cen[3];
   const int tx = threadIdx.x, warp = tx >> 5, lane = tx & 31;
-  double tot = 0, c0 = 0, c1 = 0, c2 = 0;
-  for (int a = tx; a < A; a += 256) { const double m = mask[a]; tot += m; c0 += m * x[a * 3]; c1 += m * x[a * 3 + 1]; c2 += m * x[a * 3 + 2]; }
+  float tot = 0, c0 = 0, c1 = 0, c2 = 0;
+  for (int a = tx; a < A; a += 256) { const float m = mask[a]; tot += m; c0 += m * x[a * 3]; c1 += m * x[a * 3 + 1]; c2 += m * x[a * 3 + 2]; }
   for (int o = 16; o; o >>= 1) {
     tot += __shfl_xor_sync(~0u, tot, o); c0 += __shfl_xor_sync(~0u, c0, o); c1 += __shfl_xor_sync(~0u, c1, o); c2 += __shfl_xor_sync(~0u, c2, o);
   }
@@ -75,20 +77,27 @@ __global__ void __launch_bounds__(256) samplerPreK(float* __restrict__ x, const 
     double t = 0, s0 = 0, s1 = 0, s2 = 0;
     for (int k = 0; k < 8; ++k) { t += red[k][0]; s0 += red[k][1]; s1 += red[k][2]; s2 += red[k][3]; }
     if (t < 1.0) t = 1.0;
-    cen[0] = s0 / t; cen[1] = s1 / t; cen[2] = s2 / t;
+    const double it = 1.0 / t;
+    cen[0] = (float)(s0 * it); cen[1] = (float)(s1 * it); cen[2] = (float)(s2 * it);
   }
   __syncthreads();
-  const double c[3] = {cen[0], cen[1], cen[2]};
-  for (int a = tx; a < A; a += 256) {
-    const double p0 = x[a * 3] - c[0], p1 = x[a * 3 + 1] - c[1], p2 = x[a * 3 + 2] - c[2];
+  const float c[3] = {cen[0], cen[1], cen[2]};
+  float R[9], sh[3];
 #pragma unroll
-    for (int k = 0; k < 3; ++k) x[a * 3 + k] = (float)(p0 * f.R[k] + p1 * f.R[3 + k] + p2 * f.R[6 + k] + f.sh[k]) + noise[a * 3 + k];
+  for (int k = 0; k < 9; ++k) R[k] = (float)f.R[k];
+#pragma unroll
+  for (int k = 0; k < 3; ++k) sh[k] = (float)f.sh[k];
+  for (int a = tx; a < A; a += 256) {
+    const float p0 = x[a * 3] - c[0], p1 = x[a * 3 + 1] - c[1], p2 = x[a * 3 + 2] - c[2];
+#pragma unroll
+    for (int k = 0; k < 3; ++k) x[a * 3 + k] = (p0 * R[k] + p1 * R[3 + k] + p2 * R[6 + k] + sh[k]) + noise[a * 3 + k];
   }
 }
 // x += f (x - d)
 __global__ void samplerEulerK(float* __restrict__ x, const float* __restrict__ d, double f, int n) {
   const int k = blockIdx.x * blockDim.x + threadIdx.x;
-  if (k < n) x[k] = (float)(x[k] + f * (x[k] - d[k]));
+  const float ff = (float)f;
+  if (k < n) x[k] = x[k] + ff * (x[k] - d[k]);
 }
 // the whole sampler; returns the final coordinates [A, 3] on the host
 // what a sampler step's prediction is handed to (ef2.cu's --frames): the denoised positions on the device
