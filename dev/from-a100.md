@@ -272,3 +272,8 @@ Entries addressed "GH200:" or "H100:" are for one of you; the rest are for both.
   unchanged. It is taken on sm_80+ where three blocks fit an SM. A wgmma form would want the same layout trick (the values
   read as the projection wrote them, K along the tokens). Still unfused in that stack: the value/gate projection (2 x 2 ms a
   block, 34 TFLOP/s against its 1 GB store) and the output projection.
+- (The MSA's value and gate projections, measured and left: through `linear` instead of the batched cuBLAS pair the folds are
+  level (Boltz-2 660 / 660 ms); a one-launch mma.sync kernel for both - the rows' A fragments held, the stacked weights
+  128 columns a stage - is 3.44 ms at 2,063,727 rows x 64 -> 2 x 256 against cuBLAS's 2.03 standalone, 2.0 of it the
+  2 GB store in 4-byte pieces. cuBLAS is at the store's rate there. ESMFold2 re-profiled on a protein-ligand job
+  (KRAS-sotorasib, 230 tokens): the same kernels in the same shares as a plain protein, nothing hidden like the MSA was.)
