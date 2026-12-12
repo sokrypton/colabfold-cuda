@@ -550,6 +550,7 @@ struct Denoiser {
   float* sBase = nullptr;         // precomputed LN(s_inputs; sInputNorm) @ sProjection [T, Ct]
   float* encMod = nullptr;        // precomputed silu(c0) @ adaln for diffusionAtomEncoder blocks [atomBlocks, A, 6*Ca]
   float* decMod = nullptr;        // precomputed silu(c0) @ adaln for diffusionAtomDecoder blocks [atomBlocks, A, 6*Ca]
+  bool modHalf = false;           // encMod / decMod and atom attnOut / ffnDown stored in f16 (half the bytes -> fits in L2)
 };
 
 // Build folded wAda [Ct, 4*nb*Ct] (row r scaled by singleScale_{m/2}[r]) and stacked wOut [Ct, 2*nb*Ct].
@@ -748,8 +749,10 @@ inline Denoiser makeDenoiser(int T, int A, const float* zTrunk, const float* sIn
     d.sBase = dalloc((size_t)T * d.Ct);
     size_t acVec = (Ca & 3) == 0 ? (size_t)A * (Ca >> 2) : (size_t)A * Ca;
     size_t modStride = (size_t)A * 6 * Ca;
-    d.encMod = dalloc(ab * modStride);
-    d.decMod = dalloc(ab * modStride);
+    static const bool atomH = !(getenv("EF2_ATOM_H") && !atoi(getenv("EF2_ATOM_H")));
+    d.modHalf = GEMM16 && Ca == 128 && atomH;
+    d.encMod = dalloc(d.modHalf ? (ab * modStride + 1) / 2 : ab * modStride);
+    d.decMod = dalloc(d.modHalf ? (ab * modStride + 1) / 2 : ab * modStride);
     if (GEMM16) {
       float* sn = scratch<float>("dc.sn", (size_t)T * d.Si);
       layerNorm(sInputs, sn, T, d.Si, F("diffusion/sInputNorm/scale"), F("diffusion/sInputNorm/offset"));
@@ -757,8 +760,13 @@ inline Denoiser makeDenoiser(int T, int A, const float* zTrunk, const float* sIn
       half* sch = scratch<half>("atom.siluh", (size_t)A * Ca);
       siluK<half><<<blocks(acVec), 256, 0, STREAM>>>(d.atoms.c0, sch, (size_t)A * Ca);
       for (int b = 0; b < ab; ++b) {
-        gemmHPre(sch, Fh("diffusionAtomEncoder/blocks/" + std::to_string(b) + "/adaln"), d.encMod + b * modStride, A, Ca, 6 * Ca);
-        gemmHPre(sch, Fh("diffusionAtomDecoder/blocks/" + std::to_string(b) + "/adaln"), d.decMod + b * modStride, A, Ca, 6 * Ca);
+        if (d.modHalf) {
+          ltGemm(sch, Fh("diffusionAtomEncoder/blocks/" + std::to_string(b) + "/adaln"), reinterpret_cast<half*>(d.encMod) + b * modStride, true, A, Ca, 6 * Ca, nullptr, false, 0.f);
+          ltGemm(sch, Fh("diffusionAtomDecoder/blocks/" + std::to_string(b) + "/adaln"), reinterpret_cast<half*>(d.decMod) + b * modStride, true, A, Ca, 6 * Ca, nullptr, false, 0.f);
+        } else {
+          gemmHPre(sch, Fh("diffusionAtomEncoder/blocks/" + std::to_string(b) + "/adaln"), d.encMod + b * modStride, A, Ca, 6 * Ca);
+          gemmHPre(sch, Fh("diffusionAtomDecoder/blocks/" + std::to_string(b) + "/adaln"), d.decMod + b * modStride, A, Ca, 6 * Ca);
+        }
         for (const char* pfx : {"diffusionAtomEncoder/blocks/", "diffusionAtomDecoder/blocks/"}) {
           std::string B = std::string(pfx) + std::to_string(b) + "/";
           Wh(concatColumns("f/" + B + "qkvg~", Ca, {{"f/" + B + "qkv", 3 * Ca, false}, {"f/" + B + "attnGate", Ca, false}}));
@@ -846,9 +854,15 @@ inline Denoiser makeDenoiser(int T, int A, const float* zTrunk, const float* sIn
     gemmHPre(xh, Fh("diffusion/sTransitions/0/outProjection"), d.single, T, Hd, Ct, 1.f);
     gemmHPre(d.snScaledH, Fh("diffusionAtomDecoder/tokenToAtom"), d.G, T, Ct, Ca);
     gemmHPre(xh, Wh("f/diffusionAtomEncoder/blocks/0/qkvg~"), d.G, A, Ca, 4 * Ca);
-    gemmHPre(xh, Fh("diffusionAtomEncoder/blocks/0/attnOut"), d.G, A, Ca, Ca);
-    gemmHPre(xh, Fh("diffusionAtomEncoder/blocks/0/ffnUp"), d.G, A, Ca, 2 * Ah);
-    gemmHPre(xh, Fh("diffusionAtomEncoder/blocks/0/ffnDown"), d.G, A, Ah, Ca);
+    if (d.modHalf && (Ah & 7) == 0) {
+      ltGemm(xh, Fh("diffusionAtomEncoder/blocks/0/attnOut"), d.G, true, A, Ca, Ca, nullptr, false, 0.f);
+      gemmHPre(xh, Fh("diffusionAtomEncoder/blocks/0/ffnUp"), d.G, A, Ca, 2 * Ah);
+      ltGemm(xh, Fh("diffusionAtomEncoder/blocks/0/ffnDown"), d.G, true, A, Ah, Ca, nullptr, false, 0.f);
+    } else {
+      gemmHPre(xh, Fh("diffusionAtomEncoder/blocks/0/attnOut"), d.G, A, Ca, Ca);
+      gemmHPre(xh, Fh("diffusionAtomEncoder/blocks/0/ffnUp"), d.G, A, Ca, 2 * Ah);
+      gemmHPre(xh, Fh("diffusionAtomEncoder/blocks/0/ffnDown"), d.G, A, Ah, Ca);
+    }
   }
   d.level = dalloc(4);
   CK(cudaStreamSynchronize(STREAM));
@@ -1092,7 +1106,7 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
         fp8GemmTN(C, (int)T, Hd, 1.f / (dsc * w8.second), w8.first, Hd, 0, gh, Hd, 0, o, C, 0, 1, CUDA_R_16F);
         goto downDone;
       }
-      swigluRowsHK<false><<<blocks((size_t)T * (Hd >> 2)), 256, 0, STREAM>>>(wh, gh, T, Hd);
+      swigluRowsH8K<<<blocks((size_t)T * (Hd >> 3)), 256, 0, STREAM>>>(wh, gh, T, Hd);
     } else {
     gemmHPre(xh, Fh(B + "transition/swishWeights"), w, T, C, 2 * Hd);
     swigluK<half><<<blocks((Hd & 3) == 0 ? (size_t)T * (Hd >> 2) : (size_t)T * Hd), 256, 0, STREAM>>>(w, gh, T, Hd);
@@ -1185,7 +1199,7 @@ inline void denoiseAtLevel(const Denoiser& d, const float* xNoisy, float* xDenoi
   float* q = scratch<float>("dn.q", (size_t)A * Ca);
   gemm(r6, F("diffusionAtomEncoder/coordsLinear"), q, A, 6, Ca);
   addK<<<blocks((Ca & 3) == 0 ? (size_t)A * (Ca >> 2) : (size_t)A * Ca), 256, 0, STREAM>>>(q, d.atoms.c0, (size_t)A * Ca);
-  swaStack(ac, q, d.atoms.c0, "diffusionAtomEncoder", d.atomBlocks, DIFFUSION_HALF_WINDOW, d.encMod);
+  swaStack(ac, q, d.atoms.c0, "diffusionAtomEncoder", d.atomBlocks, DIFFUSION_HALF_WINDOW, d.encMod, d.modHalf);
   float* tok = scratch<float>("dn.tok", (size_t)A * Ct);
   float* st = scratch<float>("dn.st", (size_t)T * Ct);
   float* a = scratch<float>("dn.a", (size_t)T * Ct);
@@ -1220,7 +1234,7 @@ inline void denoiseAtLevel(const Denoiser& d, const float* xNoisy, float* xDenoi
     gemm(a, F("diffusionAtomDecoder/tokenToAtom"), pt, T, Ct, Ca);
   }
   gatherTokensK<<<blocks((Ca & 3) == 0 ? (size_t)A * (Ca >> 2) : (size_t)A * Ca), 256, 0, STREAM>>>(pt, Idev("atom_to_token"), ac.mask, q, A, Ca);
-  swaStack(ac, q, d.atoms.c0, "diffusionAtomDecoder", d.atomBlocks, DIFFUSION_HALF_WINDOW, d.decMod);
+  swaStack(ac, q, d.atoms.c0, "diffusionAtomDecoder", d.atomBlocks, DIFFUSION_HALF_WINDOW, d.decMod, d.modHalf);
   layerNorm(q, q, A, Ca, F("diffusionAtomDecoder/norm/scale"), F("diffusionAtomDecoder/norm/offset"));
   float* r = scratch<float>("dn.r", (size_t)A * 3);
   gemm(q, F("diffusionAtomDecoder/outputLinear"), r, A, Ca, 3);

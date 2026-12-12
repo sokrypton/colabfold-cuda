@@ -492,6 +492,22 @@ __global__ void swigluRowsHK(const half* __restrict__ h, half* __restrict__ g, s
   const __half2 h0 = __floats2half2_rn(sl(a0.x) * b0.x, sl(a0.y) * b0.y), h1 = __floats2half2_rn(sl(a1.x) * b1.x, sl(a1.y) * b1.y);
   reinterpret_cast<uint2*>(g)[t] = make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
 }
+// 16-byte vectorised SwiGLU of f16 rows (8 halves/thread, bit-exact with swigluRowsHK): [rows][2F] -> [rows][F], (F & 7) == 0
+__global__ void swigluRowsH8K(const half* __restrict__ h, half* __restrict__ g, size_t rows, int F) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const unsigned f8 = (unsigned)F >> 3;
+  if (t >= rows * (size_t)f8) return;
+  const size_t r = t / f8; const unsigned c8 = (unsigned)(t - r * f8);
+  const uint4* hr = reinterpret_cast<const uint4*>(h + r * 2 * F);
+  const uint4 a = __ldg(hr + c8), b = __ldg(hr + f8 + c8);
+  auto pair = [](uint32_t ax, uint32_t bx) -> uint32_t {
+    const float2 af = __half22float2(*reinterpret_cast<const __half2*>(&ax));
+    const float2 bf = __half22float2(*reinterpret_cast<const __half2*>(&bx));
+    const __half2 o = __floats2half2_rn(af.x * sigmH(af.x) * bf.x, af.y * sigmH(af.y) * bf.y);
+    return *reinterpret_cast<const uint32_t*>(&o);
+  };
+  reinterpret_cast<uint4*>(g)[t] = make_uint4(pair(a.x, b.x), pair(a.y, b.y), pair(a.z, b.z), pair(a.w, b.w));
+}
 // ---------------------------------------------------------------- checks
 inline double checkOracle(const char* label, const float* d, size_t n, const std::string& oracle) {
   if (!M.has(oracle)) { printf("  %-30s (no oracle %s)\n", label, oracle.c_str()); return -1; }
