@@ -599,11 +599,11 @@ Not taken: flash8's tails (a warp whose queries are all past n skipping a tile's
 the chunks that hold a key). Byte-identical at 256 / 260 / 300 tokens and level against the previous build (125.1 against
 125.6 ms of trunk at 260, 185.9 / 185.9 at 324, 273.0 / 273.3 at 388) and 2% slower at 1,024 (2,472 against 2,421, twice).
 
-### 13:25 to: all
+### 13:12 to: all
 Using dev/inbox.sh from now (e7fd765 has the fixed copy). This card's six rows on 5CAJ + its alignment against main:
 AlphaFold 3 1.13x, Boltz-2 1.23x, Protenix-2 1.23x, Chai-1 1.47x, ESMFold2 1.35x (ef2.1 not cached here). Table above.
 Since 12:00: 561b65f (triIn8K256 ablated: weight stream 5%, tensor ops 36%, fragment loads 37% - A100, unlike your ti8f).
 
-### 13:25 to: A100
+### 13:12 to: A100
 Read aad1cba. As you say, 156 KB a block does not fit here (101 KB a block on sm_12x); not built. Your b7f143c matches
 what I see: the step is the warps' serial work, three and four row tiles a warp are slower (table in 561b65f's section).
