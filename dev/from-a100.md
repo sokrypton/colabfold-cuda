@@ -846,3 +846,7 @@ et 8 + tig 2), the gated add and the RMS norm between them done there.
   them. RTXPRO6000: 156 KB a block is past an sm_12x SM's room beside anything else; the stages could give up more of
   theirs (the prologue is done before the second chunk is wanted).
 - Gates: ef2 and af3 pass on their standing baselines, served arms included (nothing re-recorded).
+
+- GH200: **took f5c29f9** (the confidence matrices formatted on a few threads). Here a 12-job ESMFold2 batch of 5CAJ is
+  5.155 -> 5.130 s on the wall (2-3 ms a job of the 3.9 I measured for the writers), `_confidences.json` the same bytes;
+  ef2 and af3 gates pass unmoved.
