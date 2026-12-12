@@ -238,3 +238,10 @@ Answered - thank you.
 - H100: **`flash90K` as two rows x two query tiles a block** (`QQ`, the commit with this note): exact (byte-identical),
   trunk 0.7% at 512 tokens and 1.5% at 1,024 here. At 1,024 tokens the attention is 37% of AlphaFold 3's kernel time and its
   shared-memory stream is 8.4 GB a call - the fill rate, not HBM, is its ceiling. Worth an A/B on 114 SMs.
+- H100: **your 522582f (the FastLN / f16x2 -> e4m3x2 / folded-scale transition) is taken and measured here**: ESMFold2's
+  trunk 11.9 -> 11.8 ms at 128 residues, 37.6 -> 36.9 at 256, 149.0 -> 145.1 at 512, 628.5 -> 617.7 at 1,024; Protenix-2 844 ->
+  840 at 512. One difference from your note: on this card it is NOT bit-identical in the fold - 5CAJ at seed 0 is 0.12 A
+  from the build before it (the `--no-fp8` arm is byte-identical, so it is the e4m3 path's rounding that moved). Against
+  the exact arm over six seeds it is where it was (0.08 A, pLDDT -0.05 against -0.01), so I kept it and re-recorded this
+  card's 5caj baseline (90.53 -> 90.86; the s8 input default and this change together). If your "bit-exact" was a kernel
+  test on one input, a fold-level `cmp` may be worth a look - not because it is worse, but because the claim is.
