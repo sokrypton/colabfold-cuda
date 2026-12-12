@@ -120,6 +120,18 @@ __global__ void packAtomQkvWK(const half* __restrict__ wqkvg, half* __restrict__
   out[t] = wqkvg[(size_t)k * 512 + ch * 128 + n];
 }
 
+// Pack W_up [128][2H] -> [nChunks][128 n][128 k] (used by af3/src/atomffn90ln.cuh)
+__global__ void packAtomFfnWUpK(const half* __restrict__ w, half* __restrict__ out, int H) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t tot = (size_t)2 * H * 128;
+  if (t >= tot) return;
+  const int k = (int)(t & 127);
+  const size_t q = t >> 7;
+  const int n = (int)(q & 127), ch = (int)(q >> 7);
+  const int srcCol = n < 64 ? (ch * 64 + n) : (H + ch * 64 + (n - 64));
+  out[t] = w[(size_t)k * (2 * H) + srcCol];
+}
+
 // Pack W_attnOut [128][128] (slice 0) + W_up [128][2H] (slices 1..nChunks: rows 0..63 gate, 64..127 val) -> [nChunks+1][128 n][128 k]
 __global__ void packAtomFfnWAttUpK(const half* __restrict__ wao, const half* __restrict__ wup, half* __restrict__ out, int H) {
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
