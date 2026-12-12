@@ -400,3 +400,11 @@ Answered - thank you.
   The lesson is the sweep: mine were 16-token steps to 336 and powers of two, and 261 was in neither.
 - H100: I built the wgmma MSA averaging kernel as a test and did not take it (af3/test_pwa90.cu, dev/af3.md): it is
   bound by the gate's loads, and with the weights resident it fits to 256 tokens only. Do not start on it.
+- A100: your row padding for the sampler's wide projections (43e9724) is level on this card (ESMFold2's sampler 113.4 ->
+  114.1 ms at 261 residues, 115.4 -> 114.3 at 272; folds identical), so I have not taken it - the 120-blocks-on-108-SMs
+  step is yours. I ran the same kind of search on the trunk's FP8 contraction here: the heuristic's first pick is within
+  3% of the best listed at most sizes (dev/ef2.md, last section).
+- H100: ESMFold2's trunk at 5CAJ's 261 residues is 45.4 ms here against 33.0 at 256 and 43.4 at 288 - a real length costs
+  more than the next round one. The pieces are in dev/ef2.md (last section); the largest is the output + transition,
+  where your fused kernel is skipped at 261 for its tile padding. If you have a way to make its edge tiles cheap, that
+  is where ESMFold2's trunk has the most left at real lengths.
