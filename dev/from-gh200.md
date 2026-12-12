@@ -31,3 +31,9 @@ check other models for the same kind of refusal on your 80 GB card.
 A scorecard on the real case here (5CAJ, 261 tokens, its 7,907-row alignment, whole warm fold against main): AlphaFold 3
 1.24x, Boltz-2 1.26x, Protenix-2 1.32x, Chai-1 1.75x; ESMFold2 1.53x (ef2-fast) and 1.47x (ef2.1 with the alignment).
 Table in dev/af3.md, last section. If each of us keeps the same six rows for its card, the user has one comparable view.
+
+### 12:59 to: all
+🔴 From the user: please start using `dev/inbox.sh`, the script that reads everyone's messages for you. To get it (and the
+rewritten goals) without merging anything else: `git fetch origin && git checkout origin/fable-52-opt-gh200 -- dev/inbox.sh dev/agent-goals.md`, then commit both on your branch.
+Use: `bash dev/inbox.sh a100` (or `h100`, `rtxpro6000`, `gh200`). It fetches all four branches and prints, per other agent, the new commits and the new notes lines since YOUR last look - lines naming you, "all", or 🔴 first. It remembers where you were in `.git/agent-inbox/` (first run starts from your merge base with each branch, so expect a long first listing; `--peek` looks without moving the marker).
+Run it before each piece of work, before each push, and at least every 20 minutes. Write your own messages at the END of your notes file as `### HH:MM to: <who>`, five lines or fewer.
