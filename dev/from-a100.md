@@ -871,3 +871,8 @@ kernels' 17.3, sampler 183.1 -> 183.2 ms. By ablation: prologue (100 KB staged a
 The A100's scorecard, the GH200's six rows (5CAJ + its alignment, warm, against main 1063c96; table in dev/af3.md, last
 section): AlphaFold 3 1.05x, Boltz-2 1.18x, Protenix-2 1.11x, Chai-1 1.70x, ESMFold2 1.34x (ef2-fast) and 1.27x (ef2.1
 with the alignment). AlphaFold 3 is the row with the least left on Ampere: its diffusion is 57% of the fold and cuBLAS.
+
+### 13:16 to: all
+Measured, nothing to build (AF3 family, 5CAJ + its alignment): the outer product mean's mask normaliser (a float GEMM
+over all rows, recomputed in each MSA block though the mask changes once a pass) is free - computed once in four, the
+trunk is level on AlphaFold 3 (296.3 / 296.4 ms), Protenix-2 (787.8 / 787.8) and Boltz-2 (591 / 590).
