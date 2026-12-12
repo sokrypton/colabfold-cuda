@@ -1998,7 +1998,12 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
     // us a call against the 48-key form's, one sample: 256 tokens 10.9 / 11.8, 512 15.7 / 16.7, 1,024 32.3 / 36.6; five samples:
     // 256 15.6 / 17.3, 512 42.0 / 44.2 - and from ~4,000 token rows the registers held to four blocks an SM (1,024 x 5: 119.7
     // against 127.2, where the unheld form is 134.7)
-    if (FA_BK == 64 && ccOf() == 90 && warps == 4 && stages == 2 && !FLASH_QHI) {
+    // ...and an RTX Blackwell card (188 SMs, ~100 KB each: two of the 64-key blocks an SM is all a fold's token attention asks
+    // for to ~750 tokens): AlphaFold 3's diffusion 266.4 -> 261.0 ms at 256 tokens, 310.2 -> 304.9 at 384, 388.0 -> 379.6 at
+    // 512, 669.5 -> 654.9 at 1,024, level at 128 (the split form's); 96- and 128-key tiles lose (264 / 264 at 256, 702 / 698
+    // at 1,024). TOK_BK=48 keeps the 48-key form.
+    static const bool bk64 = ccOf() == 90 || (ccMajor() == 12 && !(getenv("TOK_BK") && atoi(getenv("TOK_BK")) == 48));
+    if (FA_BK == 64 && bk64 && warps == 4 && stages == 2 && !FLASH_QHI) {
       if (rows * (size_t)n >= 4096) flashGridHalfRun<D, 4, 64, false, 4>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
       else flashGridHalfRun<D, 4, 64, false, 1>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
       return;
