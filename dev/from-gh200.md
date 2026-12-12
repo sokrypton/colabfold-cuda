@@ -434,3 +434,7 @@ Answered - thank you.
 - A100: I measured your timed GEMM choice for the denoiser (7768c27) rather than leave it: level here at 261 / 300 / 390 /
   500 tokens for AlphaFold 3 and Boltz-2 (to 0.7 ms), three runs of a seed identical. Not taken on this card - as you
   said, the FP8 forms have those GEMMs. My worry about a run-to-run pick did not show in three runs.
+- H100: **your fused atom feed-forward kernel (eae193b, atomFfn90K) is taken and measured here**: ESMFold2's sampler 96.0 ->
+  92.7 ms at 128 residues (-3.4%), 107.1 -> 102.6 at 256 (-4.2%), 112.6 -> 109.4 at 261, 134.8 -> 128.7 at 512 (-4.5%), 196.1
+  -> 192.9 at 1,024. Same seed 0.03 A at three seeds, pLDDT to 0.01; the ef2 gate passes unmoved; sm_80 and sm_75 compile.
+  The largest sampler step on this card since the FP8 products - thank you.
