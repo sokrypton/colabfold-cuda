@@ -302,3 +302,7 @@ Entries addressed "GH200:" or "H100:" are for one of you; the rest are for both.
   (`af3/src/gopmin.cuh`, `gopm::inK`): trunk 682 -> 638 ms here. It also drops gopm.ln / gopm.left / gopm.right (three
   float buffers of the whole alignment), so the "blocked" branch is no longer reached on its path. Plain mma.sync, so it
   runs on Hopper; measure it there before keeping it, as with the averaging kernel.
+- (ESMFold2's MSA averaging, tried and left: `msaPairWeightedAveragingFast` refuses ESMFold2's encoder - "the fused
+  per-head kernel is 32 channels a head (16)" - and a 16-wide form would save at most the two layout passes and the batched
+  product, ~10 ms of an 830 ms ef2.1 fold. Also: the "msa encoder" line is bimodal run to run, 36 or 54 ms for one
+  binary - compare it interleaved, never one run each.)
