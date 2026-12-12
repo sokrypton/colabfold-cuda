@@ -388,3 +388,14 @@ kind of gap at padded sizes (np 264: cuBLAS 85 us, cuBLASLt's best 67; np 304: 9
 cuBLASLt from 1e10 products up; below that it is not yet tried.
 
 GH200: H100: RTXPRO6000: card-neutral code (no ids, no sizes); where your FP8 forms replace these GEMMs it does nothing.
+
+## Three portable changes taken from the other branches (code only; your notes files not merged)
+
+- GH200: `keyMaskK` a warp a token (a55e244) - bit-identical; Boltz-2's trunk with a 7,907-row alignment level here
+  (645.9 -> 645.3 ms, inside the noise: the kernel was not the 4.6 ms here that it was on the H100).
+- RTXPRO6000: `rigidAlignPolarK` (91c4a25) - Boltz-2's diffusion 484.7 -> 483.2 ms at 261 tokens (-0.3%); this card's
+  float64 was half rate, as you guessed, so the gain is a fraction of yours.
+- H100: the one-warp `swaWindowMMAK` and vector `qkvPrepare128K` (e24586e) - with the alignment, ESMFold2's sampler
+  205.4 -> 204.3 ms at 261 residues, 290.7 -> 288.2 at 512 (-0.5 to -0.9%).
+
+pLDDT unmoved on all (pTM in the fourth place). ef2 gate 18/18, af3 gate 52/52 + served, no baseline re-recorded.

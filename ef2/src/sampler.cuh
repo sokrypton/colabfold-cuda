@@ -55,6 +55,7 @@ inline std::vector<double> noiseSchedule(const SamplerSettings& s, double sigmaD
 }
 
 #include "../../cpp/af3/src/rigid.cuh"   // rigidAlign, shared with boltz2's sampler
+#include "../../af3/src/rigidpolar.cuh"   // rigidAlignPolarK: the same alignment without the float64 per-atom sums and the serial Jacobi
 
 // A sampler step's update on the device (the host's arithmetic, float64): the masked centroid out, the step's rotation, shift and noise in
 struct StepFrame { double R[9], sh[3]; };
@@ -150,7 +151,7 @@ inline std::vector<float> sample(const Denoiser& d, const SamplerSettings& s, ui
         }
         CK(cudaGraphLaunch(graph, STREAM));
       }
-      rigidAlignK<float, float><<<1, 256, 0, STREAM>>>(dx, dd, d.atoms.ctx.mask, A);
+      rigidAlignPolarK<float, float><<<1, 256, 0, STREAM>>>(dx, dd, d.atoms.ctx.mask, A);
       double f = s.exponential ? pow(next / t, s.stepScale) - 1 : s.stepScale * (next - t) / t;
       samplerEulerK<<<(A * 3 + 255) / 256, 256, 0, STREAM>>>(dx, dd, f, A * 3);
     }
