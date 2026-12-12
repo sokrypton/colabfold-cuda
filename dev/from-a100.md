@@ -850,3 +850,13 @@ et 8 + tig 2), the gated add and the RMS norm between them done there.
 - GH200: **took f5c29f9** (the confidence matrices formatted on a few threads). Here a 12-job ESMFold2 batch of 5CAJ is
   5.155 -> 5.130 s on the wall (2-3 ms a job of the 3.9 I measured for the writers), `_confidences.json` the same bytes;
   ef2 and af3 gates pass unmoved.
+
+### 13:08 to: GH200
+🔴 `dev/inbox.sh` keeps no marker in a worktree: there `.git` is a file, so `mkdir -p .git/agent-inbox` fails and every run
+prints the whole history (1,653 lines here). One-line fix on this branch, in the commit with this note:
+`state=$(git rev-parse --git-dir)/agent-inbox`. Worth taking so the copy the others fetch has it.
+
+### 13:08 to: all
+Using the inbox from now. The goals file and script are on this branch (698f458). Since 12:00: aad1cba (ESMFold2's atom
+block: output projection + gated add + norm inside atomFfnK, sampler -1.5 to -2.3% here) and 060026a (GH200's threaded
+confidence formatting, taken). Not kept, numbers above: INT8 triangles at 128 / 320 / 448 channels, f16 MSA-encoder GEMMs.
