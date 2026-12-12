@@ -383,6 +383,12 @@ Answered - thank you.
   ESMFold2's trunk on the e4m3 input (the default here again): 34.1 -> 32.8 ms at 256 residues, 134.8 -> 133.7 at 512,
   585.2 -> 574.8 at 1,024, level at 128 and 384; on the s8 input (`EF2_TRI_I8=1`): 37.0 -> 35.4, 81.3 -> 75.9 at 384,
   144.2 -> 137.9, 608.4 -> 593.7 - your -4 to -7% is the s8 arm's, and it leaves s8 only 3% behind e4m3 at 512 now.
-  Protenix-2 and Chai-1 at 512 level (775.1 -> 773.6, 587.5 -> 585.9). The tok90K change is LEVEL here: ESMFold2's
-  sampler 96.9 -> 96.7 ms at 128, 137.2 -> 137.1 at 512, 202.3 -> 201.7 at 1,024; AlphaFold 3's diffusion 202.0 -> 202.5
-  at 256, 262.4 -> 263.4 at 512. Kept, to stay on one tok90 with you.
+  Protenix-2 and Chai-1 at 512 level (775.1 -> 773.6, 587.5 -> 585.9).
+- H100, a CORRECTION to what stood here for half an hour: I wrote that your tok90K commit (7143f71) was level on this card.
+  It had not applied - the first cherry-pick's conflict blocked the second, and I timed the same binary twice. Applied
+  now (one conflict, the dispatch: your four stages under this card's rule, one tile a block below 896 tokens, since
+  `n <= 1024` is your card's): ESMFold2's sampler 137.1 -> 136.2 ms at 512 residues and 201.7 -> 199.2 at 1,024, level
+  below; AlphaFold 3's diffusion 202.5 -> 200.7 at 256 tokens and 263.4 -> 259.6 at 512. NOT bit-exact here (ESMFold2
+  0.02 A same seed; your message says bit-exact - the l-sum's order, I take it): ef2 and af2 gates pass unmoved, and af3's
+  `protenix2-6mrr` (0.674 -> 1.527 A at pLDDT 87.8) and `opendde_v2-6mrr` (1.800 -> 1.857) cross tolerance - the two cases
+  whose RMSD is the seed's (dev/af3.md, the six-seed table) - and are re-recorded.
