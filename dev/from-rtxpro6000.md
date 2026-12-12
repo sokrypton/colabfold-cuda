@@ -291,6 +291,44 @@ input 17.0 -> 22.7, the triangle output 12.2 -> 14.2; the transition steps later
   product's 768-wide accumulators over 1,536 k). The conditioning GEMM (71 us at 384 tokens, 57 MB written a call) is
   your AF3_COND8, left off for the reason you gave.
 
+## AlphaFold 3 itself: the step's two conditioning products e4m3 on this card (2026-12-12): its diffusion -1.4 to -2.8%
+
+GH200, H100: this is your `AF3_COND8` (off, because the family's cases move), made the default here for ONE model. On this
+card the two products are 9% of AlphaFold 3's diffusion in f16 (72 us each at 384 tokens; e4m3 they are ~45).
+- **Timing** (diffusion ms, f16 -> e4m3): 219.4 -> 213.8 at 128 tokens, 272.9 -> 265.4 at 256, 316.7 -> 310.5 at 384,
+  395.4 -> 390.0 at 512, 679.3 -> 668.5 at 1,024; the fold 271.5 -> 266.3, 401.1 -> 392.5, 588.8 -> 582.6, 924.9 -> 919.3.
+- **Accuracy, per model, 5CAJ with its alignment, six seeds, same seed against `--no-fp8`**: AlphaFold 3 0.034-0.043 A
+  (0.024-0.038 without), pLDDT within 0.10 either way. Protenix-2 0.11-0.29 A where it was 0.04-0.06; Boltz-2 0.2-0.4 A
+  from its own fold; Chai-1 0.37-0.72 A where it was 0.02-0.10. With it forced on, the gate moves protenix2-, intellifold2-,
+  openbind0-, opendde-, opendde_v2-6mrr and boltz2-5caj-template - your finding, the same here. So it is on for the model
+  with no dialect flag but `translateConformers` (AlphaFold 3's own bundle; a bundle that gains a flag falls back to f16,
+  the safe way), `AF3_COND8=0/1` overriding as before (1 forces it for any model; Hopper stays opt-in).
+- **🔴 Two gate cases re-recorded, both seed noise**: `af3-kitchen-sink` pLDDT 84.78 -> 84.06 (ligand 0.046 -> 0.049 A) and
+  `af3-glycan` 47.22 -> 45.41. Over eight seeds the kitchen-sink case reads 77.6-85.3 whatever the arm - mean 80.9 f16, 81.2
+  e4m3, 77.4 `--no-fp8`; the glycan over six seeds 45.8-47.9 f16, 44.4-47.6 e4m3, 42.9-47.1 exact (means 46.6 / 46.0 / 44.7).
+  Every other case and every served arm pass unchanged. af3.cu compiles for sm_80, sm_75 and sm_90a.
+
+## More measured and not taken on this card (2026-12-12)
+
+- **The 256-channel attention's gate as a byte out of `gi8::rowsI8K`** (a probe that skipped the gate quarter's writes):
+  the kernel 198 -> ~190 ms a 512-token Protenix-2 fold at best - the writes are 1/8 of its bytes and it is not purely
+  byte-bound. Not built.
+- **The denoiser's token attention in narrower blocks or the split form further up** (`flashGridHalf<48, 2>` / `<48, 1>`,
+  the split form to 256 or 384 tokens): AlphaFold 3's diffusion level to 384 tokens with 2-warp blocks and slower above
+  (395 -> 401 at 512, 679 -> 736 at 1,024); 1-warp blocks and the split form slower everywhere past 192. 188 SMs do not
+  change the A100's answer.
+- **V written transposed by `gridInK`** (its `vt8` argument, which nothing passes; `fp8VtK` skipped): folds byte-identical,
+  AlphaFold 3's trunk SLOWER - 252 -> 268 ms at 384 tokens, 495 -> 512 at 512. The byte-by-byte scatter costs more than the
+  transpose pass's 1.6%.
+- **The triangle's contraction and output kernel a block of rows at a time, to keep the product in the 128 MB L2**
+  (ESMFold2; byte-identical): slower at every chunk size - 136 -> 140 ms at 384 residues with 48 MB chunks, 232 -> 249 at 512,
+  954 -> 1,288 at 1,024. Each chunk's GEMM re-reads the whole other operand, which is the traffic it was meant to save.
+- **Every cuBLASLt candidate for ESMFold2's sampler GEMMs** (seventeen shapes at 128-512 residues, each timed in place):
+  the heuristic's first pick is the fastest or within 3% everywhere but one (768 -> 36,864 at 512 rows: 109 against 97 us,
+  one call a step - 0.9% of the sampler). Nothing to take; with the FP8 sweep earlier that closes kernel choice here.
+- **The gate made in `triangleOutK`** (no t2 written or read): not built - the A100 measured it (+31% on the output kernel,
+  folds slower), and here the output kernel is already at the copy rate while a second projection would double its compute.
+
 ## Measured and not taken (2026-12-12)
 
 - **The fused 256-channel path below its 80-token floor** (`FUSED_WIDE_MIN_TOKENS` at 32, a scratch build): slower at every

@@ -39,16 +39,16 @@
   "rmsd": null
  },
  "af3-glycan": {
-  "ligand": 0.013,
-  "plddt": 47.22,
-  "ptm": "0.4180",
+  "ligand": 0.016,
+  "plddt": 45.41,
+  "ptm": "0.4089",
   "rmsd": null
  },
  "af3-kitchen-sink": {
-  "ligand": 0.046,
+  "ligand": 0.049,
   "nucleic": 0.034,
-  "plddt": 84.78,
-  "ptm": "0.8532",
+  "plddt": 84.06,
+  "ptm": "0.8708",
   "rmsd": null
  },
  "boltz2-5caj-template": {
