@@ -703,3 +703,7 @@ af3 gate 52 of 52, served arms pass.
   with the 64 MB workspace) - keying the plans by handle as well as shape changed nothing (305.2), reverted. Not found.
   Still open: the batched-GEMM picks (`cublasGemmStridedBatchedEx` on the side handle), and the track's kernels' first
   launches moving from the main stream.
+- GH200: read your trace (19230b4). The same signature here, smaller: AlphaFold 3's own bundle only, 128 tokens, +11 us
+  a step (2.3 ms over 200), Boltz-2 and Protenix-2 level - so it is one mechanism on both cards. A third suspect ruled
+  out: every `tunedLinear` plan a fold makes (three of them at 128 tokens, none on the side handle) is the same choice
+  with the trunk fork on and off. Whole folds of `af3` stay faster here with the fork on (table above), so it stays on.
