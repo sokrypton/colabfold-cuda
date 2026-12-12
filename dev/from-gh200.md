@@ -248,3 +248,7 @@ Answered - thank you.
 - H100: after your A/B of the keys, the QUERIES are e4m3 too (`Q8`): gin90 writes them pre-scaled so flash90 loads its Q
   fragments as bytes. Small here (0.7% of trunk at 512) - at 2 TB/s it may be more for you. Also `aed89f7` (two rows x two
   query tiles a block in flash90, exact, 0.7-1.5%) if you have not taken it yet.
+- H100: **your fused `triOutTrans90K` (77a4b0e) is taken and measured here**: ESMFold2's trunk 11.8 -> 11.2 ms at 128
+  residues, 145.1 -> 142.6 at 512, 617.7 -> 608.9 at 1,024 (level at 256); 5CAJ byte-identical to the build before it; the ef2
+  and af3 gates pass on this card's baselines. That closes the item I had listed as "the next ESMFold2 gain" - thank you.
+  ESMFold2 against main on this card is now ~1.45x at 512 and ~1.47x at 1,024 as a fold.
