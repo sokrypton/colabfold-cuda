@@ -588,7 +588,7 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
     if (M.has("g/condIndex")) {
       const int* ci = M.i("g/condIndex");
       naming.emit.assign((size_t)n, 1);
-      for (int i = 0; i < n; ++i) naming.emit[i] = ci[(size_t)i * 37 + 1] != 0;
+      for (int i = 0; i < n; ++i) naming.emit[i] = !rfd4p::tokenIsUnindexed(ci, i);
     }
     std::vector<int> crdSource, srcAt;
     rfd4p::Insertion proposed;   // the head's mapping as proposed, which the metrics count against
@@ -627,7 +627,7 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
         } else {
           // Upstream warns and writes the design without the motif's annotations; so does this.
           bool anyUnindexed = false;
-          for (int i = 0; i < n; ++i) anyUnindexed |= M.i("g/condIndex")[(size_t)i * 37 + 1] == 0;
+          for (int i = 0; i < n; ++i) anyUnindexed |= rfd4p::tokenIsUnindexed(M.i("g/condIndex"), i);
           if (anyUnindexed) {
             printf("  WARNING: the insertion head's mapping could not be applied to this design; "
                    "the unindexed motif is written without its annotations\n");
