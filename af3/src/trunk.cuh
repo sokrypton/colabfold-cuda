@@ -1493,8 +1493,9 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
 // P = LN(P; eps 0.1, scale, offset) over its G*K*K; pair += P Wout + b. f32 throughout: the sum grows with
 // the alignment's depth before the norm.
 // [S][n][G*K] * msaMask[S][n] -> [G][S][n][K] for both L and R in one pass
+// (Lg, Rg in f16: the product's operands, half the bytes of both and the f16 tensor-core kernel's rate)
 __global__ void groupMajorDualK(const float* __restrict__ L, const float* __restrict__ R, const float* __restrict__ mask,
-                                float* __restrict__ Lg, float* __restrict__ Rg, int S, int n, int G, int K) {
+                                half* __restrict__ Lg, half* __restrict__ Rg, int S, int n, int G, int K) {
   if ((K & 3) == 0) {
     int K4 = K >> 2;
     size_t t4 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -1507,10 +1508,9 @@ __global__ void groupMajorDualK(const float* __restrict__ L, const float* __rest
     size_t srcIdx4 = (sn * G + g) * K4 + k4;
     float4 lv = reinterpret_cast<const float4*>(L)[srcIdx4];
     float4 rv = reinterpret_cast<const float4*>(R)[srcIdx4];
-    lv.x *= m; lv.y *= m; lv.z *= m; lv.w *= m;
-    rv.x *= m; rv.y *= m; rv.z *= m; rv.w *= m;
-    reinterpret_cast<float4*>(Lg)[t4] = lv;
-    reinterpret_cast<float4*>(Rg)[t4] = rv;
+    struct H4 { half2 a, b; };
+    reinterpret_cast<H4*>(Lg)[t4] = H4{__floats2half2_rn(lv.x * m, lv.y * m), __floats2half2_rn(lv.z * m, lv.w * m)};
+    reinterpret_cast<H4*>(Rg)[t4] = H4{__floats2half2_rn(rv.x * m, rv.y * m), __floats2half2_rn(rv.z * m, rv.w * m)};
     return;
   }
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -1519,8 +1519,8 @@ __global__ void groupMajorDualK(const float* __restrict__ L, const float* __rest
   size_t sn = (size_t)s * n + i;
   float m = mask[sn];
   size_t srcIdx = (sn * G + g) * K + k;
-  Lg[t] = L[srcIdx] * m;
-  Rg[t] = R[srcIdx] * m;
+  Lg[t] = __float2half(L[srcIdx] * m);
+  Rg[t] = __float2half(R[srcIdx] * m);
 }
 // Pg [G][(i,k)][(j,l)] (bi query rows) -> out [(i,j)][(g,k,l)]
 __global__ void groupedPermuteK(const float* P, float* out, int bi, int n, int G, int K) {
@@ -1602,7 +1602,7 @@ __global__ void layerNormEpsK(float* x, int rows, int C, const float* scale, con
 // groupMajorDualK for rows [s0, s0 + sc) of an S-row alignment: L, R hold just those rows, Lg, Rg the whole group-major
 // [g][s][i][k] (groupedOuterProduct's blocked form)
 __global__ void groupMajorDualRowsK(const float* __restrict__ L, const float* __restrict__ R, const float* __restrict__ mask,
-                                    float* __restrict__ Lg, float* __restrict__ Rg, int s0, int sc, int S, int n, int G, int K) {
+                                    half* __restrict__ Lg, half* __restrict__ Rg, int s0, int sc, int S, int n, int G, int K) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)sc * n * G * K) return;
   int k = (int)(t % K); size_t r = t / K;
@@ -1611,7 +1611,7 @@ __global__ void groupMajorDualRowsK(const float* __restrict__ L, const float* __
   size_t sn = (size_t)(s0 + s) * n + i;
   float m = mask[sn];
   size_t dst = (((size_t)g * S + s0 + s) * n + i) * K + k;
-  Lg[dst] = L[t] * m; Rg[dst] = R[t] * m;
+  Lg[dst] = __float2half(L[t] * m); Rg[dst] = __float2half(R[t] * m);
 }
 inline void groupedOuterProduct(Trunk& t, const std::string& pre) {
   int n = t.n, S = t.S, Cm = t.Cm, C = t.C;
@@ -1620,8 +1620,8 @@ inline void groupedOuterProduct(Trunk& t, const std::string& pre) {
   // (its two whole group-major buffers a lever, so the MSA transition's whole-rows lever - decided after it in the first
   // block - leaves them their room: near the card's limit they are given back after each block, and on a 40 GB A100
   // chai-1's 9oeg (1,456 tokens, 10,000 rows) had the transition's 22 GB taken where the next block's gopm.rg wanted 3.73)
-  lever("gopm.whole", 2 * (size_t)t.Smax * n * O * sizeof(float), {"gopm.lg", "gopm.rg"});
-  float* Lg = scratch<float>("gopm.lg", rows * O); float* Rg = scratch<float>("gopm.rg", rows * O);
+  lever("gopm.whole", 2 * (size_t)t.Smax * n * O * sizeof(half), {"gopm.lg", "gopm.rg"});
+  half* Lg = scratch<half>("gopm.lg", rows * O); half* Rg = scratch<half>("gopm.rg", rows * O);
   // the LayerNorm and the two projections a block of rows at a time where the whole alignment's would not fit (chai-1
   // reads every row: at 11,431 rows and 839 tokens they were 7.4 GB beside the 4.9 GB the products need) - each row's own
   // arithmetic, so the same values either way
@@ -1646,11 +1646,11 @@ inline void groupedOuterProduct(Trunk& t, const std::string& pre) {
   for (int i0 = 0; i0 < n; i0 += Bi) {
     int bi = std::min(Bi, n - i0);
     // per group, row-major P_g [(i,k)][(j,l)] = sum_s L_g[s,i,k] R_g[s,j,l]: col-major P^T = R_g (n*K x S) L_blk^T
-    // (on the tensor cores as TF32 - the operands' mantissas rounded to 10 bits in the product, as f16 rows would be, the sum over
-    // the alignment and P in f32: cublasSgemm's plain FP32 kernel was 38% of chai-1's trunk at 7,907 rows)
-    CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_T, n * K, bi * K, S, &one, Rg, CUDA_R_32F, n * K, (long long)S * n * K,
-                                  Lg + (size_t)i0 * K, CUDA_R_32F, n * K, (long long)S * n * K, &zero, P, CUDA_R_32F, n * K,
-                                  (long long)bi * K * n * K, G, CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    // (f16 operands on the tensor cores, the sum over the alignment and P in f32: cublasSgemm's plain FP32 kernel was 38% of
+    // chai-1's trunk at 7,907 rows, TF32 over f32 operands 2.2x this one's time)
+    CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_T, n * K, bi * K, S, &one, Rg, CUDA_R_16F, n * K, (long long)S * n * K,
+                                  Lg + (size_t)i0 * K, CUDA_R_16F, n * K, (long long)S * n * K, &zero, P, CUDA_R_32F, n * K,
+                                  (long long)bi * K * n * K, G, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     if (G == 8 && K == 8) {
       groupedPermuteNormK<8><<<(unsigned)(((size_t)bi * n + 7) / 8), 256, 0, STREAM>>>(
         P, Pp, bi, n, W(pre + ".productNormScale"), W(pre + ".productNormOffset"), 0.1f);

@@ -290,3 +290,6 @@ Entries addressed "GH200:" or "H100:" are for one of you; the rest are for both.
   A100 sampler 156.1 -> 152.2 ms at 128 residues, 296.6 -> 290.5 at 512, 556.7 -> 541.2 at 1,024 (interleaved, three
   runs each). ef2 gate 18/18 on the unchanged baseline. One change: the `EF2_ATOM_H` getenv toggle is removed - the native
   ports read no environment variables; drop it on your side before the branches merge.
+- Both, RTXPRO6000: chai-1's grouped outer product a second step - f16 operands, f32 result, still one cuBLAS call
+  (`CUDA_R_16F` in, `CUDA_R_32F` out is accepted by `cublasGemmStridedBatchedEx`): trunk 723 -> 682 ms here, and gopm.lg /
+  gopm.rg are half the size, which is room near a card's limit (9oeg). Portable; same-seed check, since chai-1 is ungated.

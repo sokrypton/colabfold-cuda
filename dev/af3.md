@@ -3049,3 +3049,7 @@ streamed bias.
   f16 GEMM (275 ms a fold at 261 tokens) and the transposed gather. The tile's second 8 columns read as well, its trunk
   is 1,659 -> 1,564 ms (-5.7%, 5CAJ with its alignment, A100). Same seed 0.014 A all-atom, pLDDT 93.09 / 93.08. Gate 52/52
   unchanged. (OpenDDE's 384 with 12 heads and Mol-1's 448 / 320 stay on the GEMM: no INT8 form at those widths.)
+- **...and its operands in f16 (2026-12-12)**: the group-major L and R written as f16 (groupMajorDualK), the product
+  `cublasGemmStridedBatchedEx` with f16 operands and an f32 P - standalone 2.6 ms against TF32's 5.9 at 261 tokens x 7,907
+  rows, and the two whole buffers half their bytes (the "gopm.whole" lever with them). Chai-1's trunk 723 -> 682 ms (-5.7%;
+  1,047 before either step). Same seed 0.20 A all-atom from the FP32 fold, pLDDT 93.70 / 93.70. Gate 52/52 unchanged.
