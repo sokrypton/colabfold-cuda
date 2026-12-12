@@ -3240,3 +3240,23 @@ OpenBind-0 339.6 / 336.6, Chai-1 316.5 / 315.1; Helico and Protenix-2 level (Pro
 nothing below 200 tokens, where the pass is not captured either - the 14% of the trunk at 128 tokens that the eager fork
 showed is not available here at any price so far. Byte-identical (four models, 5CAJ with its alignment); af3 and af2
 gates and served arms unmoved. `AF3_ST_FORK=0` off; `AF3_ST_EAGER=1` the eager form, to reproduce the cost.
+
+## Protenix-2's and Chai-1's fall at 3,072 tokens: the fused attention input was refused short of room (2026-12-12)
+
+The H100 agent's observation: Protenix-2 is 1.50x of main at 2,048 tokens and 1.28x at 3,072. Here 1.52x and 1.31x (the
+fold 36.8 -> 24.2 s and 107.4 -> 82.2 s). The profile at 3,072 has no `gin256K`: 21,360 chunked `layerNormK` launches and
+8,016 f16 GEMMs in its place, and `flash90K` on its plain form (f16 keys and queries, no resident bias). The cause was
+one condition: `g256 = ... && !streamNorm`, and `streamNorm` is `shortPair` - the short-of-room paths, which a 256-channel
+pair takes from ~2,900 tokens on this card. But gin256 needs no normed copy at all and already takes its rows a chunk.
+With it allowed there (`AF3_G256_STREAM=0` for the old path):
+
+| 3,072 tokens | trunk | fold | against main |
+|---|---|---|---|
+| Protenix-2 | 78.8 -> 69.0 s (-12.4%) | 81.9 -> 72.0 s | 1.31x -> 1.49x |
+| Chai-1 | 49.5 -> 43.4 s (-12.3%) | 52.3 -> 46.0 s | |
+
+Checked where the models fold, with the short-of-room paths forced at 261 tokens (`AF3_TEST_SHORT_PAIR=1`, a test aid
+added with this): 5CAJ with its alignment, the short path with gin256 is 0.04-0.08 A from the ordinary path and 0.03-0.23
+A from the short path without it, pLDDT to 0.06 (Protenix-2 94.86 / 94.64, Chai-1 93.69 / 93.52); its trunk there is
+-8%. af3 and af2 gates unmoved. Still open at 3K: the FP8 contraction is 1.17 us a pair a call there against 0.77 at
+2,048 (cuBLASLt's tile; the padding table stops at 1,040).

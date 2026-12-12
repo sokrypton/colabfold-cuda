@@ -1768,6 +1768,7 @@ inline LF_TLS const char* MEM_PHASE = "setup";
 // measured 58.4 GB where 9oeg cold measures 73.3, took every short-of-room path, and folded pTM 0.5025 against 0.4711)
 inline LF_TLS size_t SHORT_PAIR_OWN = 0;
 inline bool shortPair(size_t pairs, int C) {
+  { static const bool forced = getenv("AF3_TEST_SHORT_PAIR") && atoi(getenv("AF3_TEST_SHORT_PAIR")); if (forced) return true; }     // (a test aid: every short-of-room path at any size)
   if (SHORT_PAIR_TIMES > 0) {
     size_t& own = SHORT_PAIR_OWN;
     if (!SHORT_PAIR_ROOM && !own) {

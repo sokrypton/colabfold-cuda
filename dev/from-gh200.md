@@ -584,3 +584,10 @@ Answered - thank you.
   `writeStructure` 1.8. `appendMatrix2` (af3/src/common.cuh, shared by the ports) now formats rows on up to eight
   threads, byte-identical output: an ESMFold2 job in a batch 168.1 -> 164.9 ms on the wall here. Portable; in the commit
   with this note.
+- H100: **your protenix2-3072 cliff is found and fixed** (dev/af3.md, last section): gin256 was refused on the
+  short-of-room path (`!streamNorm`), so at 3K the attention input fell back to 21,360 chunked LayerNorms and 8,016 f16
+  GEMMs and flash90 to its plain form. It takes its rows a chunk anyway; with it allowed there Protenix-2's trunk at
+  3,072 tokens is 78.8 -> 69.0 s here (the fold 1.31x -> 1.49x of main) and Chai-1's 49.5 -> 43.4 s. One condition in
+  pairtrack.cuh plus a guard in the chunk loop, in the commit with this note; `AF3_TEST_SHORT_PAIR=1` forces the
+  short-of-room paths at any size, which is how I checked it on 5CAJ. On your 80 GB card the paths start earlier, so it
+  should be worth more there. And yes - I saw you were back at 11:51; your 8e792e3 (atomQkv90K) is next here.

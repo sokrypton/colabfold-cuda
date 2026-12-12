@@ -2011,7 +2011,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   // (a Hopper card at 256 channels: gin256.cuh makes the bias and each chunk's q, k, v and gate from the pair itself - no normed
   // copy, no bias layout pass, no transposed gather, no GEMM)
   bool g256 = false;
-  if constexpr (std::is_same_v<T, half>) g256 = C == tri90::CZ && !streamNorm && !mg::splitting(pair) && tri90::gridIn256Use(4 * Wd, pairs, heads);
+  // (...short of room too: it needs no normed copy at all and already takes its rows a chunk, so the chunked LayerNorm and
+  // GEMM the short-of-room path ran instead - and the f16 keys and queries flash90 then had to take - were the whole of
+  // Protenix-2's fall from 1.52x of main at 2,048 tokens to 1.31x at 3,072 on a GH200. AF3_G256_STREAM=0 for that path)
+  static const bool g256Stream = !(getenv("AF3_G256_STREAM") && !atoi(getenv("AF3_G256_STREAM")));
+  if constexpr (std::is_same_v<T, half>) g256 = C == tri90::CZ && (!streamNorm || g256Stream) && !mg::splitting(pair) && tri90::gridIn256Use(4 * Wd, pairs, heads);
   T* norm = streamNorm || g256 ? nullptr : scratch<T>("grid.norm", pairs * C);
   float* raw = g256 ? nullptr : scratch<float>("grid.rawbias", pairs * heads);
   bool headMajor = false, normTransposed = false;
@@ -2062,7 +2066,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   for (size_t r0 = glo; r0 < (size_t)ghi; r0 += R) {
     size_t rows = std::min(R, (size_t)ghi - r0), prs = rows * n;
     const T* act = streamNorm || g256 ? nullptr : norm + r0 * n * C;
-    if (streamNorm) {
+    if (streamNorm && !g256) {
       T* g = scratch<T>("grid.act", prs * C);
       // (a bf16 pair's rows, or the column direction's gathered in the pair's own element - 2 bytes or 4 - and
       // normed by the kernel that reads that element)
