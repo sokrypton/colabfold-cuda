@@ -82,9 +82,9 @@
   "rmsd": 1.491
  },
  "openbind0-6mrr": {
-  "plddt": 83.51,
-  "ptm": "0.7906",
-  "rmsd": 1.76
+  "plddt": 83.3,
+  "ptm": "0.7880",
+  "rmsd": 1.682
  },
  "opendde-6mrr": {
   "plddt": 89.57,

@@ -3,24 +3,26 @@
 // f32 under the gate - for a grid whose rows are few (the samples) where flash90's are many.
 //
 // A block: one sample, one head, R query tiles of 64 SHARING the K and V tiles (flash90's rows share the bias tile; here every
-// warpgroup has a bias tile of its own). A 48-wide head has no swizzle of its own (96-byte rows), so K and V arrive as three
-// 16-channel planes of 32-byte rows under the 32B swizzle: Q K^T is three k-steps, one a plane, and P V three m64n16k16 a key chunk.
+// warpgroup has a bias tile of its own). A 48-wide head splits as 32 + 16 channels (64B + 32B swizzles): 4 TMA loads per key tile
+// instead of 6, Q K^T in three k-steps (two on desc64, one on desc32), P V in four m64n32k16 + four m64n16k16 (half the wgmmas),
+// and the row sum l in f32 ALU registers overlapped with P V (no mmaL or ONES buffer), freeing SMEM for NST = 4 stages.
 #pragma once
 #include "flash90.cuh"
 
 namespace tk90 {
 using namespace fl90;
-constexpr int D = 48, PL = BK * 16 * 2, KV_B = 3 * PL;        // a 16-channel plane 2 KB; a K or V tile three of them
+constexpr int D = 48, PL = BK * 16 * 2, PL32 = BK * 32 * 2, KV_B = 3 * PL;  // 32-ch plane 4 KB + 16-ch plane 2 KB = 6 KB
 template <int R, int NST> struct Lay {
-  static constexpr int STAGE = R * BIAS_B + 2 * KV_B;          // bias r ... | K planes | V planes
-  static constexpr int QG = R * 2 * KV_B;                      // an item's queries and gates: Q r, G r ... (96-byte rows, two slots)
-  static constexpr int ONES = NST * STAGE, QGS = ONES + 2048, YS = QGS + 2 * QG, BARS = YS + R * BQ * D * 2;
+  static constexpr int STAGE = R * BIAS_B + 2 * KV_B;                       // bias r ... | K (32+16) | V (32+16)
+  static constexpr int QG = R * 2 * KV_B;                                   // an item's queries and gates: Q r, G r ... (96-byte rows, two slots)
+  static constexpr int QGS = NST * STAGE, YS = QGS + 2 * QG, BARS = YS + R * BQ * D * 2;
   static constexpr int BYTES = BARS + (2 * NST + 4) * 8 + 1024;
   static constexpr int THREADS = R * 128 + 32;
 };
 
 struct Params {
-  CUtensorMap mq;            // qkvg f16 [rows][n][4W]: box {16, 64, 1}, 32B swizzle (a K or V plane)
+  CUtensorMap mq32;          // qkvg f16 [rows][n][4W]: box {32, 64, 1}, 64B swizzle (channels 0..31 of K or V)
+  CUtensorMap mq;            // qkvg f16 [rows][n][4W]: box {16, 64, 1}, 32B swizzle (channels 32..47 of K or V)
   CUtensorMap mb;            // bias f16 [heads][n][stride]: box {64, 64, 1}, 128B swizzle
   CUtensorMap mg;            // qkvg again, box {48, 64, 1} unswizzled: an item's q and gate tiles
   half* out; const float* qBias;
@@ -31,6 +33,15 @@ struct Params {
 // (set around a call by the caller that wants e4m3 out; RAN says the kernel took it)
 inline LF_TLS float TOK90_E8 = 0.f;
 inline LF_TLS bool TOK90_RAN = false;
+
+#if LF_FL90
+FL90_DEVI void wgWait1() { asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); }
+FL90_DEVI uint16_t pack_e4m3x2(float a, float b) {
+  uint16_t r;
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(r) : "f"(b), "f"(a));
+  return r;
+}
+#endif
 
 // (E8: the output e4m3 at p.e8 - a template parameter: tested at run time it cost every launch)
 template <int R, int NST, int MB, bool E8 = false>
@@ -50,10 +61,6 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
     for (int s = 0; s < NST; ++s) { barInit(full + s, 1); barInit(empty + s, 4 * R); }
     for (int s = 0; s < 2; ++s) { barInit(qFull + s, 1); barInit(qEmpty + s, 4 * R); }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
-  }
-  {
-    uint32_t* o = reinterpret_cast<uint32_t*>(smem + L::ONES);
-    for (int i = tid; i < 512; i += L::THREADS) o[i] = 0x3C003C00u;
   }
   __syncthreads();
   // a persistent block: work items blockIdx.x, + gridDim.x, ... - (sample, head, query group), the query group fastest
@@ -82,11 +89,10 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
           barExpect(full + s, L::STAGE);
 #pragma unroll
           for (int r = 0; r < R; ++r) tma3(st + r * BIAS_B, &p.mb, full + s, t * BK, (qg0 + r) * BQ, h);
-#pragma unroll
-          for (int c = 0; c < 3; ++c) {
-            tma3(st + R * BIAS_B + c * PL, &p.mq, full + s, Wd + h * D + 16 * c, t * BK, row);
-            tma3(st + R * BIAS_B + KV_B + c * PL, &p.mq, full + s, 2 * Wd + h * D + 16 * c, t * BK, row);
-          }
+          tma3(st + R * BIAS_B,               &p.mq32, full + s, Wd + h * D,          t * BK, row);
+          tma3(st + R * BIAS_B + PL32,        &p.mq,   full + s, Wd + h * D + 32,     t * BK, row);
+          tma3(st + R * BIAS_B + KV_B,        &p.mq32, full + s, 2 * Wd + h * D,      t * BK, row);
+          tma3(st + R * BIAS_B + KV_B + PL32, &p.mq,   full + s, 2 * Wd + h * D + 32, t * BK, row);
         }
       }
     }
@@ -95,7 +101,6 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
   // ---- query tile wg's softmax: this thread rows g and g + 8 of the warp's 16 queries, columns 2 tig (+1) of each 8-key block
   const int warp = (tid >> 5) & 3, g = lane >> 2, tig = lane & 3;
   const float qs = p.scale * LOG2E;
-  const uint64_t dOnes = desc128(su(smem + L::ONES));
   const int brow = warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, bkb = lane >> 4;
   half* Ys = reinterpret_cast<half*>(smem + L::YS) + (size_t)(wg * 4 + warp) * 16 * D;
   uint32_t u = 0, k = 0;
@@ -123,17 +128,16 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
       gb[et] = *reinterpret_cast<const uint32_t*>(Qs + BQ * D + (ql + 8) * D + e);
     }
     if (lane == 0) barArrive(qEmpty + (k & 1));
-    float o[24], l[4];
+    float o0[16], o1[8];
 #pragma unroll
-    for (int i = 0; i < 24; ++i) o[i] = 0.f;
+    for (int i = 0; i < 16; ++i) o0[i] = 0.f;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) l[i] = 0.f;
+    for (int i = 0; i < 8; ++i) o1[i] = 0.f;
+    float l0 = 0.f, l1 = 0.f;
     float mx0 = -INFINITY, mx1 = -INFINITY;
-    for (int t = 0; t < tiles; ++t, ++u) {
-      const int s = u % NST;
-      barWait(full + s, (u / NST) & 1);
-      const uint32_t st = su(smem) + s * L::STAGE, bS = st + wg * BIAS_B;
-      uint32_t S[16];
+
+    auto loadAndQK = [&](uint32_t (&S)[16], uint32_t st, int t) {
+      const uint32_t bS = st + wg * BIAS_B, kS = st + R * BIAS_B;
 #pragma unroll
       for (int nb = 0; nb < 8; nb += 2) {
         uint32_t r4[4];
@@ -148,13 +152,14 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
           if (jg + 1 >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
         }
       }
-      const uint32_t kS = st + R * BIAS_B, vS = kS + KV_B;
       fenceR(S);
       wgFence();
-#pragma unroll
-      for (int c = 0; c < 3; ++c) mmaS(S, qa[c], desc32(kS + c * PL));
+      mmaS(S, qa[0], desc64(kS));
+      mmaS(S, qa[1], desc64(kS + 32));
+      mmaS(S, qa[2], desc32(kS + PL32));
       wgCommit();
-      wgWait0();
+    };
+    auto softmaxAndScale = [&](uint32_t (&S)[16], int t) {
       fenceR(S);
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
@@ -176,8 +181,10 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
           const float c0 = exp2f(mx0 - n0), c1 = exp2f(mx1 - n1);
           mx0 = n0; mx1 = n1;
 #pragma unroll
-          for (int et = 0; et < 6; ++et) { o[4 * et] *= c0; o[4 * et + 1] *= c0; o[4 * et + 2] *= c1; o[4 * et + 3] *= c1; }
-          l[0] *= c0; l[1] *= c0; l[2] *= c1; l[3] *= c1;
+          for (int et = 0; et < 4; ++et) { o0[4 * et] *= c0; o0[4 * et + 1] *= c0; o0[4 * et + 2] *= c1; o0[4 * et + 3] *= c1; }
+#pragma unroll
+          for (int et = 0; et < 2; ++et) { o1[4 * et] *= c0; o1[4 * et + 1] *= c0; o1[4 * et + 2] *= c1; o1[4 * et + 3] *= c1; }
+          l0 *= c0; l1 *= c1;
         }
         hn0 = __float2half2_rn(mx0); hn1 = __float2half2_rn(mx1);
       }
@@ -186,34 +193,89 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
         S[2 * nb] = ex2h2(asU32(__hsub2(asH2(S[2 * nb]), hn0)));
         S[2 * nb + 1] = ex2h2(asU32(__hsub2(asH2(S[2 * nb + 1]), hn1)));
       }
-      fenceR(S); fenceF(o); fenceF(l);
+    };
+    auto issuePVAndSumL = [&](uint32_t (&S)[16], uint32_t st) {
+      const uint32_t vS = st + R * BIAS_B + KV_B;
+      fenceR(S); fenceF(o0); fenceF(o1);
       wgFence();
 #pragma unroll
       for (int kk = 0; kk < 4; ++kk) {
-#pragma unroll
-        for (int c = 0; c < 3; ++c) mmaO16(o + 8 * c, S + 4 * kk, desc32(vS + c * PL + kk * 512));
-        mmaL(l, S + 4 * kk, dOnes);
+        mmaO(o0,   S + 4 * kk, desc64(vS + kk * 1024));
+        mmaO16(o1, S + 4 * kk, desc32(vS + PL32 + kk * 512));
       }
       wgCommit();
+      __half2 a0 = __hadd2(asH2(S[0]), asH2(S[2])), a1 = __hadd2(asH2(S[4]), asH2(S[6]));
+      __half2 a2 = __hadd2(asH2(S[8]), asH2(S[10])), a3 = __hadd2(asH2(S[12]), asH2(S[14]));
+      __half2 b0 = __hadd2(asH2(S[1]), asH2(S[3])), b1 = __hadd2(asH2(S[5]), asH2(S[7]));
+      __half2 b2 = __hadd2(asH2(S[9]), asH2(S[11])), b3 = __hadd2(asH2(S[13]), asH2(S[15]));
+      float2 fa0 = __half22float2(__hadd2(a0, a1)), fa1 = __half22float2(__hadd2(a2, a3));
+      float2 fb0 = __half22float2(__hadd2(b0, b1)), fb1 = __half22float2(__hadd2(b2, b3));
+      l0 += (fa0.x + fa0.y) + (fa1.x + fa1.y);
+      l1 += (fb0.x + fb0.y) + (fb1.x + fb1.y);
+    };
+
+    if constexpr (R == 1) {
+      // Pipelined PV(t) + QK(t+1): overlaps tile t+1's bias ldmatrix + Q K^T with tile t's P V (zero C751x, zero spills)
+      int sCur = u % NST;
+      barWait(full + sCur, (u / NST) & 1);
+      uint32_t stCur = su(smem) + sCur * L::STAGE;
+      uint32_t Scur[16];
+      loadAndQK(Scur, stCur, 0);
       wgWait0();
-      fenceF(o); fenceF(l);
-      if (lane == 0) barArrive(empty + s);
+      softmaxAndScale(Scur, 0);
+      for (int t = 0; t < tiles; ++t, ++u) {
+        issuePVAndSumL(Scur, stCur);
+        if (t + 1 < tiles) {
+          const int sNxt = (u + 1) % NST;
+          barWait(full + sNxt, ((u + 1) / NST) & 1);
+          const uint32_t stNxt = su(smem) + sNxt * L::STAGE;
+          uint32_t Snxt[16];
+          loadAndQK(Snxt, stNxt, t + 1);
+          wgWait1();
+          fenceF(o0); fenceF(o1);
+          if (lane == 0) barArrive(empty + sCur);
+          wgWait0();
+          softmaxAndScale(Snxt, t + 1);
+#pragma unroll
+          for (int i = 0; i < 16; ++i) Scur[i] = Snxt[i];
+          sCur = sNxt; stCur = stNxt;
+        } else {
+          wgWait0();
+          fenceF(o0); fenceF(o1);
+          if (lane == 0) barArrive(empty + sCur);
+        }
+      }
+    } else {
+      for (int t = 0; t < tiles; ++t, ++u) {
+        const int s = u % NST;
+        barWait(full + s, (u / NST) & 1);
+        const uint32_t st = su(smem) + s * L::STAGE;
+        uint32_t S[16];
+        loadAndQK(S, st, t);
+        wgWait0();
+        softmaxAndScale(S, t);
+        issuePVAndSumL(S, st);
+        wgWait0();
+        fenceF(o0); fenceF(o1);
+        if (lane == 0) barArrive(empty + s);
+      }
     }
-    const float inv0 = 1.f / l[0], inv1 = 1.f / l[2];
+    l0 += __shfl_xor_sync(~0u, l0, 1); l0 += __shfl_xor_sync(~0u, l0, 2);
+    l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
+    const float inv0 = (E8 ? p.e8 : 1.f) / l0, inv1 = (E8 ? p.e8 : 1.f) / l1;
 #pragma unroll
     for (int et = 0; et < 6; ++et) {
       const int e = et * 8 + tig * 2;
       const float2 a = __half22float2(asH2(ga[et])), b = __half22float2(asH2(gb[et]));
+      const float* op = et < 4 ? (o0 + 4 * et) : (o1 + 4 * (et - 4));
       auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
       if constexpr (E8) {
-        const __nv_fp8x2_e4m3 q0(make_float2(o[4 * et] * inv0 * sg(a.x) * p.e8, o[4 * et + 1] * inv0 * sg(a.y) * p.e8));
-        const __nv_fp8x2_e4m3 q1(make_float2(o[4 * et + 2] * inv1 * sg(b.x) * p.e8, o[4 * et + 3] * inv1 * sg(b.y) * p.e8));
-        *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + g * D + e) = *reinterpret_cast<const uint16_t*>(&q0);
-        *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + (g + 8) * D + e) = *reinterpret_cast<const uint16_t*>(&q1);
+        *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + g * D + e) = pack_e4m3x2(op[0] * inv0 * sg(a.x), op[1] * inv0 * sg(a.y));
+        *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + (g + 8) * D + e) = pack_e4m3x2(op[2] * inv1 * sg(b.x), op[3] * inv1 * sg(b.y));
         continue;
       }
-      *reinterpret_cast<half2*>(Ys + g * D + e) = __floats2half2_rn(o[4 * et] * inv0 * sg(a.x), o[4 * et + 1] * inv0 * sg(a.y));
-      *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = __floats2half2_rn(o[4 * et + 2] * inv1 * sg(b.x), o[4 * et + 3] * inv1 * sg(b.y));
+      *reinterpret_cast<half2*>(Ys + g * D + e) = __floats2half2_rn(op[0] * inv0 * sg(a.x), op[1] * inv0 * sg(a.y));
+      *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = __floats2half2_rn(op[2] * inv1 * sg(b.x), op[3] * inv1 * sg(b.y));
     }
     __syncwarp();
     if constexpr (E8) {                    // (a row is three pieces of 16 bytes)
@@ -224,15 +286,14 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
           *reinterpret_cast<uint4*>(reinterpret_cast<uint8_t*>(p.out) + (size_t)row * p.outRowStride + (size_t)i * p.outPosStride + h * D + c) =
               *reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(Ys) + r * D + c);
       }
-      __syncwarp();
-      continue;
-    }
+    } else {
 #pragma unroll
-    for (int kk = 0; kk < 3; ++kk) {       // (a row is six pieces of 16 bytes)
-      const int uu = kk * 32 + lane, r = uu / 6, c = (uu % 6) * 8, i = q0 + warp * 16 + r;
-      if (i < n)
-        *reinterpret_cast<uint4*>(p.out + (size_t)row * p.outRowStride + (size_t)i * p.outPosStride + h * D + c) =
-            *reinterpret_cast<const uint4*>(Ys + r * D + c);
+      for (int kk = 0; kk < 3; ++kk) {     // (a row is six pieces of 16 bytes)
+        const int uu = kk * 32 + lane, r = uu / 6, c = (uu % 6) * 8, i = q0 + warp * 16 + r;
+        if (i < n)
+          *reinterpret_cast<uint4*>(p.out + (size_t)row * p.outRowStride + (size_t)i * p.outPosStride + h * D + c) =
+              *reinterpret_cast<const uint4*>(Ys + r * D + c);
+      }
     }
     __syncwarp();
   }
@@ -251,6 +312,7 @@ void runR(const half* qkvg, const half* bias, int stride, half* out, int n, int 
   Params p;
   const std::array<uint64_t, 3> dims = { (uint64_t)4 * W, (uint64_t)n, rows };
   const std::array<uint64_t, 2> strides = { (uint64_t)4 * W * 2, (uint64_t)n * 4 * W * 2 };
+  p.mq32 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_64B);
   p.mq = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 16, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
   p.mg = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { (uint32_t)D, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
   p.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
@@ -274,8 +336,8 @@ void runR(const half* qkvg, const half* bias, int stride, half* out, int n, int 
 // tile level to 512 and behind from 768 (20.1). relRMS from an f32 reference 5.5e-4 against 3.7e-4: the scores are f16 here.
 inline void run(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  if (n <= 1024 && rows * heads * ((n + BQ - 1) / BQ) <= (size_t)4 * sms) runR<1, 3, 2>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
-  else runR<2, 3, 1>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
+  if (n <= 1024 && rows * heads * ((n + BQ - 1) / BQ) <= (size_t)4 * sms) runR<1, 4, 2>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
+  else runR<2, 4, 1>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
 }
 // tok90 beats flashGridHalf at every tested shape on both GH200 and H100 PCIe (test_tok90 with run's <2,3,1>:
 // on H100 PCIe 1,024x5 122.7 vs 164.6 us, 1,024x8 180.7 vs 260.6, 1,664x5 329.9 vs 414.0, 2,048x5 470.7 vs 605.5;
