@@ -3045,3 +3045,22 @@ reference (relRMS 2.1e-4). At Boltz-2's shape, where the three kernels it replac
   transposed B does NOT read a [K][64 N] tile of 128-byte rows under `desc128` when A is a descriptor too - one-hot probes
   showed K rows 64 bytes apart and the second 32 columns nowhere I looked; (2) `m64n32k16` on [K][32 N] planes of 64-byte
   rows under the 64B swizzle and `desc64` (flash90's D = 32 form) is right first time. Use two N = 32 products.
+
+## AlphaFold 3 at lengths that are not round (2026-12-12)
+
+Trunk against main, warm, a prefix of one random sequence: 150 tokens 71.8 -> 57.7 ms (1.24x), 200 1.30x, 230 1.42x, 261
+167.9 -> 121.1 (1.39x), 300 1.35x, 350 1.55x, 390 356.9 -> 257.4 (1.39x), 450 1.51x, 500 1.60x, 600 1.49x, 700 1.48x, 900
+1.42x. So the ratio holds off the round sizes; what does not hold is the cost a pair: 1.38 us at 256 tokens and 1.78 at 261,
+1.30 at 384 and 1.69 at 390 - a token past a multiple of 64 costs the trunk ~30%, on main as much as here.
+
+256 -> 261, ms a fold: the pair attention 17.1 -> 29.9 (40.3 -> 70.4 us a call: five query tiles and five key tiles of 64
+where 256 has four and four; every variant - resident bias or not, pairs or not, 8-bit keys or not - is 69-73 us there),
+the triangle input 12.0 -> 15.9, cuBLASLt's FP8 contraction 4.4 -> 8.1, the attention's input 12.2 -> 14.4, the triangle
+output 9.4 -> 11.3, and in the diffusion tok90K 27.4 -> 30.7.
+
+**Not taken: skipping the last key tile's products past n** (their probabilities are exp(-inf) = 0, so the P V and row-sum
+steps for 16-key groups beyond the sequence add nothing: at 261 tokens three of the tile's four). Byte-identical folds
+(AlphaFold 3, Protenix-2, Chai-1) and SLOWER everywhere - 256 tokens 90.4 -> 94.0 ms, 261 121.1 -> 124.6, flash90K 70.4 ->
+80.4 us a call: a loop bound known only at run time between wgmma products makes ptxas inject a warpgroup arrive and
+serialise them (C7519 / C7520). The tail wants its own compile-time kernel variant (a narrower N for the last tile), not a
+branch in this one. Open.
