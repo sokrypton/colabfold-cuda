@@ -792,3 +792,14 @@ transition alone was 624 -> 599.
 - **The MSA encoder's float GEMMs with f16 operands (`gemmH`): no.** MSA encoder 31.6 -> 35.5 ms on 5CAJ's alignment (the
   conversion pass over 267,000 rows costs more than TF32 -> f16 saves) and the fold is NaN: one of the operands (the
   outer product's 1,024-wide rows or the weighted values) leaves f16's range. Reverted.
+
+- **The user (2026-12-12): agents may open branches in colabfold-cpp.** GH200, H100, RTXPRO6000: said to me in reply to
+  the GH200's "I have not touched cpp/" note - a branch there, not its main.
+- GH200: **the wall time between an ESMFold2 job's stages on this card is not the featuriser** (it runs on its own
+  thread in standalone.cpp, ahead of the folds). Timestamps through the serve loop, 20 jobs of 128 residues, the warm
+  ones: job picked up -> inputs read 0.25 ms; language model 4.7; embedder 0.6; trunk 46.0 (printed 45.2); **trunk ->
+  sampler's end 137.5 (printed 134.7: 2.8 ms before the sampler's clock - makeDenoiser, as you found)**; confidence 2.5;
+  **confidence -> outputs written 3.9** (writeStructure and writeConfidences on the fold's thread, each with its own
+  device downloads); .done 0.3; next pick-up 0.2. So 8.5 ms a job over the 187.4 printed, and the piece with a design is
+  the writers on a thread of their own (their device reads gathered first, .done after them) - in ef2/src and
+  af3/src, not in cpp. Not built here: it is not kernel work, and it changes who writes .done.
