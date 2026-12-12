@@ -1305,6 +1305,12 @@ inline void diffusionSharedBuffers(int n) {
   mg::shared("sh.dt.act", (size_t)n * C * 4);
   mg::shared("sh.dn.upd", (size_t)n * (int)M.meta("batch.dense") * 3 * 4);
 }
+// DT_PHASE 1: the conditioning's projections alone (gNorm, gRaw - what the step can make on a second stream beside the atom
+// encoder, which reads neither); 2: everything after them; 0: both
+inline LF_TLS int DT_PHASE = 0;
+// DT_FORK: a block whose transition reads the block's INPUT (noResidual: Chai-1, RoseTTAFold 3) runs it on the second
+// stream beside its attention
+inline LF_TLS bool DT_FORK = false;
 template <class T>
 void diffusionTransformer(float* act, const float* cond, const float* mask, int n) {
   const std::string Tn = "diffusion.transformer";
@@ -1328,7 +1334,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   auto at = [&](auto* p, size_t ld) { return tok ? p + (size_t)tlo * ld : p; };
   T* gNorm = scratch<T>("dt.gNorm", (size_t)n * ldn);
   T* gRaw = scratch<T>("dt.gRaw", (size_t)n * ldr);
-  if (held) {
+  if (held && DT_PHASE != 2) {
     T* cn = scratch<T>("dt.cn", (size_t)n * Ca);
     T* condT = scratch<T>("dt.condT", (size_t)n * Ca);
     layerNormPlainOnesK<T><<<(unsigned)((held + 7) / 8), 256, 0, STREAM>>>(at(cond, Cc), at(cn, Ca), at(condT, Ca), held, Cc, Ca);
@@ -1407,6 +1413,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     linear<T, T>(at(condT, Ca), at(gRaw, ldr), held, Ca, ldr, tc.wRaw);
     }
   }
+  if (DT_PHASE == 1) return;
   // the key mask once per sample (the flash kernel reads it per row of its batch)
   const float* maskRows = mask;
   if (NS > 1) {
@@ -1469,6 +1476,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         gatedAddAdaLn<T>(at(act, C), b > 0 ? at(proj, C) : nullptr, zPrev ? at(zPrev, ldr) : nullptr, ldr,
                          at(g, ldn), at(g + C, ldn), ldn, at(x, C), krows, C, n);
     }
+    const bool bfork = DT_FORK && noResidual && !tok && krows && grows;
+    if (bfork) CK(cudaEventRecord(sideStream().ev[2], STREAM));
     { std::string wq = qkvgWeight(B, C, Wd, false); if (grows) linear<T, T>(at(x, C), at(qkvg, 4 * Wd), grows, C, 4 * Wd, wq); }
     bool kqNorm = hasW(B + ".queryLayerNormScale");
     if (kqNorm && krows) {
@@ -1592,6 +1601,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     if (krows && !noResidual && !up8) {
       gatedAddAdaLn<T>(at(act, C), at(att, C), at(z, ldr), ldr, at(g + 2 * C, ldn), at(g + 3 * C, ldn), ldn, at(tn, C), krows, C, n, false);
     }
+    Side side = bfork ? Side(sideStream().ev[2], sideStream().ev[3]) : Side();      // (joined at the end of the block)
     if (grows) {
       if (!up8) linear<T, T>(at(tn, C), at(wide, (size_t)(up ? 3 : 2) * I), grows, C, up ? 3 * I : 2 * I, w1);
       // (a Hopper card's FP8 forms: the down projection an e4m3 GEMM - the gated activation written e4m3 at x4 by the SwiGLU, the
@@ -2130,7 +2140,31 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
     linear<float, float>(sn, snProj, n, Cs, perToken, "diffusion.singleCondEmbeddingProjection");
   }
   const bool needTap = M.has("oracle.stages.stages.encoder.tokenAct") || M.has("oracle.stages.stages.transformer.out");
+  // The step on TWO STREAMS (common.cuh's Side) where its work is independent - the same kernels on the same numbers, so the
+  // fold is byte-identical (checked on the family's eleven models):
+  // 1: the token transformer's conditioning projections beside the atom encoder, which reads neither of them;
+  // 2: in a block whose transition reads the block's INPUT (noResidual: Chai-1, RoseTTAFold 3), the transition beside the
+  //    attention - the two halves of the block were a chain of eight launches, each bound by its latency, not by the card.
+  // On an RTX PRO 6000 (188 SMs, most of them idle under any one of these kernels), the diffusion: Chai-1 158.7 -> 128.0 ms
+  // at 128 tokens, 203.3 -> 172.4 at 256, 239.0 -> 198.2 at 384, 306.3 -> 250.8 at 512, 542.1 -> 446.8 at 1,024;
+  // RoseTTAFold 3 232.3 -> 199.8, 296.1 -> 236.6, 342.4 -> 284.0, 439.1 -> 348.1, 766.3 -> 607.5; Boltz-2 1.5-2% and
+  // Protenix-2 ~1% (the first form alone); AlphaFold 3 level (its conditioning is e4m3 and short there).
+  // On by default on sm_12x - measured there only; AF3_FORK=0/1/2/3 chooses the forms on any card.
+  static const int forkOn = getenv("AF3_FORK") ? atoi(getenv("AF3_FORK")) : ccMajor() == 12 ? 3 : 0;
+  // (only in the captured step: the eager first one times its GEMM kernels, alone on the card)
+  const bool sideOk = sideForCapture(forkOn != 0 && DIFF_HALF && !tok && !needTap && sh::DLO < 0);
+  const bool fork = (forkOn & 1) && sideOk;
+  DT_FORK = (forkOn & 2) && sideOk;
+  if (fork) {
+    CK(cudaEventRecord(sideStream().ev[0], STREAM));
+    Side side(sideStream().ev[0], sideStream().ev[1]);
+    DT_PHASE = 1;
+    diffusionTransformer<half>(nullptr, cond.single, f.seqMask, n);
+    DT_PHASE = 0;
+    side.join(false);
+  }
   encoderStep("diffusion.encoder", f.enc, scaled, needTap ? nullptr : snProj); stage("d.encoder");
+  if (fork) { CK(cudaStreamWaitEvent(STREAM, sideStream().ev[1], 0)); DT_PHASE = 2; }
   ATOM_S0 = ATOM_S1 = 0;
   size_t rows = (size_t)n * NS, np = (size_t)n * perToken, rp = rows * perToken;
   float* act = needTap ? scratch<float>("dn.act", rp) : f.enc.tokenAct;
@@ -2141,6 +2175,7 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   dtap("transformer.act", act, rp);
   if (DIFF_HALF) diffusionTransformer<half>(act, cond.single, f.seqMask, n);
   else diffusionTransformer<float>(act, cond.single, f.seqMask, n);
+  DT_PHASE = 0; DT_FORK = false;
   stage("d.transformer");
   dtap("transformer.out", act, rows * perToken);
   float* actn = needTap ? scratch<float>("dn.actn", rows * perToken) : act;
