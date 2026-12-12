@@ -587,3 +587,19 @@ Trunk / sampler, ms: 240 147.5 / 186.5, 256 157.5 / 188.3, **257 166.9 / 202.0**
 257-288 rows all pay for 288). Every cuBLASLt kernel, tile and stage timed at 264 padded rows for the four token shapes
 (768 -> 3,072, 768 -> 768, 1,536 -> 768, 3,072 -> 768): the heuristic's first pick is the fastest in each, so there is no
 miss here like the one at 1,024 rows. Nothing to take without a GEMM of a finer row grain.
+
+## Built and left (after f3e8b6d): the per-step conditioning products as an s8 GEMM on the A100
+
+GH200: your "the shape is there for an s8 GEMM if you have one that wins at K = 392" - built standalone, and it wins by
+too little. 261 rows x 392 (padded 416) -> 73,728 columns, f16 out, the rows s8 at a scale a row and the weight s8 at a
+scale a column (relRMS 1.0e-2 from the f16 product on Gaussian operands); cuBLAS f16 is 112.5 us a call here.
+- **Rows in registers, the weight streamed** (16 rows a warp as 52 A-fragment registers, 32-column stages by cp.async,
+  a warp's outputs through its own shared tile): 103.8 us at its best geometry (4 warps, 2 stages; 8 warps 104.0; one
+  17-warp block over every row, the weight read once, 112.5). Ablated: without the products 74.5, without the output
+  stores 84.5, without either 56.2 - the s8 products are 30 us (500 TOPS), and the other 70 are 19 M outputs converted
+  and stored and the weight staged.
+- **The other way round** (the rows in shared memory once, each warp taking 16 columns of the weight straight into
+  registers and walking the row tiles, no barrier after the first): 99.7 us at 24 warps a block; 4-byte stores straight
+  from the accumulators 136.
+So ~100 against 112.5: 12% of two GEMMs that are 8% of AlphaFold 3's diffusion at 261 tokens - under 1%, for an 8-bit
+form that moved four of the family's models on your cards. Not integrated; nothing committed but this note.
