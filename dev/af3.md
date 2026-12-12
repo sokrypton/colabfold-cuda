@@ -3222,3 +3222,21 @@ Boltz-2, Protenix-2 or Helico fold and 4 ms of an AlphaFold 3 trunk waiting.
 earlier one copies its rows where the tower ran again. Not in the fold's printed clock (the tower runs in
 `buildTargetFeat`): six homotrimers of 100 residues as one batch, 3.215 -> 3.02 s on the wall here, 33 ms a job; the
 fold byte-identical; the af3 gate unmoved.
+
+## 🔴 The trunk fork's cost found, and the fork back on in the form that does not pay it (2026-12-12)
+
+One more test mode settled it: ONE plain kernel (not cuBLAS) launched EAGERLY on the second stream during the trunk is
+enough - the diffusion 198.3 -> 214.6 ms at 256 tokens - while a GEMM on the main handle on the main stream is free
+(197.8). So it was never the cuBLAS handle: on this card, once a second stream has run a kernel launched eagerly, every
+later graph-replayed step on the main stream is slower (0.34 us a node, 83 us a step), for the rest of the fold. The
+same launches RECORDED into a graph do not do it - which is why the sampler's own fork (made in an eager step, used only
+in captured ones) never showed the cost. The dialects' steps were never faster to begin with.
+
+So on Hopper the single track forks only inside a captured pass. The eager pass runs the same two halves on the main
+stream, the second under the second stream's scratch names (a capture can neither make the stream nor grow a buffer;
+without that the first capture died asking for `st.nrm@side`). Whole folds, three runs each, fork off / on: AlphaFold 3
+338.1 / 336.2 ms at 261 tokens (640.7 / 639.4 at 512, 349.7 / 346.8 with 5CAJ's alignment), Boltz-2 400.9 / 397.8,
+OpenBind-0 339.6 / 336.6, Chai-1 316.5 / 315.1; Helico and Protenix-2 level (Protenix-2's pass is never captured);
+nothing below 200 tokens, where the pass is not captured either - the 14% of the trunk at 128 tokens that the eager fork
+showed is not available here at any price so far. Byte-identical (four models, 5CAJ with its alignment); af3 and af2
+gates and served arms unmoved. `AF3_ST_FORK=0` off; `AF3_ST_EAGER=1` the eager form, to reproduce the cost.

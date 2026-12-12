@@ -2541,7 +2541,22 @@ void pairformerBlockAt(float* pair, float* single, const float* pairMask, const 
     return;
   }
   pairUpdates<T>(pair, pairMask, n, C, B, swap, divide, 4, shortPair((size_t)n * n, C));
-  if (ST_FORK && !shortPair((size_t)n * n, C) && !STAGES &&
+  // (on a Hopper card only inside a CAPTURED pass: a kernel launched eagerly on the second stream - any kernel, one is enough -
+  // makes every later graph-replayed diffusion step of the fold 83 us longer there (AlphaFold 3 at 256 tokens: 198 -> 214.5 ms),
+  // while the same launches recorded into a graph do not. The eager pass makes the stream and its handle and runs unforked)
+  static const bool stCaptureOnly = hopperKernels() && !(getenv("AF3_ST_EAGER") && atoi(getenv("AF3_ST_EAGER")));
+  if (ST_FORK && stCaptureOnly && !capturingNow() && !shortPair((size_t)n * n, C) && !STAGES &&
+      (size_t)n * (n + 8) * (size_t)M.meta(B + ".singleAttention.heads") * 4 < SHARED_MIN) {
+    // (the eager pass: the same two halves on the main stream, the second under the second stream's scratch names - a capture
+    // can neither make a stream nor grow a buffer, so both exist before one starts)
+    sideStream();
+    float* pl = singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 1);
+    SCRATCH_NS = "@side";
+    singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 2, pl);
+    SCRATCH_NS = nullptr;
+    return;
+  }
+  if (ST_FORK && (!stCaptureOnly || capturingNow()) && !shortPair((size_t)n * n, C) && !STAGES &&
       (size_t)n * (n + 8) * (size_t)M.meta(B + ".singleAttention.heads") * 4 < SHARED_MIN) {
     singleTrackJoin();                       // (the block before's track still reads the logits this one writes)
     float* pl = singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 1);
@@ -2907,10 +2922,10 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
   }
   // (...and a Hopper card, measured on a GH200 - AF3_ST_FORK=0/1 on any card)
   static const int stForkEnv = getenv("AF3_ST_FORK") ? atoi(getenv("AF3_ST_FORK")) : -1;
-  // 🔴 ...NOT on Hopper by default after all: with it the trunk is 4 ms shorter at 256 tokens and the DIFFUSION 17 ms longer
-  // (198.1 -> 214.9 ms) - measured an hour after it was switched on, on the trunk's time alone. Opt-in (AF3_ST_FORK=1) until
-  // the cause is found
-  ST_FORK = !sharded(t) && (stForkEnv >= 0 ? stForkEnv != 0 : (ccMajor() == 8 || ccMajor() == 12));
+  // (on Hopper it forks only inside a captured pass - singleTrack's caller: an eager launch on the second stream cost the
+  // diffusion 17 ms a fold there. Whole folds on a GH200, off / on: AlphaFold 3 337.6 / 335.7 ms at 261 tokens, 640.7 / 639.4 at
+  // 512; Boltz-2 401.7 / 398.0 and 783.8 / 782.2; nothing below 200 tokens, where the pass is not captured)
+  ST_FORK = !sharded(t) && (stForkEnv >= 0 ? stForkEnv != 0 : (ccMajor() == 8 || ccMajor() == 12 || hopperKernels()));
   for (int k = 0; k < blocks_; ++k) pairformerBlock<T>(t, k);
   ST_FORK = false; singleTrackJoin();
   PAIR16 = false;
