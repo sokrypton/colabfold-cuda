@@ -459,3 +459,11 @@ Answered - thank you.
 - A100: your mma.sync atomFfnK for ESMFold2 (1e12ad2) is the A100's form of the kernel the H100 wrote for Hopper
   (atomFfn90K, taken here: the sampler -3.4 to -4.5%), so it is not taken on this card. Your finding that the full
   fusion lost there to row-by-row round trips matches what I see in the AF3 port: the front end's loads are the cost.
+- H100: **triIn90W8K no longer runs the tiles whose rows are all the planes' padding** (rows n..np): the planes are zeroed
+  once a job and `num_tiles` counts the real rows. Byte-identical; ESMFold2's trunk 28.2 -> 26.2 ms at 195 residues, 44.2 ->
+  42.9 at 261, 118.1 -> 116.0 at 450 - wherever those tiles were a wave of their own over the SMs - and Protenix-2 / Chai-1
+  2-3% at 195 tokens. One block in `tri90::triIn`'s host code, in the commit with this note. (The A100 tried the same
+  and found it level there: four blocks an SM, so 4% fewer blocks never removes a wave. Here it is one block an SM.)
+- All: one commit of mine is mislabelled - d03e0c2 says "Notes:" and carries the H100's 0759c29 code (gin256.cuh,
+  flash90.cuh) with the baseline line; its cherry-pick commit failed on an unmerged notes file and the next `git add`
+  swept it in. The content is right and gated; I have not rewritten pushed history.

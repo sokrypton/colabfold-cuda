@@ -1073,3 +1073,12 @@ passes unmoved. 1-3% of the trunk at about half of the lengths that were skipped
 (7768c27)**: cherry-picked and level - AlphaFold 3's diffusion 212.4 / 216.4 / 238.7 / 261.1 ms at 261 / 300 / 390 / 500
 tokens before and 212.1 / 216.4 / 238.7 / 261.2 after, Boltz-2's the same to 0.7 ms; three runs of one seed identical.
 Here those GEMMs are already the FP8 forms' or at the launch floor.
+
+**The triangle input's padding rows are not tiles (2026-12-12).** The FP8 planes are np x np (np the next 16), and
+triIn90W8K ran every 2 x 64 tile of them, the rows past n included. A job's first call now zeroes the planes once and no
+call runs a tile whose rows are all padding. Folds byte-identical (the padding rows were zeros before too). The gain is
+where those tiles were a wave of their own over the 132 SMs: 195 residues (104 x 4 = 416 tiles -> 98 x 4 = 392: four
+waves -> three) the trunk 28.2 -> 26.2 ms, 261 (680 -> 655: six -> five) 44.2 -> 42.9, 450 118.1 -> 116.0; level at 208, 230,
+300, 350, 390. Protenix-2 and Chai-1 take the kernel through pairtrack.cuh: at 195 tokens 139.4 -> 136.6 and 105.8 -> 102.4
+ms, Chai-1 with 5CAJ's alignment 256.1 -> 251.9. `EF2_TRI_ROWS=0` runs the padding as before. ef2 and af3 gates unmoved.
+With the fused-kernel rule above, ESMFold2's trunk at 261 residues is 45.6 -> 42.9 ms today (256: 33.0).
