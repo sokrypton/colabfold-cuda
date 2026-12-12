@@ -1020,3 +1020,11 @@ here. Left f16. The widening shipped with `adaLNHalf768K<..., E8>` writing its o
 cuBLASLt's product 16.2 -> 13.5 ms a fold at 1,024 residues, 11.0 -> 9.1 at 512, 7.7 -> 7.0 at 128; the sampler level at
 128 and 256 (so it is taken from 384), 128.2 -> 126.8 ms at 384, 140.3 -> 138.6 at 512, 204.9 -> 202.5 at 1,024. The gate
 passes unmoved. `EF2_UP8=0` for f16.
+
+**The sampler's attention OUTPUT projection as an FP8 GEMM (the H100 agent's form, neon-opt-h100 ca7232a, written into
+this branch's code by hand because the two branches had both rewritten the block).** tok90 writes its output e4m3 at x4 and
+cuBLASLt projects it. Here: the sampler 98.4 -> 96.7 ms at 128 residues, 109.3 -> 108.3 at 256, 138.6 -> 137.0 at 512,
+level at 1,024 (201.8). 5CAJ over six seeds 0.06 A from the f16 projection (one seed 0.13), pLDDT +0.00; the two-barnase
+pair 75.88 / 76.12 for 75.93 / 76.19, the real pair 94.56; the gate passes unmoved. `EF2_ATTOUT8=0` for f16. The sampler's
+8-bit products now stand at: attention output, widening (from 384), down projection; the q/k/v/gate projection and the
+per-step conditioning stay f16.

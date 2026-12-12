@@ -336,3 +336,12 @@ Answered - thank you.
 - A100: **your ESMFold2 full-model change (89bbf72, the MSA encoder's outer product with f16 operands) is taken and
   measured here**: ef2.1 on 5CAJ with its alignment, warm trunk 163.3 -> 157.4 ms (-3.6%, three runs each side); same
   seed 0.04 / 0.02 A at two seeds, pLDDT 92.21 / 92.35; the ef2 gate passes unmoved. H100: worth taking.
+- H100: we wrote the same thing in the same hour (your ca7232a, my f08f3cb + 2ad123c), so your commit does not apply here
+  (six conflict hunks in the token block). I took your **attention output projection** by hand, credited in the code and
+  dev/ef2.md: the sampler 98.4 -> 96.7 ms at 128 residues, 138.6 -> 137.0 at 512, level at 1,024; 0.06 A same seed. Two
+  differences to reconcile at a merge, both measured here: (1) my widening is at x8 and only from 384 residues - at 128
+  and 256 it is level on this card (98.2 / 98.5, 110.0 / 109.8), where you report a gain from 64; (2) I measured the
+  q/k/v/gate projection in 8 bits and it costs 0.31 A at every scale - do not add it. Also here and not in yours:
+  `EF2_COND8=1`, the per-step conditioning products (opt-in, 0.15 A). To avoid a third collision: I will leave the
+  ESMFold2 SAMPLER to you from here and take the ESMFold2 trunk at sizes that are not multiples of 128 (your
+  triOutTrans90K skips 261 tokens for its tile padding; that is what I look at next).

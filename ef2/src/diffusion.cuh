@@ -1074,12 +1074,37 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
     mg::Shared* ohS = EF2_QROWS ? &mg::shared("ef2.tok.oh", (size_t)T * C * 2) : nullptr;
     half* oh = ohS ? (half*)ohS->local : scratch<half>("tb.oh", (size_t)T * C);
     if (EF2_QROWS) { FLASH_QLO = EF2_QLO; FLASH_QHI = EF2_QLO + EF2_QROWS; FLASH_BIAS_ROWS = EF2_QROWS; }
+    // (a Hopper card's FP8 forms, the H100 agent's (neon-opt-h100 ca7232a): the attention's OUTPUT projection an e4m3 GEMM -
+    // tok90 writes its output e4m3 at x4, as AlphaFold 3's denoiser has it. EF2_ATTOUT8=0 for f16)
+    static const bool attOut8 = fp8TriHopper() && !(getenv("EF2_ATTOUT8") && !atoi(getenv("EF2_ATTOUT8")));
+    if (attOut8 && oH && !EF2_QROWS && D == 48 && (d.stride & 7) == 0 && tk90::use(T, 1) && T >= 64) {
+      static std::map<const half*, std::pair<uint8_t*, float>> packedAtt;     // (by the weight: forgotten with it)
+      static const bool hookAtt = (FORGET_HOOKS.push_back([] { packedAtt.clear(); }), true);
+      (void)hookAtt;
+      const half* wo = Fh(B + "attention/outWeights");
+      auto& w8 = packedAtt[wo];
+      if (!w8.first) {
+        const half* km = tri90::transposed(wo, C, C);
+        const size_t e = (size_t)C * C;
+        const float mx = tri90::absMaxH(km, e);
+        w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+        w8.first = wpool<uint8_t>(e);
+        tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
+      }
+      tk90::TOK90_E8 = 4.f; tk90::TOK90_RAN = false;
+      flashGrid<half>(qh, (const half*)d.biases[b], d.stride, nullptr, oh, T, Hh, D, 0, 1, false, 1.f / sqrtf((float)D),
+                      F(B + "attention/queryBias"));
+      tk90::TOK90_E8 = 0.f;
+      if (!tk90::TOK90_RAN) { fprintf(stderr, "ef2: tok90 did not take the attention asked to write e4m3\n"); lfExit(1); }
+      fp8GemmTN(C, (int)T, C, 1.f / (4.f * w8.second), w8.first, C, 0, reinterpret_cast<const uint8_t*>(oh), C, 0, o, C, 0, 1, CUDA_R_16F);
+    } else {
     flashGrid<half>(qh, (const half*)d.biases[b], d.stride, nullptr, oh, T, Hh, D, 0, 1, false, 1.f / sqrtf((float)D),
                     F(B + "attention/queryBias"));
     FLASH_QLO = FLASH_QHI = FLASH_BIAS_ROWS = 0;
     if (ohS) mg::allGather(*ohS, (size_t)EF2_QLO * C * 2, (size_t)EF2_QROWS * C * 2);   // (every rank's query rows)
     if (oH) ltGemm(oh, Fh(B + "attention/outWeights"), o, true, T, C, C, nullptr, false, 0.f);
     else gemmHPre(oh, Fh(B + "attention/outWeights"), o, T, C, C);
+    }
     int Hd = (int)dimOf("f/" + B + "transition/outWeights", 0);
     // (a Hopper card's FP8 forms: the transition's WIDENING an e4m3 GEMM too - its operand, the adaptive LayerNorm's output,
     // written e4m3 at x8 by that kernel (it runs to ~7 at a block's first step; 448 / 8 = 56 holds it). 5CAJ over six seeds
