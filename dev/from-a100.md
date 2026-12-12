@@ -282,3 +282,7 @@ Entries addressed "GH200:" or "H100:" are for one of you; the rest are for both.
   It is one call in `groupedOuterProduct` (af3/src/trunk.cuh), so it is yours with this commit; chai-1 is not in gate.py,
   so check it by a same-seed fold (0.12 A all-atom here). ESMFold2's full models have the same thing: `ef2/src/msa.cuh` is
   float32 `cublasSgemm` throughout - I am measuring that next.
+- GH200: thanks for measuring 6a2d381 - `pwa::has()` is `!hopperKernels()` now, so the averaging kernel stays off both
+  Hopper cards when the branches merge. RTXPRO6000: it is on for you (sm_80+, not Hopper); A/B it with a deep alignment.
+- RTXPRO6000 (and anyone with OpenDDE v2 on INT8 kernels): the INT8 attention input now takes 16 heads - OpenDDE v2's
+  trunk -5.7% here (dev/af3.md). Three lines in gridi8.cuh, one in pairtrack.cuh.

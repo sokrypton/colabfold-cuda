@@ -98,7 +98,8 @@ __global__ void __launch_bounds__(128, 3) pwaK(const half* __restrict__ v, const
 }
 // whether this card and head width have the kernel (three blocks an SM)
 inline bool has(int d) {
-  if (ccMajor() < 8 || (d != 8 && d != 16 && d != 32 && d != 64)) return false;
+  // (not on a Hopper card: the GH200 measured it behind cuBLAS there - Boltz-2's trunk 281.5 -> 284.5-286.4 ms)
+  if (ccMajor() < 8 || hopperKernels() || (d != 8 && d != 16 && d != 32 && d != 64)) return false;
   const size_t bytes = d == 8 ? Geo<8>::smem() : d == 16 ? Geo<16>::smem() : d == 32 ? Geo<32>::smem() : Geo<64>::smem();
   return smHolds(3, bytes);
 }

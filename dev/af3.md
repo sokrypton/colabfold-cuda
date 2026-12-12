@@ -3044,3 +3044,8 @@ streamed bias.
   bits inside the product, the sum and P f32) it is 2.9 ms: trunk 1,047 -> 723 ms on an A100 (-31%). Same seed 0.12 A
   all-atom from the FP32 fold, pLDDT 93.69 / 93.70; three more seeds' pLDDT within 0.03. Chai-1 is not in gate.py (52 of 52
   unchanged there, none of them reach this). An f16 form (half the operands' bytes, the f16 kernels' rate) is the next step.
+- **The INT8 attention input at 16 heads (2026-12-12)**: `gi8::rowsI8K` wrote the bias of at most 8 heads (the first 8 of
+  its 16-column bias tile), so OpenDDE v2 - 512 channels, 16 heads of 32 - took the f16 path: lnNormHeads, a 512 -> 2,048
+  f16 GEMM (275 ms a fold at 261 tokens) and the transposed gather. The tile's second 8 columns read as well, its trunk
+  is 1,659 -> 1,564 ms (-5.7%, 5CAJ with its alignment, A100). Same seed 0.014 A all-atom, pLDDT 93.09 / 93.08. Gate 52/52
+  unchanged. (OpenDDE's 384 with 12 heads and Mol-1's 448 / 320 stay on the GEMM: no INT8 form at those widths.)

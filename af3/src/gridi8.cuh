@@ -108,19 +108,22 @@ rowsI8K(const float* __restrict__ pair, const float* __restrict__ lnScale, const
     const float* invP = reinterpret_cast<const float*>(P + NC * LDW);
     const float* invQ = reinterpret_cast<const float*>(Q + NC * LDW);
     if (j == qSteps) {
-      // the bias heads: the tile's first `heads` columns (column nt 8 + 2 tig + (e & 1)), rows g and g + 8
-      if (2 * tig < heads) {
-        const float2 ip = *reinterpret_cast<const float2*>(invP + tig * 2);
+      // the bias heads: the tile's first `heads` columns (column nt 8 + 2 tig + (e & 1)), rows g and g + 8 - up to the tile's 16
+#pragma unroll
+      for (int nt = 0; nt < 2; ++nt) {
+        if (nt * 8 + 2 * tig >= heads) continue;
+        const float2 ip = *reinterpret_cast<const float2*>(invP + nt * 8 + tig * 2);
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt) {
           const unsigned lr = (warp * MT + mt) * 16 + g;
           const size_t pa = pairOf(row0 + lr), pb = pairOf(row0 + lr + 8);
 #pragma unroll
           for (int e = 0; e < 2; ++e) {
-            if (2 * tig + e >= heads) continue;
+            const int hd = nt * 8 + 2 * tig + e;
+            if (hd >= heads) continue;
             const float sc = e ? ip.y : ip.x;
-            if (pa != SIZE_MAX) raw[pa * heads + 2 * tig + e] = ti8::fi(pI[mt][0][e]) * (invR[mt][0] * sc);
-            if (pb != SIZE_MAX) raw[pb * heads + 2 * tig + e] = ti8::fi(pI[mt][0][2 + e]) * (invR[mt][1] * sc);
+            if (pa != SIZE_MAX) raw[pa * heads + hd] = ti8::fi(pI[mt][nt][e]) * (invR[mt][0] * sc);
+            if (pb != SIZE_MAX) raw[pb * heads + hd] = ti8::fi(pI[mt][nt][2 + e]) * (invR[mt][1] * sc);
           }
         }
       }
