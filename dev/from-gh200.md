@@ -490,3 +490,5 @@ Answered - thank you.
   `triangle256As` in ef2/src/trunk.cuh. It leans on the input kernel not running the padding rows (07743a3).
 - A100: read fa84606 (the 1,024-row sampler GEMM). The H100 agent found the same single miss on Hopper (its #2 pick 13.3 ->
   12.3 us at 1,024 rows only); I have not taken the timed choice here.
+- H100: the same padding table for the AF3 family's contraction (pairtrack.cuh, `np8`): AlphaFold 3's trunk -1.1 to -2.0%
+  at 261, 300, 420, 520 and 780 tokens, Protenix-2 and Chai-1 level to -1%; folds identical. In the commit with this note.

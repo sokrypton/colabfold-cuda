@@ -3110,3 +3110,10 @@ only the bundle with no dialect flag but `translateConformers`), extended to thi
 0.02-0.04 A from `--no-fp8` with them and without, pLDDT 95.28 mean for 95.32 (exact 95.32). Protenix-2 byte-identical to
 before (it does not take them). `AF3_COND8=0` for f16, `=1` forces any model. The gate: every case unmoved but `af3-glycan`
 (45.86 -> 44.28), re-recorded - a 45-pLDDT case that reads 42.9-47.9 by seed in every arm on two cards.
+
+**The contraction's planes to the next 32 at the tabled sizes, on Hopper (2026-12-12)**: ESMFold2's table (dev/ef2.md; the
+same sizes at this family's 128 planes: 272 20 -> 18 us a call, 304 25 -> 21, 528 81 -> 65, 688 151 -> 105). Folds identical.
+The trunk, table / 16: AlphaFold 3 261 tokens 115.9 / 117.5 ms, 300 130.1 / 132.8, 420 262.1 / 265.0, 520 448.9 / 454.6, 780
+1,110.6 / 1,124.7 (-1.1 to -2.0%); Protenix-2 219.5 / 221.7, 264.1 / 261.9, 533.1 / 534.1, 912.6 / 921.8, 2,276.9 / 2,277.6;
+Chai-1 166.7 / 167.5, 197.2 / 195.3, 389.5 / 392.8, 629.9 / 630.9, 1,516.0 / 1,530.2 (level to -1%, 300 tokens +1% on
+both - in their noise). `AF3_LP32=0` for 16. af3 and af2 gates unmoved.

@@ -1215,7 +1215,17 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       // the outgoing layout - the incoming one's input kernel reading the pair transposed (RectMap's T) - through an e4m3
       // GEMM into the bf16 product, on a plane padded to 16 (an FP8 GEMM's leading dimensions)
       const bool f8 = bf16Tensor() && (fp8Tensor() || fp8TriHopper());
-      const int np8 = (n + 15) / 16 * 16; const size_t cs8 = (size_t)np8 * np8;
+      // (...a Hopper card: to the next 32 at the padded sizes where cuBLASLt's FP8 contraction is 7%+ faster there than on the
+      // odd 16 below - ef2/src/trunk.cuh's table, the same sizes at 128 planes as at 256 (us a call, 128: 272 20 / 288 18, 304
+      // 25 / 320 21, 528 81 / 544 65, 688 151 / 704 105). AF3_LP32=0 for 16)
+      int np8 = (n + 15) / 16 * 16;
+      {
+        static const bool lp32 = !(getenv("AF3_LP32") && !atoi(getenv("AF3_LP32")));
+        static const int faster32[] = { 272, 304, 400, 432, 528, 624, 688, 752, 784, 816, 848, 880, 976, 1008 };
+        if (lp32 && fp8TriHopper())
+          for (int v : faster32) if (v == np8) { np8 += 16; break; }
+      }
+      const size_t cs8 = (size_t)np8 * np8;
       if (f8) {
         using F8 = __nv_fp8_e4m3;
         __nv_bfloat16* pb = scratch<__nv_bfloat16>("tri.pbf", cs8 * C);
