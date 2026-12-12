@@ -678,6 +678,34 @@ gatedAddAdaLnVecK(float* __restrict__ act, const TI* __restrict__ y, const TI* _
     store4(out2 + (size_t)r * CC + c, sc2.x * nx + sh2.x, sc2.y * ny + sh2.y, sc2.z * nz + sh2.z, sc2.w * nw_ + sh2.w);
   }
 }
+// two f16 arrays [rows][K] to e4m3 at `sc` with their rows padded to Kp (zeros), eight elements a thread: the conditioning
+// products' operands (cuBLASLt's FP8 GEMM has no algorithm for a K of 392)
+__global__ void condE8K(const half* __restrict__ a, const half* __restrict__ b, uint8_t* __restrict__ a8, uint8_t* __restrict__ b8, size_t rows, int K, int Kp, float sc) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const unsigned g8 = (unsigned)(Kp >> 3);
+  if (t >= rows * g8) return;
+  const size_t r = t / g8; const int c = (int)(t - r * g8) * 8;
+  auto cv = [&](const half* src, uint8_t* dst) {
+    uint2 o = make_uint2(0u, 0u);
+    if (c < K) {
+      const uint4 x = __ldg(reinterpret_cast<const uint4*>(src + r * K + c));
+      const half2* h = reinterpret_cast<const half2*>(&x);
+      uint16_t* o16 = reinterpret_cast<uint16_t*>(&o);
+#pragma unroll
+      for (int k = 0; k < 4; ++k) { const float2 f = __half22float2(h[k]); const __nv_fp8x2_e4m3 e(make_float2(f.x * sc, f.y * sc)); o16[k] = *reinterpret_cast<const uint16_t*>(&e); }
+    }
+    *reinterpret_cast<uint2*>(dst + r * Kp + c) = o;
+  };
+  cv(a, a8); cv(b, b8);
+}
+// a K-major f16 weight [N][K] to e4m3 at `scale`, its rows padded to Kp
+__global__ void condW8K(const half* __restrict__ w, uint8_t* __restrict__ out, float scale, size_t N, int K, int Kp) {
+  const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (e >= N * Kp) return;
+  const size_t n = e / Kp; const int k = (int)(e - n * Kp);
+  const __nv_fp8_e4m3 v(k < K ? __half2float(w[n * K + k]) * scale : 0.f);
+  out[e] = *reinterpret_cast<const uint8_t*>(&v);
+}
 inline LF_TLS float ADALN_E8 = 0.f;        // (set around a call: the 768-wide f16 form writes `out` e4m3 at this scale)
 // (gate, scale and shift shared by the samples: row r reads row r % period)
 template <class TO, class TI>
@@ -1277,6 +1305,12 @@ inline void diffusionSharedBuffers(int n) {
   mg::shared("sh.dt.act", (size_t)n * C * 4);
   mg::shared("sh.dn.upd", (size_t)n * (int)M.meta("batch.dense") * 3 * 4);
 }
+// DT_PHASE 1: the conditioning's projections alone (gNorm, gRaw - what the step can make on a second stream beside the atom
+// encoder, which reads neither); 2: everything after them; 0: both
+inline LF_TLS int DT_PHASE = 0;
+// DT_FORK: a block whose transition reads the block's INPUT (noResidual: Chai-1, RoseTTAFold 3) runs it on the second
+// stream beside its attention
+inline LF_TLS bool DT_FORK = false;
 template <class T>
 void diffusionTransformer(float* act, const float* cond, const float* mask, int n) {
   const std::string Tn = "diffusion.transformer";
@@ -1300,13 +1334,93 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   auto at = [&](auto* p, size_t ld) { return tok ? p + (size_t)tlo * ld : p; };
   T* gNorm = scratch<T>("dt.gNorm", (size_t)n * ldn);
   T* gRaw = scratch<T>("dt.gRaw", (size_t)n * ldr);
-  if (held) {
+  if (held && DT_PHASE != 2) {
     T* cn = scratch<T>("dt.cn", (size_t)n * Ca);
     T* condT = scratch<T>("dt.condT", (size_t)n * Ca);
     layerNormPlainOnesK<T><<<(unsigned)((held + 7) / 8), 256, 0, STREAM>>>(at(cond, Cc), at(cn, Ca), at(condT, Ca), held, Cc, Ca);
+    // (a Hopper card's FP8 forms: the step's two conditioning products - every block's adaptive-LayerNorm scale, shift and gates
+    // from the tokens' conditioning, 384 -> 73,728 and 36,864 columns - as e4m3 GEMMs: both inputs converted by one kernel at x4,
+    // the weights e4m3. cuBLASLt is 33.4 -> 24.1 and 16.7 -> 12.2 us a call at 256 tokens, 54.8 -> 39.3 and 29.2 -> 21.9 at 512.
+    // Emulated at x2 and x8: 5CAJ 0.03 A from the fold beside it; x32 clips and loses 8 pLDDT)
+    bool cond8 = false;
+    if constexpr (std::is_same_v<T, half>) {
+      // (OFF unless AF3_COND8=1: AlphaFold 3 itself is 0.03-0.04 A from its fold with it and its gate cases hold, but the
+      // family's do not all - boltz2-5caj-template 0.285 -> 0.370 A, three 6mrr cases 0.05-0.12 A - for 1-2% of the diffusion)
+      // (an RTX Blackwell card, AlphaFold 3 ITSELF: on - one product of the two, below. There the two products are 9% of the diffusion in f16 - 72 us each at
+      // 384 tokens - and AlphaFold 3 does not move with them e4m3: 5CAJ with its alignment 0.034-0.043 A from the exact fold
+      // over six seeds where it was 0.024-0.038, its kitchen-sink case pLDDT 80.9 / 81.2 / 77.4 over eight seeds (as shipped /
+      // with them / exact). Protenix-2, Boltz-2 and Chai-1 move 0.1-0.7 A, and five other dialects' 6mrr cases cross their
+      // tolerance, so only the model with no dialect flag but translateConformers - a bundle that gains one falls back to f16.)
+      static int af3Own = -1;
+      static const bool ownHook = (FORGET_HOOKS.push_back([] { af3Own = -1; }), true);
+      (void)ownHook;
+      if (af3Own < 0) {
+        af3Own = 1;
+        for (auto& kv : M.index)
+          if (kv.first.rfind("trunk.dialect.", 0) == 0 && kv.second.value != 0 && kv.first != "trunk.dialect.translateConformers") { af3Own = 0; break; }
+      }
+      static const int c8env = getenv("AF3_COND8") ? atoi(getenv("AF3_COND8")) : -1;
+      static const bool blackwell8 = fp8Tensor() && ccMajor() == 12;
+      // (...and on a Hopper card, AlphaFold 3 itself, the same way - and, since the RTX PRO 6000 agent's retraction below, the
+      // same HALF: the gates' product alone)
+      const bool on = c8env >= 0 ? c8env != 0 && (fp8TriHopper() || blackwell8) : (blackwell8 || fp8TriHopper()) && af3Own == 1;
+      // 🔴 ...and by default only the SECOND product (the gates' and biases', wRaw: bit 2), the scale-and-shift product (wNorm:
+      // bit 1) staying f16. With wNorm e4m3, AlphaFold 3's kitchen-sink case kept its pLDDT and its CA trace and lost LIGAND
+      // BOND GEOMETRY: mean deviation over eight seeds 0.0478 A in f16, 0.0532 with both products e4m3 (worse on 6 of 8),
+      // 0.0539 with wNorm alone, 0.0476 with wRaw alone (the exact path: 0.0469). A pLDDT and a CA RMSD do not see it - bonds.py
+      // does. AF3_COND8=1 is both products, as it was (and all a Hopper card is offered); =2 this form; =0 neither.
+      const int part = c8env == 1 ? 3 : 2;
+      if (on && !tok && held >= 64 && (Ca & 7) == 0) {
+        const int Kp = (Ca + 31) / 32 * 32;
+        static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
+        static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
+        (void)hook;
+        auto pack = [&](const std::string& wn, int N) -> std::pair<uint8_t*, float>& {
+          const half* w = Wh(wn);
+          auto& w8 = packed8[w];
+          if (!w8.first) {                                 // [N (n)][Ca (k)] e4m3 at a power of two
+            const half* km = ptc::kMajor(w, Ca, N);
+            const size_t e = (size_t)N * Ca, ep = (size_t)N * Kp;
+            const float mx = tri90::absMaxH(km, e);
+            w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+            w8.first = tri90_wpool8(ep);
+            condW8K<<<blocks(ep), 256, 0, STREAM>>>(km, w8.first, w8.second, (size_t)N, Ca, Kp);
+          }
+          return w8;
+        };
+        auto& wn8 = pack(tc.wNorm, ldn); auto& wr8 = pack(tc.wRaw, ldr);
+        const size_t ne = (size_t)held * Kp;
+        uint8_t* c8 = scratch<uint8_t>("dt.cond8", 2 * ne);
+        // (the operands' scale from their own range, measured at the model's first eager step with a factor of four to spare:
+        // AlphaFold 3's conditioning fits x4, Boltz-2's does not - at a fixed x4 its 6mrr lost 3.7 pLDDT)
+        static std::map<const half*, float> scales;
+        static const bool hook2 = (FORGET_HOOKS.push_back([] { scales.clear(); }), true);
+        (void)hook2;
+        float& sc = scales[Wh(tc.wNorm)];
+        if (sc == 0.f) {
+          cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+          CK(cudaStreamIsCapturing(STREAM, &cap));
+          if (cap == cudaStreamCaptureStatusNone) {
+            const float mx = std::max(tri90::absMaxH(ADA_RAW ? condT : cn, (size_t)held * Ca), tri90::absMaxH(condT, (size_t)held * Ca));
+            sc = mx > 0 ? exp2f(floorf(log2f(112.f / mx))) : 1.f;
+          }
+        }
+        if (sc > 0.f) {
+        condE8K<<<blocks(ne / 8), 256, 0, STREAM>>>(ADA_RAW ? condT : cn, condT, c8, c8 + ne, (size_t)held, Ca, Kp, sc);
+        if (part & 1) fp8GemmTN(ldn, (int)held, Kp, 1.f / (sc * wn8.second), wn8.first, Kp, 0, c8, Kp, 0, gNorm, ldn, 0, 1, CUDA_R_16F);
+        else linear<T, T>(ADA_RAW ? at(condT, Ca) : at(cn, Ca), at(gNorm, ldn), held, Ca, ldn, tc.wNorm);
+        if (part & 2) fp8GemmTN(ldr, (int)held, Kp, 1.f / (sc * wr8.second), wr8.first, Kp, 0, c8 + ne, Kp, 0, gRaw, ldr, 0, 1, CUDA_R_16F);
+        else linear<T, T>(at(condT, Ca), at(gRaw, ldr), held, Ca, ldr, tc.wRaw);
+        }
+        cond8 = sc > 0.f;
+      }
+    }
+    if (!cond8) {
     linear<T, T>(ADA_RAW ? at(condT, Ca) : at(cn, Ca), at(gNorm, ldn), held, Ca, ldn, tc.wNorm);      // (chai: the raw conditioning)
     linear<T, T>(at(condT, Ca), at(gRaw, ldr), held, Ca, ldr, tc.wRaw);
+    }
   }
+  if (DT_PHASE == 1) return;
   // the key mask once per sample (the flash kernel reads it per row of its batch)
   const float* maskRows = mask;
   if (NS > 1) {
@@ -1369,6 +1483,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         gatedAddAdaLn<T>(at(act, C), b > 0 ? at(proj, C) : nullptr, zPrev ? at(zPrev, ldr) : nullptr, ldr,
                          at(g, ldn), at(g + C, ldn), ldn, at(x, C), krows, C, n);
     }
+    const bool bfork = DT_FORK && noResidual && !tok && krows && grows;
+    if (bfork) CK(cudaEventRecord(sideStream().ev[2], STREAM));
     { std::string wq = qkvgWeight(B, C, Wd, false); if (grows) linear<T, T>(at(x, C), at(qkvg, 4 * Wd), grows, C, 4 * Wd, wq); }
     bool kqNorm = hasW(B + ".queryLayerNormScale");
     if (kqNorm && krows) {
@@ -1492,6 +1608,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     if (krows && !noResidual && !up8) {
       gatedAddAdaLn<T>(at(act, C), at(att, C), at(z, ldr), ldr, at(g + 2 * C, ldn), at(g + 3 * C, ldn), ldn, at(tn, C), krows, C, n, false);
     }
+    Side side = bfork ? Side(sideStream().ev[2], sideStream().ev[3]) : Side();      // (joined at the end of the block)
     if (grows) {
       if (!up8) linear<T, T>(at(tn, C), at(wide, (size_t)(up ? 3 : 2) * I), grows, C, up ? 3 * I : 2 * I, w1);
       // (a Hopper card's FP8 forms: the down projection an e4m3 GEMM - the gated activation written e4m3 at x4 by the SwiGLU, the
@@ -2030,7 +2147,33 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
     linear<float, float>(sn, snProj, n, Cs, perToken, "diffusion.singleCondEmbeddingProjection");
   }
   const bool needTap = M.has("oracle.stages.stages.encoder.tokenAct") || M.has("oracle.stages.stages.transformer.out");
+  // The step on TWO STREAMS (common.cuh's Side) where its work is independent - the same kernels on the same numbers, so the
+  // fold is byte-identical (checked on the family's eleven models):
+  // 1: the token transformer's conditioning projections beside the atom encoder, which reads neither of them;
+  // 2: in a block whose transition reads the block's INPUT (noResidual: Chai-1, RoseTTAFold 3), the transition beside the
+  //    attention - the two halves of the block were a chain of eight launches, each bound by its latency, not by the card.
+  // On an RTX PRO 6000 (188 SMs, most of them idle under any one of these kernels), the diffusion: Chai-1 158.7 -> 128.0 ms
+  // at 128 tokens, 203.3 -> 172.4 at 256, 239.0 -> 198.2 at 384, 306.3 -> 250.8 at 512, 542.1 -> 446.8 at 1,024;
+  // RoseTTAFold 3 232.3 -> 199.8, 296.1 -> 236.6, 342.4 -> 284.0, 439.1 -> 348.1, 766.3 -> 607.5; Boltz-2 1.5-2% and
+  // Protenix-2 ~1% (the first form alone); AlphaFold 3 level (its conditioning is e4m3 and short there).
+  // On by default on sm_12x - measured there only; AF3_FORK=0/1/2/3 chooses the forms on any card.
+  // (...and on a Hopper card: a GH200's diffusion for Chai-1 152.9 -> 129.7 ms at 256 tokens and 200.7 -> 177.9 at 512; Boltz-2
+  // and Protenix-2 -0.5%; AlphaFold 3 level (196.7 / 197.5, 252.6 / 253.5); folds byte-identical)
+  static const int forkOn = getenv("AF3_FORK") ? atoi(getenv("AF3_FORK")) : (ccMajor() == 12 || hopperKernels()) ? 3 : 0;
+  // (only in the captured step: the eager first one times its GEMM kernels, alone on the card)
+  const bool sideOk = sideForCapture(forkOn != 0 && DIFF_HALF && !tok && !needTap && sh::DLO < 0);
+  const bool fork = (forkOn & 1) && sideOk;
+  DT_FORK = (forkOn & 2) && sideOk;
+  if (fork) {
+    CK(cudaEventRecord(sideStream().ev[0], STREAM));
+    Side side(sideStream().ev[0], sideStream().ev[1]);
+    DT_PHASE = 1;
+    diffusionTransformer<half>(nullptr, cond.single, f.seqMask, n);
+    DT_PHASE = 0;
+    side.join(false);
+  }
   encoderStep("diffusion.encoder", f.enc, scaled, needTap ? nullptr : snProj); stage("d.encoder");
+  if (fork) { CK(cudaStreamWaitEvent(STREAM, sideStream().ev[1], 0)); DT_PHASE = 2; }
   ATOM_S0 = ATOM_S1 = 0;
   size_t rows = (size_t)n * NS, np = (size_t)n * perToken, rp = rows * perToken;
   float* act = needTap ? scratch<float>("dn.act", rp) : f.enc.tokenAct;
@@ -2041,6 +2184,7 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   dtap("transformer.act", act, rp);
   if (DIFF_HALF) diffusionTransformer<half>(act, cond.single, f.seqMask, n);
   else diffusionTransformer<float>(act, cond.single, f.seqMask, n);
+  DT_PHASE = 0; DT_FORK = false;
   stage("d.transformer");
   dtap("transformer.out", act, rows * perToken);
   float* actn = needTap ? scratch<float>("dn.actn", rows * perToken) : act;

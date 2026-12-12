@@ -582,9 +582,12 @@ __global__ void buildAdaOutWeightsK(const void* const* __restrict__ ptrs, half* 
 
 // Fused LayerNorm(single) + stepNorm + raw half copy for C == 768 (1 warp per row):
 // writes snH [T, 768], snStepH [T, 768], singleH [T, 768] (only 3 copies instead of 26).
+// (E8: also writes normed at x s0 and raw at x s2 as e4m3 bytes, [2][T][768])
+template <bool E8 = false>
 __global__ void __launch_bounds__(256, 2)
 singlePrep3HK(const float* __restrict__ single, const float* __restrict__ stepScale,
-              const float* __restrict__ stepOffset, half* __restrict__ outH, int T) {
+              const float* __restrict__ stepOffset, half* __restrict__ outH, int T,
+              uint8_t* __restrict__ out8 = nullptr, float s0 = 0.f, float s2 = 0.f) {
   int row = blockIdx.x * 8 + (threadIdx.x >> 5);
   if (row >= T) return;
   int lane = threadIdx.x & 31;
@@ -603,6 +606,11 @@ singlePrep3HK(const float* __restrict__ single, const float* __restrict__ stepSc
     __half2 h0 = __floats2half2_rn(v.x, v.y);
     __half2 h1 = __floats2half2_rn(v.z, v.w);
     rawDst4[idx] = make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
+    if constexpr (E8) {
+      const __nv_fp8x2_e4m3 e0(make_float2(v.x * s2, v.y * s2)), e1(make_float2(v.z * s2, v.w * s2));
+      reinterpret_cast<uint32_t*>(out8 + (size_t)(T + row) * 768)[idx] =
+          (uint32_t)(*reinterpret_cast<const uint16_t*>(&e0)) | ((uint32_t)(*reinterpret_cast<const uint16_t*>(&e1)) << 16);
+    }
   }
   #pragma unroll
   for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(~0u, s, off);
@@ -627,6 +635,11 @@ singlePrep3HK(const float* __restrict__ single, const float* __restrict__ stepSc
     __half2 nh0 = __floats2half2_rn(n0, n1);
     __half2 nh1 = __floats2half2_rn(n2, n3);
     snDst4[idx] = make_uint2(*reinterpret_cast<const unsigned*>(&nh0), *reinterpret_cast<const unsigned*>(&nh1));
+    if constexpr (E8) {
+      const __nv_fp8x2_e4m3 e0(make_float2(n0 * s0, n1 * s0)), e1(make_float2(n2 * s0, n3 * s0));
+      reinterpret_cast<uint32_t*>(out8 + (size_t)row * 768)[idx] =
+          (uint32_t)(*reinterpret_cast<const uint16_t*>(&e0)) | ((uint32_t)(*reinterpret_cast<const uint16_t*>(&e1)) << 16);
+    }
     float4 sc = __ldg(stepSc4 + idx);
     float4 of = __ldg(stepOf4 + idx);
     __half2 sh0 = __floats2half2_rn(n0 * sc.x + of.x, n1 * sc.y + of.y);
@@ -895,7 +908,38 @@ inline void singleProjections(const Denoiser& d) {
   int T = d.T, C = d.Ct, n = 2 * d.tokenBlocks;
   const float one = 1.f, zero = 0.f;
   if (GEMM16 && C == 768 && d.wAda && d.wOut) {
-    singlePrep3HK<<<(unsigned)((T + 7) / 8), 256, 0, STREAM>>>(
+    // EF2_COND8=2 (default on Hopper / sm_12x): wOut e4m3 alone (preserves ligand bond geometry; wAda stays f16).
+    static const int c8env = getenv("EF2_COND8") ? atoi(getenv("EF2_COND8")) : -1;
+    static const int c8part = c8env == 1 ? 3 : c8env == 2 ? 2 : c8env < 0 && ((fp8Tensor() && ccMajor() == 12) || fp8TriHopper()) ? 2 : 0;
+    static const bool c8on = (fp8TriHopper() || (fp8Tensor() && ccMajor() == 12)) && c8part;
+    if (c8on && gHalf(d) && T >= 64) {
+      static std::map<const half*, float> rawScale;
+      static const bool hook = (FORGET_HOOKS.push_back([] { rawScale.clear(); }), true);
+      (void)hook;
+      float& s2 = rawScale[d.wAda];
+      cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+      CK(cudaStreamIsCapturing(STREAM, &cap));
+      if (s2 == 0.f && cap == cudaStreamCaptureStatusNone) {
+        singlePrep3HK<false><<<(unsigned)((T + 7) / 8), 256, 0, STREAM>>>(
+            d.single, F("diffusion/stepNorm/scale"), F("diffusion/stepNorm/offset"), d.snScaledH, T);
+        const float mx = tri90::absMaxH(d.snScaledH + (size_t)2 * T * C, (size_t)T * C);
+        s2 = mx > 0 ? exp2f(floorf(log2f(56.f / mx))) : 1.f;
+        packSamplerW8(d.wAda, C, 2 * n * C); packSamplerW8(d.wOut, C, n * C);
+      }
+      if (s2 > 0.f) {
+        auto wa = packSamplerW8(d.wAda, C, 2 * n * C); auto wo = packSamplerW8(d.wOut, C, n * C);
+        uint8_t* c8 = scratch<uint8_t>("dn.cond8", (size_t)2 * T * C);
+        singlePrep3HK<true><<<(unsigned)((T + 7) / 8), 256, 0, STREAM>>>(
+            d.single, F("diffusion/stepNorm/scale"), F("diffusion/stepNorm/offset"), d.snScaledH, T, c8, 4.f, s2);
+        half* gh = reinterpret_cast<half*>(d.G);
+        if (c8part & 1) fp8GemmTN(2 * n * C, T, C, 1.f / (4.f * wa.second), wa.first, C, 0, c8, C, 0, gh, d.entries * C, 0, 1, CUDA_R_16F);
+        else ltGemm(d.snScaledH, d.wAda, gh, true, T, C, 2 * n * C, nullptr, false, 0.f, C, d.entries * C);
+        if (c8part & 2) fp8GemmTN(n * C, T, C, 1.f / (s2 * wo.second), wo.first, C, 0, c8 + (size_t)T * C, C, 0, gh + (size_t)2 * n * C, d.entries * C, 0, 1, CUDA_R_16F);
+        else ltGemm(d.snScaledH + (size_t)2 * T * C, d.wOut, gh + (size_t)2 * n * C, true, T, C, n * C, nullptr, false, 0.f, C, d.entries * C);
+        return;
+      }
+    }
+    singlePrep3HK<false><<<(unsigned)((T + 7) / 8), 256, 0, STREAM>>>(
         d.single, F("diffusion/stepNorm/scale"), F("diffusion/stepNorm/offset"), d.snScaledH, T);
     if (gHalf(d)) {
       half* gh = reinterpret_cast<half*>(d.G);
@@ -1015,8 +1059,8 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
     // oH: the block's two updates (the attention's and the transition's output projections) written f16 by their GEMMs and read so
     // by the adaptive LayerNorm's fused residual add - f32 rows before
     const bool oH = gHalf(d) && (C & 7) == 0 && ((int)dimOf("f/" + B + "transition/outWeights", 0) & 7) == 0;
-    // Hopper FP8 token-block GEMMs (matching AF3's OUT8/UP8/DOWN8; disabled under --no-fp8 or EF2_*=0):
-    static const bool attOut8 = fp8TriHopper() && !(getenv("EF2_ATTOUT8") && !atoi(getenv("EF2_ATTOUT8")));
+    // Hopper FP8 token-block GEMMs (matching AF3's UP8/DOWN8; attOut8 off by default per GH200 04534fe ligand bond audit):
+    static const bool attOut8 = fp8TriHopper() && getenv("EF2_ATTOUT8") && atoi(getenv("EF2_ATTOUT8"));
     static const bool up8 = fp8TriHopper() && !(getenv("EF2_UP8") && !atoi(getenv("EF2_UP8")));
     static const bool down8 = fp8TriHopper() && !(getenv("EF2_DOWN8") && !atoi(getenv("EF2_DOWN8")));
     if (b == 0) {
@@ -1164,8 +1208,19 @@ inline void denoiseAtLevel(const Denoiser& d, const float* xNoisy, float* xDenoi
   GEMM16 = FAST;
   int T = d.T, A = d.A, Ct = d.Ct; const AtomCtx& ac = d.atoms.ctx; int Ca = ac.C;
   float* single = d.single;
-  conditioningSingle(d, single);
-  singleProjections(d);
+  // The step's conditioning on a second stream (Side) beside the atom encoder (byte-identical, RTXPRO6000 980bc43 / GH200 3d5aa03)
+  static const int forkOn = getenv("EF2_FORK") ? atoi(getenv("EF2_FORK")) : (ccMajor() == 12 || hopperKernels()) ? 1 : 0;
+  const bool fork = sideForCapture(forkOn && !check && GEMM16 && Ct == 768 && gHalf(d));
+  if (fork) {
+    CK(cudaEventRecord(sideStream().ev[0], STREAM));
+    Side side(sideStream().ev[0], sideStream().ev[1]);
+    conditioningSingle(d, single);
+    singleProjections(d);
+    side.join(false);
+  } else {
+    conditioningSingle(d, single);
+    singleProjections(d);
+  }
   if (check) checkOracle("diffusion conditioning single", single, (size_t)T * Ct, "o/cond/single");
   float* r6 = scratch<float>("dn.r6", (size_t)A * 6);
   coordsInputK<float><<<blocks((size_t)A * 6), 256, 0, STREAM>>>(xNoisy, d.level, r6, A);
@@ -1178,6 +1233,7 @@ inline void denoiseAtLevel(const Denoiser& d, const float* xNoisy, float* xDenoi
   float* a = scratch<float>("dn.a", (size_t)T * Ct);
   if (GEMM16) {
     gemmH(q, Fh("diffusionAtomEncoder/toToken"), tok, A, Ca, Ct);
+    if (fork) CK(cudaStreamWaitEvent(STREAM, sideStream().ev[1], 0));
     if (Ct == 768 && d.wAda) {
       const half* snStepH = d.snScaledH + (size_t)T * Ct;
       gemmHPre(snStepH, Fh("diffusion/singleToToken"), st, T, Ct, Ct);

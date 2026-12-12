@@ -39,16 +39,16 @@
   "rmsd": null
  },
  "af3-glycan": {
-  "ligand": 0.017,
-  "plddt": 45.69,
-  "ptm": "0.4121",
+  "ligand": 0.018,
+  "plddt": 46.48,
+  "ptm": "0.4149",
   "rmsd": null
  },
  "af3-kitchen-sink": {
-  "ligand": 0.043,
-  "nucleic": 0.034,
-  "plddt": 83.63,
-  "ptm": "0.8515",
+  "ligand": 0.047,
+  "nucleic": 0.035,
+  "plddt": 82.41,
+  "ptm": "0.8651",
   "rmsd": null
  },
  "boltz2-5caj-template": {
@@ -82,9 +82,9 @@
   "rmsd": 1.491
  },
  "openbind0-6mrr": {
-  "plddt": 83.3,
-  "ptm": "0.7880",
-  "rmsd": 1.682
+  "plddt": 83.56,
+  "ptm": "0.7903",
+  "rmsd": 1.78
  },
  "opendde-6mrr": {
   "plddt": 89.57,
