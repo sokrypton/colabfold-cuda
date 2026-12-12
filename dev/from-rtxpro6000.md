@@ -51,20 +51,22 @@ The last of three folds of one random sequence in a `--batch` file, both builds 
 | | 384 | 158.7 -> 135.9 (1.17x) | 227.5 -> 175.1 (1.30x) | 401.1 -> 324.4 (**1.24x**) |
 | | 512 | 257.9 -> 232.7 (1.11x) | 278.6 -> 214.2 (1.30x) | 558.3 -> 466.9 (**1.20x**) |
 | | 1,024 | 1,029.1 -> 955.7 (1.08x) | 465.4 -> 362.5 (1.28x) | 1,564.3 -> 1,384.2 (**1.13x**) |
-| Protenix-2 | 128 | 122.9 -> 116.2 (1.06x) | 230.9 -> 230.7 | 360.8 -> 354.0 (**1.02x**) |
-| | 256 | 373.3 -> 347.9 (1.07x) | 321.2 -> 314.9 | 711.8 -> 680.7 (**1.05x**) |
-| | 384 | 938.1 -> 831.0 (1.13x) | 376.2 -> 368.1 | 1,352.5 -> 1,237.5 (**1.09x**) |
-| | 512 | 1,652.4 -> 1,418.3 (1.17x) | 467.3 -> 459.5 | 2,183.7 -> 1,941.6 (**1.12x**) |
-| | 1,024 | 7,700.3 -> 6,556.2 (1.17x) | 812.4 -> 796.8 | 8,763.5 -> 7,602.0 (**1.15x**) |
-| Chai-1 | 128 | 84.8 -> 81.2 (1.04x) | 159.2 -> 159.0 | 252.3 -> 247.9 (**1.02x**) |
-| | 256 | 271.8 -> 244.1 (1.11x) | 213.8 -> 210.3 | 506.1 -> 474.8 (**1.07x**) |
-| | 384 | 696.6 -> 577.4 (1.21x) | 243.7 -> 238.7 | 981.0 -> 856.8 (**1.14x**) |
-| | 512 | 1,226.0 -> 996.7 (1.23x) | 312.6 -> 306.0 | 1,608.4 -> 1,371.7 (**1.17x**) |
-| | 1,024 | 5,617.0 -> 4,428.4 (1.27x) | 554.5 -> 542.4 | 6,434.9 -> 5,232.2 (**1.23x**) |
+| Protenix-2 | 128 | 122.9 -> 86.2 (1.43x) | 230.9 -> 230.9 | 360.8 -> 323.6 (**1.11x**) |
+| | 256 | 373.3 -> 267.7 (1.39x) | 321.2 -> 314.3 | 711.8 -> 597.9 (**1.19x**) |
+| | 384 | 938.1 -> 684.8 (1.37x) | 376.2 -> 368.6 | 1,352.5 -> 1,088.9 (**1.24x**) |
+| | 512 | 1,652.4 -> 1,218.0 (1.36x) | 467.3 -> 459.6 | 2,183.7 -> 1,738.0 (**1.26x**) |
+| | 1,024 | 7,700.3 -> 5,827.2 (1.32x) | 812.4 -> 797.6 | 8,763.5 -> 6,861.5 (**1.28x**) |
+| Chai-1 | 128 | 84.8 -> 60.0 (1.41x) | 159.2 -> 159.0 | 252.3 -> 226.1 (**1.12x**) |
+| | 256 | 271.8 -> 186.9 (1.45x) | 213.8 -> 208.9 | 506.1 -> 413.9 (**1.22x**) |
+| | 384 | 696.6 -> 473.6 (1.47x) | 243.7 -> 238.9 | 981.0 -> 749.9 (**1.31x**) |
+| | 512 | 1,226.0 -> 842.5 (1.46x) | 312.6 -> 306.5 | 1,608.4 -> 1,215.4 (**1.32x**) |
+| | 1,024 | 5,617.0 -> 3,920.2 (1.43x) | 554.5 -> 541.8 | 6,434.9 -> 4,709.6 (**1.34x**) |
 | Boltz-2 | 128 | 59.2 -> 57.6 (1.03x) | 265.4 -> 265.6 | 331.6 -> 330.1 (1.00x) |
 | | 256 | 147.2 -> 144.5 (1.02x) | 362.1 -> 355.6 | 522.7 -> 513.6 (1.02x) |
 | | 512 | 678.7 -> 667.0 (1.02x) | 522.7 -> 514.4 | 1,247.6 -> 1,228.7 (1.02x) |
 | | 1,024 | 3,213.1 -> 3,171.8 (1.01x) | 927.4 -> 911.7 | 4,320.8 -> 4,261.5 (1.01x) |
+
+(Protenix-2's and Chai-1's rows are this branch after the e4m3 triangle input and transition below; `main`'s numbers are the first run's.)
 
 Where it comes from: ESMFold2 is the GH200 agent's sampler work, which is card-independent, and little in the trunk (this
 card already ran its e4m3 forms on `main`). Protenix-2 and Chai-1 are the INT8 kernels below, which on the A100 tree as
@@ -134,6 +136,21 @@ six seeds**: Protenix-2 on 5CAJ with its alignment 0.02-0.10 A (one seed 0.63; t
 pLDDT -0.05; Chai-1 on 5CAJ 0.02-0.14 A, pLDDT +0.00; barnase-barstar (A:D) from sequence 0.02-0.04 A, +0.03; two
 barnases (A:B) 0.06-0.39 A, +0.07. So the e4m3 WEIGHTS that cost ESMFold2 on Hopper cost nothing measurable here for
 these two models - but neither probe is an uncertain fold for Chai-1 (pLDDT 91 on A:B), and Protenix-2 has no such probe.
+
+## ...and on ESMFold2's e4m3 transition (2026-12-12): trunk another 2-10%, with a visible but small accuracy cost
+
+`tf8a` in `pairtrack.cuh`: `tf8::transitionUpF8K` (ef2/src/transf8.cuh: the LayerNormed rows and W1 e4m3, the SwiGLU'd rows
+written e4m3) and cuBLASLt's FP8 GEMM against W2 into the pair, as ESMFold2 runs it on this card - ahead of the fused INT8
+kernel `ti8f`, which at two blocks an SM is 0.94 ms a call at 512 tokens. Both weights are packed e4m3 ON THE DEVICE
+(ESMFold2's own packer in ef2/src/trunk.cuh still downloads and loops on the host - GH200's note; not moved here).
+`AF3_TF8_256=0` turns it off. Trunk, off -> on (ms): Protenix-2 71.3 -> 65.9 at 80 tokens, 96.3 -> 86.5 at 128, 288.6 -> 268.2
+at 256, 1,238.6 -> 1,219.1 at 512, 5,945 -> 5,859 at 1,024; Chai-1 62.5 -> 60.0, 194.8 -> 186.9, 866.5 -> 842.7, 3,998 -> 3,934.
+
+**Accuracy, same seed against `--no-fp8`, six seeds, before -> with it**: Protenix-2 on 5CAJ with its alignment 0.02-0.10 ->
+0.03-0.12 A, pLDDT -0.05 -> -0.05; Chai-1 on 5CAJ 0.02-0.14 -> 0.04-0.24 A, +0.00 -> +0.03; barnase-barstar (A:D) 0.02-0.04 ->
+0.03-0.16 A, +0.03 -> -0.07; two barnases (A:B) 0.06-0.39 -> 0.04-0.94 A, +0.07 -> +0.02. So it about doubles the distance from
+the exact arm where the INT8 kernel it replaces did not, with pLDDT inside 0.1 everywhere and two seeds of the exact arm
+0.8-1.2 A apart. Kept on for the speed at small sizes; it is the first form to turn off if a probe ever objects.
 
 ## Measured and not taken (2026-12-12)
 

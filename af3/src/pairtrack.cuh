@@ -862,6 +862,49 @@ inline bool applies(int C) {
   return on && C == 256;
 }
 }  // namespace f8t256
+// ...and ESMFold2's e4m3 transition (ef2/src/transf8.cuh's widening, the gated rows e4m3, cuBLASLt's FP8 GEMM into the pair - as
+// ef2/src/trunk.cuh runs it on such a card), the two weights packed e4m3 on the device at a per-tensor scale
+#include "../../ef2/src/transf8.cuh"
+namespace tf8a {
+using F8 = __nv_fp8_e4m3;
+// W1 [C][2I] f16 (the gate half, then the other) -> tf8's chunks [I / NC][2][NC][C] e4m3, scaled by s
+__global__ void packW1K(const half* __restrict__ w1h, F8* __restrict__ q, int I, float s) {
+  const int col = blockIdx.x, k = threadIdx.x, h = col / I, j = (col % I) / tf8::NC, n = (col % I) % tf8::NC;
+  q[(((size_t)j * 2 + h) * tf8::NC + n) * tf8::C + k] = F8(__half2float(w1h[(size_t)k * 2 * I + col]) * s);
+}
+// W2 [I][C] f16 -> [C][I] e4m3 (the TN layout an FP8 GEMM takes), scaled by s
+__global__ void packW2K(const half* __restrict__ w2h, F8* __restrict__ t, int I, float s) {
+  const int i = blockIdx.x, c = threadIdx.x;
+  t[(size_t)c * I + i] = F8(__half2float(w2h[(size_t)i * tf8::C + c]) * s);
+}
+struct W { const F8* w1 = nullptr; const F8* w2 = nullptr; float inv1 = 1.f, inv2 = 1.f; };
+inline const W& weights(const std::string& key, const half* w1h, const half* w2h, int I) {
+  static LF_TLS std::map<std::string, W> made;
+  static LF_TLS bool hooked = false;
+  if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& [k, v] : made) { CK(cudaFreeAsync((void*)v.w1, STREAM)); CK(cudaFreeAsync((void*)v.w2, STREAM)); } made.clear(); }); hooked = true; }
+  auto it = made.find(key);
+  if (it != made.end()) return it->second;
+  constexpr int C = tf8::C;
+  unsigned* dm = scratch<unsigned>("tf8a.absmax", 2);
+  CK(cudaMemsetAsync(dm, 0, 8, STREAM));
+  f8t::launchAbsMaxHalf(w1h, (size_t)C * 2 * I, dm, STREAM);
+  f8t::launchAbsMaxHalf(w2h, (size_t)I * C, dm + 1, STREAM);
+  unsigned hm[2] = {0, 0};
+  CK(cudaMemcpyAsync(hm, dm, 8, cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaStreamSynchronize(STREAM));
+  float m1, m2; memcpy(&m1, &hm[0], 4); memcpy(&m2, &hm[1], 4);
+  const float s1 = m1 > 0.f ? 448.f / m1 : 1.f, s2 = m2 > 0.f ? 448.f / m2 : 1.f;
+  F8 *d1, *d2; CK(cudaMalloc(&d1, (size_t)C * 2 * I)); CK(cudaMalloc(&d2, (size_t)C * I));
+  packW1K<<<2 * I, C, 0, STREAM>>>(w1h, d1, I, s1);
+  packW2K<<<I, C, 0, STREAM>>>(w2h, d2, I, s2);
+  W r; r.w1 = d1; r.w2 = d2; r.inv1 = 1.f / s1; r.inv2 = 1.f / s2;
+  return made.emplace(key, r).first->second;
+}
+inline bool applies(int C, int I) {
+  static const bool on = tf8::BUILT && fp8Tensor() && !(getenv("AF3_TF8_256") && !atoi(getenv("AF3_TF8_256"))) && fitsSmem(tf8::smem());
+  return on && C == tf8::C && I % tf8::NC == 0;
+}
+}  // namespace tf8a
 // a weight packed s8 once, by name (forgotten with the derived weights)
 template <class Pack> inline const unsigned char* i8Packed(const std::string& key, size_t bytes, Pack&& pack) {
   static LF_TLS std::map<std::string, unsigned char*> made;
@@ -1512,6 +1555,24 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     }
     return;
   }
+  // (256 channels on an FP8 card, a bf16 pair - Protenix-2, Chai-1 on an RTX PRO 6000: ESMFold2's e4m3 transition, tf8a above;
+  // ahead of the fused INT8 kernel there, whose two blocks an SM run 0.94 ms a call at 512 tokens)
+  if constexpr (std::is_same_v<T, half>)
+    if (!xnGiven && PAIR16 && tf8a::applies(C, I) && rows >= (size_t)FUSED_WIDE_MIN_TOKENS * FUSED_WIDE_MIN_TOKENS) {
+      using F8 = __nv_fp8_e4m3; using B16 = __nv_bfloat16;
+      const tf8a::W& w8 = tf8a::weights(pre + ".tf8", Wh(pre + ".transition1"), Wh(pre + ".transition2"), I);
+      const size_t rowsPer = std::max<size_t>(tf8::R, std::min<size_t>(rows, ((size_t)1 << 30) / I) / tf8::R * tf8::R);
+      F8* gm = scratch<F8>("tr.g8", std::min(rowsPer, rows) * I);
+      static LF_TLS bool attr = false;
+      if (!attr) { smemAttr((tf8::transitionUpF8K<B16>), (int)tf8::smem()); attr = true; }
+      for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
+        const size_t r = std::min(rowsPer, rows - r0);
+        tf8::transitionUpF8K<B16><<<(unsigned)((r + tf8::R - 1) / tf8::R), 32 * tf8::WARPS, tf8::smem(), STREAM>>>(
+          pairRow(x, r0, C), W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"), w8.w1, w8.inv1, gm, r, I);
+        fp8GemmTN(C, (int)r, I, w8.inv2, w8.w2, I, 0, gm, I, 0, pairRow(into(x), r0, C), C, 0, 1, CUDA_R_16BF, 1.f);
+      }
+      return;
+    }
   // (256 channels on an A100, a bf16 pair: the whole transition in one kernel on the INT8 tensor cores - transi8.cuh's ti8f, ESMFold2's)
   if constexpr (std::is_same_v<T, half>)
     if (!xnGiven && PAIR16 && C == ti8::C && I % ti8f::NC == 0 && int8Tensor() && smHolds(3, ti8f::smem()) &&
