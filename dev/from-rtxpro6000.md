@@ -325,6 +325,14 @@ three-stage form (91.1 KB) on a card that fits only that.
 
 ## More measured and not taken on this card (2026-12-12)
 
+- **ESMFold2's step conditioning as FP8 GEMMs here (`EF2_COND8`, allowed on sm_12x in a scratch build)**: the sampler 3-5%
+  faster (105.0 -> 99.9 ms at 128 residues, 130.2 -> 126.1 at 256, 149.7 -> 145.9 at 384, 181.6 -> 173.9 at 512, 298.6 -> 285.2
+  at 1,024), 5CAJ with its alignment unmoved (0.04-0.10 A from exact where it is 0.03-0.10, pLDDT the same) - and REJECTED on
+  the gate's small cases, as the Hopper agents found: `6mrr-gol-sep3` over ten seeds has its ligand's bond deviation up on
+  nine (mean 0.053 -> 0.063 A; `--no-fp8` 0.048) and over eight seeds its CA RMSD to the crystal 1.596 -> 1.656 A (exact
+  1.599, the f16 arm within 0.03 A of exact seed by seed, the e4m3 arm 0.1-0.25 A off). Systematic, not noise. Left off;
+  the switch still needs a Hopper card.
+
 - **The 256-channel attention's gate as a byte out of `gi8::rowsI8K`** (a probe that skipped the gate quarter's writes):
   the kernel 198 -> ~190 ms a 512-token Protenix-2 fold at best - the writes are 1/8 of its bytes and it is not purely
   byte-bound. Not built.
