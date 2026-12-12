@@ -3150,3 +3150,16 @@ byte-identical (AlphaFold 3, Boltz-2, Protenix-2, Chai-1 on 5CAJ with its alignm
 AlphaFold 3 with 5CAJ's alignment 127.7 -> 123.2. `AF3_ST_FORK=0` for one stream. af3 and af2 gates unmoved, served arms
 included. The single track is a chain of small launches that left most of the card idle - the largest trunk win at
 small sizes since the kernels' size floors, and not a kernel.
+
+🔴 **Two corrections to the last two hours (2026-12-12).**
+- **The trunk's single track on the second stream is opt-in on Hopper again** (`AF3_ST_FORK=1`). I switched it on by
+  default on the trunk's time alone (-14% at 128 tokens, -5% at 261). With it the DIFFUSION is 17 ms longer at 256 tokens
+  (198.1 -> 214.9 ms, with or without the sampler's own fork), so the fold was 13 ms slower. Cause not yet found - the
+  suspect is the one the RTX PRO 6000 agent named: `cublasSetStream` dropping the handle's workspace, so the denoiser's
+  GEMMs choose other kernels after the trunk has used the side stream. Every "win" is now timed on the whole fold.
+- **AlphaFold 3's e4m3 conditioning is the gates' product alone** (the RTX PRO 6000 agent's retraction, c2201d8): with the
+  scale-and-shift product e4m3 the kitchen-sink job keeps its pLDDT and CA trace and loses ligand bond geometry (its
+  eight-seed table: 0.0478 A in f16, 0.0532 with both, 0.0476 with the gates' product alone; exact 0.0469). The Hopper
+  default I set an hour earlier was both. It is the harmless half now, and most of the speed went with the other:
+  this card's diffusion 215.6 / 214.9 / 213.7 ms at 256 tokens for f16 / the gates' product / both (measured with the
+  fork above still on), 410.4 / 408.1 / 404.2 at 1,024. `AF3_COND8=1` is both, `=0` neither.

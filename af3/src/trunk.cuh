@@ -2907,7 +2907,10 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
   }
   // (...and a Hopper card, measured on a GH200 - AF3_ST_FORK=0/1 on any card)
   static const int stForkEnv = getenv("AF3_ST_FORK") ? atoi(getenv("AF3_ST_FORK")) : -1;
-  ST_FORK = !sharded(t) && (stForkEnv >= 0 ? stForkEnv != 0 : (ccMajor() == 8 || ccMajor() == 12 || hopperKernels()));
+  // 🔴 ...NOT on Hopper by default after all: with it the trunk is 4 ms shorter at 256 tokens and the DIFFUSION 17 ms longer
+  // (198.1 -> 214.9 ms) - measured an hour after it was switched on, on the trunk's time alone. Opt-in (AF3_ST_FORK=1) until
+  // the cause is found
+  ST_FORK = !sharded(t) && (stForkEnv >= 0 ? stForkEnv != 0 : (ccMajor() == 8 || ccMajor() == 12));
   for (int k = 0; k < blocks_; ++k) pairformerBlock<T>(t, k);
   ST_FORK = false; singleTrackJoin();
   PAIR16 = false;
