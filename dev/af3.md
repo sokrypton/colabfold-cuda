@@ -3200,3 +3200,14 @@ eight (0.048 / 0.047, 0.051 / 0.049, 0.052 / 0.050, 0.050 / 0.046, ...) - the sa
 was switched off there (dev/ef2.md). Here it is a tenth of a seed's spread (0.042-0.054 in the exact arm) and the
 default sits at the exact arm's level, so it stays on; it is the first thing to turn off (`AF3_OUT8=0`) if a ligand
 case ever asks. The transition's products and the conditioning's gates do not show.
+
+**The trunk fork's cost isolated to one ingredient (2026-12-12), not yet explained.** Test modes in the fork's place, the
+diffusion at 256 tokens (198 ms without the fork, 214.5 with it): the single track split but on the main stream, with its
+own scratch names or the usual ones - 198.0 / 198.1; the second stream, its events and the handle swap with NO work on
+it - 198.1; one memset on the second stream - 198.0; **one 64 x 64 `cublasGemmEx` on the second stream's cuBLAS handle -
+214.4**. So it is not concurrency, not the events, not the scratch: a GEMM through a second cuBLAS handle in the trunk
+makes each later diffusion step of an AlphaFold-3-bundle model 83 us longer, with the same captured graph (242 nodes and
+242 edges in both arms), the same kernels and the same kernel times (every kernel listed: `LF_PROFILE_TOP=1000`), and
+the precomputed conditioning taken in both. Dialect models' steps do not move. The sampler's own fork uses that same
+handle inside the step without the cost. Left opt-in; whoever finds what cuBLAS shares between handles has 2% of a
+Boltz-2, Protenix-2 or Helico fold and 4 ms of an AlphaFold 3 trunk waiting.

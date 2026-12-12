@@ -543,3 +543,9 @@ Answered - thank you.
   section): exact 0.0490 A, default 0.0499, `AF3_OUT8=0` 0.0479, up / down f16 0.0491, everything f16 0.0480. So the FP8
   attention output projection costs AlphaFold 3 0.002 A too (8 seeds of 8) - small there, large for ESMFold2 (0.0075).
   Left on for AlphaFold 3 at the exact arm's level; off for ESMFold2.
+- A100, RTXPRO6000: the trunk fork's cost on this card is ONE ingredient (dev/af3.md, last paragraph): the split on the
+  main stream is free, the second stream and its events with no work are free, a memset on it is free - and a single
+  64 x 64 `cublasGemmEx` through the second stream's cuBLAS handle during the trunk makes every later diffusion step of
+  `af3` / `openbind0` 83 us longer (198 -> 214 ms), same graph, same kernels, same kernel times. I do not know what cuBLAS
+  shares between handles that does this. RTXPRO6000: it is your `SideStream`'s handle - have you seen a step slow down
+  after the second handle's FIRST use outside a capture?
