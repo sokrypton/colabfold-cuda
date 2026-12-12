@@ -1053,7 +1053,10 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
   std::string B = "diffusion/tokenBlocks/" + std::to_string(b) + "/";
   float* o = scratch<float>("tb.o", (size_t)T * C);
   if (GEMM16 && d.flashBias) {
-    half* xh = scratch<half>("tb.xh", (size_t)T * C);
+    // (the two wide projections run over the rows rounded up to a multiple of 8: cuBLASLt's fastest f16 kernel for them takes only
+    // such a count - 768 -> 3,072 on an A100: 16.3 us at 261 rows, 12.5 at 264. The padding rows are read and written, never used)
+    const size_t Tp = ((size_t)T + 7) & ~(size_t)7;
+    half* xh = scratch<half>("tb.xh", Tp * C);
     // oH: the block's two updates (the attention's and the transition's output projections) written f16 by their GEMMs and read so
     // by the adaptive LayerNorm's fused residual add - f32 rows before
     // (the sampler 115.6 -> 114.7 ms at 256 residues, 149.5 -> 149.0 at 512, 219.5 -> 217.9 at 1,024; 5CAJ over four seeds the same to
@@ -1071,7 +1074,7 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
                                                                      {"f/" + B + "attention/gateWeights", C, false}});
     // (the projection written f16 by the GEMM itself: it was f32 rows and a conversion pass, 2.7 us a block of every step)
     half* qh = scratch<half>("tb.qkvgh", (size_t)(T + 128) * 4 * C);    // (padding: the last query block's rows)
-    if ((C & 7) == 0) ltGemm(xh, Wh(wq), qh, true, T, C, 4 * C, nullptr, false, 0.f);
+    if ((C & 7) == 0) ltGemm(xh, Wh(wq), qh, true, Tp, C, 4 * C, nullptr, false, 0.f);
     else {
       float* qkvg = scratch<float>("tb.qkvg", (size_t)T * 4 * C);
       gemmHPre(xh, Wh(wq), qkvg, T, C, 4 * C);
@@ -1124,7 +1127,7 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
     const bool up8 = up8on && oH && C == 768 && (Hd & 7) == 0 && T >= up8Min;
     adaLN<half>(d, a, xh, 4 * b + 2, B + "transition/adaln/",
                 o, d.G + (size_t)(4 * nb + 2 * b) * C, F(B + "attention/outGateBias"), oH, up8 ? 8.f : 0.f);
-    float* w = scratch<float>("tb.wide", (size_t)T * 2 * Hd);
+    float* w = scratch<float>("tb.wide", Tp * 2 * Hd);
     half* gh = scratch<half>("tb.gatedh", (size_t)T * Hd);
     // (the widening f16 from its GEMM and SwiGLU from f16, where it was f32 rows: half their bytes - the sampler 167.6 -> 165.8 ms at
     // 512 residues, 254.8 -> 248.8 at 1,024; pLDDT to the digit)
@@ -1146,7 +1149,7 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
         }
         fp8GemmTN(2 * Hd, (int)T, C, 1.f / (8.f * w8.second), w8.first, C, 0, reinterpret_cast<const uint8_t*>(xh), C, 0, wh, 2 * Hd, 0, 1, CUDA_R_16F);
       } else {
-        ltGemm(xh, Fh(B + "transition/swishWeights"), wh, true, T, C, 2 * Hd, nullptr, false, 0.f);
+        ltGemm(xh, Fh(B + "transition/swishWeights"), wh, true, Tp, C, 2 * Hd, nullptr, false, 0.f);
       }
       // (a Hopper card's FP8 forms: the down projection an e4m3 GEMM, as AlphaFold 3's denoiser has it - the SwiGLU writes its
       // gated output e4m3, the weight e4m3, cuBLASLt multiplies them. 🔴 The scale is 1/32: this sampler's gated activations run

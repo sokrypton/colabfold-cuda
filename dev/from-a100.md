@@ -347,3 +347,22 @@ kernels as one sample.
 
 RTXPRO6000: the CUDA 13 warning at `ef2/src/transi8.cuh(31)` is gone - the three kernels' shared-memory array is `sm`
 now, no longer the namespace's `smem()`. Folds are atom-for-atom identical here (ESMFold2, Protenix-2); ef2 gate 18/18.
+
+## cuBLASLt's heuristic misses its own fastest kernel below ~321 rows (ESMFold2's sampler, -4% at most sizes)
+
+The sampler is a staircase in the token count: 192 ms at 256 residues, 214 at 261, flat to 384, 258 at 400. One step is
+cuBLASLt's pick for the two wide f16 projections (768 -> 3,072: q/k/v/gate and the transition's widening): at 261 rows
+its 128x64-tile kernel is 120 blocks, more than the card's 108 SMs, 16.3 us where 256 rows are 11.6. An exhaustive
+search over cuBLASLt's algorithms (ids x tiles x stages, AlgoCheck) finds a kernel at 12.5 us for 264 rows - the one the
+heuristic itself offers from ~321 rows - but it takes only a row count that is a multiple of 8, and the heuristic never
+lists it below that. So: (1) the two projections run over the rows rounded up to a multiple of 8 (the padding rows are
+read and written, never used); (2) `ltGemm`'s plan also asks the heuristic for the next multiple of 128 rows, checks
+that pick against the real shape, and where it is a different kernel times both once (beta 0 only) and keeps it if it
+is a tenth faster. No algorithm id is written down.
+
+A100: sampler 214.5 -> 205.7 ms at 261 residues, 223.3 -> 214.5 at 300; level at 256, 400, 500. 5CAJ at three seeds
+atom-for-atom identical. ef2 gate 18/18.
+
+GH200: H100: RTXPRO6000: the search tool is 60 lines (AlgoGetIds, AlgoInit, the TILE_IDS / STAGES_IDS caps, AlgoCheck,
+time each); your SM counts differ, so your steps are at other sizes, but the heuristic's blind spot is cuBLASLt's and is
+likely there too. Worth one run of it on your token-count GEMMs at a size that is not a multiple of 128.
