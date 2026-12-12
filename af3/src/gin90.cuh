@@ -35,6 +35,7 @@ struct Params {
   const __nv_bfloat16* pair; const float* gamma; const float* beta; const float* qb; half* out; half* bias;
   size_t q0, rows, wlo, wRows;
   int n, heads, stride, tiles; bool tr, swap;
+  float q8s;                 // Q8: the queries' e4m3 scale
 };
 
 #define GIN90_DEVI __device__ __forceinline__
@@ -77,7 +78,9 @@ template <int XS> GIN90_DEVI void chainB(float (&acc)[8], uint64_t da, uint64_t 
 
 // K8 (with fl90::GATE_OUT, an FP8 form): the keys' block written e4m3 at x4, a byte a channel in the first half of its quarter -
 // half the bytes of that block through memory here and in flash90, whose scores take them by an e4m3 product
-template <int RW, int NB, bool K8 = false>
+// Q8 (with K8): the queries' block too, e4m3 of q x p.q8s - the attention's own scale over four, so flash90 loads the bytes
+// straight into its Q fragments (no bias on the pair attention's queries)
+template <int RW, int NB, bool K8 = false, bool Q8 = false>
 __global__ void __launch_bounds__(128 * RW, 1) gin90K(const __grid_constant__ Params p) {
 #if LF_GIN90
   using namespace tr90;      // (its PTX helpers: barriers, TMA, the wgmma fences, the swizzle and the packs)
@@ -183,11 +186,12 @@ __global__ void __launch_bounds__(128 * RW, 1) gin90K(const __grid_constant__ Pa
         uint8_t* Ys = sY + cw * 16384;
         const bool gate = p.qb && blk == 3;
         const int rl = 16 * wiw + g;
-        if (K8 && blk == 1) {
+        if (K8 && (blk == 1 || (Q8 && blk == 0))) {
+          const float sc8 = blk ? 4.f : p.q8s;
 #pragma unroll
           for (int nb = 0; nb < 16; ++nb) {
             const int c = 8 * nb + 2 * q;
-            const __nv_fp8x2_e4m3 e0(make_float2(4.f * acc[4 * nb], 4.f * acc[4 * nb + 1])), e1(make_float2(4.f * acc[4 * nb + 2], 4.f * acc[4 * nb + 3]));
+            const __nv_fp8x2_e4m3 e0(make_float2(sc8 * acc[4 * nb], sc8 * acc[4 * nb + 1])), e1(make_float2(sc8 * acc[4 * nb + 2], sc8 * acc[4 * nb + 3]));
             *reinterpret_cast<uint16_t*>(Ys + rl * 128 + c) = *reinterpret_cast<const uint16_t*>(&e0);
             *reinterpret_cast<uint16_t*>(Ys + (rl + 8) * 128 + c) = *reinterpret_cast<const uint16_t*>(&e1);
           }
@@ -195,7 +199,7 @@ __global__ void __launch_bounds__(128 * RW, 1) gin90K(const __grid_constant__ Pa
           barSync(1 + cw);
           if (wiw == 0 && lane == 0) {
             asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
-                         :: "l"(&p.mo8), "r"(su(Ys)), "r"(256), "r"((int)wg0), "r"(0) : "memory");
+                         :: "l"(&p.mo8), "r"(su(Ys)), "r"(256 * blk), "r"((int)wg0), "r"(0) : "memory");
             asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
           }
           return;
@@ -308,6 +312,13 @@ inline bool run(bool pair16, const float* pair, const float* lnScale, const floa
       p.mo8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, out, { (uint64_t)NQ * 2, wRows, 1 }, { (uint64_t)NQ * 2, wRows * NQ * 2 }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
       static LF_TLS bool attr8 = false;
       if (!attr8) { CK(cudaFuncSetAttribute((gin90K<2, 3, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::SMEM)); attr8 = true; }
+      if (fl90::GATE_OUT.qs > 0.f) {       // (the caller's attention scale: the queries e4m3 too)
+        p.q8s = 0.25f * fl90::GATE_OUT.qs; fl90::GATE_OUT.q8 = true;
+        static LF_TLS bool attrq = false;
+        if (!attrq) { CK(cudaFuncSetAttribute((gin90K<2, 3, true, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::SMEM)); attrq = true; }
+        gin90K<2, 3, true, true><<<(unsigned)std::min(p.tiles, sms), L::NTHR, L::SMEM, STREAM>>>(p);
+        return true;
+      }
       gin90K<2, 3, true><<<(unsigned)std::min(p.tiles, sms), L::NTHR, L::SMEM, STREAM>>>(p);
       return true;
     }

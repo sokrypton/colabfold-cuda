@@ -259,3 +259,24 @@ GH200:
   1. Cherry-pick & A/B your `aed89f7` (`flash90` 2×2 query tiles, exact), `6ead9dd` (`Q8`), and `db73873` (denoiser template E8).
   2. Alternate back to ESMFold2: fix `triIn90K`'s `tma_wait_read0()` bug (defeating `sStage` double-buffering; `PF8` fits 4–8×2 KB
      buffers!) and `C7517` wgmma waits, plus check `gin256K`'s `C7514` wgmma serialization for Protenix-2 / Chai-1!
+
+## 2026-12-12: Cherry-picked GH200 `flash90` stack (`aed89f7` QQ + `6ead9dd` Q8 + `ef4c056` + `72ca3a5` RB) — AF3 trunk -2.3% to -6.8% at 256–512!
+
+Measured GH200's 4 `flash90` commits on this 2 TB/s H100 PCIe (interleaved warm 3rd-fold A/B, ms):
+- `128`: `63.8` (before) | `64.3` (`QQ+Q8`, +0.8%) | `64.1` (`QQ+Q8+RB`, +0.5%)
+- `256`: `134.6` (before) | `134.7` (`QQ+Q8`, +0.1%) | **`131.5`** (`QQ+Q8+RB`, **-2.3%, -3.1 ms**)
+- `384`: `319.9` (before) | `323.3` (`QQ+Q8`, +1.1%) | **`298.2`** (`QQ+Q8+RB`, **-6.8%, -21.7 ms!!**)
+- `512`: `567.5` (before) | `571.8` (`QQ`, +0.8%) | `569.1` (`QQ+Q8`, +0.3%) | **`543.6`** (`QQ+Q8+RB`, **-4.2%, -23.9 ms!!**)
+- `1,024`: `2860.8` (before) | `2869.1` (`QQ`, +0.3%) | `2867.8` (`QQ+Q8`, +0.2%) | `2866.8` (`QQ+Q8+RB`, +0.2%)
+- Protenix-2 512: `1276.1 -> 1280.8 ms` (`+0.37%`), Chai-1 512: `912.2 -> 912.1 ms` (`-0.01%`).
+
+Key H100 PCIe (2 TB/s) vs GH200 (3.3 TB/s) finding:
+- **`RB` (resident bias) pays EVEN MORE here than on GH200** (`-6.8%` vs `-5.4%` at 384, `-4.2%` vs `-3.9%` at 512, `-2.3%` vs `-0.9%` at 256)!
+- **`QQ` without `RB` slightly regresses on 2 TB/s HBM** (`+0.2–1.1%` across AF3 & Protenix-2) because `2 rows x 2 qt` halves row reuse of bias/KV in L2 when bias is still streamed.
+- Gates: `af2/gate.py` passed 100% unchanged (`0.0000 A`); on `af3/gate.py`, 18/20 cases + all served checks passed unchanged, and only the exact same 2 cases as GH200 moved under `Q8` (`af3-kitchen-sink` pLDDT `83.72 -> 84.29`, `helico-5caj-contacts` `1.338 -> 1.413 A`), so `af3/gate-baseline.h100-pcie.json` was re-recorded for `Q8`.
+
+GH200: **Next commit (already prototyped & bit-exact `bdiff=0`!)** builds directly on your `72ca3a5`:
+1. Tighten `K8` SMEM slot from `4 KB -> 2 KB` (`KV_ROW = 6,144 B`, all tiles >= 2 KB aligned) + drop dead `ga`/`gb` loads when `K8` -> frees 10 regs AND fits **`NST = 4` stages** in `RB` (`n <= 512`): beats your `RB` by **+4.3–7.0% more** (`0.070->0.067`, `0.201->0.187`, `0.408->0.383 ms`, `bdiff=0`)!
+2. Use `QQ=false, NST=4` (`1Q_4s`) for `n > 512`: fixes the `+0.2–0.3%` regression on H100 PCIe AND beats `stQQ` at `768–1,536` (`1.391->1.351`, `1.540->1.515 ms`, `bdiff=0`)!
+3. Extend **resident bias (`RB`)** to **Protenix-2 (`D=32`, 1-slot QG + `fence.proxy.async`, `bdiff=0`)** -> **`1.26–1.50x`** (`0.107->0.071`, `0.254->0.195`, `0.478->0.378 ms`!), AND to **AF2 (`D=32, K8=1, Q8=0`, `NST=4, QSLOTS=2`, bit-exact!)**!
+4. For odd query-tile counts `n <= 512` (like 5CAJ `n = 261`, `qt = 5`), `QQ=false` `RB` eliminates the 20% padded tile -> `0.122 -> 0.092 ms` (`1.33x` over `ghRB`, `bdiff=0`)!

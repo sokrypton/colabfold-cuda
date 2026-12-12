@@ -1,35 +1,35 @@
 {
  "af3-1brs-template": {
-  "plddt": 94.71,
-  "ptm": "0.9385",
-  "rmsd": 0.543
+  "plddt": 94.67,
+  "ptm": "0.9386",
+  "rmsd": 0.545
  },
  "af3-5caj-msa": {
-  "plddt": 95.48,
-  "ptm": "0.9523",
-  "rmsd": 2.019
+  "plddt": 95.39,
+  "ptm": "0.9508",
+  "rmsd": 2.026
  },
  "af3-5caj-template": {
-  "plddt": 94.92,
-  "ptm": "0.9512",
-  "rmsd": 0.485
+  "plddt": 94.89,
+  "ptm": "0.9505",
+  "rmsd": 0.488
  },
  "af3-6mrr": {
-  "plddt": 87.55,
-  "ptm": "0.7635",
-  "rmsd": 0.596
+  "plddt": 87.67,
+  "ptm": "0.7663",
+  "rmsd": 0.611
  },
  "af3-6mrr-gol-sep3": {
-  "ligand": 0.037,
-  "plddt": 89.96,
-  "ptm": "0.8472",
-  "rmsd": 1.517
+  "ligand": 0.038,
+  "plddt": 89.71,
+  "ptm": "0.8385",
+  "rmsd": 1.516
  },
  "af3-dna-5cm": {
-  "ligand": 0.045,
+  "ligand": 0.044,
   "nucleic": 0.045,
-  "plddt": 93.98,
-  "ptm": "0.8177",
+  "plddt": 93.89,
+  "ptm": "0.8152",
   "rmsd": null
  },
  "af3-dna-duplex": {
@@ -39,37 +39,37 @@
   "rmsd": null
  },
  "af3-glycan": {
-  "ligand": 0.018,
-  "plddt": 45.65,
-  "ptm": "0.4136",
+  "ligand": 0.017,
+  "plddt": 45.49,
+  "ptm": "0.4106",
   "rmsd": null
  },
  "af3-kitchen-sink": {
-  "ligand": 0.044,
+  "ligand": 0.045,
   "nucleic": 0.034,
-  "plddt": 83.72,
-  "ptm": "0.8695",
+  "plddt": 84.29,
+  "ptm": "0.8575",
   "rmsd": null
  },
  "boltz2-5caj-template": {
-  "plddt": 97.73,
-  "ptm": "0.9757",
-  "rmsd": 0.283
+  "plddt": 97.75,
+  "ptm": "0.9762",
+  "rmsd": 0.282
  },
  "boltz2-6mrr": {
-  "plddt": 96.47,
+  "plddt": 96.5,
   "ptm": "0.8128",
-  "rmsd": 0.592
+  "rmsd": 0.582
  },
  "helico-5caj-contacts": {
-  "plddt": 90.87,
-  "ptm": "0.9327",
-  "rmsd": 1.338
+  "plddt": 90.63,
+  "ptm": "0.9308",
+  "rmsd": 1.413
  },
  "helico-6mrr": {
-  "plddt": 83.41,
-  "ptm": "0.7373",
-  "rmsd": 1.109
+  "plddt": 83.36,
+  "ptm": "0.7355",
+  "rmsd": 1.102
  },
  "intellifold2-6mrr": {
   "plddt": 85.4,
@@ -82,9 +82,9 @@
   "rmsd": 1.493
  },
  "openbind0-6mrr": {
-  "plddt": 83.59,
-  "ptm": "0.7920",
-  "rmsd": 1.783
+  "plddt": 83.58,
+  "ptm": "0.7924",
+  "rmsd": 1.761
  },
  "opendde-6mrr": {
   "plddt": 89.57,
@@ -102,8 +102,8 @@
   "rmsd": 1.524
  },
  "rosettafold3-6mrr": {
-  "plddt": 81.45,
-  "ptm": "0.8070",
-  "rmsd": 1.013
+  "plddt": 81.46,
+  "ptm": "0.8069",
+  "rmsd": 1.034
  }
 }
