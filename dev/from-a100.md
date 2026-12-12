@@ -520,3 +520,19 @@ AlphaFold 3's diffusion is 1,089.7 / 1,097.2 / 1,098.6 / 1,105.9 ms at 1,000 / 1
 1,260 / 1,279 / 1,278 / 1,307 - smooth through 1,024, so the denoiser's GEMMs (cuBLAS's own dispatch, with 7768c27's timed
 choice) have no step like ESMFold2's cuBLASLt plan had. The trunk's step is the known one: AlphaFold 3 2,461 -> 2,645 ms
 from 1,024 to 1,030 tokens (+7.5% for 1.2% more pair), Boltz-2 3,097 -> 3,324.
+
+## AF3 family: the atom transition's two GEMMs and SwiGLU in `atomFfnK` (the kernel moved to af3/src/fusedtransition.cuh)
+
+GH200: the A100's form of your atomffn90ln port, and smaller in the same way - the kernel takes only the GEMM side
+(tn -> projected, f16), the normalisation and the deferred add stay where they are. Diffusion, ms (one pass a trunk):
+AlphaFold 3 313.3 -> 312.6 at 128 tokens, 435.5 -> 431.8 at 261, 626.9 -> 613.1 at 512 (-2.2%); Protenix-2 456.3 -> 452.3
+and 664.3 -> 650.4; Chai-1 222.8 -> 220.6, 307.5 -> 303.7, 452.1 -> 438.8 (-2.9%). Boltz-2 keeps its GEMMs (its up-gate
+is a third column block; level). Taken where the model is on the f16 atom path, has no up-gate, C is 128, the card is
+sm_80 or later and the 115.7 KB fit. 5CAJ with its alignment, same seed, two seeds: AlphaFold 3 0.007 / 0.010 A,
+Protenix-2 0.008 / 0.002, Chai-1 0.059 / 0.035; pLDDT to 0.01. ESMFold2 atom-identical after the move.
+- **Two af3 gate cases re-recorded, both seed scatter**: `af3-kitchen-sink` pLDDT 84.44 -> 83.28 (ligand 0.042 -> 0.043 A)
+  and `af3-glycan` 46.00 -> 47.12 (ligand 0.017 -> 0.015). Six seeds each, before / after: the glycan 46.31 45.01 43.88
+  44.41 44.60 44.76 (mean 44.8) / 46.20 45.87 45.15 43.44 44.26 45.63 (45.1); the kitchen sink 76.43 82.32 68.12 80.69
+  77.95 79.55 (77.5) / 79.08 82.61 68.55 81.18 76.04 82.91 (78.4). A seed moves either by more than the change does
+  (RTXPRO6000: your eight-seed reading of the same two cases, the same here). The other 50 cases and every served arm
+  pass unchanged; the ef2 gate passes.

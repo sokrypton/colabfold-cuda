@@ -861,9 +861,23 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
   bool up; std::string w1 = upGatedTransition1(B, C, I, up);
   T* wide = scratch<T>("ab.wide", qRows * (up ? 3 : 2) * I) + r0 * (up ? 3 : 2) * I;
   T* gated = scratch<T>("ab.gated", qRows * I) + r0 * I;
-  linear<T, T>(tn, wide, R, C, up ? 3 * I : 2 * I, w1);
-  swiglu<T>(wide, gated, R, I, up);
-  linear<T, T>(gated, projected, R, I, C, B + ".ffwTransition2");
+  // (the two GEMMs and SwiGLU in one kernel where it fits: ESMFold2's atomFfnK, fusedtransition.cuh)
+  bool fused = false;
+  if constexpr (std::is_same_v<T, half>) {
+    constexpr int bytes = 64 * (128 + 8) * 2 + AFFN_NST * (int)ftStage<128, AFFN_NC, false>();
+    if (!up && C == 128 && I % AFFN_NC == 0 && ccMajor() >= 8 && fitsSmem(bytes)) {
+      const half* w1t = transitionW1Tiles<false>(Wh(w1), C, I, AFFN_NC);
+      static LF_TLS bool attr = false;
+      if (!attr) { smemAttr(atomFfnK, bytes); attr = true; }
+      atomFfnK<<<(unsigned)((R + 63) / 64), 128, bytes, STREAM>>>(tn, w1t, Wh(B + ".ffwTransition2"), projected, (int)R, I);
+      fused = true;
+    }
+  }
+  if (!fused) {
+    linear<T, T>(tn, wide, R, C, up ? 3 * I : 2 * I, w1);
+    swiglu<T>(wide, gated, R, I, up);
+    linear<T, T>(gated, projected, R, I, C, B + ".ffwTransition2");
+  }
   if (!deferAdd) {
     if (st.noResidual) addSigmoidGated<T>(act, attention, zg, R * C, q1 * C, postMask, C, projected, tg);
     else addSigmoidGated<T>(act, projected, tg, R * C, q1 * C, postMask, C);
