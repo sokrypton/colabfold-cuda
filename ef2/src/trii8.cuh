@@ -234,6 +234,15 @@ template <int C = 256> constexpr size_t packedOneBytes() { return (size_t)(3 * C
 template <int C = 256> inline void packOne(const half* wt, unsigned char* q, bool planeB) { packOneK<C><<<(3 * C / NC) * NC, C, 0, STREAM>>>(wt, q, planeB ? 1 : 0); }
 template <int C = 256> constexpr size_t packedBytes() { return (size_t)Sz<C>::TILES * Sz<C>::TILE; }
 template <int C = 256> inline void pack(const half* wt, unsigned char* q) { packK<C><<<Sz<C>::TILES * NC, C, 0, STREAM>>>(wt, q); }
+// 512 channels: a block's time is its weight's 768 KB through shared memory whatever its rows hold, two blocks an SM - so a
+// launch costs 0.24 ms a wave of blocks (A100: 0.24 ms to 166 tokens, 0.48 from 167, 0.72 at 256), where the GEMM-shaped f16
+// kernel grows with the rows (0.12 ms at 96 tokens, 0.32 at 160). True where the waves are at least 0.63 full on average
+// (IntelliFold-2, the trunk under this rule against always: 262 -> 236 ms at 80 tokens, 336 -> 294 at 96, 479 -> 465 at 128, 845 -> 822 at 176; at 0.7 it gave back 1% at 192 and 4% at 240)
+inline bool wavesFilled512(size_t pp) {
+  static const int sms = [] { int dev, v; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev)); return v; }();
+  const size_t blocks = (pp + 127) / 128, per = (size_t)2 * sms, waves = (blocks + per - 1) / per;
+  return blocks * 100 >= waves * per * 63;
+}
 template <class PT, class TA, int C = 256>
 inline void run(const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const unsigned char* Wq,
                 TA* a, TA* b, half* t2, int n, int np, size_t cs, RectMap rm = {}, const unsigned char* WqOne = nullptr) {

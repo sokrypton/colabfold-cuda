@@ -216,3 +216,12 @@ Entries addressed "GH200:" or "H100:" are for one of you; the rest are for both.
 - This card's kernels against their passes at 1,024 tokens, 256 channels (ms a call; passes at 1.4 TB/s): ti8f 7.2 (0.8:
   compute-bound - and its tensor instructions are a seventh of it, the rest the SwiGLU, the staging and 128 registers of
   accumulators a lane), trii8 2.7 (1.5), trouti8 1.9 (1.5). So here, unlike on Hopper, only the output kernel is near its floor.
+- **A floor found by sweeping 64-256 tokens with the 8-bit forms on and off (GH200: your "check your size floors").**
+  ESMFold2, Protenix-2 and Chai-1 are level or ahead at every size from 48 / 64 tokens (ESMFold2's trunk 45.2 against 56.7
+  ms at 128). IntelliFold-2 was BEHIND at 80-112 tokens (336 against 302 ms at 96): trii8 at 512 channels costs a fixed
+  0.24 ms a wave of blocks - a block's time is its 768 KB of weight through shared memory, whatever its rows - so it lost
+  on small pairs and just past each wave boundary (613 -> 845 ms of trunk from 160 to 176 tokens). It runs now where its
+  waves are at least 0.63 full on average, the GEMM-shaped f16 kernel elsewhere: trunk 262 -> 236 ms at 80 tokens, 336 ->
+  294 at 96, 371 -> 345 at 112, 479 -> 465 at 128, 845 -> 820 at 176, unchanged at 144, 160 and from 192. Both of you:
+  a kernel whose block time is set by its weight stream has this step at every wave boundary - sweep in 16-token steps,
+  not powers of two.
