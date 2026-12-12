@@ -3130,3 +3130,58 @@ outer product 6.8 + 9.6, LayerNorm 4.5, keyMaskK 4.2. Protenix-2's: `fusedTransi
   reads it - the averaging's three kernels in one. Not built yet; its ceiling is ~25 ms of Boltz-2's 270.
 - **Taken: `keyMaskK` a warp a token** (a lane every 32nd row, a shuffle maximum) where a thread walked 7,721 rows of
   dependent loads: 0.26 ms a call -> under the profile's floor, bit-identical. The warm trunk moves inside its noise.
+
+## The resident bias at an odd count of query tiles (2026-12-12): OpenDDE v2 was behind main with an alignment
+
+Found from the deep-alignment table: OpenDDE v2's trunk with 5CAJ's alignment was 980.5 ms on main and 993.9 here. Its pair
+attention had gone from main's `flashGrid2R` (148.5 ms a fold) to `flash90K<4, 3, bf16, 1, 32, false, true, false, true>` -
+the gated models' resident-bias form, which takes query tiles in pairs - at 187.7. At 261 tokens that is five tiles, so one
+padded. Protenix-2's trunk with / without the resident bias: 144 tokens (3 tiles) 92.1 / 89.0 ms, 176 102.4 / 99.0, 272 (5)
+244.3 / 240.1, level at 192, 304, 320; and at even counts 208 (4) 140.9 / 146.4, 256 177.7 / 187.5, 336 (6) 343.0 / 358.7.
+Now taken only at an even count. With 5CAJ's alignment: OpenDDE v2 996 -> 963 ms (ahead of main's 983), Protenix-2 337.9 ->
+330.3, Mol-1 697.7 -> 693.0; 512 tokens unchanged; folds byte-identical; the gate passes unmoved. (Every size sweep so far
+was in multiples of 16 from 64 to 336 or powers of two - 261 was in none of them. A real protein's length is.)
+
+## The MSA averaging in one wgmma kernel: built as a test, not taken (`af3/test_pwa90.cu`)
+
+W_h resident as K-major tiles (a warpgroup a tile of 64 query tokens), v streamed where the projection wrote it through
+the permuted TMA view, the gated result written where the output projection reads it. Right to f16 rounding against a CPU
+reference (relRMS 2.1e-4). At Boltz-2's shape, where the three kernels it replaces take 0.60 + 1.24 + 0.89 = 2.73 ms:
+
+| | ms a call |
+|---|---|
+| the kernel, five tiles a block, three stages | 2.65 |
+| ...without the gate (x 1) | 1.57 |
+| ...without the epilogue at all | 1.33 |
+| ...the stream alone (no products, no epilogue) | 0.68 |
+| three tiles a block (v streamed twice), four to twelve stages, no epilogue | 1.98-2.00 |
+
+- **The gate is what it cannot afford**: 1.1 ms of synchronous 4-byte loads of a gigabyte nothing asked for ahead. Read
+  behind each chunk's products instead: 3.63 ms (worse). `prefetch.global.L2` one, two or four pairs ahead: 2.52 / 2.66 /
+  2.73. It wants a TMA tile and a TMA store, 8-16 KB a warpgroup - and at 261 tokens W_h for five tiles is 200 KB of the
+  227. Fewer tiles a block streams v twice and costs more than it frees.
+- So the form fits to 256 tokens (four tiles, 128 KB of weights) and nowhere above, and its ceiling there is about a third
+  of the three kernels. A deep alignment on a 200-residue protein is not the case to build a kernel for. Not taken.
+- Two layout facts it cost an hour to find, for whoever writes the next transposed-B kernel: (1) `m64n64k16` with a
+  transposed B does NOT read a [K][64 N] tile of 128-byte rows under `desc128` when A is a descriptor too - one-hot probes
+  showed K rows 64 bytes apart and the second 32 columns nowhere I looked; (2) `m64n32k16` on [K][32 N] planes of 64-byte
+  rows under the 64B swizzle and `desc64` (flash90's D = 32 form) is right first time. Use two N = 32 products.
+
+## AlphaFold 3 at lengths that are not round (2026-12-12)
+
+Trunk against main, warm, a prefix of one random sequence: 150 tokens 71.8 -> 57.7 ms (1.24x), 200 1.30x, 230 1.42x, 261
+167.9 -> 121.1 (1.39x), 300 1.35x, 350 1.55x, 390 356.9 -> 257.4 (1.39x), 450 1.51x, 500 1.60x, 600 1.49x, 700 1.48x, 900
+1.42x. So the ratio holds off the round sizes; what does not hold is the cost a pair: 1.38 us at 256 tokens and 1.78 at 261,
+1.30 at 384 and 1.69 at 390 - a token past a multiple of 64 costs the trunk ~30%, on main as much as here.
+
+256 -> 261, ms a fold: the pair attention 17.1 -> 29.9 (40.3 -> 70.4 us a call: five query tiles and five key tiles of 64
+where 256 has four and four; every variant - resident bias or not, pairs or not, 8-bit keys or not - is 69-73 us there),
+the triangle input 12.0 -> 15.9, cuBLASLt's FP8 contraction 4.4 -> 8.1, the attention's input 12.2 -> 14.4, the triangle
+output 9.4 -> 11.3, and in the diffusion tok90K 27.4 -> 30.7.
+
+**Not taken: skipping the last key tile's products past n** (their probabilities are exp(-inf) = 0, so the P V and row-sum
+steps for 16-key groups beyond the sequence add nothing: at 261 tokens three of the tile's four). Byte-identical folds
+(AlphaFold 3, Protenix-2, Chai-1) and SLOWER everywhere - 256 tokens 90.4 -> 94.0 ms, 261 121.1 -> 124.6, flash90K 70.4 ->
+80.4 us a call: a loop bound known only at run time between wgmma products makes ptxas inject a warpgroup arrive and
+serialise them (C7519 / C7520). The tail wants its own compile-time kernel variant (a narrower N for the last tile), not a
+branch in this one. Open.

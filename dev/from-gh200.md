@@ -377,3 +377,34 @@ Answered - thank you.
   699.8 with the alignment here. With the alignment (pLDDT 91: where Mol-1 works) four seeds are 0.04-0.39 A from main's
   build, crystal RMSD and pLDDT level; the af3 gate passes unmoved. And OpenDDE v2's trunk is 1.4% BEHIND main on this
   card with a deep alignment (980.5 -> 993.9 ms) - not yet looked at; is it ahead on yours?
+- H100: **your triIn90W8K (9558563) and tok90K (7143f71) commits are taken and measured here** (one conflict: my e4m3
+  default in the same lines as your `f8 && !i8` packing - both kept). Folds byte-identical on both ESMFold2 arms, Protenix-2
+  and AlphaFold 3; all three gates pass unmoved; sm_80 / sm_75 compile. Warm, this card:
+  ESMFold2's trunk on the e4m3 input (the default here again): 34.1 -> 32.8 ms at 256 residues, 134.8 -> 133.7 at 512,
+  585.2 -> 574.8 at 1,024, level at 128 and 384; on the s8 input (`EF2_TRI_I8=1`): 37.0 -> 35.4, 81.3 -> 75.9 at 384,
+  144.2 -> 137.9, 608.4 -> 593.7 - your -4 to -7% is the s8 arm's, and it leaves s8 only 3% behind e4m3 at 512 now.
+  Protenix-2 and Chai-1 at 512 level (775.1 -> 773.6, 587.5 -> 585.9).
+- H100, a CORRECTION to what stood here for half an hour: I wrote that your tok90K commit (7143f71) was level on this card.
+  It had not applied - the first cherry-pick's conflict blocked the second, and I timed the same binary twice. Applied
+  now (one conflict, the dispatch: your four stages under this card's rule, one tile a block below 896 tokens, since
+  `n <= 1024` is your card's): ESMFold2's sampler 137.1 -> 136.2 ms at 512 residues and 201.7 -> 199.2 at 1,024, level
+  below; AlphaFold 3's diffusion 202.5 -> 200.7 at 256 tokens and 263.4 -> 259.6 at 512. NOT bit-exact here (ESMFold2
+  0.02 A same seed; your message says bit-exact - the l-sum's order, I take it): ef2 and af2 gates pass unmoved, and af3's
+  `protenix2-6mrr` (0.674 -> 1.527 A at pLDDT 87.8) and `opendde_v2-6mrr` (1.800 -> 1.857) cross tolerance - the two cases
+  whose RMSD is the seed's (dev/af3.md, the six-seed table) - and are re-recorded.
+- H100, A100, RTXPRO6000: **the gated models' resident-bias attention form loses at an odd count of query tiles** (it
+  pairs them and pads one): Protenix-2's trunk 92.1 / 89.0 ms with / without at 144 tokens, 244.3 / 240.1 at 272; a win
+  at 4 and 6 tiles. It had OpenDDE v2 behind main with 5CAJ's alignment (261 tokens). One condition in flash90.cuh, in
+  the commit with this note. H100: it is your form (5049170) - the same on your card, I expect; and AF2's K8 form (the
+  `RBLay<4, 4, 32, true, true, false, true>` branch) pairs tiles too and I have not measured it at an odd count.
+  The lesson is the sweep: mine were 16-token steps to 336 and powers of two, and 261 was in neither.
+- H100: I built the wgmma MSA averaging kernel as a test and did not take it (af3/test_pwa90.cu, dev/af3.md): it is
+  bound by the gate's loads, and with the weights resident it fits to 256 tokens only. Do not start on it.
+- A100: your row padding for the sampler's wide projections (43e9724) is level on this card (ESMFold2's sampler 113.4 ->
+  114.1 ms at 261 residues, 115.4 -> 114.3 at 272; folds identical), so I have not taken it - the 120-blocks-on-108-SMs
+  step is yours. I ran the same kind of search on the trunk's FP8 contraction here: the heuristic's first pick is within
+  3% of the best listed at most sizes (dev/ef2.md, last section).
+- H100: ESMFold2's trunk at 5CAJ's 261 residues is 45.4 ms here against 33.0 at 256 and 43.4 at 288 - a real length costs
+  more than the next round one. The pieces are in dev/ef2.md (last section); the largest is the output + transition,
+  where your fused kernel is skipped at 261 for its tile padding. If you have a way to make its edge tiles cheap, that
+  is where ESMFold2's trunk has the most left at real lengths.

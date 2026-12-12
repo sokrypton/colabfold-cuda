@@ -1103,3 +1103,18 @@ At most 0.46 of pLDDT on a working case, every RMSD where it was, and 9-12% of t
 is the default again (`EF2_TRI_I8=1` for s8); the gate's `5caj` is re-recorded for it (90.86 -> 90.54, RMSD 1.907 -> 1.837).
 With the sampler's three FP8 products that is the whole of ESMFold2's 8-bit cost: under half a point on every case here.
 Every A:B figure quoted earlier in this file stands as measured and decides nothing.
+
+## ESMFold2 at a real length: 261 residues against 256 (2026-12-12)
+
+5CAJ's 261 residues cost the trunk 45.4 ms where 256 cost 33.0 (+38%), and more than 272 (43.5) or 288 (43.4); the
+sampler 113.4 for 108.0. Per call at 256 / 272: the triangle input 46 / 62 us, the gated output 54 / 65, the fused
+output + transition 147 / 178 (and at 261 it is skipped for its tile padding: the output 70.5 and the transition 116
+apart), the FP8 contraction through cuBLASLt 18.3 / 35.0.
+- **The contraction's step is cuBLASLt's, and its first pick is its best**: an explorer over every algorithm the
+  heuristic lists (scratch `t/lt8.cu`, 128 batches) has the first within 3% of the fastest at 256, 272, 288, 320 and 352
+  and 11% behind at 304 and 400. 256 is simply the size its tiles fit: 469 TFLOP/s there, 294 at 272, 808 at 512, 1,077
+  at 1,024. And at 256-272 the product's operands and result are 67-76 MB a call - 20-23 us at this card's bandwidth -
+  so a hand kernel has almost nothing to take. Not built.
+- **Not taken on this card: the A100's row padding for the sampler's wide projections (43e9724)**: cherry-picked beside the
+  FP8 forms, folds identical, the sampler 113.4 -> 114.1 ms at 261 residues, 115.4 -> 114.3 at 272, level at 256 and 288.
+  The step it removes on an A100 (a kernel of 120 blocks on 108 SMs) is not this card's.
