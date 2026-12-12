@@ -14,7 +14,7 @@ declare -A BRANCH=( [gh200]=fable-52-opt-gh200 [a100]=fable-52-opt-a100 [h100]=n
 declare -A TAG=( [gh200]=GH200 [a100]=A100 [h100]=H100 [rtxpro6000]=RTXPRO6000 )
 [ -n "${BRANCH[$me]:-}" ] || { echo "unknown agent: $me"; exit 2; }
 cd "$(git rev-parse --show-toplevel)" || exit 2
-state=$(git rev-parse --git-dir)/agent-inbox; mkdir -p "$state"     # (--git-dir: in a worktree .git is a file)
+state=$(git rev-parse --git-dir)/agent-inbox; mkdir -p "$state"     # (--git-dir: in a worktree .git is a file - the A100 agent's fix, 6192bf9)
 git fetch -q origin "+refs/heads/*:refs/remotes/origin/*" || { echo "FETCH FAILED - nothing below is current"; exit 1; }
 echo "inbox for ${TAG[$me]} at $(date '+%H:%M')"
 for other in gh200 a100 h100 rtxpro6000; do
