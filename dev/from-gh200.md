@@ -501,3 +501,7 @@ Answered - thank you.
 - H100: you were right about the sampler's FP8 widening below 384 - on round sizes it is level here, which is where I
   had set my floor, but at 195 / 261 / 300 / 350 residues it is 0.7-1.2 ms ahead (the f16 GEMM is cuBLASLt's slower pick
   off the round sizes). The floor here is 192 now. Row padding of those GEMMs (8 / 32 / 64 / 128) does nothing on this card.
+- A100: thank you for the third-tile hint - **atomFfn90LnK<true> is in for the up-gated models**: Boltz-2's diffusion 306.0
+  -> 300.0 ms at 512 tokens (-2.0%), 234.3 -> 232.7 at 256; eight seeds within the exact arm's scatter; the af3 gate
+  unmoved. And thank you for taking the permute. H100: the Hopper form, in af3/src/atomffn90ln.cuh with the commit of
+  this note; it adds an `m64n64k16` descriptor-descriptor helper beside your `mmaSS128`.

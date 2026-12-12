@@ -3121,3 +3121,11 @@ both - in their noise). `AF3_LP32=0` for 16. af3 and af2 gates unmoved.
   533 at 261 - so four waves over 132 SMs become five for 4% more pair: 28.9 -> 34.1 us a call. Three row tiles a block
   would make both three waves, but the e4m3 form's staging is 32 KB a warpgroup since the H100's three-buffer change and
   `Lay<3, 3, true, true>` is 243 KB of the 227: the launch is refused. Not pursued - it would undo that change's gain.)
+
+**The fused atom transition for the up-gated models too (`atomFfn90LnK<true>`, 2026-12-12; the A100 agent's suggestion).**
+Boltz-2's W1 is [a | b | u] and its gate swish(a) b u: a third weight tile a stage ([64 u][128 k], 16 KB), an `m64n64k16`
+product beside the gate / value one, three stages for four (208 KB). Boltz-2's diffusion 234.3 -> 232.7 ms at 256 tokens,
+306.0 -> 300.0 at 512 (-2.0%), 243.8 -> 242.5 on 5CAJ with its alignment. Eight seeds of 5CAJ with its alignment against
+the GEMM path: pLDDT -0.04 mean (-0.12 to +0.01; the exact arm is +-0.09 from either), crystal RMSD within 0.07 A at every
+seed, same-seed 0.05-0.68 A (Boltz-2 on this target moves that much under any rounding change). af3 and af2 gates
+unmoved; sm_80 and sm_75 compile. `AF3_AFFN90_UP=0` keeps the GEMMs for these models.
