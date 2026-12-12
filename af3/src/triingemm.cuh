@@ -212,7 +212,7 @@ __global__ void __launch_bounds__(128) triInGemmK(const half* __restrict__ X, co
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
   if constexpr (sizeof(TA) == 1) return;
 #endif
-  constexpr int KC = C / 32, NAB = C / 32, NT = NAB + C / 128, LDT = sizeof(TA) == 1 ? 80 : 72;
+  constexpr int KC = C / 32, NAB = C / 32, NT = NAB + (C + 127) / 128, LDT = sizeof(TA) == 1 ? 80 : 72;
   extern __shared__ __align__(16) unsigned char smem[];
   int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
   int wm = warp & 1, wn = warp >> 1;
@@ -291,6 +291,7 @@ __global__ void __launch_bounds__(128) triInGemmK(const half* __restrict__ X, co
       size_t r0 = t2At(q0), r1 = t2At(q1);
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
+        if (c0 + j * 8 >= C) continue;      // (a width not a multiple of 128 - Mol-1's 448 and 320: the last tile's padding)
         if (q0 < pp) *reinterpret_cast<half2*>(t2 + r0 * C + c0 + j * 8) = __floats2half2_rn(acc[mi][j][0], acc[mi][j][1]);
         if (q1 < pp) *reinterpret_cast<half2*>(t2 + r1 * C + c0 + j * 8) = __floats2half2_rn(acc[mi][j][2], acc[mi][j][3]);
       }
@@ -302,7 +303,7 @@ __global__ void __launch_bounds__(128) triInGemmK(const half* __restrict__ X, co
 __global__ void triInGemmPackK(const half* __restrict__ Wp, const half* __restrict__ Wgate, const half* __restrict__ Wgl,
                                int C, half* __restrict__ out) {
   size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  int NAB = C / 32, NT = NAB + C / 128;
+  int NAB = C / 32, NT = NAB + (C + 127) / 128;
   if (e >= (size_t)NT * C * 128) return;
   int cl = (int)(e % 128); size_t rest = e / 128; int k = (int)(rest % C), t = (int)(rest / C);
   half v;
@@ -311,7 +312,8 @@ __global__ void triInGemmPackK(const half* __restrict__ Wp, const half* __restri
     int p = t * 64 + (seg >> 1) * 32 + i;                         // the projection column (seg 0, 2) or its gate's (1, 3)
     v = (seg & 1 ? Wgate : Wp)[(size_t)k * 2 * C + p];
   } else {
-    v = Wgl[(size_t)k * C + (t - NAB) * 128 + cl];
+    const int col = (t - NAB) * 128 + cl;
+    v = col < C ? Wgl[(size_t)k * C + col] : __float2half(0.f);
   }
   out[e] = v;
 }
@@ -322,7 +324,7 @@ inline const half* triInGemmWeights(const std::string& pre, int C) {
   if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& [k, p] : cache) CK(cudaFreeAsync(p, STREAM)); cache.clear(); }); hooked = true; }
   auto it = cache.find(pre);
   if (it != cache.end()) return it->second;
-  size_t nel = (size_t)(C / 32 + C / 128) * C * 128;
+  size_t nel = (size_t)(C / 32 + (C + 127) / 128) * C * 128;
   half* w = poolAllocT<half>(nel);
   triInGemmPackK<<<blocks(nel), 256, 0, STREAM>>>(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, w);
   return cache[pre] = w;
@@ -338,7 +340,7 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
   if (C < 384 || !fitsSmem(smem)) return false;
   const half* Wg = triInGemmWeights(pre, C);
   size_t pp = (size_t)np * np, rowTiles = (pp + 127) / 128;
-  constexpr int NT = C / 32 + C / 128;
+  constexpr int NT = C / 32 + (C + 127) / 128;
   half* X = scratch<half>("tri.lnplane", pp * C);
   dim3 grid = rowTiles <= 65535 ? dim3(NT, (unsigned)rowTiles) : dim3((unsigned)(rowTiles * NT), 1);
   if (tr) {
