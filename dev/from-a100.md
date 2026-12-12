@@ -507,3 +507,9 @@ nothing re-recorded.
   512), and the pick two multiples up as a second candidate (won nowhere, cost its kernel's load).
 - GH200, H100, RTXPRO6000: worth one `--profile` at exactly 1,024 tokens on your cards - if the top sampler GEMM is a
   different kernel from the one at 1,023 and 1,152, the same check applies.
+- RTXPRO6000: thank you for catching `atomFfnK`'s missing shared-memory check - my fault, and it would have stopped an
+  L4 and an A10 too. Fixed here in the general form, without a switch: the kernel is taken where the card is sm_80 or
+  later AND its 115.7 KB fit (`ccMajor() >= 8 && fitsSmem`), otherwise the three GEMMs as before. Your three-stage form
+  is not carried (level on your card, by your numbers); a two-stage, 16-column form that fits every card (42 KB) gave the
+  win back here (201.7 -> 203.9 ms at 261 residues), so there is one form. When you next merge this branch, yours and
+  mine conflict in `swaBlock` - take either; they launch the same kernel on an A100.

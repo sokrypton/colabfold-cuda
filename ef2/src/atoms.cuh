@@ -721,7 +721,10 @@ __global__ void gatedAddK(float* __restrict__ x, const float* __restrict__ mod, 
 // it), three chunks in flight. rmsModulateK before it and the gated add after stay kernels of their own: with them inside
 // (a warp walking its 16 rows) the block's serial loads made it 35 us a call against 13 - measured, 5CAJ's sampler
 // 204 -> 217 ms.
-constexpr int AFFN_NC = 32, AFFN_NST = 4;      // weight stages: NST - 1 chunks in flight (a block is bound by their latency, not by its MMAs)
+// (four stages of 32 columns: 115.7 KB a block, which an A100's SM holds; a card that allows less - an RTX PRO 6000, an
+// L4, an A10 - keeps the three GEMMs, as does a T4, which has no cp.async. Two stages of 16 columns, 42 KB, fit every
+// card and gave the win back on an A100: 5CAJ's sampler 201.7 -> 203.9 ms. The RTX PRO 6000 agent found the missing check.)
+constexpr int AFFN_NC = 32, AFFN_NST = 4;
 __global__ void __launch_bounds__(128, 1)
 atomFfnK(const half* __restrict__ xm, const half* __restrict__ W1t, const half* __restrict__ W2, half* __restrict__ out, int rows, int I) {
   constexpr int C = 128, WARPS = 4, NC = AFFN_NC, FT_ROWS = 64, NTH = 128, LDX = C + 8, KS = C / 16, NT = C / 8, NST = AFFN_NST;
@@ -900,12 +903,13 @@ inline void swaBlock(const AtomCtx& a, float* x, const float* cond, const std::s
             qkvg, a.valid, a.nValid, ctx, C, hw, 1.f / sqrtf(32.f), 4 * C);
       gateLiveK<half><<<blocks(acVec), 256, 0, STREAM>>>(ctx, qkvg + 3 * C, a.mask, ctxh, A, C, 4 * C);
     }
-    if (dH && a.hidden % AFFN_NC == 0) {
+    constexpr int affnBytes = 64 * (128 + 8) * 2 + AFFN_NST * (int)ftStage<128, AFFN_NC, false>();
+    if (dH && a.hidden % AFFN_NC == 0 && ccMajor() >= 8 && fitsSmem(affnBytes)) {      // (cp.async: sm_80 on)
       // (out and d are one buffer where the next block takes the add: a block reads its rows' d before it writes them)
       ltGemm(ctxh, Fh(B + "attnOut"), att, true, A, C, C, nullptr, false, 0.f);
       const half* w1 = transitionW1Tiles<false>(Fh(B + "ffnUp"), C, a.hidden, AFFN_NC);
       static LF_TLS bool attr = false;
-      constexpr int bytes = 64 * (128 + 8) * 2 + AFFN_NST * (int)ftStage<128, AFFN_NC, false>();
+      constexpr int bytes = affnBytes;
       if (!attr) { smemAttr(atomFfnK, bytes); attr = true; }
       rmsModulateK<half, true, true><<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(x, mod, xmh, (int)A, C, 3, 4, att, 2);
       atomFfnK<<<(unsigned)((A + 63) / 64), 128, bytes, STREAM>>>(xmh, w1, Fh(B + "ffnDown"), reinterpret_cast<half*>(att), (int)A, a.hidden);
