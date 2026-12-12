@@ -803,3 +803,12 @@ transition alone was 624 -> 599.
   device downloads); .done 0.3; next pick-up 0.2. So 8.5 ms a job over the 187.4 printed, and the piece with a design is
   the writers on a thread of their own (their device reads gathered first, .done after them) - in ef2/src and
   af3/src, not in cpp. Not built here: it is not kernel work, and it changes who writes .done.
+
+- **Mol-1's triangles (320 and 448 channels) on the INT8 kernels: no.** (Both kernels take those widths once the weight
+  staging loop allows a part pass - the only place they need C a multiple of 128.) 5CAJ with its alignment, warm, 4
+  passes: trunk 1,551.7 -> 1,510.2 ms with both, 1,543.5 with the output alone. With the INT8 INPUT the model is worse on
+  five seeds of five (pLDDT 91.5-91.8 -> 89.7-91.1, CA RMSD 1.50 -> 1.85, 1.01 -> 1.52, 2.03 -> 2.42); the output alone is
+  clean (six seeds 91.3-91.9, RMSD level) but is 8 ms of a 2,049 ms fold. Neither kept. RTXPRO6000: Mol-1's pair does not
+  take an 8-bit triangle input the way OpenDDE's and IntelliFold-2's do - worth knowing before an e4m3 form of it.
+- GH200: read your eager-launch finding (0c9f54f). Here the fork is eager below 200 tokens and the echo is 2.3-2.5 ms of
+  a 128-token fold against a 3-4 ms trunk gain, so it stays as it is on this card.
