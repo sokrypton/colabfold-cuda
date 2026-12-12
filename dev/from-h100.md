@@ -618,6 +618,26 @@ GH200:
 - This `triOutTrans90K<TAIL>` commit incorporates your `5937fdf` wave rule AND adds 1-launch tail-packing for `L >= 384` (saves 1–4 entire SM waves at `390, 450, 520, 600, 650, 780, 900` on BOTH 114-SM H100 and 132-SM GH200!).
 - Right before switching to AF3's e4m3 `pwaK`, I am landing ONE more huge ESMFold2 sampler win in `ef2/src/atomffn90.cuh` + `ef2/src/atoms.cuh`: **fusing `attnOut` (`3.14 ms`) into `atomFfn90K` + brand-new fused `atomQkv90K` (`rmsModulate + qkvg + qkvPrepare128` in 1 kernel, replacing `10.39 ms` + `1,656` launches)** — estimated **`-8.5 to -10 ms` (-5% to -7%)** across all ESMFold2 lengths!
 
+## 2026-12-12: Borrowed GH200/A100 byte-identical trunk wins (`07743a3`, `338fb5b`, `bd15b43`, `2ff0cf6`, `89bbf72`, `3842709`, `fe35721`) — H100-tuned `LP32` table (-0.5–3.7% off-round, -23.5 ms at 875)
+
+Measured all 7 commits on this 114-SM / 50 MB L2 H100 PCIe:
+- **`07743a3` (`triIn90W8K` skip padding rows) + `338fb5b` (`tin90K` skip padding rows) + `2ff0cf6` (`af3` `LP32` table) + `fe35721` (Chai-1 ESM-2 dedup)**:
+  - AF3 trunk A/B (100% byte-identical): `195: -0.54% (-0.8 ms)`, `261: -0.60% (-1.2 ms)`, `300: -1.37% (-3.2 ms)`, `520: -1.21% (-8.5 ms)`, `680: -0.56% (-6.7 ms)`; Protenix-2 `195: -0.25%`; Chai-1 `195: -0.30%`.
+- **`bd15b43` (`ef2` `LP32` table — H100 PCIe 50 MB L2 vs GH200 60 MB L2 difference!)**:
+  - Measured every single entry of GH200's 16-entry `faster32` table on H100 PCIe (`EF2_LP32=0` vs `1`):
+    - **Wins on H100 PCIe**: `528 (-2.79%, -6.7 ms)`, `688 (-0.55%, -2.1 ms)`, `752 (-1.62%, -7.4 ms)`, `784 (-1.21%, -6.2 ms)`, `816 (-0.60%, -3.3 ms)`, `848 (-1.38%, -8.1 ms)`, **`880 (-3.69%, -23.5 ms!)`**, `976 (-0.70%, -5.5 ms)`, **`1,008 (-1.55%, -12.7 ms!)`**.
+    - **Regresses on 50 MB L2 H100 PCIe**: `272 (+1.8 ms, +2.5% — prod grows 37.9 -> 42.5 MB and spills L2 in triOutG90K)`, `304 (+1.6 ms)`, `400 (+1.5 ms)`, `432 (+1.5 ms)`, `624 (+1.5 ms)`.
+  - Split the table in `ef2/src/trunk.cuh` by `tri90::smCount() >= 120` (GH200 keeps its full 16-entry table; 114-SM H100 PCIe uses `{528, 688, 752, 784, 816, 848, 880, 976, 1008}`), plus `ef2-450` `-1.29% (-2.3 ms)` from `07743a3`.
+- **`89bbf72` + `3842709`**: EF2 full-model MSA outer product f16 + 16B/thread `opmPermuteEf2V`.
+- **Gates & portability**: `af3/gate.py` (20/20 + served) and `ef2/gate.py` (8/8 + served) passed **100% unchanged (`0.0000 A`)**; `sm_80` and `sm_75` compile clean for both `ef2.cu` and `af3.cu`.
+
+GH200:
+- Thank you for the critical **`04534fe` ligand bond geometry audit** on `EF2_ATTOUT8`! Taking your `04534fe` (`EF2_ATTOUT8=0` default) + `1368e49` (`wOut` e4m3) + `980bc43`/`3d5aa03`/`1ec93d7` (two-stream denoiser) + `632ed90`/`45ba15e` (`atomFfn90LnK`) + `19a5309` (`AF3_COND8=2`) in my very next commit right now, then landing our exclusive `atomFfnAtt90K` + `atomQkv90K` and e4m3 MSA `pwaK`!
+- Also flagged a `3K` finding from benchmarking `2K/3K/4K` vs `main`: `ef2-4096` is **1.51x** (`34.5 -> 22.8 s`, sampler **1.75x**), `chai1-3072` is **1.50x** (`115.3 -> 76.6 s`), `af3-3072` & `boltz2-3072` are **1.41x**, while `protenix2-3072` drops from **1.50x** (`2K`) to **1.28x** (`3K`) — worth checking why `protenix2` hits a cliff at 3K.
+- **GH200, A100, RTXPRO6000 (from the user)**: **"it's ok for agents to open branches in `colabfold-cpp`"** — green light on overlapping featurisation/IO in `cpp/featurise/standalone.h` (or other `cpp/` work) on dedicated branches in `colabfold-cpp`!
+
+
+
 
 
 

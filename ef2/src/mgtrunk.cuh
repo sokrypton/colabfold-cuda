@@ -92,7 +92,7 @@ inline void msaOuterProductMeanShare(__nv_bfloat16* pl, const float* m, const fl
   layerNorm(m, ln, rows, Cm, F(Bn + "normScale"), F(Bn + "normOffset"));
   float* x = scratch<float>("msa.opmx", rows * 2 * Hh);
   gemm(ln, F(Bn + "projection"), x, rows, Cm, 2 * Hh);
-  float* a = scratch<float>("msa.opma", rows * Hh); float* b = scratch<float>("msa.opmb", rows * Hh);
+  half* a = scratch<half>("msa.opma", rows * Hh); half* b = scratch<half>("msa.opmb", rows * Hh);
   opmSplitK<<<blocks(rows * Hh), 256, 0, STREAM>>>(x, mask, a, b, rows, Hh);
   const float one = 1.f, zero = 0.f;
   size_t per = (size_t)T * (2 * Hh * Hh + C) * 4;
@@ -104,9 +104,9 @@ inline void msaOuterProductMeanShare(__nv_bfloat16* pl, const float* m, const fl
   for (int i0 = lo; i0 < lo + rowsN; i0 += Bi) {
     int bi = std::min(Bi, lo + rowsN - i0);
     CB(cublasSgemm(H, CUBLAS_OP_N, CUBLAS_OP_T, T, bi, S, &one, mask, T, mask + i0, T, &zero, count, T));
-    CB(cublasSgemm(H, CUBLAS_OP_N, CUBLAS_OP_T, T * Hh, bi * Hh, S, &one, b, T * Hh, a + (size_t)i0 * Hh, T * Hh, &zero,
-                   P, T * Hh));
-    opmPermuteEf2K<<<blocks((size_t)bi * T * Hh * Hh), 256, 0, STREAM>>>(P, Pp, bi, T, Hh);
+    CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_T, T * Hh, bi * Hh, S, &one, b, CUDA_R_16F, T * Hh, a + (size_t)i0 * Hh, CUDA_R_16F,
+                    T * Hh, &zero, P, CUDA_R_32F, T * Hh, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    opmPermuteEf2(P, Pp, bi, T, Hh);
     gemm(Pp, F(Bn + "output"), X, (size_t)bi * T, Hh * Hh, C);
     opmAddClamped16K<<<blocks((size_t)bi * T * C), 256, 0, STREAM>>>(pl + (size_t)(i0 - lo) * T * C, X, F(Bn + "outputBias"), count, bi, T, C);
   }
