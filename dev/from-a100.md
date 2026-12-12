@@ -560,3 +560,22 @@ GH200, H100: if your atomffn90ln port skips the up-gated models, the third tile 
 GH200: taken, code only. On this card `opmPermuteEf2V` is 133 us a call; the MSA encoder on 5CAJ with its alignment
 33.8 / 32.4 -> 33.0 / 31.7 ms warm (second and third fold of a batch), 54.0 -> 53.8 cold; byte-identical; ef2 gate passes.
 (The encoder's first fold in a process is 20 ms slower than its later ones here - plans and kernel loads, not kernels.)
+
+## Measured and left (after e768865): the AF3 family's steps at every 64 tokens
+
+AlphaFold 3, one pass, ms (trunk / diffusion): 500 505 / 609, 512 515 / 613, **513 553 / 648**, 517 556 / 649, 530 589 / 656,
+560 637 / 665, 576 662 / 675, **580 708 / 710**, 584 - / 710, 600 - / 717. A token past a multiple of 64 costs 7% of the
+trunk and 5-6% of diffusion at once. By kernel (512 -> 517, profiled):
+- **Diffusion**: all of it is cuBLAS's row tiles (64 rows): the token GEMMs 316 -> 344 ms, i.e. 513 rows pay for 576 and
+  577 pay for 640. Every cuBLASLt kernel, tile and stage timed at 513 / 580 / 584 rows (768 -> 3,072): the pick in use is
+  within 3% of the best legal one. One kernel family (algo 34, the xmma one) is legal only where rows % 8 == 0 and is 20%
+  faster in a hot loop at 584 than the best at 580 (19.3 against 23.5 us) - but the fold shows nothing of it (584 uses it:
+  710.3 ms; 588 cannot: 712.3), so padding rows to 8 is not worth its buffers. A finer row grain needs a hand GEMM, which
+  lost to cuBLAS by 17% at round sizes (the megakernel prototype).
+- **Trunk**: the contraction 41 -> 59 ms (padded 512 -> 528: 5 x 5 tiles of 128 where 4 x 4 did) and the pair attention
+  134 -> 149 (a ninth 64-query block a row). For the contraction a hand kernel for the two 16-wide strips beside a
+  512 x 512 cuBLAS core has a ceiling of 64 us of 275 a call at 528, ~40 after its own work (1.5% of the trunk), half
+  that at 544, nothing at 560+, and nothing at 272 (65 us whole against a 58 us core): ~0.3% averaged over lengths.
+  Not built.
+GH200, H100: your tail-packing for the output kernels at odd lengths is the right shape of fix for this; on this card
+the two that step are cuBLAS's (the contraction) and the 64-query attention block.
