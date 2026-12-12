@@ -82,6 +82,12 @@ T90_DEVI float tanhf_(float x) { float y; asm("tanh.approx.f32 %0, %1;\n" : "=f"
 T90_DEVI float sigm(float g) { return fmaf(0.5f, tanhf_(0.5f * g), 0.5f); }
 T90_DEVI uint32_t pack_bf16(float lo, float hi) { uint32_t r; asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(r) : "f"(hi), "f"(lo)); return r; }
 T90_DEVI uint32_t pack_h2(float lo, float hi) { uint32_t r; asm("cvt.rn.f16x2.f32 %0, %1, %2;\n" : "=r"(r) : "f"(hi), "f"(lo)); return r; }
+T90_DEVI uint32_t pack_e4m3x4(float a0, float b0, float a1, float b1) {
+  uint16_t lo, hi;
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(lo) : "f"(b0), "f"(a0));
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(hi) : "f"(b1), "f"(a1));
+  return (uint32_t)lo | ((uint32_t)hi << 16);
+}
 T90_DEVI void mbar_init(uint64_t* b, uint32_t c) { asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(smem_u32(b)), "r"(c) : "memory"); }
 T90_DEVI void fence_barrier_init() { asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory"); }
 T90_DEVI void fence_proxy_async() { asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
@@ -202,9 +208,9 @@ T90_DEVI void chain8i_(int (&acc)[32], const uint32_t (&f)[KS / 2][4], uint32_t 
 T90_DEVI void chain8i(int (&acc)[32], const uint32_t (&f)[KS / 2][4], uint64_t desc) {
   chain8i_(acc, f, (uint32_t)desc, (uint32_t)(desc >> 32), std::make_integer_sequence<int, KS / 2>{});
 }
-T90_DEVI void fence_regs(int (&a)[32]) {
+template <int N> T90_DEVI void fence_regs(int (&a)[N]) {
 #pragma unroll
-  for (int i = 0; i < 32; ++i) asm volatile("" : "+r"(a[i]) :: "memory");
+  for (int i = 0; i < N; ++i) asm volatile("" : "+r"(a[i]) :: "memory");
 }
 // an s8 product's sum as a float with no conversion instruction: |n| <= 256 x 127^2 < 2^22, so n + 2^22 is a 23-bit mantissa under
 // the exponent of 2^23 - exact
@@ -219,14 +225,37 @@ T90_DEVI void mma256r(float (&d)[128], const uint32_t (&a)[4], uint32_t lo, uint
     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
 }
 // ...with e4m3 operands, 32 k a step (A's registers as mma64r8's)
-template <int OFF>
+template <int OFF, int SD = 1>
 T90_DEVI void mma256r8(float (&d)[128], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
   asm volatile(
     "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %132, %134;\nmov.b64 ds, {l, %133};\n"
     "wgmma.mma_async.sync.aligned.m64n256k32.f32.e4m3.e4m3 "
-    "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63, %64, %65, %66, %67, %68, %69, %70, %71, %72, %73, %74, %75, %76, %77, %78, %79, %80, %81, %82, %83, %84, %85, %86, %87, %88, %89, %90, %91, %92, %93, %94, %95, %96, %97, %98, %99, %100, %101, %102, %103, %104, %105, %106, %107, %108, %109, %110, %111, %112, %113, %114, %115, %116, %117, %118, %119, %120, %121, %122, %123, %124, %125, %126, %127}, {%128, %129, %130, %131}, ds, 1, 1, 1;\n}\n"
+    "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63, %64, %65, %66, %67, %68, %69, %70, %71, %72, %73, %74, %75, %76, %77, %78, %79, %80, %81, %82, %83, %84, %85, %86, %87, %88, %89, %90, %91, %92, %93, %94, %95, %96, %97, %98, %99, %100, %101, %102, %103, %104, %105, %106, %107, %108, %109, %110, %111, %112, %113, %114, %115, %116, %117, %118, %119, %120, %121, %122, %123, %124, %125, %126, %127}, {%128, %129, %130, %131}, ds, %135, 1, 1;\n}\n"
     : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31]), "+f"(d[32]), "+f"(d[33]), "+f"(d[34]), "+f"(d[35]), "+f"(d[36]), "+f"(d[37]), "+f"(d[38]), "+f"(d[39]), "+f"(d[40]), "+f"(d[41]), "+f"(d[42]), "+f"(d[43]), "+f"(d[44]), "+f"(d[45]), "+f"(d[46]), "+f"(d[47]), "+f"(d[48]), "+f"(d[49]), "+f"(d[50]), "+f"(d[51]), "+f"(d[52]), "+f"(d[53]), "+f"(d[54]), "+f"(d[55]), "+f"(d[56]), "+f"(d[57]), "+f"(d[58]), "+f"(d[59]), "+f"(d[60]), "+f"(d[61]), "+f"(d[62]), "+f"(d[63]), "+f"(d[64]), "+f"(d[65]), "+f"(d[66]), "+f"(d[67]), "+f"(d[68]), "+f"(d[69]), "+f"(d[70]), "+f"(d[71]), "+f"(d[72]), "+f"(d[73]), "+f"(d[74]), "+f"(d[75]), "+f"(d[76]), "+f"(d[77]), "+f"(d[78]), "+f"(d[79]), "+f"(d[80]), "+f"(d[81]), "+f"(d[82]), "+f"(d[83]), "+f"(d[84]), "+f"(d[85]), "+f"(d[86]), "+f"(d[87]), "+f"(d[88]), "+f"(d[89]), "+f"(d[90]), "+f"(d[91]), "+f"(d[92]), "+f"(d[93]), "+f"(d[94]), "+f"(d[95]), "+f"(d[96]), "+f"(d[97]), "+f"(d[98]), "+f"(d[99]), "+f"(d[100]), "+f"(d[101]), "+f"(d[102]), "+f"(d[103]), "+f"(d[104]), "+f"(d[105]), "+f"(d[106]), "+f"(d[107]), "+f"(d[108]), "+f"(d[109]), "+f"(d[110]), "+f"(d[111]), "+f"(d[112]), "+f"(d[113]), "+f"(d[114]), "+f"(d[115]), "+f"(d[116]), "+f"(d[117]), "+f"(d[118]), "+f"(d[119]), "+f"(d[120]), "+f"(d[121]), "+f"(d[122]), "+f"(d[123]), "+f"(d[124]), "+f"(d[125]), "+f"(d[126]), "+f"(d[127])
-    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4), "n"(SD));
+}
+template <int OFF, int SD = 1>
+T90_DEVI void mma256r8i(int (&d)[128], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
+  asm volatile(
+    "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %132, %134;\nmov.b64 ds, {l, %133};\n"
+    "wgmma.mma_async.sync.aligned.m64n256k32.s32.s8.s8 "
+    "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63, %64, %65, %66, %67, %68, %69, %70, %71, %72, %73, %74, %75, %76, %77, %78, %79, %80, %81, %82, %83, %84, %85, %86, %87, %88, %89, %90, %91, %92, %93, %94, %95, %96, %97, %98, %99, %100, %101, %102, %103, %104, %105, %106, %107, %108, %109, %110, %111, %112, %113, %114, %115, %116, %117, %118, %119, %120, %121, %122, %123, %124, %125, %126, %127}, {%128, %129, %130, %131}, ds, %135;\n}\n"
+    : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]), "+r"(d[8]), "+r"(d[9]), "+r"(d[10]), "+r"(d[11]), "+r"(d[12]), "+r"(d[13]), "+r"(d[14]), "+r"(d[15]), "+r"(d[16]), "+r"(d[17]), "+r"(d[18]), "+r"(d[19]), "+r"(d[20]), "+r"(d[21]), "+r"(d[22]), "+r"(d[23]), "+r"(d[24]), "+r"(d[25]), "+r"(d[26]), "+r"(d[27]), "+r"(d[28]), "+r"(d[29]), "+r"(d[30]), "+r"(d[31]), "+r"(d[32]), "+r"(d[33]), "+r"(d[34]), "+r"(d[35]), "+r"(d[36]), "+r"(d[37]), "+r"(d[38]), "+r"(d[39]), "+r"(d[40]), "+r"(d[41]), "+r"(d[42]), "+r"(d[43]), "+r"(d[44]), "+r"(d[45]), "+r"(d[46]), "+r"(d[47]), "+r"(d[48]), "+r"(d[49]), "+r"(d[50]), "+r"(d[51]), "+r"(d[52]), "+r"(d[53]), "+r"(d[54]), "+r"(d[55]), "+r"(d[56]), "+r"(d[57]), "+r"(d[58]), "+r"(d[59]), "+r"(d[60]), "+r"(d[61]), "+r"(d[62]), "+r"(d[63]), "+r"(d[64]), "+r"(d[65]), "+r"(d[66]), "+r"(d[67]), "+r"(d[68]), "+r"(d[69]), "+r"(d[70]), "+r"(d[71]), "+r"(d[72]), "+r"(d[73]), "+r"(d[74]), "+r"(d[75]), "+r"(d[76]), "+r"(d[77]), "+r"(d[78]), "+r"(d[79]), "+r"(d[80]), "+r"(d[81]), "+r"(d[82]), "+r"(d[83]), "+r"(d[84]), "+r"(d[85]), "+r"(d[86]), "+r"(d[87]), "+r"(d[88]), "+r"(d[89]), "+r"(d[90]), "+r"(d[91]), "+r"(d[92]), "+r"(d[93]), "+r"(d[94]), "+r"(d[95]), "+r"(d[96]), "+r"(d[97]), "+r"(d[98]), "+r"(d[99]), "+r"(d[100]), "+r"(d[101]), "+r"(d[102]), "+r"(d[103]), "+r"(d[104]), "+r"(d[105]), "+r"(d[106]), "+r"(d[107]), "+r"(d[108]), "+r"(d[109]), "+r"(d[110]), "+r"(d[111]), "+r"(d[112]), "+r"(d[113]), "+r"(d[114]), "+r"(d[115]), "+r"(d[116]), "+r"(d[117]), "+r"(d[118]), "+r"(d[119]), "+r"(d[120]), "+r"(d[121]), "+r"(d[122]), "+r"(d[123]), "+r"(d[124]), "+r"(d[125]), "+r"(d[126]), "+r"(d[127])
+    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4), "n"(SD));
+}
+template <int... Is>
+T90_DEVI void chain256_8_(float (&acc)[128], const uint32_t (&f)[KS / 2][4], uint32_t lo, uint32_t hi, std::integer_sequence<int, Is...>) {
+  (mma256r8<(Is >> 2) * 32768 + (Is & 3) * 32, (Is == 0) ? 0 : 1>(acc, f[Is], lo, hi), ...);
+}
+template <int... Is>
+T90_DEVI void chain256_8i_(int (&acc)[128], const uint32_t (&f)[KS / 2][4], uint32_t lo, uint32_t hi, std::integer_sequence<int, Is...>) {
+  (mma256r8i<(Is >> 2) * 32768 + (Is & 3) * 32, (Is == 0) ? 0 : 1>(acc, f[Is], lo, hi), ...);
+}
+T90_DEVI void chain256_8(float (&acc)[128], const uint32_t (&f)[KS / 2][4], uint64_t desc) {
+  chain256_8_(acc, f, (uint32_t)desc, (uint32_t)(desc >> 32), std::make_integer_sequence<int, KS / 2>{});
+}
+T90_DEVI void chain256_8i(int (&acc)[128], const uint32_t (&f)[KS / 2][4], uint64_t desc) {
+  chain256_8i_(acc, f, (uint32_t)desc, (uint32_t)(desc >> 32), std::make_integer_sequence<int, KS / 2>{});
 }
 // K-major rows of 64 bytes under the 64B swizzle
 T90_DEVI uint64_t smem_desc64(uint32_t a) {
@@ -648,6 +677,165 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ Para
 #endif
 }
 
+// Wide m64n256k32 W8/I8 input kernel (bf16 pair -> e4m3 planes, no t2): 4 weight blocks of [256 n][256 k] (64 KB, 2-slot ring),
+// one accumulator in flight (zero C7514/C7517, zero register spills), 2 x 4 KB SWIZZLE_64B staging buffers per consumer warpgroup.
+template <bool I8> constexpr int smemW8() {
+  return Tile<false>::BYTES + 2 * (256 * CZ) + NCWG * 2 * 4096 + SMEM_GB + SMEM_BAR + (I8 ? NAB * 64 * 4 : 0);
+}
+static_assert(smemW8<true>() <= 232448 && smemW8<false>() <= 232448, "triIn90W8K shared memory over sm_90's 227 KB");
+
+template <bool HAS_MASK, bool I8>
+__global__ void __launch_bounds__(NTHR, 1) triIn90W8K(const __grid_constant__ Params p) {
+#if LF_TRI90
+  constexpr int SMEM_A = Tile<false>::BYTES, NKCA = Tile<false>::NKCA, CHUNK_CH = Tile<false>::CH;
+  constexpr int BN = 256, NB = (NAB * 64) / BN, WSLOT = 2, SLOT = BN * CZ, KCHUNK = BN * 128, STG_WG = 2 * 4096;
+  extern __shared__ __align__(1024) uint8_t smem[];
+  uint8_t* sA = smem;
+  uint8_t* sW = sA + SMEM_A;
+  uint8_t* sStage = sW + WSLOT * SLOT;
+  float* sG = reinterpret_cast<float*>(sStage + NCWG * STG_WG);
+  float* sBt = sG + CZ;
+  uint64_t* bars = reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(sG) + SMEM_GB);
+  uint64_t *aFull = bars, *aEmpty = bars + 1, *wFull = bars + 2, *wEmpty = bars + 2 + WSLOT, *go = bars + 2 + 2 * WSLOT;
+  float* sCinv = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(bars) + SMEM_BAR);
+  using ACC = std::conditional_t<I8, int, float>;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int wg = __shfl_sync(0xffffffffu, tid >> 7, 0);
+  const int nIter = (p.num_tiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x;
+  for (int i = tid; i < CZ; i += NTHR) { sG[i] = p.gamma[i]; sBt[i] = p.beta[i]; }
+  if constexpr (I8) { for (int i = tid; i < NAB * 64; i += NTHR) sCinv[i] = p.cinv[i]; }
+  if (tid == 0) {
+    mbar_init(aFull, 1); mbar_init(aEmpty, 4 * NCWG);
+    for (int s = 0; s < WSLOT; ++s) { mbar_init(wFull + s, 1); mbar_init(wEmpty + s, 4 * NCWG); }
+    mbar_init(go, 1);
+    fence_barrier_init();
+    prefetch_map(&p.tm_z); prefetch_map(&p.tm_w); prefetch_map(&p.tm_ab);
+  }
+  __syncthreads();
+
+  if (wg == 0) {
+    setmaxnreg_dec<PROD_REGS>();
+    if (warp == 0 && lane == 0) {
+      for (int it = 0; it < nIter; ++it) {
+        const int tile = (int)blockIdx.x + it * (int)gridDim.x;
+        if (it > 0) mbar_wait(aEmpty, (it - 1) & 1);
+        const int i0 = (tile / p.tiles_j) * BI, j0 = (tile % p.tiles_j) * BJ;
+        mbar_expect(aFull, SMEM_A);
+#pragma unroll
+        for (int kc = 0; kc < NKCA; ++kc) tma_load_3d(sA + kc * CHUNK_BYTES, &p.tm_z, aFull, kc * CHUNK_CH, j0, i0);
+      }
+    } else if (warp == 1 && lane == 0) {
+      const uint32_t total = (uint32_t)nIter * NB;
+      for (uint32_t w = 0; w < total; ++w) {
+        const int s = w & 1; const uint32_t u = w >> 1;
+        if (u > 0) mbar_wait(wEmpty + s, (u - 1) & 1);
+        mbar_expect(wFull + s, SLOT);
+        const int b = w & (NB - 1);
+        tma_load_3d(sW + s * SLOT,          &p.tm_w, wFull + s, 0,   BN * b, 0);
+        tma_load_3d(sW + s * SLOT + KCHUNK, &p.tm_w, wFull + s, 128, BN * b, 0);
+      }
+    }
+    __syncwarp();
+    return;
+  }
+
+  setmaxnreg_inc<CONS_REGS>();
+  const int cw = wg - 1, wiw = warp & 3;
+  const uint32_t sA_u = smem_u32(sA), sW_u = smem_u32(sW), stage_u = smem_u32(sStage) + (uint32_t)(cw * STG_WG);
+  const int rho0 = 64 * cw + 16 * wiw, rowA = rho0 + (lane >> 2), rowB = rowA + 8;
+  const int bar = 1 + cw;
+  const bool elect = wiw == 0 && lane == 0;
+  // 64B swizzle for 64-byte plane rows: 4 granules of 16 B, granule wiw XORed with (row >> 1) & 3
+  const uint32_t stOff = (uint32_t)lane * 64u + (((uint32_t)wiw ^ (((uint32_t)lane >> 1) & 3u)) << 4);
+  uint32_t w = 0;
+  if (cw == 1 && nIter > 0) mbar_wait(go, 0);
+  for (int t = 0; t < nIter; ++t) {
+    const int tile = (int)blockIdx.x + t * (int)gridDim.x;
+    const int i0 = (tile / p.tiles_j) * BI, j0 = (tile % p.tiles_j) * BJ;
+    const int iA = i0 + rowA / BJ, jA = j0 + rowA % BJ, iB = i0 + rowB / BJ, jB = j0 + rowB % BJ;
+    const bool vA = iA < p.nr && jA < p.nc, vB = iB < p.nr && jB < p.nc;
+    float mA = vA ? 1.f : 0.f, mB = vB ? 1.f : 0.f;
+    if constexpr (HAS_MASK) {
+      if (vA) mA = __ldg(p.mask + (p.mt ? (size_t)jA * p.nc + iA : (size_t)iA * p.nc + jA));
+      if (vB) mB = __ldg(p.mask + (p.mt ? (size_t)jB * p.nc + iB : (size_t)iB * p.nc + jB));
+    }
+    const int iw = i0 + cw, jw = j0;
+    mbar_wait(aFull, t & 1);
+    uint32_t fe[KS / 2][4];
+    float riA = 0.f, riB = 0.f;
+    {
+      uint32_t fa[KS][4];
+      const int mat = lane >> 3, r8 = lane & 7, row = rho0 + r8 + ((mat & 1) ? 8 : 0);
+#pragma unroll
+      for (int ks = 0; ks < KS; ++ks) ldsm_x4(fa[ks], sA_u + (uint32_t)(ks >> 2) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)(((ks & 3) * 16 + ((mat & 2) ? 8 : 0)) * 2)));
+      if constexpr (I8) { ln_regs8i(fe, fa, sG, sBt, lane, p.eps, riA, riB); }
+      else { ln_regs8(fe, fa, sG, sBt, lane, p.eps); }
+    }
+    fence_proxy_async();
+    __syncwarp();
+    if (lane == 0) mbar_arrive(aEmpty);
+    const float riAm = HAS_MASK ? riA : (riA * mA), riBm = HAS_MASK ? riB : (riB * mB);
+    const float invA = HAS_MASK ? p.inv : (p.inv * mA), invB = HAS_MASK ? p.inv : (p.inv * mB);
+
+    ACC acc[128];
+#pragma unroll 1
+    for (int b = 0; b < NB; ++b, ++w) {
+      const int s0 = w & 1; mbar_wait(wFull + s0, (w >> 1) & 1);
+      fence_regs(acc);
+      wgmma_fence();
+      if constexpr (I8) { chain256_8i(acc, fe, smem_desc(sW_u + s0 * SLOT)); }
+      else { chain256_8(acc, fe, smem_desc(sW_u + s0 * SLOT)); }
+      wgmma_commit();
+      wgmma_wait0();
+      __syncwarp(); if (lane == 0) mbar_arrive(wEmpty + s0);
+      fence_regs(acc);
+      if (cw == 0 && t == 0 && b == 0 && elect) mbar_arrive(go);
+
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const uint32_t offS = (uint32_t)(h * 4096);
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+          const int sb = 2 * h + k, b64 = 4 * b + sb, base = 32 * sb;
+          uint32_t pk[4];
+#pragma unroll
+          for (int q = 0; q < 4; ++q) {
+            float gA0, gA1, gB0, gB1, pA0, pA1, pB0, pB1;
+            if constexpr (I8) {
+              const float2 ciG = lds64f(smem_u32(sCinv) + 4u * (uint32_t)(64 * b64 + 8 * q + 2 * (lane & 3)));
+              const float2 ciP = lds64f(smem_u32(sCinv) + 4u * (uint32_t)(64 * b64 + 8 * (q + 4) + 2 * (lane & 3)));
+              gA0 = i2f(acc[base + 4 * q + 0]) * (riA * ciG.x); gA1 = i2f(acc[base + 4 * q + 1]) * (riA * ciG.y);
+              gB0 = i2f(acc[base + 4 * q + 2]) * (riB * ciG.x); gB1 = i2f(acc[base + 4 * q + 3]) * (riB * ciG.y);
+              pA0 = i2f(acc[base + 4 * (q + 4) + 0]) * (riAm * ciP.x); pA1 = i2f(acc[base + 4 * (q + 4) + 1]) * (riAm * ciP.y);
+              pB0 = i2f(acc[base + 4 * (q + 4) + 2]) * (riBm * ciP.x); pB1 = i2f(acc[base + 4 * (q + 4) + 3]) * (riBm * ciP.y);
+            } else {
+              gA0 = acc[base + 4 * q + 0] * p.inv; gA1 = acc[base + 4 * q + 1] * p.inv;
+              gB0 = acc[base + 4 * q + 2] * p.inv; gB1 = acc[base + 4 * q + 3] * p.inv;
+              pA0 = acc[base + 4 * (q + 4) + 0] * invA; pA1 = acc[base + 4 * (q + 4) + 1] * invA;
+              pB0 = acc[base + 4 * (q + 4) + 2] * invB; pB1 = acc[base + 4 * (q + 4) + 3] * invB;
+            }
+            float a0 = __fmul_rn(sigm(gA0), pA0), a1 = __fmul_rn(sigm(gA1), pA1);
+            float b0 = __fmul_rn(sigm(gB0), pB0), b1 = __fmul_rn(sigm(gB1), pB1);
+            if constexpr (HAS_MASK) { a0 = __fmul_rn(a0, mA); a1 = __fmul_rn(a1, mA); b0 = __fmul_rn(b0, mB); b1 = __fmul_rn(b1, mB); }
+            pk[q] = pack_e4m3x4(a0, b0, a1, b1);
+          }
+          stsm_x4_t(stage_u + offS + (uint32_t)(k * 2048) + stOff, pk[0], pk[1], pk[2], pk[3]);
+        }
+        fence_proxy_async();
+        if (elect) tma_wait_read0();
+        named_bar_sync(bar, 128);
+        if (elect) { tma_store_3d(&p.tm_ab, sStage + cw * STG_WG + offS, jw, iw, 128 * b + 64 * h); tma_commit(); }
+      }
+    }
+#pragma unroll
+    for (int ks = 0; ks < KS / 2; ++ks) fence_regs(fe[ks]);
+  }
+  if (elect) tma_wait_all();
+#else
+  if (threadIdx.x == 0) __trap();
+#endif
+}
+
 // the weights packed for the kernel: [NBLK * 64 (n)][CZ (k)] f16, k contiguous. Block b < 16: rows 0-31 plane channels 32 b .. +31's gates,
 // rows 32-63 their projections (plane channel ch < CZ is a's ch, else b's ch - CZ; Wpg's columns are the projection then the gate, a and b
 // interleaved: column 2 c + {0 a, 1 b}). Block 16 + g: the gating linear's (Wg) output channels 64 g .. +63.
@@ -756,21 +944,6 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
     const size_t e = (size_t)NBLK * 64 * CZ;
     packK<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(TRI90_FH(Tn + "projection"), TRI90_FH(Tn + "gate"), TRI90_FH(Tn + "gatingLinear"), wp);
   }
-  // (f8: the products e4m3 too - the blocks without the gating linear's, at the largest power-of-two scale that keeps them in range)
-  static std::map<std::string, std::pair<uint8_t*, float>> packed8;
-  static const bool hook8 = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
-  (void)hook8;
-  std::pair<uint8_t*, float>* w8 = nullptr;
-  if (f8) {
-    w8 = &packed8[Tn];
-    if (!w8->first) {
-      const size_t e = (size_t)NAB * 64 * CZ;
-      const float mx = absMaxH(wp, e);
-      const float scale = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
-      w8->first = wpool<uint8_t>(e); w8->second = scale;
-      pack8K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(wp, w8->first, scale, e);
-    }
-  }
   // (the s8 form is the default since 2026-12-12; EF2_TRI_I8=0 is the e4m3 one, 5% of the trunk faster. On a fold with a weak
   // interface - barnase-barstar from its two sequences alone, pLDDT 76.9 exact - the e4m3 weights cost 2.4 points and s8 0.8;
   // on 5CAJ 0.37 and 0.01: dev/ef2.md)
@@ -781,6 +954,21 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
 #else
   static const bool i8 = getenv("EF2_TRI_I8") && atoi(getenv("EF2_TRI_I8"));
 #endif
+  // (f8 && !i8: the products e4m3 too - the blocks without the gating linear's, at the largest power-of-two scale that keeps them in range)
+  static std::map<std::string, std::pair<uint8_t*, float>> packed8;
+  static const bool hook8 = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
+  (void)hook8;
+  std::pair<uint8_t*, float>* w8 = nullptr;
+  if (f8 && !i8) {
+    w8 = &packed8[Tn];
+    if (!w8->first) {
+      const size_t e = (size_t)NAB * 64 * CZ;
+      const float mx = absMaxH(wp, e);
+      const float scale = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+      w8->first = wpool<uint8_t>(e); w8->second = scale;
+      pack8K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(wp, w8->first, scale, e);
+    }
+  }
   static std::map<std::string, std::pair<uint8_t*, float*>> packed8s;
   static const bool hook8s = (FORGET_HOOKS.push_back([] { packed8s.clear(); }), true);
   (void)hook8s;
@@ -802,11 +990,11 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
   p.tm_z = map3p(z16 ? CU_TENSOR_MAP_DATA_TYPE_BFLOAT16 : CU_TENSOR_MAP_DATA_TYPE_FLOAT32, pair, {(uint64_t)CZ, gd.nc, gd.nr}, {sFast, sSlow},
                  {(uint32_t)(128 / es), BJ, BI}, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
   if (f8) p.tm_w = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w8s ? w8s->first : w8->first, {(uint64_t)CZ, (uint64_t)NAB * 64, 1}, {(uint64_t)CZ, (uint64_t)NAB * 64 * CZ},
-                        {128, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+                        {128, 256, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   else p.tm_w = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wp, {(uint64_t)CZ, (uint64_t)NBLK * 64, 1}, {(uint64_t)CZ * 2, (uint64_t)NBLK * 64 * CZ * 2},
                 {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.inv = f8 ? 1.f / (16.f * w8->second) : 1.f;
-  if (f8) p.tm_ab = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, ab, {gd.pc, gd.pr, (uint64_t)2 * CZ}, {gd.pc, gd.pc * gd.pr}, {64, 1, 32}, CU_TENSOR_MAP_SWIZZLE_NONE);
+  p.inv = w8 ? 1.f / (16.f * w8->second) : 1.f;
+  if (f8) p.tm_ab = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, ab, {gd.pc, gd.pr, (uint64_t)2 * CZ}, {gd.pc, gd.pc * gd.pr}, {64, 1, 64}, CU_TENSOR_MAP_SWIZZLE_64B);
   else p.tm_ab = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, ab, {gd.pc, gd.pr, (uint64_t)2 * CZ}, {gd.pc * 2, gd.pc * gd.pr * 2}, {64, 1, 32}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.tm_t2 = p.tm_ab;       // (with no t2 it is only prefetched, and driver 535 refuses to encode a null address)
   if (t2) p.tm_t2 = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, t2, {(uint64_t)CZ, gd.pc, gd.pr}, {(uint64_t)CZ * 2, gd.pc * CZ * 2}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -821,8 +1009,8 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
   };
   const bool gate = t2 != nullptr;
 #define T90_LAUNCH(M, Z, G) launch(triIn90K<M, Z, G>, smemOf<Z>())
-  if (f8 && w8s) { if (mask) launch(triIn90K<true, false, false, true, true, true>, smemOf<false>()); else launch(triIn90K<false, false, false, true, true, true>, smemOf<false>()); }
-  else if (f8) { if (mask) launch(triIn90K<true, false, false, true, true>, smemOf<false>()); else launch(triIn90K<false, false, false, true, true>, smemOf<false>()); }
+  if (f8 && w8s) { if (mask) launch(triIn90W8K<true, true>, smemW8<true>()); else launch(triIn90W8K<false, true>, smemW8<true>()); }
+  else if (f8) { if (mask) launch(triIn90W8K<true, false>, smemW8<false>()); else launch(triIn90W8K<false, false>, smemW8<false>()); }
   else if (z16) {
     if (gate) { if (mask) T90_LAUNCH(true, false, true); else T90_LAUNCH(false, false, true); }
     else { if (mask) T90_LAUNCH(true, false, false); else T90_LAUNCH(false, false, false); }

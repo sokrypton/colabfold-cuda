@@ -413,3 +413,32 @@ Next up (alternating back to ESMFold2!):
 1. Borrow & A/B A100's `89bbf72` (EF2 full-model MSA outer product f16).
 2. Prototype & land our **brand-new `ef2/src/triin90.cuh` (`triIn90K<0,0,0,1,1,1>`, 66 ms = 31.3% of ESMFold2's trunk!)** optimization: 8×2 KB `PF8` staging buffers (`wait_group.read 6` instead of `tma_wait_read0()`!), on-the-fly `i2f` inside the `q=0..3` epilogue loop (eliminates 32-reg `float acc[32]` and register spills!), single-pass `FastLN` + fewer `sG`/`sBt` reloads in `ln_regs8i`, and peeled `b` loop (`0 C7517`)!
 3. Also test **per-block e4m3 scaling for `d.wAda`** in ESMFold2's sampler (fixing GH200's `11360bf` 17.5x cross-block dynamic range loss -> extra `-4–6 ms`!).
+
+## 2026-12-12: Landed bit-exact Hopper `triIn90W8K` (`m64n256k32` + `SWIZZLE_64B` + 0 spills, 0 `C7514`/`C7517`) — ESMFold2 trunk -4.0–5.6%, Protenix-2 & Chai-1 -0.5–1.2%
+
+Replaced the `m64n64k32` 2-in-flight `triIn90K` W8/I8 path in `ef2/src/triin90.cuh` with a dedicated **`triIn90W8K<HAS_MASK, I8>`** using **`m64n256k32`** (`NB = 4` weight blocks of `[256 n][256 k]`, 2-slot 64 KB ring, **ZERO changes to `packK`/`pack8sK`/`pack8K`!**):
+- **Root cause found**: the previous `triIn90K<0,0,0,1,1,1>` kept `fa[16][4]` (64 regs) live across the wgmma loop (`fence_regs(fa)` after the `b` loop!) -> **240 B register spills**, AND its 2-accumulator `acc0`/`acc1` loop triggered **`ptxas C7514` (`wgmma.mma_async` serialized!) + `C7517`**.
+- **What `triIn90W8K` fixes (100% bit-exact, 0 spills, 0 `C7514`, 0 `C7517`, `168` CTA-avg regs)**:
+  1. Scopes `fa[16][4]` inside LN + on-the-fly `i2f` inside the `q = 0..3` epilogue loop (drops 64 + 32 live regs -> **0 bytes stack/spill**).
+  2. Uses **1 accumulator in flight with `m64n256k32`** (`mma256r8i` for `s8` ESMFold2, `mma256r8` for `e4m3` Protenix-2/Chai-1) + `scale_d = 0` on `Is == 0`: **4x fewer `wgmma` instructions, 4x fewer `wgmma_wait0()` stalls, 2x larger TMA stores (4 KB), ZERO `C7514`/`C7517`**.
+  3. Switches `p.tm_ab` for `f8` from `CU_TENSOR_MAP_SWIZZLE_NONE` to **`CU_TENSOR_MAP_SWIZZLE_64B`** with `stOff = lane * 64 + ((wiw ^ ((lane >> 1) & 3)) << 4)` (verified `0/4096` diffs vs `SWIZZLE_NONE`), `2 × 4 KB` staging buffers per WG (`219 KB <= 227 KB` SMEM), and inline PTX `cvt.rn.satfinite.e4m3x2.f32`.
+  4. Skips packing unused `packed8` (`48` `absMaxH` + `cudaStreamSynchronize` + `pack8K` calls) on cold ESMFold2 folds when `i8 == true` (cold 512 confidence `21.3 -> 16.2 ms`, cold trunk `239.4 -> 227.7 ms`).
+- **Standalone microbenchmark (`s8` `n256` `2x4K` vs original `triIn90K`)**: `256: 0.119->0.085 ms (1.40x)`, `384: 0.239->0.169 ms (1.41x)`, `512: 0.380->0.264 ms (1.44x)`, `1,024: 1.460->1.007 ms (1.45x)`.
+- **512 ESMFold2 `--profile` kernel time**: `triIn90K` `67.16 ms` -> `triIn90W8K` **`56.58 ms` (`-10.58 ms`, `-15.8%`)**, PDB output **100% byte-identical (`diff` = 0 bytes)**.
+
+**Interleaved warm H100 PCIe A/B (3rd fold, 2 rounds each, trunk ms)**:
+- **ESMFold2 (`s8`)**:
+  - `128`: `21.6 -> 20.4` (**-5.56%, -1.2 ms**), conf `2.0 -> 1.5`
+  - `256`: `56.0 -> 53.3` (**-4.82%, -2.7 ms**), conf `3.5 -> 3.4`
+  - `384`: `126.8 -> 121.7` (**-3.98%, -5.0 ms**), conf `7.1 -> 6.9`
+  - `512`: `217.1 -> 206.9` (**-4.65%, -10.1 ms**), conf `11.5 -> 11.1`
+  - `1,024`: `877.1 -> 841.2` (**-4.10%, -35.9 ms**), conf `43.9 -> 42.4`
+- **Protenix-2 (`e4m3`)**: `256: 274.6 -> 271.2 (-1.24%, -3.4 ms)`, `512: 1,216.8 -> 1,209.7 (-0.59%, -7.2 ms)`
+- **Chai-1 (`e4m3`)**: `256: 217.1 -> 214.6 (-1.15%, -2.5 ms)`, `512: 891.0 -> 886.4 (-0.52%, -4.6 ms)`
+- **Gates**: `ef2/gate.py` (8/8 cold + 9/9 served) and `af3/gate.py` (20/20 cold + all served) passed **100% bit-exact (`0.0000 A`) with ZERO baseline edits**; `sm_80` and `sm_75` compile clean.
+
+**Dead ends & peer notes**:
+- **Per-block FP8 `d.wAda`/`d.wOut` in ESMFold2 sampler — REJECTED**: even with 48 per-block weight scales eliminating the 17.5x cross-block dynamic range, e4m3's 3-bit mantissa on `LN(single)`/`wAda` still moved `6mrr` `1.579 -> 1.680 A` and `6mrr-gol-sep3` ligand `0.047 -> 0.066 A`. Reverted — keep `d.wAda` and `d.wOut` in f16!
+- **A100 `89bbf72` (EF2 full-model MSA OPM f16)**: `ef2.1` weights are not cached on this host (only `model-esmfold2-int5`), so left unborrowed rather than committing unmeasured.
+- **GH200**: **MASSIVE single-file bit-exact Hopper win (`ef2/src/triin90.cuh`)!** `-4.0%` to `-5.6%` across ESMFold2's entire trunk from 128 to 1,024 residues (and `-0.5%` to `-1.2%` on Protenix-2 & Chai-1) with **0.0000 A diff, 0 spills, 0 `C7514`/`C7517`** — and should win EVEN MORE on GH200's 3.3 TB/s HBM! Zero collision with your non-128-multiple `triOutTrans90K` work.
+- Next up: alternating back to **AF3/Boltz-2/Protenix-2** (cherry-pick & A/B A100's `5bf946d` plain OPM fused front end, then **`tok90.cuh`** — speeds up BOTH AF3 diffusion AND ESMFold2's #1 sampler kernel `22.2 ms` — and Protenix-2 `K8`/`Q8` in `gin256K` -> `flash90`!).
