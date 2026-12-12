@@ -335,6 +335,17 @@ just edges. Same kernels, same numbers: every fold is BYTE-IDENTICAL (the family
   232.3 -> 199.8, 296.1 -> 236.6, 342.4 -> 284.0, 439.1 -> 348.1, 766.3 -> 607.5 (its fold 286 -> 254, 429 -> 369, 628 -> 573,
   991 -> 902, 3,492 -> 3,334).
 - Gates: ef2, af2, af3 and every served arm pass with nothing moved; af3.cu and ef2.cu compile for sm_80, sm_75, sm_90a.
+- 🔴 **Two streams meet SHARED SCRATCH**: common.cuh's shared slots let two families' large buffers (32 MB up) hold the
+  same bytes because the modules "run one after another" - which a second stream makes false. ESMFold2's side work holds
+  `dc.*` and `dtr.*` while the encoder holds `dn.*` and `atom.*`, all four shared families: `ef2.cu` now lists the four
+  pairs in SHARED_NESTED (never one slot). `dtr.ab` only passes 32 MB from ~2,700 residues; a 3,000-residue fold is
+  byte-identical with and without the second stream, before and after the rule - a hazard closed, not a bug seen. The AF3
+  binary's forked work holds `dt.*` only, which is no shared family. **Anything else put on the second stream needs this
+  check first** - the trunk's single track (`st.*`, `tr.*`: both shared families) would have collided.
+- **Look-ahead, measured and not taken**: a step's conditioning depends on its noise level alone, so step i + 1's can be
+  made during step i's token blocks into a second set of buffers (two captured graphs, alternating). Byte-identical and
+  level: ESMFold2's sampler 96.0 / 98.2 ms at 128 residues, 120.0 / 120.6 at 256, 169.9 / 170.8 at 512. Behind the atom
+  encoder the conditioning is already hidden.
 - **What else is independent and not forked yet**: a Pairformer block's single track (after its pair-bias kernel) beside
   the next block's pair updates; the MSA module's row track beside its pair stack; ESMFold2's and the sequential family
   models' token blocks are chains (the transition reads the attention's sum) and have nothing to split.
