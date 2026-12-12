@@ -1156,3 +1156,7 @@ the batch driver's featurising, loading and writing, which is cpp/featurise/stan
 touched here) - 4.0 ms between the trunk and the sampler (the frees of z_init and its rows, the contacts' distogram,
 `makeDenoiser`), 0.8 before the trunk. Featurising job k + 1 while job k folds would take most of the 9 ms (5% of an
 ESMFold2 job in a batch or behind a server) on every card: a change for colabfold-cpp, noted for whoever owns it.
+- (Of the 4.0 ms between the trunk and the sampler: the frees 0.13 ms, the contacts 0.28, `makeDenoiser` 3.57. Its ~25
+  device allocations and their frees are ~1.2 ms of that at this card's rate - 38 us a `cudaMalloc` + `cudaFree` pair at
+  1 MB, 85 at 8 MB, 232 at 64 MB - and the rest is the twelve blocks' pair biases, which is the work. A pool for those
+  buffers would be 0.7% of a job; not built.)
