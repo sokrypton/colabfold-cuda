@@ -28,8 +28,31 @@ struct QParams {
 
 #if LF_TRI90
 T90_DEVI void sts32q(uint32_t a, uint32_t v) { asm volatile("st.shared.b32 [%0], %1;\n" :: "r"(a), "r"(v) : "memory"); }
+T90_DEVI uint32_t cvt_e4x2_q(float a, float b) {
+  uint16_t e;
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(e) : "f"(b), "f"(a));
+  return (uint32_t)e;
+}
+template <int OFFA, int OFFB, int SD>
+T90_DEVI void mma64s8z(float (&d)[32], uint32_t alo, uint32_t ahi, uint32_t blo, uint32_t bhi) {
+  asm volatile(
+    "{\n.reg .b32 la, lb;\n.reg .b64 da, db;\nadd.u32 la, %32, %36;\nadd.u32 lb, %34, %37;\n"
+    "mov.b64 da, {la, %33};\nmov.b64 db, {lb, %35};\n"
+    "wgmma.mma_async.sync.aligned.m64n64k32.f32.e4m3.e4m3 "
+    "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, da, db, %38, 1, 1;\n}\n"
+    : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31])
+    : "r"(alo), "r"(ahi), "r"(blo), "r"(bhi), "n"(OFFA >> 4), "n"(OFFB >> 4), "n"(SD));
+}
+template <int... Is>
+T90_DEVI void chainSS8Z_(float (&acc)[32], uint32_t alo, uint32_t ahi, uint32_t blo, uint32_t bhi, std::integer_sequence<int, Is...>) {
+  (mma64s8z<(Is >> 2) * 16384 + (Is & 3) * 32, (Is >> 2) * 8192 + (Is & 3) * 32, (Is == 0 ? 0 : 1)>(acc, alo, ahi, blo, bhi), ...);
+}
+T90_DEVI void chainSS8Z(float (&acc)[32], uint64_t da, uint64_t db) {
+  chainSS8Z_(acc, (uint32_t)da, (uint32_t)(da >> 32), (uint32_t)db, (uint32_t)(db >> 32), std::make_integer_sequence<int, 8>{});
+}
 #endif
 
+template <int NB>
 __global__ void __launch_bounds__(NTHR, 1) gin256K(const __grid_constant__ QParams p) {
 #if LF_TRI90
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -43,8 +66,7 @@ __global__ void __launch_bounds__(NTHR, 1) gin256K(const __grid_constant__ QPara
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int wg = __shfl_sync(0xffffffffu, tid >> 7, 0);
   const int nIter = (p.tiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x;
-  const int NB = p.nblk;
-  for (int i = tid; i < CZ; i += NTHR) { sG[i] = p.gamma[i]; sB[i] = p.beta[i]; }
+  for (int i = tid; i < CZ; i += NTHR) { sG[i] = 16.f * p.gamma[i]; sB[i] = 16.f * p.beta[i]; }
   if (tid == 0) {
     for (int s = 0; s < Q_NSLOT; ++s) { mbar_init(wFull + s, 1); mbar_init(wEmpty + s, 4 * NCWG); }
     fence_barrier_init();
@@ -98,9 +120,15 @@ __global__ void __launch_bounds__(NTHR, 1) gin256K(const __grid_constant__ QPara
     const size_t row0 = ((size_t)blockIdx.x + (size_t)t * gridDim.x) * T_BM;
     const size_t wg0 = row0 + 64 * cw;
     if (t > 0) named_bar_sync(bar, 128);                  // (every warp's products done before the tile's rows are written over)
-    // ---- LayerNorm of this warp's 16 rows, two a pass (a half-warp a row, 16 channels a lane: four shuffle levels where a warp a
-    //      row took five, and twice the rows under each - a warp a row was a quarter of the kernel), into the e4m3 tile
+    // ---- LayerNorm of this warp's 16 rows, two a pass (a half-warp a row, 16 channels a lane), with 16*gamma/16*beta preloaded once
     {
+      float gm[16], bt[16];
+#pragma unroll
+      for (int e = 0; e < 16; e += 2) {
+        const float2 gv = lds64f(smem_u32(sG) + 4u * (uint32_t)(16 * l16 + e));
+        const float2 bv = lds64f(smem_u32(sB) + 4u * (uint32_t)(16 * l16 + e));
+        gm[e] = gv.x; gm[e + 1] = gv.y; bt[e] = bv.x; bt[e + 1] = bv.y;
+      }
 #pragma unroll
       for (int u = 0; u < 8; ++u) {
         float v[16];
@@ -122,16 +150,15 @@ __global__ void __launch_bounds__(NTHR, 1) gin256K(const __grid_constant__ QPara
 #pragma unroll
         for (int o = 8; o; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
         const float r = rsqrtf_(ss * (1.f / CZ) + 1e-5f);
-        float y[16];
+        uint32_t e8[8];
 #pragma unroll
-        for (int e = 0; e < 16; e += 2) {
-          const float2 gv = lds64f(smem_u32(sG) + 4u * (uint32_t)(16 * l16 + e)), bv = lds64f(smem_u32(sB) + 4u * (uint32_t)(16 * l16 + e));
-          y[e] = fmaf((v[e] - mean) * r, gv.x, bv.x); y[e + 1] = fmaf((v[e + 1] - mean) * r, gv.y, bv.y);
+        for (int e = 0; e < 8; ++e) {
+          e8[e] = cvt_e4x2_q(fmaf((v[2 * e] - mean) * r, gm[2 * e], bt[2 * e]),
+                             fmaf((v[2 * e + 1] - mean) * r, gm[2 * e + 1], bt[2 * e + 1]));
         }
-        auto e2 = [](float a, float b) { const __nv_fp8x2_e4m3 e(make_float2(16.f * a, 16.f * b)); return (uint32_t)(*reinterpret_cast<const uint16_t*>(&e)); };
         uint4 h8;
-        h8.x = e2(y[0], y[1]) | (e2(y[2], y[3]) << 16); h8.y = e2(y[4], y[5]) | (e2(y[6], y[7]) << 16);
-        h8.z = e2(y[8], y[9]) | (e2(y[10], y[11]) << 16); h8.w = e2(y[12], y[13]) | (e2(y[14], y[15]) << 16);
+        h8.x = e8[0] | (e8[1] << 16); h8.y = e8[2] | (e8[3] << 16);
+        h8.z = e8[4] | (e8[5] << 16); h8.w = e8[6] | (e8[7] << 16);
         const int trow = 64 * cw + 16 * wiw + 2 * u + half_;   // (e4m3 at x16: this lane's 16 channels are a 16-byte granule of a 128-byte slab row)
         sts128(sX_u + (uint32_t)(l16 >> 3) * 16384u + swz128((uint32_t)trow, (uint32_t)((l16 & 7) * 16)), h8);
       }
@@ -142,12 +169,9 @@ __global__ void __launch_bounds__(NTHR, 1) gin256K(const __grid_constant__ QPara
     // ---- q, k, v and the gate, 64 columns a block
     {
       auto issue = [&](float (&acc)[32], uint32_t wi) {
-#pragma unroll
-        for (int i = 0; i < 32; ++i) acc[i] = 0.f;
-        fence_regs(acc);
         const int s = wi % Q_NSLOT; mbar_wait(wFull + s, (wi / Q_NSLOT) & 1);
         wgmma_fence();
-        chainSS8(acc, dxa, smem_desc(sW_u + s * Q_SLOT));
+        chainSS8Z(acc, dxa, smem_desc(sW_u + s * Q_SLOT));
         wgmma_commit();
       };
       auto release = [&](uint32_t wi) { __syncwarp(); if (lane == 0) mbar_arrive(wEmpty + wi % Q_NSLOT); };
@@ -181,39 +205,49 @@ __global__ void __launch_bounds__(NTHR, 1) gin256K(const __grid_constant__ QPara
         named_bar_sync(bar, 128);
         if (elect) { tma_store_3d(&p.tm_o, sbuf, 64 * b, (int)wg0, 0); tma_commit(); }
       };
+      auto storeBias = [&](float (&acc)[32]) {
+        fence_regs(acc);
+#pragma unroll
+        for (int rr = 0; rr < 2; ++rr) {
+          const size_t row = wg0 + 16 * wiw + g + 8 * rr;
+          if (row >= p.rows) continue;
+          const unsigned Q = (unsigned)(p.q0 + row), qa = Q / n, qb_ = Q - qa * n;
+          const unsigned a = p.tr ? qb_ : qa, b_ = p.tr ? qa : qb_;
+          const size_t i = p.swap ? b_ : a, jj = p.swap ? a : b_;
+#pragma unroll
+          for (int c = 0; c < 2; ++c) {
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+              const int h = 8 * c + 2 * q + e;
+              if (h < p.heads) p.bias[((size_t)h * n + i) * p.stride + jj] = __float2half(1.4426950408889634f * p.inv * acc[4 * c + 2 * rr + e]);
+            }
+          }
+        }
+      };
       float acc0[32], acc1[32];
       if (row0 < p.wRows) {
         issue(acc0, w);
 #pragma unroll 1
-        for (int b = 0; b < NB; b += 2, w += 2) {
+        for (int b = 0; b < NB - 2; b += 2, w += 2) {
           issue(acc1, w + 1);
           wgmma_wait1(); release(w); epilogue(acc0, b);
-          if (b + 2 < NB) { issue(acc0, w + 2); wgmma_wait1(); } else wgmma_wait0();
-          release(w + 1); epilogue(acc1, b + 1);
+          issue(acc0, w + 2);
+          wgmma_wait1(); release(w + 1); epilogue(acc1, b + 1);
         }
-      }
-      // ---- the pair bias: one more block, its first columns the heads - times log2 e, each pair at its place in [h][i][stride]
-      if (p.bias) {
+        issue(acc1, w + 1);
+        wgmma_wait1(); release(w); epilogue(acc0, NB - 2);
+        if (p.bias) {
+          issue(acc0, w + 2);
+          wgmma_wait1(); release(w + 1); epilogue(acc1, NB - 1);
+          wgmma_wait0(); release(w + 2); w += 3;
+          storeBias(acc0);
+        } else {
+          wgmma_wait0(); release(w + 1); epilogue(acc1, NB - 1);
+          w += 2;
+        }
+      } else if (p.bias) {
         issue(acc0, w); wgmma_wait0(); release(w); ++w;
-        fence_regs(acc0);
-        {
-#pragma unroll
-          for (int rr = 0; rr < 2; ++rr) {
-            const size_t row = wg0 + 16 * wiw + g + 8 * rr;
-            if (row >= p.rows) continue;
-            const unsigned Q = (unsigned)(p.q0 + row), qa = Q / n, qb_ = Q - qa * n;
-            const unsigned a = p.tr ? qb_ : qa, b = p.tr ? qa : qb_;
-            const size_t i = p.swap ? b : a, jj = p.swap ? a : b;
-#pragma unroll
-            for (int c = 0; c < 2; ++c) {
-#pragma unroll
-              for (int e = 0; e < 2; ++e) {
-                const int h = 8 * c + 2 * q + e;
-                if (h < p.heads) p.bias[((size_t)h * n + i) * p.stride + jj] = __float2half(1.4426950408889634f * p.inv * acc0[4 * c + 2 * rr + e]);
-              }
-            }
-          }
-        }
+        storeBias(acc0);
       }
     }
   }
@@ -256,9 +290,14 @@ inline bool gridIn256(const float* pair, const float* lnScale, const float* lnOf
   p.q0 = q0; p.rows = rows; p.wRows = wRows;
   p.n = n; p.heads = heads; p.stride = stride; p.tr = tr; p.swap = swap; p.nblk = NQ / 64; p.gate0 = 3 * (NQ / 4);
   p.tiles = (int)((rows + T_BM - 1) / T_BM);
-  static bool attr = false;
-  if (!attr) { smemAttrNamed(gin256K, (size_t)Q_SMEM, "tri90::gin256K"); attr = true; }
-  gin256K<<<(unsigned)std::min(p.tiles, smCount()), NTHR, Q_SMEM, STREAM>>>(p);
+  static bool attr8 = false, attr16 = false;
+  if (p.nblk == 8) {
+    if (!attr8) { smemAttrNamed(gin256K<8>, (size_t)Q_SMEM, "tri90::gin256K<8>"); attr8 = true; }
+    gin256K<8><<<(unsigned)std::min(p.tiles, smCount()), NTHR, Q_SMEM, STREAM>>>(p);
+  } else {
+    if (!attr16) { smemAttrNamed(gin256K<16>, (size_t)Q_SMEM, "tri90::gin256K<16>"); attr16 = true; }
+    gin256K<16><<<(unsigned)std::min(p.tiles, smCount()), NTHR, Q_SMEM, STREAM>>>(p);
+  }
   return true;
 }
 }  // namespace tri90

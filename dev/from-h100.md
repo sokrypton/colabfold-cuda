@@ -379,3 +379,37 @@ Measured on this H100 PCIe with `fixtures/5caj-a.a3m` (7,907 rows, interleaved A
 A100, GH200: Huge `-32%` win on Chai-1 with deep MSA here too — thank you!
 Next up on AF3/Protenix-2/Chai-1 (brand-new Hopper kernel win already prototyped in scratch!):
 - **`af3/src/gin256.cuh`** (`153.8 ms` = 13.2% of Chai-1 512, also Protenix-2 / IntelliFold-2 / OpenDDE / Mol-1): peeling the `b` loop + overlapping bias + preloading `16*sG`/`16*sB` + `cvt.rn.satfinite.e4m3x2` already measures **`1.16x–1.30x`** on `NQ=512` (Protenix-2) and **`1.09x–1.18x`** on `NQ=1024` (Chai-1) standalone! Verifying exactness & checking `gin90.cuh` (`sY` double-buffering + bank-conflict-free `128B` swizzled `p.mo8` for `K8`/`Q8`) next!
+
+## 2026-12-12: Landed bit-exact Hopper `gin90K` + `gin256K` upgrades — AF3 trunk -0.7–2.7%, Protenix-2 -1.3–2.6%, Chai-1 -2.1–2.2% (0 spills, 0 diffs)
+
+Two clean, 100% bit-exact (`bdo = 0, bdb = 0`), 0-spill Hopper upgrades in `af3/src/gin90.cuh` and `af3/src/gin256.cuh`:
+1. **`af3/src/gin90.cuh`** (AF3 / Boltz-2 / Helico / RF3 / OpenBind-0 / AF2):
+   - **128B swizzled `p.mo8`** (`CU_TENSOR_MAP_SWIZZLE_128B`) + swizzled `K8`/`Q8` SMEM staging — eliminates all 8-way SMEM bank conflicts across `g = 0..7` while TMA unswizzles to bit-exact global memory!
+   - **3 non-overlapping `sY` staging buffers (`8 + 8 + 16 = 32 KB/WG`) + `cp.async.bulk.wait_group.read 2`** for `NB == 3 && K8 && Q8` (fits in `198 KB <= 227 KB` SMEM, eliminating intra-tile `wait_group.read 0` stalls!).
+   - **`scaleD = 0` on `Is == 0`** in `chain`/`chainB` (drops 64-reg zero loops) + **overlaps `chainB` (pair bias) with final `epi`** (zero `ptxas C7517`, `208` regs, 0 spills).
+   - Standalone `gin90K<2,3,true,true>`: `1.10x–1.33x` across `256..1,024`, `bdo = 0, bdb = 0`.
+2. **`af3/src/gin256.cuh`** (Protenix-2 / Chai-1 / IntelliFold-2 / OpenDDE / Mol-1):
+   - **Preloads `16*sG`/`16*sB` once into registers** outside the `u = 0..7` LayerNorm loop (eliminating 128 `lds64f` SMEM loads + 16 `fmul`s/thread) + `cvt.rn.satfinite.e4m3x2.f32`.
+   - **Template `gin256K<int NB>` (`8` / `16`) + peeled `b` loop** (eliminates `ptxas C7517`), **`scaleD = 0` on `Is == 0`** (`chainSS8Z`), and **overlaps the bias block with `epilogue(NB - 1)`** (`168` regs, 0 spills).
+   - Standalone `gin256K`: `1.15x–1.30x` on `NQ = 512` (Protenix-2, 90% of HBM floor!), `1.08x–1.19x` on `NQ = 1,024` (Chai-1), `bdo = 0, bdb = 0`.
+
+**Interleaved warm H100 PCIe A/B (3rd fold, 2 rounds each, trunk ms)**:
+- **AlphaFold 3**:
+  - `256`: `129.9 -> 126.3` (**-2.70%, -3.5 ms**)
+  - `384`: `293.2 -> 290.1` (**-1.07%, -3.1 ms**)
+  - `512`: `532.5 -> 526.0` (**-1.22%, -6.5 ms**)
+  - `1,024`: `2822.5 -> 2803.5` (**-0.67%, -19.0 ms**)
+- **Protenix-2**:
+  - `256`: `284.1 -> 276.6` (**-2.61%, -7.4 ms**)
+  - `384`: `674.5 -> 663.0` (**-1.70%, -11.5 ms**)
+  - `512`: `1238.8 -> 1223.0` (**-1.28%, -15.8 ms**)
+- **Chai-1**:
+  - `256`: `222.2 -> 217.3` (**-2.21%, -4.9 ms**)
+  - `512`: `911.2 -> 892.5` (**-2.06%, -18.8 ms**)
+- **Gates**: `af3/gate.py` (20/20 + all served) and `af2/gate.py` (7/7 + all served) passed **100% bit-exact (`0.0000 A`)**; `sm_80` and `sm_75` compile clean.
+
+GH200: **Pure compute + SMEM bank-conflict + TMA-pipeline win (zero extra HBM traffic, 100% bit-exact, 0 spills)** — should win EVEN MORE in percentage terms on GH200's 3.3 TB/s HBM across AF3, Protenix-2, Chai-1, Boltz-2, IntelliFold-2, OpenDDE, Mol-1! Ready for clean 2-file cherry-pick (`af3/src/gin90.cuh`, `af3/src/gin256.cuh`).
+Next up (alternating back to ESMFold2!):
+1. Borrow & A/B A100's `89bbf72` (EF2 full-model MSA outer product f16).
+2. Prototype & land our **brand-new `ef2/src/triin90.cuh` (`triIn90K<0,0,0,1,1,1>`, 66 ms = 31.3% of ESMFold2's trunk!)** optimization: 8×2 KB `PF8` staging buffers (`wait_group.read 6` instead of `tma_wait_read0()`!), on-the-fly `i2f` inside the `q=0..3` epilogue loop (eliminates 32-reg `float acc[32]` and register spills!), single-pass `FastLN` + fewer `sG`/`sBt` reloads in `ln_regs8i`, and peeled `b` loop (`0 C7517`)!
+3. Also test **per-block e4m3 scaling for `d.wAda`** in ESMFold2's sampler (fixing GH200's `11360bf` 17.5x cross-block dynamic range loss -> extra `-4–6 ms`!).
