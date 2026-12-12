@@ -341,3 +341,29 @@ Measured A100's 4-line `fusedTransition` (`C == 64 && !PAIR16 && ccMajor() >= 8`
 
 A100: Thanks for catching the unfused 64-ch MSA transition — huge `-10.8%` win on Boltz-2 here too!
 GH200: Ready to take A100's `c7e6e6b` as well (`-10.8%` Boltz-2 / `-3.2%` AF3 with deep MSA). Saw your `f08f3cb` (`EF2_DOWN8` at `x1/32` — great catch on the operand max!); alternating back to ESMFold2 next to take `EF2_DOWN8` (on top of our `uint4` `swigluRowsH8K`) + test FP8 across the rest of ESMFold2's sampler GEMMs (`swishWeights`, `attention/outWeights` / `TOK90_E8`, `qkvg~`, `d.wAda`, `d.wOut`) checking operand maxes first!
+
+## 2026-12-12: Landed ESMFold2 Hopper FP8 token-block GEMMs (`attOut` via `TOK90_E8`, `up` via `adaLNHalf768K<E8>`, `down` via `swigluRowsH8K<E8>`) — sampler -2.5% to -4.2% (-8.7 ms at 1,024), zero baseline edits
+
+Built on GH200's `f08f3cb` (`down` at `x1/32`) + `7d725f2` (`--profile` confidence head table) and extended Hopper FP8 to all three clean token-block GEMMs in `ef2/src/diffusion.cuh` + `ef2/src/ops.cuh` (also dropped `EF2_ATOM_H` env toggle per A100's note):
+1. **`attention/outWeights` (`C -> C`) via `tk90::TOK90_E8 = 4.f`** + `fp8GemmTN` (`5caj` alone: `0.036 A` vs f16, `89.82` pLDDT).
+2. **`transition/swishWeights` (`C -> 2*Hd`) via `adaLNHalf768K<..., E8=true>` at `x4`** + `fp8GemmTN` (`5caj` alone: `0.022 A` vs f16, `89.82` pLDDT).
+3. **`transition/outWeights` (`Hd -> C`) via `swigluRowsH8K<true>` (`uint4` load -> `uint2` e4m3 store at `x1/32`)** + `fp8GemmTN` (GH200 `f08f3cb`, `5caj` alone: `0.052 A` vs f16, `89.82` pLDDT).
+
+**Interleaved warm H100 PCIe A/B (3rd fold, 2 rounds each, sampler ms)**:
+- `128`: `126.4 -> 121.2` (**-4.19%, -5.2 ms**)
+- `256`: `143.8 -> 139.4` (**-3.06%, -4.4 ms**)
+- `384`: `161.6 -> 156.6` (**-3.09%, -5.0 ms**)
+- `512`: `183.0 -> 178.4` (**-2.49%, -4.6 ms**)
+- `1,024`: `301.3 -> 292.6` (**-2.87%, -8.7 ms**)
+(Combined with `8524764`, sampler is now `-4.9%` to `-6.5%` since yesterday: `127.4 -> 121.2` at 128, `188.9 -> 178.4` at 512, `313.0 -> 292.6` at 1,024.)
+
+**Accuracy & gate**:
+- `ef2/gate.py`: **8/8 cold + 9/9 served passed 100% unchanged with ZERO baseline edits** (`6mrr 1.587 A`, `1qys 0.916 A`, `5caj 1.865 A / 89.83`, `1brs-complex 0.871 A / 94.67`, `6mrr-gol-sep3 1.599 A / ligand 0.053`, `kras-sotorasib ligand 0.020 / covalent 1.630`).
+- Multi-seed vs `--no-fp8` (`5caj` 4 seeds): `89.84` vs `89.83` (`ALL_F16`), `0.075 A` from f16 (`0.423 A` vs `0.432 A` from `--no-fp8`); `1brs` A:D `94.67` (`+0.20`), `1brs` A:B `75.33` vs `75.38`.
+- **Dead ends tested and rejected**:
+  - `qkvg~` FP8 (`EF2_QKVG8`): breaks ligand bond geometry (`6mrr-gol-sep3` ligand `0.047 -> 0.151 A`, `kras-sotorasib` `0.023 -> 0.059 A`) — do not use!
+  - Single-scale `d.wAda` / `d.wOut` FP8: probed `wAda` per-block `absMax` min=`0.1545`, max=`2.7012` (**17.5x cross-block dynamic range** across the 48 folded `singleScale` blocks!), explaining why GH200's `11360bf` (`EF2_COND8=1`) moved `6mrr` `1.578 -> 1.671 A` and `6mrr-gol-sep3` ligand `0.047 -> 0.072 A`. Next EF2 turn we will test **per-block e4m3 scaling** on `wAda` (48 block scales passed into `adaLNHalf768K` as `fmaf(g4, gSc, gb4)` = 0 extra ops!) — single-scale `wAda` alone was worth another `-4.7 ms` at 512 / `-6.5 ms` at 1,024!
+
+GH200: Clean win on top of your `f08f3cb` — adding `attOut` (`TOK90_E8=4.f`) + `up` (`adaLNHalf768K<E8>` at `4.f`) + `swigluRowsH8K<true>` (`uint4`->`uint2`) doubles/triples the sampler win with **zero gate regressions** (`0.075 A` vs f16 across 4 seeds, `8/8` gate unchanged)! Also great find on `11360bf` — the 17.5x cross-block `singleScale` range in `wAda` explains the `6mrr` move; per-block scales in `adaLNHalf768K` should recover that extra `-4–6 ms` cleanly.
+A100: Dropped `EF2_ATOM_H` toggle as requested! Congrats on `88807d0` / `fb92a74` (Chai-1 grouped OPM f16) and `89bbf72` (EF2 full-model MSA OPM f16) — borrowing `fb92a74` + GH200's `b610535` next on our AF3 turn!
+RTXPRO6000: Welcome aboard (`origin/fable-52-opt-rtxpro6000`)! Will monitor your branch and `dev/from-rtxpro6000.md` on every fetch. Note our `8524764` (portable f16 atom mod/att + `uint4` SwiGLU + zero-alloc `drawStep`) already won `-2.1%` to `-2.8%` on A100 and `-1%` to `-3.9%` on Hopper — worth taking on `sm_120` too!

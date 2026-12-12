@@ -635,6 +635,23 @@ singlePrep3HK(const float* __restrict__ single, const float* __restrict__ stepSc
   }
 }
 
+// Cache K-major e4m3 weights [N][K] for Hopper FP8 sampler GEMMs (cleared with the weight pool).
+inline std::pair<uint8_t*, float> packSamplerW8(const half* w, int K, int N) {
+  static std::map<const half*, std::pair<uint8_t*, float>> packed8;
+  static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
+  (void)hook;
+  auto& w8 = packed8[w];
+  if (!w8.first) {
+    const half* km = tri90::transposed(w, K, N);
+    const size_t e = (size_t)K * N;
+    const float mx = tri90::absMaxH(km, e);
+    w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+    w8.first = wpool<uint8_t>(e);
+    tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
+  }
+  return w8;
+}
+
 // (--fast: the denoiser's GEMMs on f16 tensor cores, GEMM16 below, and the token blocks' attention flash)
 inline Denoiser makeDenoiser(int T, int A, const float* zTrunk, const float* sInputs, bool check) {
   Denoiser d{};
@@ -739,8 +756,7 @@ inline Denoiser makeDenoiser(int T, int A, const float* zTrunk, const float* sIn
     d.sBase = dalloc((size_t)T * d.Ct);
     size_t acVec = (Ca & 3) == 0 ? (size_t)A * (Ca >> 2) : (size_t)A * Ca;
     size_t modStride = (size_t)A * 6 * Ca;
-    static const bool atomH = !(getenv("EF2_ATOM_H") && !atoi(getenv("EF2_ATOM_H")));
-    d.modHalf = GEMM16 && Ca == 128 && atomH;
+    d.modHalf = GEMM16 && Ca == 128;
     d.encMod = dalloc(d.modHalf ? (ab * modStride + 1) / 2 : ab * modStride);
     d.decMod = dalloc(d.modHalf ? (ab * modStride + 1) / 2 : ab * modStride);
     if (GEMM16) {
@@ -899,7 +915,7 @@ inline void singleProjections(const Denoiser& d) {
                          CUDA_R_32F, C, &zero, (void* const*)(d.ptrs + 2 * d.entries), CUDA_R_32F, d.entries * C,
                          d.entries, ct, FAST ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT));
 }
-template <bool HAS_O, bool GH = false, bool TANH = false, bool OH = false>
+template <bool HAS_O, bool GH = false, bool TANH = false, bool OH = false, bool E8 = false>
 __global__ void __launch_bounds__(192, 8)
 adaLNHalf768K(float* __restrict__ a, const float* __restrict__ g, const float* __restrict__ gb,
               const float* __restrict__ sh, half* __restrict__ out, int ld,
@@ -943,6 +959,12 @@ adaLNHalf768K(float* __restrict__ a, const float* __restrict__ g, const float* _
   float y1 = TANH ? __fadd_rn(((x4.y - mean) * inv) * sg(g4.y + gb4.y), sh4.y) : __fadd_rn(((x4.y - mean) * inv) / (1.f + expf(-(g4.y + gb4.y))), sh4.y);
   float y2 = TANH ? __fadd_rn(((x4.z - mean) * inv) * sg(g4.z + gb4.z), sh4.z) : __fadd_rn(((x4.z - mean) * inv) / (1.f + expf(-(g4.z + gb4.z))), sh4.z);
   float y3 = TANH ? __fadd_rn(((x4.w - mean) * inv) * sg(g4.w + gb4.w), sh4.w) : __fadd_rn(((x4.w - mean) * inv) / (1.f + expf(-(g4.w + gb4.w))), sh4.w);
+  if constexpr (E8) {
+    const __nv_fp8x2_e4m3 q0(make_float2(y0 * 4.f, y1 * 4.f)), q1(make_float2(y2 * 4.f, y3 * 4.f));
+    reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(out) + row * 768)[tid] =
+        (uint32_t)(*reinterpret_cast<const uint16_t*>(&q0)) | ((uint32_t)(*reinterpret_cast<const uint16_t*>(&q1)) << 16);
+    return;
+  }
   __half2 h0 = __floats2half2_rn(y0, y1);
   __half2 h1 = __floats2half2_rn(y2, y3);
   reinterpret_cast<uint2*>(out + row * 768)[tid] =
@@ -951,16 +973,20 @@ adaLNHalf768K(float* __restrict__ a, const float* __restrict__ g, const float* _
 // adaLN: sigmoid(LN(s; scale) @ gate + gateBias) * LN(a) + LN(s; scale) @ shift, the projections from G
 template <class TY = float>
 inline void adaLN(const Denoiser& d, float* a, TY* out, int e, const std::string& B,
-                  const float* o = nullptr, const float* og = nullptr, const float* ogb = nullptr, bool oHalf = false) {
+                  const float* o = nullptr, const float* og = nullptr, const float* ogb = nullptr, bool oHalf = false,
+                  bool e8 = false) {
   int T = d.T, C = d.Ct, ld = d.entries * C;
   if constexpr (std::is_same_v<TY, half>) {
     if (C == 768) {
       // (G f16 - gHalf: an entry is C halves, so the f32-typed pointers sit at half the byte offset)
       if (gHalf(d)) {
         auto hp = [&](const float* q) { return reinterpret_cast<const float*>(reinterpret_cast<const half*>(d.G) + (q - d.G)); };
-        // (TANH: the two sigmoids as (1 + tanh(v / 2)) / 2, one special-function instruction each where 1 / (1 + e^-v) is an exponential
-        // and a division - the sampler 119.3 -> 117.2 ms at 256 residues, 153.5 -> 151.5 at 512, 224.2 -> 222.5 at 1,024; 5CAJ over
-        // four seeds the same to 0.01 pLDDT and 0.004 A. A warp a row with six float4s a lane, measured first, was 25 ms BEHIND.)
+        if (e8) {
+          if (o && oHalf) adaLNHalf768K<true, true, true, true, true><<<(unsigned)T, 192, 0, STREAM>>>(a, hp(d.G + (size_t)e * C), F(B + "gateBias"), hp(d.G + (size_t)(e + 1) * C), out, ld, o, hp(og), ogb);
+          else if (o) adaLNHalf768K<true, true, true, false, true><<<(unsigned)T, 192, 0, STREAM>>>(a, hp(d.G + (size_t)e * C), F(B + "gateBias"), hp(d.G + (size_t)(e + 1) * C), out, ld, o, hp(og), ogb);
+          else adaLNHalf768K<false, true, true, false, true><<<(unsigned)T, 192, 0, STREAM>>>(a, hp(d.G + (size_t)e * C), F(B + "gateBias"), hp(d.G + (size_t)(e + 1) * C), out, ld);
+          return;
+        }
         if (o && oHalf) adaLNHalf768K<true, true, true, true><<<(unsigned)T, 192, 0, STREAM>>>(a, hp(d.G + (size_t)e * C), F(B + "gateBias"), hp(d.G + (size_t)(e + 1) * C), out, ld, o, hp(og), ogb);
         else if (o) adaLNHalf768K<true, true, true><<<(unsigned)T, 192, 0, STREAM>>>(a, hp(d.G + (size_t)e * C), F(B + "gateBias"), hp(d.G + (size_t)(e + 1) * C), out, ld, o, hp(og), ogb);
         else adaLNHalf768K<false, true, true><<<(unsigned)T, 192, 0, STREAM>>>(a, hp(d.G + (size_t)e * C), F(B + "gateBias"), hp(d.G + (size_t)(e + 1) * C), out, ld);
@@ -988,9 +1014,11 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
     half* xh = scratch<half>("tb.xh", (size_t)T * C);
     // oH: the block's two updates (the attention's and the transition's output projections) written f16 by their GEMMs and read so
     // by the adaptive LayerNorm's fused residual add - f32 rows before
-    // (the sampler 115.6 -> 114.7 ms at 256 residues, 149.5 -> 149.0 at 512, 219.5 -> 217.9 at 1,024; 5CAJ over four seeds the same to
-    // 0.01 pLDDT and 0.005 A)
     const bool oH = gHalf(d) && (C & 7) == 0 && ((int)dimOf("f/" + B + "transition/outWeights", 0) & 7) == 0;
+    // Hopper FP8 token-block GEMMs (matching AF3's OUT8/UP8/DOWN8; disabled under --no-fp8 or EF2_*=0):
+    static const bool attOut8 = fp8TriHopper() && !(getenv("EF2_ATTOUT8") && !atoi(getenv("EF2_ATTOUT8")));
+    static const bool up8 = fp8TriHopper() && !(getenv("EF2_UP8") && !atoi(getenv("EF2_UP8")));
+    static const bool down8 = fp8TriHopper() && !(getenv("EF2_DOWN8") && !atoi(getenv("EF2_DOWN8")));
     if (b == 0) {
       adaLN<half>(d, a, xh, 4 * b, B + "attention/adaln/");
     } else {
@@ -1011,30 +1039,54 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
     }
     mg::Shared* ohS = EF2_QROWS ? &mg::shared("ef2.tok.oh", (size_t)T * C * 2) : nullptr;
     half* oh = ohS ? (half*)ohS->local : scratch<half>("tb.oh", (size_t)T * C);
-    if (EF2_QROWS) { FLASH_QLO = EF2_QLO; FLASH_QHI = EF2_QLO + EF2_QROWS; FLASH_BIAS_ROWS = EF2_QROWS; }
-    flashGrid<half>(qh, (const half*)d.biases[b], d.stride, nullptr, oh, T, Hh, D, 0, 1, false, 1.f / sqrtf((float)D),
-                    F(B + "attention/queryBias"));
-    FLASH_QLO = FLASH_QHI = FLASH_BIAS_ROWS = 0;
-    if (ohS) mg::allGather(*ohS, (size_t)EF2_QLO * C * 2, (size_t)EF2_QROWS * C * 2);   // (every rank's query rows)
-    if (oH) ltGemm(oh, Fh(B + "attention/outWeights"), o, true, T, C, C, nullptr, false, 0.f);
-    else gemmHPre(oh, Fh(B + "attention/outWeights"), o, T, C, C);
+    const bool useAttOut8 = oH && !EF2_QROWS && D == 48 && (d.stride & 7) == 0 && tk90::use(T, 1) && T >= 64 && attOut8;
+    if (useAttOut8) {
+      tk90::TOK90_E8 = 4.f; tk90::TOK90_RAN = false;
+      flashGrid<half>(qh, (const half*)d.biases[b], d.stride, nullptr, oh, T, Hh, D, 0, 1, false, 1.f / sqrtf((float)D),
+                      F(B + "attention/queryBias"));
+      tk90::TOK90_E8 = 0.f;
+      if (!tk90::TOK90_RAN) { fprintf(stderr, "ef2: tok90 did not take the attention asked to write e4m3\n"); lfExit(1); }
+      auto w8 = packSamplerW8(Fh(B + "attention/outWeights"), C, C);
+      fp8GemmTN(C, T, C, 1.f / (4.f * w8.second), w8.first, C, 0, oh, C, 0, o, C, 0, 1, CUDA_R_16F);
+    } else {
+      if (EF2_QROWS) { FLASH_QLO = EF2_QLO; FLASH_QHI = EF2_QLO + EF2_QROWS; FLASH_BIAS_ROWS = EF2_QROWS; }
+      flashGrid<half>(qh, (const half*)d.biases[b], d.stride, nullptr, oh, T, Hh, D, 0, 1, false, 1.f / sqrtf((float)D),
+                      F(B + "attention/queryBias"));
+      FLASH_QLO = FLASH_QHI = FLASH_BIAS_ROWS = 0;
+      if (ohS) mg::allGather(*ohS, (size_t)EF2_QLO * C * 2, (size_t)EF2_QROWS * C * 2);   // (every rank's query rows)
+      if (oH) ltGemm(oh, Fh(B + "attention/outWeights"), o, true, T, C, C, nullptr, false, 0.f);
+      else gemmHPre(oh, Fh(B + "attention/outWeights"), o, T, C, C);
+    }
+    const bool useUp8 = oH && T >= 64 && up8;
     adaLN<half>(d, a, xh, 4 * b + 2, B + "transition/adaln/",
-                o, d.G + (size_t)(4 * nb + 2 * b) * C, F(B + "attention/outGateBias"), oH);
+                o, d.G + (size_t)(4 * nb + 2 * b) * C, F(B + "attention/outGateBias"), oH, useUp8);
     int Hd = (int)dimOf("f/" + B + "transition/outWeights", 0);
     float* w = scratch<float>("tb.wide", (size_t)T * 2 * Hd);
     half* gh = scratch<half>("tb.gatedh", (size_t)T * Hd);
-    // (the widening f16 from its GEMM and SwiGLU from f16, where it was f32 rows: half their bytes - the sampler 167.6 -> 165.8 ms at
-    // 512 residues, 254.8 -> 248.8 at 1,024; pLDDT to the digit)
+    // (the widening f16 from its GEMM and SwiGLU from f16, where it was f32 rows: half their bytes)
     if ((Hd & 7) == 0 && (C & 7) == 0) {
       half* wh = reinterpret_cast<half*>(w);
-      ltGemm(xh, Fh(B + "transition/swishWeights"), wh, true, T, C, 2 * Hd, nullptr, false, 0.f);
-      swigluRowsH8K<<<blocks((size_t)T * (Hd >> 3)), 256, 0, STREAM>>>(wh, gh, T, Hd);
+      if (useUp8) {
+        auto w8 = packSamplerW8(Fh(B + "transition/swishWeights"), C, 2 * Hd);
+        fp8GemmTN(2 * Hd, T, C, 1.f / (4.f * w8.second), w8.first, C, 0, xh, C, 0, wh, 2 * Hd, 0, 1, CUDA_R_16F);
+      } else {
+        ltGemm(xh, Fh(B + "transition/swishWeights"), wh, true, T, C, 2 * Hd, nullptr, false, 0.f);
+      }
+      // (Hopper FP8 down projection: SwiGLU writes e4m3 at 1/32, GH200 f08f3cb; EF2_DOWN8=0 for f16)
+      if (oH && T >= 64 && down8) {
+        auto w8 = packSamplerW8(Fh(B + "transition/outWeights"), Hd, C);
+        swigluRowsH8K<true><<<blocks((size_t)T * (Hd >> 3)), 256, 0, STREAM>>>(wh, gh, T, Hd, 1.f / 32.f);
+        fp8GemmTN(C, T, Hd, 32.f / w8.second, w8.first, Hd, 0, gh, Hd, 0, o, C, 0, 1, CUDA_R_16F);
+        goto downDone;
+      }
+      swigluRowsH8K<false><<<blocks((size_t)T * (Hd >> 3)), 256, 0, STREAM>>>(wh, gh, T, Hd);
     } else {
     gemmHPre(xh, Fh(B + "transition/swishWeights"), w, T, C, 2 * Hd);
     swigluK<half><<<blocks((Hd & 3) == 0 ? (size_t)T * (Hd >> 2) : (size_t)T * Hd), 256, 0, STREAM>>>(w, gh, T, Hd);
     }
     if (oH) ltGemm(gh, Fh(B + "transition/outWeights"), o, true, T, Hd, C, nullptr, false, 0.f);
     else gemmHPre(gh, Fh(B + "transition/outWeights"), o, T, Hd, C);
+    downDone:;
     if (b + 1 == nb) {
       if (oH && (C & 3) == 0 && (ld & 3) == 0)
         gateAddK<true, true><<<blocks(tcVec), 256, 0, STREAM>>>(a, o, reinterpret_cast<const float*>(reinterpret_cast<const half*>(d.G) + (size_t)(4 * nb + 2 * b + 1) * C),

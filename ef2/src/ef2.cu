@@ -469,6 +469,7 @@ static int foldInput(const Opts& o, bool warm) {
     confidenceHead(T, A, z, sInputs, Si, xo, true);
   }
   t0 = std::chrono::steady_clock::now();
+  if (profile) { prof::start(); }
   float* xd = upload(coords.data(), (size_t)A * 3);
   Confidence conf;
   if (split) {                          // (several GPUs: the head sharded as the trunk is - mgtrunk.cuh - then the others leave)
@@ -483,6 +484,7 @@ static int foldInput(const Opts& o, bool warm) {
     conf = confidenceHead(T, A, EF2_Z16 ? nullptr : z, sInputs, Si, xd, false, true, z16Kept);   // (z is read by nothing after)
   }
   mem("confidence");
+  if (profile) { CK(cudaStreamSynchronize(STREAM)); prof::stop(20); }
   say("confidence %.1f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
   std::vector<float> bf(A);
   for (int a = 0; a < A; ++a) bf[a] = 100.f * conf.plddtAtom[a];
