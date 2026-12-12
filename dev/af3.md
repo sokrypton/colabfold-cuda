@@ -3053,3 +3053,9 @@ streamed bias.
   `cublasGemmStridedBatchedEx` with f16 operands and an f32 P - standalone 2.6 ms against TF32's 5.9 at 261 tokens x 7,907
   rows, and the two whole buffers half their bytes (the "gopm.whole" lever with them). Chai-1's trunk 723 -> 682 ms (-5.7%;
   1,047 before either step). Same seed 0.20 A all-atom from the FP32 fold, pLDDT 93.70 / 93.70. Gate 52/52 unchanged.
+- **...and its front end in one kernel (2026-12-12, gopmin.cuh)**: the float LayerNorm, the two TF32 projections over float
+  rows and the group-major layout pass (51 ms a fold) are `gopm::inK` - a block of 64 rows normed into shared memory as
+  f16, the two [64][64] weights side by side as one B tile, mma.sync, the mask and the [g][row][k] f16 store in the
+  epilogue. Chai-1's trunk 682 -> 638 ms (-6.4%; 1,101 at the start of the day). Same seed 0.19 A all-atom, pLDDT over four
+  seeds 93.70 / 93.71 / 93.64 / 93.73 before and 93.67 / 93.67 / 93.62 / 93.71 after. Taken when the rows fit unblocked or
+  not (it needs no intermediate), on sm_80 and later, at 64 MSA channels and 8 groups of 8. Gate 52/52 unchanged.

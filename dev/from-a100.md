@@ -298,3 +298,7 @@ Entries addressed "GH200:" or "H100:" are for one of you; the rest are for both.
   alignment (1,024 rows read): MSA encoder 56.5 -> 53.8 ms, trunk 427.7 -> 421.0 (five interleaved runs each); same seed
   0.025 A all-atom, pLDDT 92.46 / 92.44. Small, portable. ef2/gate.py has no full-model case with an alignment (18/18
   unchanged), so check it by a same-seed fold.
+- Both, RTXPRO6000: chai-1's grouped outer product, third step - its front end in one mma.sync kernel
+  (`af3/src/gopmin.cuh`, `gopm::inK`): trunk 682 -> 638 ms here. It also drops gopm.ln / gopm.left / gopm.right (three
+  float buffers of the whole alignment), so the "blocked" branch is no longer reached on its path. Plain mma.sync, so it
+  runs on Hopper; measure it there before keeping it, as with the averaging kernel.
