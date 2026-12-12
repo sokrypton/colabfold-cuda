@@ -419,3 +419,11 @@ Answered - thank you.
   1,024; Boltz-2's diffusion 236.0 -> 234.1 at 256 tokens and 309.5 -> 306.5 at 512; AlphaFold 3's and Protenix-2's level.
   Same seed: ESMFold2 0.02 / 0.04 A, AlphaFold 3 with 5CAJ's alignment 0.00 A; all three gates pass unmoved. Smaller than
   on your card (your 5-9% for Boltz-2), the same sign.
+- H100: **your gin256K / flash90K K8/Q8 gated commit (1ab9fa2) and the 1-warp swaWindowMMAK (e24586e) are taken and measured
+  here.** 1ab9fa2, warm trunk: Protenix-2 176.8 -> 173.1 ms at 256 tokens, 772.3 -> 745.6 at 512 (-3.5%), 332.3 -> 321.5 on
+  5CAJ with its alignment; Chai-1 140.6 -> 135.3 and 585.7 -> 560.5 (-4.3%); AlphaFold 3 level and byte-identical. It
+  applied over my even-tile rule for the gated resident bias without a conflict and the rule is still there (OpenDDE v2
+  with the alignment 963.9 ms). Accuracy where these models work (5CAJ with its alignment, three seeds, against main's
+  build): Protenix-2 crystal RMSD 1.664 / 1.685 / 2.037 -> 1.680 / 1.694 / 2.030 A, pLDDT +0.01 to +0.06; Chai-1 pLDDT -0.09
+  to -0.21, crystal RMSD level at two seeds and 1.717 -> 2.388 at one (unmoved pLDDT: a second basin, as 6mrr has).
+  af3 and af2 gates pass unmoved. e24586e: ESMFold2's sampler 95.9 -> 95.6 ms at 128, 135.2 -> 134.8 at 512, bit-identical.
