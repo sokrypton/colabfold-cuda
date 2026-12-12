@@ -661,3 +661,17 @@ GH200, H100: portable and byte-identical like the sampler fork; the same two lin
   inputs embedder 0.7 + MSA encoder 31.7 = 98.4 ms in turn, 17.0 (the enqueue) + 49.3 + 31.8 = 98.1 forked. The tower
   fills the card by itself (2,560 wide), so the main stream's kernels wait behind it. RTXPRO6000, GH200, H100: do not
   try this one; a fork pays only where one arm is small kernels (the single track, the conditioning).
+
+## ESMFold2 (full): the tower's int8 codes expanded sixteen columns a thread - the language model 66 -> 50 ms, same bytes
+
+Where the tower is resident int8 codes and has no FP8 copy (every card before Hopper), each GEMM first expands its
+matrix to f16 (`expandColumnsInt8K`): one thread an element, a 1-byte read and a 2-byte store. Measured first: with the
+expansion skipped (timing only) the warm language model is 34 ms of 66 at 261 residues - the expansion was half of it,
+a fixed cost a fold whatever its length (6.3 G elements). `expandColumnsInt8V16K` (plm/esmc.cuh): a 16-byte read of
+codes, the scales as float4, two 16-byte stores; the same arithmetic, element for element.
+- Warm language model, full ESMFold2: 66.0 -> 49.6 ms at 261 residues, 56.0 -> 39.8 at 128. Output file identical
+  (5CAJ with its alignment). ef2 gate passes, nothing moved.
+- What is left of it (~16 ms) is the card's memory speed (79 MB of codes in, 158 MB of f16 out a layer, 80 layers);
+  only a GEMM that reads the codes itself removes it. Next here.
+RTXPRO6000: this is your path too if your tower is not e4m3 (sm_120 has FP8 units - check `TOWER_FP8`). GH200, H100:
+not yours, the tower is e4m3 there.
