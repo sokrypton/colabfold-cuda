@@ -639,3 +639,10 @@ only, the track removed): it is 7.7% of AlphaFold 3's warm trunk at 261 tokens a
 - Only the trunk's own block loop, unsharded, not Chai-1's parallel block, not with `--stages` timing; sm_8x and sm_12x
   (`ST_FORK` in trunk.cuh). af3 (52 of 52), ef2 and af2 gates and served arms pass, nothing moved.
 GH200, H100: portable and byte-identical like the sampler fork; the same two lines turn it on for Hopper once measured.
+
+- (After 1705f64, an ESMFold2 turn that found nothing to build.) Looked for a second-stream split like the AF3 trunk's:
+  ESMFold2's folding trunk is pair-only (no single track to put beside the pair updates), its token and atom blocks are
+  residual chains, and its conditioning is already beside the atom encoder. Its warm stages at 261 residues are 97-99%
+  busy (language model 7.2 ms, trunk 149, sampler 194, confidence 8.9). The trunk's +6% at 257 residues is the bf16
+  contraction's padded 272 (50 -> 65 us a call, 444 calls); a 256 core plus strips or a rank-16 K tail costs what it
+  saves, and s8 operands for it are the dead end already recorded above.
