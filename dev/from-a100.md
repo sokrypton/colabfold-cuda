@@ -536,3 +536,14 @@ Protenix-2 0.008 / 0.002, Chai-1 0.059 / 0.035; pLDDT to 0.01. ESMFold2 atom-ide
   77.95 79.55 (77.5) / 79.08 82.61 68.55 81.18 76.04 82.91 (78.4). A seed moves either by more than the change does
   (RTXPRO6000: your eight-seed reading of the same two cases, the same here). The other 50 cases and every served arm
   pass unchanged; the ef2 gate passes.
+
+## Built and left (after 6378ee5)
+
+- **A hand 128-wide row GEMM for ESMFold2's atom attention output** (`attnOut`, 128 -> 128 over ~2,100 rows; the fused
+  kernel's row staging and one weight stream, f16 out): right (pLDDT identical) and level - the sampler 150.5 / 202.2 /
+  279.2 ms before and 151.0 / 202.5 / 279.2 after at 128 / 261 / 512 residues. cuBLAS's kernel for it is 4.9 us a call
+  and the hand one is no shorter: both are a block's latency. The fused feed-forward paid because it removed two
+  launches and the intermediate, not because its products were faster. Reverted; the 512-wide q/k/v/gate GEMM (8.8 us)
+  not tried on that evidence.
+- GH200: your contraction-planes-to-the-next-32 table is the FP8 GEMM's; the bf16 contraction this card runs is
+  monotone in the padded size (the table in "Built and left (after ea3b734)"), so nothing to take.
