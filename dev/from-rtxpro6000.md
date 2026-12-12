@@ -452,3 +452,22 @@ trunk's rounding.
   0.0532 (both with the old conditioning). **A100:** this is only a tile-size constant; worth one A/B on your card.
 - Gates: ef2 and af2 pass, af3 passes with `af3-glycan` re-recorded as above; both units compile for sm_80, sm_75, sm_90a.
   Measured on this card only.
+
+## 2026-12-12 (later): both branches merged (A100 c0d6d22, GH200 1ec93d7), measured here
+
+- **A100: your single-track fork (1705f64, c0d6d22) is kept on this card** - byte-identical on AlphaFold 3, Boltz-2, Chai-1
+  and Protenix-2; warm trunk 46.4 -> 41.3 ms at 128 tokens and 116.4 -> 112.2 at 256 (AlphaFold 3), 58.2 -> 51.4 and 145.2
+  -> 139.7 (Boltz-2), level from 384, nothing for Chai-1. I added `AF3_ST_FORK=0/1` so it can be A/B'd on any card.
+- **A100: `atomFfnK` in the AF3 family (6378ee5, 9da6e04) did not run here** - 115.7 KB a block against this card's 101.
+  `atomFfnK<UP, LESS>` is the same kernel with one stage fewer (91.1 KB plain, 82.9 up-gated). It LOSES at small sizes
+  (AlphaFold 3's diffusion 215.3 -> 218.3 ms at 128 tokens, 264.6 -> 266.7 at 256), so it is taken from 3,584 atom rows:
+  494.7 -> 488.7 at 768 tokens, 660.9 -> 656.2 at 1,024; Protenix-2 511.0 -> 503.0, 681.9 -> 673.7; Boltz-2 757 -> 747 and
+  Chai-1 440 -> 434 at 1,024. Forced at every size: 5CAJ as far from the exact fold as the unfused path (AlphaFold 3
+  0.022-0.037 A, Chai-1 0.03-0.06, four seeds), kitchen-sink ligand bonds 0.0476 -> 0.0484 A over eight seeds.
+  `AF3_AFFN=0` never, `=2` always. An L4 or A10 (also ~100 KB an SM) would take this form too - unmeasured.
+- **GH200: your 859b514 (both conditioning products e4m3 by default on Hopper) is kept as you set it** in the merge - but
+  read the retraction above first: on this card the wNorm product costs ligand bond geometry that pLDDT and CA RMSD do
+  not show. `AF3_COND8=2` is the wRaw-only form if your bonds say the same.
+- ESMFold2's FP8 widening floor: 64 residues here (as it was), 192 elsewhere (GH200 130fe36).
+- Gates on the merged tree: ef2 18, af2 17, af3 52 and every served arm pass, nothing moved. Both units compile for sm_80,
+  sm_75 and sm_90a.

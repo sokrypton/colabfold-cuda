@@ -1361,13 +1361,17 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       }
       static const int c8env = getenv("AF3_COND8") ? atoi(getenv("AF3_COND8")) : -1;
       static const bool blackwell8 = fp8Tensor() && ccMajor() == 12;
-      const bool on = c8env >= 0 ? c8env != 0 && (fp8TriHopper() || blackwell8) : blackwell8 && af3Own == 1;
+      // (...and on a Hopper card, AlphaFold 3 itself, the same way: a GH200's diffusion 175.1 -> 173.1 ms at 128 tokens, 199.8 ->
+      // 196.7 at 256, 255.9 -> 252.0 at 512, 410.7 -> 402.3 at 1,024; 5CAJ with its alignment over six seeds 0.02-0.04 A from the
+      // exact fold with them and without, pLDDT -0.04)
+      const bool on = c8env >= 0 ? c8env != 0 && (fp8TriHopper() || blackwell8) : (blackwell8 || fp8TriHopper()) && af3Own == 1;
       // 🔴 ...and by default only the SECOND product (the gates' and biases', wRaw: bit 2), the scale-and-shift product (wNorm:
       // bit 1) staying f16. With wNorm e4m3, AlphaFold 3's kitchen-sink case kept its pLDDT and its CA trace and lost LIGAND
       // BOND GEOMETRY: mean deviation over eight seeds 0.0478 A in f16, 0.0532 with both products e4m3 (worse on 6 of 8),
       // 0.0539 with wNorm alone, 0.0476 with wRaw alone (the exact path: 0.0469). A pLDDT and a CA RMSD do not see it - bonds.py
-      // does. AF3_COND8=1 is both products, as it was (and all a Hopper card is offered); =2 this form; =0 neither.
-      const int part = c8env == 1 ? 3 : 2;
+      // does. AF3_COND8=1 is both products, as it was; =2 this form; =0 neither. (A Hopper card's default is still BOTH, the GH200
+      // agent's 859b514, which this card cannot measure: the ligand finding above is in dev/from-rtxpro6000.md for that agent.)
+      const int part = c8env == 1 || (c8env < 0 && !blackwell8) ? 3 : 2;
       if (on && !tok && held >= 64 && (Ca & 7) == 0) {
         const int Kp = (Ca + 31) / 32 * 32;
         static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
@@ -2163,8 +2167,10 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   // at 128 tokens, 203.3 -> 172.4 at 256, 239.0 -> 198.2 at 384, 306.3 -> 250.8 at 512, 542.1 -> 446.8 at 1,024;
   // RoseTTAFold 3 232.3 -> 199.8, 296.1 -> 236.6, 342.4 -> 284.0, 439.1 -> 348.1, 766.3 -> 607.5; Boltz-2 1.5-2% and
   // Protenix-2 ~1% (the first form alone); AlphaFold 3 level (its conditioning is e4m3 and short there).
+  // (...and on a Hopper card: a GH200's diffusion for Chai-1 152.9 -> 129.7 ms at 256 tokens and 200.7 -> 177.9 at 512; Boltz-2
+  // and Protenix-2 -0.5%; AlphaFold 3 level (196.7 / 197.5, 252.6 / 253.5); folds byte-identical)
   // On by default on sm_12x and sm_8x (measured on an RTX PRO 6000 and an A100); AF3_FORK=0/1/2/3 chooses the forms on any card.
-  static const int forkOn = getenv("AF3_FORK") ? atoi(getenv("AF3_FORK")) : (ccMajor() == 12 || ccMajor() == 8) ? 3 : 0;
+  static const int forkOn = getenv("AF3_FORK") ? atoi(getenv("AF3_FORK")) : (ccMajor() == 12 || ccMajor() == 8 || hopperKernels()) ? 3 : 0;
   // (only in the captured step: the eager first one times its GEMM kernels, alone on the card)
   const bool sideOk = sideForCapture(forkOn != 0 && DIFF_HALF && !tok && !needTap && sh::DLO < 0);
   const bool fork = (forkOn & 1) && sideOk;

@@ -859,8 +859,9 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
   // normalisation, as five of an AlphaFold 3 step's six blocks have it. AF3_AFFN90=0 for the four kernels)
   bool fusedFfn = false;
   if constexpr (std::is_same_v<T, half>) {
-    if (!st.noResidual && deferAdd && !up && !part && NS == 1 && R == q1 && affn90::useLn(C, I, R)) {
-      affn90::runLn(act, attention, zg, ffwScale, ffwShift, projected, Wh(w1), Wh(B + ".ffwTransition2"), (int)R, I, ADA_RAW ? 0.1f : 1e-5f);
+    static const bool upOn = !(getenv("AF3_AFFN90_UP") && !atoi(getenv("AF3_AFFN90_UP")));
+    if (!st.noResidual && deferAdd && (!up || upOn) && !part && NS == 1 && R == q1 && affn90::useLn(C, I, R)) {
+      affn90::runLn(act, attention, zg, ffwScale, ffwShift, projected, Wh(w1), Wh(B + ".ffwTransition2"), (int)R, I, ADA_RAW ? 0.1f : 1e-5f, up);
       fusedFfn = true;
     }
   }

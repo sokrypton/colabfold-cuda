@@ -3218,3 +3218,41 @@ The diffusion, warm: AlphaFold 3 200.7 -> 199.1 ms at 256 tokens, 259.7 -> 255.9
 ALL the weights (four chunks of 48 KB), so 33 blocks each fill 190 KB and 99 SMs sit idle. The form that would use them: a
 block an (atom tile, chunk), read-only on act (the attention's add deferred to the next block's normalisation as the
 transition's already is - adaLn2K has the `prevAtt` operands), four partial outputs summed there. Not built yet.
+
+**tin90K's padding rows are not tiles either (2026-12-12)**, as in ESMFold2's triIn90W8K: a job's first call zeroes the a
+and b planes and the tiles of rows L..Lp are not run (the form without the gating linear only: the one AlphaFold 3 and
+Boltz-2 take). Folds byte-identical. The trunk, three runs each: 195 tokens 80.1 -> 78.5 ms, 261 119.1 -> 117.3, 150 level
+(58.5 / 58.1). `AF3_TIN_ROWS=0` runs them. af3 and af2 gates unmoved. It takes the row half of this kernel's step at an
+odd length; the column half (five tiles of 64 a row for 261 tokens) is the retiling described above.
+
+**AlphaFold 3's own conditioning products e4m3 by default on Hopper (2026-12-12)**, the RTX PRO 6000 agent's rule (a8aeace:
+only the bundle with no dialect flag but `translateConformers`), extended to this card. The diffusion 175.1 -> 173.1 ms at
+128 tokens, 199.8 -> 196.7 at 256, 255.9 -> 252.0 at 512, 410.7 -> 402.3 at 1,024. 5CAJ with its alignment over six seeds:
+0.02-0.04 A from `--no-fp8` with them and without, pLDDT 95.28 mean for 95.32 (exact 95.32). Protenix-2 byte-identical to
+before (it does not take them). `AF3_COND8=0` for f16, `=1` forces any model. The gate: every case unmoved but `af3-glycan`
+(45.86 -> 44.28), re-recorded - a 45-pLDDT case that reads 42.9-47.9 by seed in every arm on two cards.
+
+**The contraction's planes to the next 32 at the tabled sizes, on Hopper (2026-12-12)**: ESMFold2's table (dev/ef2.md; the
+same sizes at this family's 128 planes: 272 20 -> 18 us a call, 304 25 -> 21, 528 81 -> 65, 688 151 -> 105). Folds identical.
+The trunk, table / 16: AlphaFold 3 261 tokens 115.9 / 117.5 ms, 300 130.1 / 132.8, 420 262.1 / 265.0, 520 448.9 / 454.6, 780
+1,110.6 / 1,124.7 (-1.1 to -2.0%); Protenix-2 219.5 / 221.7, 264.1 / 261.9, 533.1 / 534.1, 912.6 / 921.8, 2,276.9 / 2,277.6;
+Chai-1 166.7 / 167.5, 197.2 / 195.3, 389.5 / 392.8, 629.9 / 630.9, 1,516.0 / 1,530.2 (level to -1%, 300 tokens +1% on
+both - in their noise). `AF3_LP32=0` for 16. af3 and af2 gates unmoved.
+- (gin90K's step at an odd length is a WAVE, not padding: its tiles are 128 consecutive pair entries - 512 at 256 tokens,
+  533 at 261 - so four waves over 132 SMs become five for 4% more pair: 28.9 -> 34.1 us a call. Three row tiles a block
+  would make both three waves, but the e4m3 form's staging is 32 KB a warpgroup since the H100's three-buffer change and
+  `Lay<3, 3, true, true>` is 243 KB of the 227: the launch is refused. Not pursued - it would undo that change's gain.)
+
+**The fused atom transition for the up-gated models too (`atomFfn90LnK<true>`, 2026-12-12; the A100 agent's suggestion).**
+Boltz-2's W1 is [a | b | u] and its gate swish(a) b u: a third weight tile a stage ([64 u][128 k], 16 KB), an `m64n64k16`
+product beside the gate / value one, three stages for four (208 KB). Boltz-2's diffusion 234.3 -> 232.7 ms at 256 tokens,
+306.0 -> 300.0 at 512 (-2.0%), 243.8 -> 242.5 on 5CAJ with its alignment. Eight seeds of 5CAJ with its alignment against
+the GEMM path: pLDDT -0.04 mean (-0.12 to +0.01; the exact arm is +-0.09 from either), crystal RMSD within 0.07 A at every
+seed, same-seed 0.05-0.68 A (Boltz-2 on this target moves that much under any rounding change). af3 and af2 gates
+unmoved; sm_80 and sm_75 compile. `AF3_AFFN90_UP=0` keeps the GEMMs for these models.
+
+**The denoiser step on two streams (2026-12-12; the RTX PRO 6000 agent's de6ba60, on by default on Hopper too).** Folds
+byte-identical (AlphaFold 3, Chai-1, Boltz-2, Protenix-2 on 5CAJ with its alignment). The diffusion on this card: Chai-1
+152.9 -> 129.7 ms at 256 tokens (-15%) and 200.7 -> 177.9 at 512 (-11%) - its no-residual blocks are the form that forks
+most; Boltz-2 and Protenix-2 -0.5%; AlphaFold 3 level (196.7 / 197.5, 252.6 / 253.5). `AF3_FORK=0..3` chooses the forms.
+af3 and af2 gates unmoved, served arms included.

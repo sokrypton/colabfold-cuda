@@ -1131,3 +1131,47 @@ passes unmoved. 1-3% of the trunk at about half of the lengths that were skipped
 (7768c27)**: cherry-picked and level - AlphaFold 3's diffusion 212.4 / 216.4 / 238.7 / 261.1 ms at 261 / 300 / 390 / 500
 tokens before and 212.1 / 216.4 / 238.7 / 261.2 after, Boltz-2's the same to 0.7 ms; three runs of one seed identical.
 Here those GEMMs are already the FP8 forms' or at the launch floor.
+
+**The triangle input's padding rows are not tiles (2026-12-12).** The FP8 planes are np x np (np the next 16), and
+triIn90W8K ran every 2 x 64 tile of them, the rows past n included. A job's first call now zeroes the planes once and no
+call runs a tile whose rows are all padding. Folds byte-identical (the padding rows were zeros before too). The gain is
+where those tiles were a wave of their own over the 132 SMs: 195 residues (104 x 4 = 416 tiles -> 98 x 4 = 392: four
+waves -> three) the trunk 28.2 -> 26.2 ms, 261 (680 -> 655: six -> five) 44.2 -> 42.9, 450 118.1 -> 116.0; level at 208, 230,
+300, 350, 390. Protenix-2 and Chai-1 take the kernel through pairtrack.cuh: at 195 tokens 139.4 -> 136.6 and 105.8 -> 102.4
+ms, Chai-1 with 5CAJ's alignment 256.1 -> 251.9. `EF2_TRI_ROWS=0` runs the padding as before. ef2 and af3 gates unmoved.
+With the fused-kernel rule above, ESMFold2's trunk at 261 residues is 45.6 -> 42.9 ms today (256: 33.0).
+
+**The contraction's planes padded to the next 32 where cuBLASLt is faster there (2026-12-12; the RTX PRO 6000 agent's
+observation, tabled on this card).** Every 16 from 64 to 1,040 timed (scratch `t/lt8b.cu`, 256 planes, the heuristic's
+pick): a multiple of 32 beats the odd multiple of 16 below it by 7% or more at 80, 112, 272, 304, 400, 432, 528, 624, 688,
+752, 784, 816, 848, 880, 976 and 1,008 (528 -> 544: 154 -> 120 us; 688 -> 704: 296 -> 203) and by nothing at the rest (464 /
+480: 79 / 79). So it is a table in `triangle256As`, not a rule - a blanket 32 made 450 residues 2% slower. Folds identical
+(the padding is zeros). The trunk, table / 16: 261 residues 41.9 / 42.7 ms, 420 100.9 / 102.4, 520 151.5 / 160.0 (-5%), 780
+353.7 / 361.3; level at 300 and 390 though they are in the table (the library call's gain there is the wider planes'
+cost elsewhere). `EF2_LP32=0` for 16. The gate passes unmoved.
+
+**The full models' outer-product permute 16 bytes a thread (2026-12-12).** `opmPermuteEf2K` moved one float a thread with
+64-bit divides: 142 us a call, 5.1 ms of an ef2.1 fold of 5CAJ with its alignment (36 calls). `opmPermuteEf2V` moves a
+float4 with the index in 32 bits (e is innermost on both sides): 54 us a call, 1.9 ms a fold; the MSA encoder 15.7 -> 14.7
+ms. Byte-identical folds (ef2 and ef2.1 with the alignment); the gate, which has no full-model alignment case, unmoved.
+For the record, that real case on this card now: language model 14.1 ms, MSA encoder 14.7, trunk 139, sampler 108.
+- (Not it: the count product `mask mask^T` moved to f16 operands on a guess that it was the encoder's 297 us TF32
+  `align1` GEMM. Byte-identical and no change - that GEMM is the outer product's f32 projection over all S T rows, which
+  is real work; the count is too small to show. Reverted.)
+- (The sampler's own step at an odd length - 103.8 ms at 256 residues, 110.1 at 261 - is cuBLASLt's pick for the token
+  block's wide f16 GEMMs: `96x64_64x8` at 4.98 us a call for 256 rows, `128x56_64x9` at 6.02 for 261, 3,312 calls. Running
+  those GEMMs over rows padded to 8, 32, 64 or 128 does not get the fast kernel back on this card: the sampler at 150 / 195
+  / 261 / 300 / 350 residues is 94.9 / 102.8 / 108.7 / 113.5 / 117.6 ms unpadded and within 1 ms of that at every padding,
+  but for 195 padded to 256 (100.5). Reverted - the A100's row padding (43e9724) again, the same answer by another route.)
+
+**The sampler's FP8 widening from 192 residues (2026-12-12; it was 384).** The floor had been set on round sizes, where it
+is level at 128 and 256. Off them the f16 product it replaces is cuBLASLt's slower pick, and the FP8 one wins: the sampler
+102.5 -> 101.3 ms at 195 residues, 109.5 -> 108.3 at 261, 113.6 -> 112.7 at 300, 117.8 -> 117.0 at 350 (two runs each); level
+at 128, 150, 230 and 256. 5CAJ (261, so newly on it) over six seeds: 0.03-0.06 A from the build before, 0.10-0.17 A from
+`--no-fp8` where it was 0.09-0.17, pLDDT 90.54-90.56. The gate passes unmoved. `EF2_UP8_MIN` moves the floor.
+
+**The sampler step on two streams (2026-12-12; the RTX PRO 6000 agent's de6ba60, on by default here too).** Not a kernel:
+the parts of a step that do not read each other's output run on a second stream, forked and joined by events inside
+the captured graph. Folds byte-identical. This card's sampler: 92.6 -> 87.2 ms at 128 residues (-5.8%), 108.3 -> 104.6 at
+261, 130.1 -> 124.8 at 512 (-4.1%), 192.6 -> 186.8 at 1,024. `EF2_FORK=0` for one stream. The gate passes unmoved, the
+resident-server arm included.

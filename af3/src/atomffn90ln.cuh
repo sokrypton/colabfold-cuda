@@ -9,6 +9,7 @@
 namespace affn90 {
 struct LnParams {
   CUtensorMap tm_up, tm_dn;      // as Params'
+  CUtensorMap tm_u;              // UP: the conditioned up-gate's columns [128 k][64 n][nChunks] f16, box {64, 64, 1}
   float* act;                    // [A][128] f32, updated in place
   const half* y;                 // [A][128] f16: the attention's update
   const float *gate, *scale, *shift;   // [A][128] f32
@@ -16,11 +17,31 @@ struct LnParams {
   int A, nChunks; float eps;
 };
 
+// D[64 x 64 f32] (+)= A[64 x 16 f16] B[16 x 64 f16], both K-major shared-memory descriptors
+template <int SD>
+__device__ __forceinline__ void mmaSS64(float (&d)[32], uint64_t da, uint64_t db) {
+#if LF_TRI90
+  asm volatile(
+    "wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16 "
+    "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+    "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, %32, %33, %34, 1, 1, 0, 0;\n"
+    : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3]),"+f"(d[4]),"+f"(d[5]),"+f"(d[6]),"+f"(d[7]),
+      "+f"(d[8]),"+f"(d[9]),"+f"(d[10]),"+f"(d[11]),"+f"(d[12]),"+f"(d[13]),"+f"(d[14]),"+f"(d[15]),
+      "+f"(d[16]),"+f"(d[17]),"+f"(d[18]),"+f"(d[19]),"+f"(d[20]),"+f"(d[21]),"+f"(d[22]),"+f"(d[23]),
+      "+f"(d[24]),"+f"(d[25]),"+f"(d[26]),"+f"(d[27]),"+f"(d[28]),"+f"(d[29]),"+f"(d[30]),"+f"(d[31])
+    : "l"(da), "l"(db), "n"(SD));
+#endif
+}
+// (UP: Boltz-2's conditioned transition - W1 is [a | b | u] and the gate swish(a) b u: a third weight tile a stage, [64 u][128 k],
+// and three stages for four - the A100 agent's atomFfnK<true>, here)
+template <bool UP>
 __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ LnParams p) {
 #if LF_TRI90
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sX = smem;
   uint8_t* sStg = smem + SX_B;
+  constexpr int NST = UP ? 3 : 4, STG_B = affn90::STG_B + (UP ? 16384 : 0), O_BARS = SX_B + NST * STG_B;      // (the namespace's, with the u tile)
+  static_assert(O_BARS + 256 <= 232448 && 64 * 132 * 4 * 2 <= O_BARS, "atomFfn90LnK shared memory");
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + O_BARS);
   uint64_t* empty = full + NST;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wg_all = tid >> 7;
@@ -40,6 +61,10 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
         tma3(st, &p.tm_up, full + s, 0, 0, h);
         tma3(st + 16384u, &p.tm_up, full + s, 64, 0, h);
         tma3(st + WUP_B, &p.tm_dn, full + s, 0, 0, h);
+        if constexpr (UP) {
+          tma3(st + (uint32_t)affn90::STG_B, &p.tm_u, full + s, 0, 0, h);
+          tma3(st + (uint32_t)affn90::STG_B + 8192u, &p.tm_u, full + s, 64, 0, h);
+        }
       }
     }
     return;
@@ -100,8 +125,10 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
 #pragma unroll
   for (int i = 0; i < 64; ++i) o[i] = 0.f;
 
+  float uv[32];
   auto issueUp = [&](float (&gv)[64], uint32_t st) {
     fenceF(gv);
+    if constexpr (UP) fenceF(uv);
     asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
     mmaSS128<0>(gv, desc128(sX_u + 0u), desc128(st + 0u));
     mmaSS128<1>(gv, desc128(sX_u + 32u), desc128(st + 32u));
@@ -111,6 +138,17 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
     mmaSS128<1>(gv, desc128(sX_u + 8192u + 32u), desc128(st + 16384u + 32u));
     mmaSS128<1>(gv, desc128(sX_u + 8192u + 64u), desc128(st + 16384u + 64u));
     mmaSS128<1>(gv, desc128(sX_u + 8192u + 96u), desc128(st + 16384u + 96u));
+    if constexpr (UP) {
+      const uint32_t su0 = st + (uint32_t)affn90::STG_B;
+      mmaSS64<0>(uv, desc128(sX_u + 0u), desc128(su0 + 0u));
+      mmaSS64<1>(uv, desc128(sX_u + 32u), desc128(su0 + 32u));
+      mmaSS64<1>(uv, desc128(sX_u + 64u), desc128(su0 + 64u));
+      mmaSS64<1>(uv, desc128(sX_u + 96u), desc128(su0 + 96u));
+      mmaSS64<1>(uv, desc128(sX_u + 8192u + 0u), desc128(su0 + 8192u + 0u));
+      mmaSS64<1>(uv, desc128(sX_u + 8192u + 32u), desc128(su0 + 8192u + 32u));
+      mmaSS64<1>(uv, desc128(sX_u + 8192u + 64u), desc128(su0 + 8192u + 64u));
+      mmaSS64<1>(uv, desc128(sX_u + 8192u + 96u), desc128(su0 + 8192u + 96u));
+    }
     asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
   };
 
@@ -122,15 +160,16 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
     asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
     for (; h < p.nChunks; h += 2) {
       fenceF(gv);
+      if constexpr (UP) fenceF(uv);
       uint32_t ha[16];
 #pragma unroll
       for (int ks = 0; ks < 4; ++ks) {
         const int c0 = 2 * ks, c1 = 2 * ks + 1;
-        auto sw = [](float g, float v) { return g * sigm(g) * v; };
-        ha[4 * ks + 0] = pack2h(sw(gv[4 * c0 + 0], gv[32 + 4 * c0 + 0]), sw(gv[4 * c0 + 1], gv[32 + 4 * c0 + 1]));
-        ha[4 * ks + 1] = pack2h(sw(gv[4 * c0 + 2], gv[32 + 4 * c0 + 2]), sw(gv[4 * c0 + 3], gv[32 + 4 * c0 + 3]));
-        ha[4 * ks + 2] = pack2h(sw(gv[4 * c1 + 0], gv[32 + 4 * c1 + 0]), sw(gv[4 * c1 + 1], gv[32 + 4 * c1 + 1]));
-        ha[4 * ks + 3] = pack2h(sw(gv[4 * c1 + 2], gv[32 + 4 * c1 + 2]), sw(gv[4 * c1 + 3], gv[32 + 4 * c1 + 3]));
+        auto sw = [&](int c, int k) { const float g = gv[4 * c + k], r = g * sigm(g) * gv[32 + 4 * c + k]; if constexpr (UP) return r * uv[4 * c + k]; else return r; };
+        ha[4 * ks + 0] = pack2h(sw(c0, 0), sw(c0, 1));
+        ha[4 * ks + 1] = pack2h(sw(c0, 2), sw(c0, 3));
+        ha[4 * ks + 2] = pack2h(sw(c1, 0), sw(c1, 1));
+        ha[4 * ks + 3] = pack2h(sw(c1, 2), sw(c1, 3));
       }
       const uint32_t wdn = su(sStg + s * STG_B) + WUP_B;
       fenceR(ha); fenceF(o);
@@ -193,25 +232,50 @@ inline bool useLn(int C, int H, size_t A) {
   static const bool on = hopperKernels() && !(getenv("AF3_AFFN90") && !atoi(getenv("AF3_AFFN90")));
   return on && C == 128 && H >= 64 && (H & 63) == 0 && A >= 64;
 }
+// W1 [128][3 H] = [a | b | u] (the row stride 3 H) -> the gate / value tiles as packAtomFfnWUpK lays them, and u [nChunks][64 n][128 k]
+__global__ void packAtomFfnWUp3K(const half* __restrict__ w, half* __restrict__ outUp, half* __restrict__ outU, int H) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t tot = (size_t)2 * H * 128;
+  if (t >= tot) return;
+  const int k = (int)(t & 127);
+  const size_t q = t >> 7;
+  const int n = (int)(q & 127), ch = (int)(q >> 7);
+  const int col = (n < 64) ? (ch * 64 + n) : (H + ch * 64 + (n - 64));
+  outUp[t] = w[(size_t)k * (3 * H) + col];
+  if (n < 64) outU[((size_t)ch * 64 + n) * 128 + k] = w[(size_t)k * (3 * H) + 2 * H + ch * 64 + n];
+}
 inline void runLn(float* act, const half* y, const float* gate, const float* scale, const float* shift, half* out,
-                  const half* wup, const half* wdn, int A, int H, float eps) {
-  static std::map<const half*, std::pair<half*, half*>> packed;      // (by the weight: forgotten with it)
+                  const half* wup, const half* wdn, int A, int H, float eps, bool up = false) {
+  struct Packed { half *up = nullptr, *dn = nullptr, *u = nullptr; };
+  static std::map<const half*, Packed> packed;      // (by the weight: forgotten with it)
   static const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
   (void)hook;
   const int nChunks = H / 64;
   auto& pk = packed[wup];
-  if (!pk.first) {
-    pk.first = wpool<half>((size_t)2 * H * 128);
-    pk.second = wpool<half>((size_t)H * 128);
-    packAtomFfnWUpK<<<(unsigned)(((size_t)2 * H * 128 + 255) / 256), 256, 0, STREAM>>>(wup, pk.first, H);
-    packAtomFfnWDnK<<<(unsigned)(((size_t)H * 128 + 255) / 256), 256, 0, STREAM>>>(wdn, pk.second, H);
+  if (!pk.up) {
+    pk.up = wpool<half>((size_t)2 * H * 128);
+    pk.dn = wpool<half>((size_t)H * 128);
+    if (up) {
+      pk.u = wpool<half>((size_t)H * 128);
+      packAtomFfnWUp3K<<<(unsigned)(((size_t)2 * H * 128 + 255) / 256), 256, 0, STREAM>>>(wup, pk.up, pk.u, H);
+    } else {
+      packAtomFfnWUpK<<<(unsigned)(((size_t)2 * H * 128 + 255) / 256), 256, 0, STREAM>>>(wup, pk.up, H);
+    }
+    packAtomFfnWDnK<<<(unsigned)(((size_t)H * 128 + 255) / 256), 256, 0, STREAM>>>(wdn, pk.dn, H);
   }
+  constexpr int SM0 = SX_B + 4 * STG_B + 256, SM1 = SX_B + 3 * (STG_B + 16384) + 256;
   static bool attr = false;
-  if (!attr) { CK(cudaFuncSetAttribute(atomFfn90LnK, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_B)); attr = true; }
+  if (!attr) {
+    CK(cudaFuncSetAttribute(atomFfn90LnK<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, SM0));
+    CK(cudaFuncSetAttribute(atomFfn90LnK<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, SM1));
+    attr = true;
+  }
   LnParams p;
-  p.tm_up = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pk.first, {128, 128, (uint64_t)nChunks}, {256, 32768}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.tm_dn = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pk.second, {64, 128, (uint64_t)nChunks}, {128, 16384}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.tm_up = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pk.up, {128, 128, (uint64_t)nChunks}, {256, 32768}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.tm_dn = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pk.dn, {64, 128, (uint64_t)nChunks}, {128, 16384}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.tm_u = up ? tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pk.u, {128, 64, (uint64_t)nChunks}, {256, 16384}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B) : p.tm_dn;
   p.act = act; p.y = y; p.gate = gate; p.scale = scale; p.shift = shift; p.out = out; p.A = A; p.nChunks = nChunks; p.eps = eps;
-  atomFfn90LnK<<<(unsigned)((A + 63) / 64), 384, SMEM_B, STREAM>>>(p);
+  if (up) atomFfn90LnK<true><<<(unsigned)((A + 63) / 64), 384, SM1, STREAM>>>(p);
+  else atomFfn90LnK<false><<<(unsigned)((A + 63) / 64), 384, SM0, STREAM>>>(p);
 }
 }  // namespace affn90

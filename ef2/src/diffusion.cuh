@@ -1123,7 +1123,10 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
     static const bool up8on = samplerGemm8() && gHalf(d) && !(getenv("EF2_UP8") && !atoi(getenv("EF2_UP8")));
     // (from 384 residues: the sampler level below - 98.2 / 98.5 ms at 128, 110.0 / 109.8 at 256 - then 139.7 -> 138.8 at 512
     // and 204.7 -> 201.3 at 1,024)
-    static const int up8Min = getenv("EF2_UP8_MIN") ? atoi(getenv("EF2_UP8_MIN")) : ccMajor() == 12 ? 64 : 384;     // (Hopper: from 384. An RTX PRO 6000: ahead from 64 - the sampler 121.4 -> 113.3 ms at 64 residues, 116.8 -> 114.7 at 128, 141.8 -> 139.6 at 256, 152.0 -> 148.6 at 320)
+    // (...from 192 since the odd lengths were measured: the f16 product it replaces is cuBLASLt's slower pick off the round
+    // sizes - the sampler 102.5 -> 101.3 ms at 195 residues, 109.5 -> 108.3 at 261, 113.6 -> 112.7 at 300, 117.8 -> 117.0 at 350;
+    // level at 128, 150, 230 and 256. EF2_UP8_MIN moves the floor)
+    static const int up8Min = getenv("EF2_UP8_MIN") ? atoi(getenv("EF2_UP8_MIN")) : ccMajor() == 12 ? 64 : 192;     // (Hopper: from 384. An RTX PRO 6000: ahead from 64 - the sampler 121.4 -> 113.3 ms at 64 residues, 116.8 -> 114.7 at 128, 141.8 -> 139.6 at 256, 152.0 -> 148.6 at 320)
     const bool up8 = up8on && oH && C == 768 && (Hd & 7) == 0 && T >= up8Min;
     adaLN<half>(d, a, xh, 4 * b + 2, B + "transition/adaln/",
                 o, d.G + (size_t)(4 * nb + 2 * b) * C, F(B + "attention/outGateBias"), oH, up8 ? 8.f : 0.f);
@@ -1264,8 +1267,10 @@ inline void denoiseAtLevel(const Denoiser& d, const float* xNoisy, float* xDenoi
   // step - on a SECOND STREAM (af3/src/common.cuh's Side) beside the atom encoder, which reads none of it; the two meet
   // where the tokens take the single. The same kernels on the same numbers: the fold is byte-identical. On an RTX PRO 6000
   // the sampler 104.5 -> 96.2 ms at 128 residues, 130.5 -> 120.0 at 256, 150.2 -> 142.2 at 384, 182.9 -> 170.2 at 512,
+  // (...and on a Hopper card: a GH200's sampler 92.6 -> 87.2 ms at 128 residues, 108.3 -> 104.6 at 261, 130.1 -> 124.8 at 512,
+  // 192.6 -> 186.8 at 1,024, folds byte-identical)
   // 298.6 -> 285.8 at 1,024. On by default on sm_12x and sm_8x (measured on an RTX PRO 6000 and an A100); EF2_FORK=0/1 on any card.
-  static const int forkOn = getenv("EF2_FORK") ? atoi(getenv("EF2_FORK")) : (ccMajor() == 12 || ccMajor() == 8) ? 1 : 0;
+  static const int forkOn = getenv("EF2_FORK") ? atoi(getenv("EF2_FORK")) : (ccMajor() == 12 || ccMajor() == 8 || hopperKernels()) ? 1 : 0;
   const bool fork = sideForCapture(forkOn && !check && GEMM16 && Ct == 768 && gHalf(d));
   if (fork) {
     CK(cudaEventRecord(sideStream().ev[0], STREAM));

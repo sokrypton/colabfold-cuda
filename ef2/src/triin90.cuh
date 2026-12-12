@@ -997,6 +997,17 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
   if (t2) p.tm_t2 = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, t2, {(uint64_t)CZ, gd.pc, gd.pr}, {(uint64_t)CZ * 2, gd.pc * CZ * 2}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.mask = mask; p.mt = transpose; p.gamma = TRI90_F(Tn + "leftNormInputScale"); p.beta = TRI90_F(Tn + "leftNormInputOffset");
   p.nr = (int)gd.nr; p.nc = (int)gd.nc; p.tiles_j = (int)((gd.pc + BJ - 1) / BJ); p.num_tiles = (int)((gd.pr + BI - 1) / BI) * p.tiles_j; p.eps = 1e-5f;
+  // (the FP8 planes' padding ROWS are not tiles: a job's first call zeroes the planes, and no call then runs the tiles whose
+  // rows are all past n - it is whole waves of tiles over the SMs that cost, and at 261 residues those 25 tiles of 680 are
+  // the sixth wave. EF2_TRI_ROWS=0 runs them as before)
+  static const bool skipRows = !(getenv("EF2_TRI_ROWS") && !atoi(getenv("EF2_TRI_ROWS")));
+  if (f8 && skipRows && gd.nr < gd.pr) {
+    static std::set<std::tuple<const void*, int, int>> zeroed;
+    static const bool hookZ = (FORGET_HOOKS.push_back([] { zeroed.clear(); }), true);
+    (void)hookZ;
+    if (zeroed.insert(std::make_tuple((const void*)ab, n, np)).second) CK(cudaMemsetAsync(ab, 0, (size_t)2 * CZ * gd.pr * gd.pc, STREAM));
+    p.num_tiles = (int)((gd.nr + BI - 1) / BI) * p.tiles_j;
+  }
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const unsigned grid = (unsigned)std::min(p.num_tiles, sms);
   auto launch = [&](auto kernel, int smem) {
