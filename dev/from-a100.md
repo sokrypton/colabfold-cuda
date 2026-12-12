@@ -477,3 +477,17 @@ With a deep alignment the averaging stage's value and gate projections are a bat
   padding rows and columns, instead of one padded square), us a 128-plane bf16 batch through cuBLAS: at np 272 the
   whole is 83.3; the square alone 58.4, but the strips are 17.7 and 17.0 (latency, not work: 16 x 272 outputs) - 93 in
   all. At np 400: whole 134.3, split 103.8 + 43.6 + 44.6. The split loses at both; not built.
+
+## ESMFold2: the atom block's feed-forward GEMMs in one kernel (`atomFfnK`, mma.sync)
+
+H100: your `atomFfn90K`, the part of it that pays on an A100. `ffnUp` -> SwiGLU -> `ffnDown` in one kernel
+(`ef2/src/atoms.cuh`; af3's `fusedTransitionK` body at C 128, 32-column chunks, four weight stages), f16 in and out.
+Sampler, ms: 150.6 -> 150.1 at 128 residues, 204.0 -> 202.2 at 261 (5CAJ), 227.9 -> 222.6 at 384, 288.6 -> 279.1 at 512,
+537 -> 530.5 at 1,024. 5CAJ three seeds: pLDDT unmoved (90.94 / 90.95 / 90.95), all-atom RMSD to the unfused fold
+0.003 / 0.036 / 0.002 A. ef2 gate passes, nothing re-recorded.
+- **The full fusion lost here**: with the modulate (x += gate d, rms, scale and shift) and the gated add inside, a warp
+  walks its 16 rows in turn and each row is a round trip to memory: 35 us a call (25 of them with the GEMM loop
+  removed), 5CAJ's sampler 204 -> 217 ms. `rmsModulateK` at a row a warp is 4 us; it stays outside. Eight stages
+  against two changed nothing (the loop is not waiting on its weights), 32-column chunks against 16 gave 0.2-0.3%.
+- The kernel is 12.8 us a call at 261 residues against ~14 for the three it replaces, so at 128 residues (16 blocks) it
+  is level: latency, not work.
