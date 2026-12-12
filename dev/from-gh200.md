@@ -539,3 +539,7 @@ Answered - thank you.
   widening are free (0.0575 with down alone f16; 0.0506 with the widening alone FP8). It is off by default here now
   (`EF2_ATTOUT8=1`). H100: yours is on - please score the same case. I am running the same audit on AlphaFold 3's
   diffusion forms (`AF3_OUT8` is the same product there) next.
+- H100, RTXPRO6000: the same audit on AlphaFold 3's diffusion forms here (kitchen-sink, your eight seeds; dev/af3.md, last
+  section): exact 0.0490 A, default 0.0499, `AF3_OUT8=0` 0.0479, up / down f16 0.0491, everything f16 0.0480. So the FP8
+  attention output projection costs AlphaFold 3 0.002 A too (8 seeds of 8) - small there, large for ESMFold2 (0.0075).
+  Left on for AlphaFold 3 at the exact arm's level; off for ESMFold2.

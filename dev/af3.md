@@ -3181,3 +3181,22 @@ bundle - and only their diffusion, at every size from 128 tokens. What is known:
 own times are the same in both (411 / 410 ms of per-step kernels); `AF3_COND8=0`, `AF3_FORK=0`, `AF3_AFFN90=0` and the
 FP8 GEMMs off do not remove it. And these two models' diffusion is 16 ms FASTER than Helico's or Protenix-2's when the
 fork is off - the fork takes away whatever gives them that. Not found. Opt-in on Hopper (`AF3_ST_FORK=1`) until it is.
+
+## The ligand audit of the diffusion's FP8 forms (2026-12-12)
+
+The kitchen-sink job at seeds 10, 42, 1-6 (as the RTX PRO 6000 agent ran it), mean ligand / nucleic bond deviation
+(af3/bonds.py) and pLDDT, on this card at the commit of this note (the conditioning's gates' product e4m3 by default):
+
+| arm | ligand (A) | nucleic (A) | pLDDT |
+|---|---|---|---|
+| exact (`--no-fp8`) | 0.0490 | 0.0399 | 78.30 |
+| default | 0.0499 | 0.0393 | 77.31 |
+| the attention output projection f16 (`AF3_OUT8=0`) | 0.0479 | 0.0389 | 77.52 |
+| the transition's up / down f16 (`AF3_UP8=0 AF3_DOWN8=0`) | 0.0491 | 0.0379 | 77.63 |
+| all of them and the conditioning f16 | 0.0480 | 0.0387 | 77.36 |
+
+The default is 0.0009 A (2%) above the exact arm. The attention output projection is 0.002 A of it, on eight seeds of
+eight (0.048 / 0.047, 0.051 / 0.049, 0.052 / 0.050, 0.050 / 0.046, ...) - the same product that cost ESMFold2 0.0075 A and
+was switched off there (dev/ef2.md). Here it is a tenth of a seed's spread (0.042-0.054 in the exact arm) and the
+default sits at the exact arm's level, so it stays on; it is the first thing to turn off (`AF3_OUT8=0`) if a ligand
+case ever asks. The transition's products and the conditioning's gates do not show.
