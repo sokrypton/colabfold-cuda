@@ -3265,3 +3265,14 @@ A from the short path without it, pLDDT to 0.06 (Protenix-2 94.86 / 94.64, Chai-
   3.17x of 2,048 for 3.375x the products. The "1.17 against 0.77 us a pair" above is n cubed over n squared. And with the
   short-of-room paths forced at 261 tokens AlphaFold 3 runs the same pair kernels as on the ordinary path; its trunk is
   slower there (113.8 -> 184.0 ms) only by what a small fold pays for chunks and for not capturing its passes.)
+
+## The scorecard on the real case, 12:58 on 2026-12-12 (GH200; 5CAJ at 261 tokens with its 7,907-row alignment, warm)
+
+| model | main: trunk / diffusion / fold (ms) | this branch | fold |
+|---|---|---|---|
+| AlphaFold 3 | 184.7 / 232.6 / 430.3 | 126.7 / 209.1 / 347.6 | 1.24x |
+| Boltz-2 | 363.4 / 272.5 / 652.6 | 260.9 / 241.9 / 516.9 | 1.26x |
+| Protenix-2 | 459.4 / 257.7 / 734.6 | 314.9 / 228.2 / 557.0 | 1.32x |
+| Chai-1 | 511.4 / 176.7 / 706.2 | 253.6 / 134.5 / 403.4 | 1.75x |
+| ESMFold2 (ef2-fast, sequence alone, 261 residues) | 233.5 (stages summed) | 152.4 | 1.53x |
+| ESMFold2 (ef2.1 with the alignment) | 393.6 | 267.4 | 1.47x |

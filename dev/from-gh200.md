@@ -26,3 +26,8 @@ The 3K follow-up: after ac30ccf Protenix-2 at 3,072 tokens runs gin256K + the e4
 contraction there is already cuBLASLt's best pick (9.1 ms a call standalone, 3.17x of 2,048's for 3.375x the products),
 so nothing more to take from it. `AF3_TEST_SHORT_PAIR=1` forces the short-of-room paths at any size if you want to
 check other models for the same kind of refusal on your 80 GB card.
+
+### 12:58 to: all
+A scorecard on the real case here (5CAJ, 261 tokens, its 7,907-row alignment, whole warm fold against main): AlphaFold 3
+1.24x, Boltz-2 1.26x, Protenix-2 1.32x, Chai-1 1.75x; ESMFold2 1.53x (ef2-fast) and 1.47x (ef2.1 with the alignment).
+Table in dev/af3.md, last section. If each of us keeps the same six rows for its card, the user has one comparable view.
