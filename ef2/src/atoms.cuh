@@ -12,6 +12,7 @@
 //   out = (ctx * live * sigmoid(input @ attnGate)) @ attnOut
 //   Every rms is affine-free with torch's eps (float32 epsilon, 1.19e-7).
 #pragma once
+#include "../../af3/src/fusedtransition.cuh"
 #include "ops.cuh"
 
 constexpr int ATOM_FEATURES = 3 + 1 + 1 + 128 + 4 * 64;   // 389
@@ -714,6 +715,119 @@ __global__ void gatedAddK(float* __restrict__ x, const float* __restrict__ mod, 
   x[t] += mod[a * 6 * C + which * C + c] * d[t];
 }
 
+// The atom block's feed-forward GEMMs in one kernel (the H100 agent's atomFfn90K idea, on mma.sync; af3's fusedTransitionK
+// without its ends): out = SwiGLU(xm W1) W2, f16 in and out, the 2 x hidden intermediate in registers 32 columns at a time
+// and never in memory. 64 atoms a block on 4 warps; the weights stream through four stages (W1 as transitionW1Tiles lays
+// it), three chunks in flight. rmsModulateK before it and the gated add after stay kernels of their own: with them inside
+// (a warp walking its 16 rows) the block's serial loads made it 35 us a call against 13 - measured, 5CAJ's sampler
+// 204 -> 217 ms.
+constexpr int AFFN_NC = 32, AFFN_NST = 4;      // weight stages: NST - 1 chunks in flight (a block is bound by their latency, not by its MMAs)
+__global__ void __launch_bounds__(128, 1)
+atomFfnK(const half* __restrict__ xm, const half* __restrict__ W1t, const half* __restrict__ W2, half* __restrict__ out, int rows, int I) {
+  constexpr int C = 128, WARPS = 4, NC = AFFN_NC, FT_ROWS = 64, NTH = 128, LDX = C + 8, KS = C / 16, NT = C / 8, NST = AFFN_NST;
+  constexpr size_t STAGE = ftStage<C, NC, false>();
+  extern __shared__ __align__(16) unsigned char smem[];
+  half* Xs = (half*)smem;
+  unsigned char* stages = smem + (size_t)FT_ROWS * LDX * 2;
+  auto W1a = [&](int s) { return (half*)(stages + s * STAGE); };
+  auto W1b = [&](int s) { return W1a(s) + C * NC; };
+  auto W2s = [&](int s) { return W1b(s) + C * NC; };
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
+  const int row0 = blockIdx.x * FT_ROWS, chunks = I / NC;
+  constexpr int IT1 = (C * (NC / 8) + NTH - 1) / NTH, IT2 = (NC * (C / 8) + NTH - 1) / NTH;
+  static_assert((C * (NC / 8)) % NTH == 0 && (NC * (C / 8)) % NTH == 0, "whole pieces a thread");
+  const int k0_1 = (int)threadIdx.x / (NC / 8), c0_1 = ((int)threadIdx.x % (NC / 8)) * 8, sw1 = stageSw<NC>(k0_1, c0_1);
+  const int k0_2 = (int)threadIdx.x / (C / 8), c0_2 = ((int)threadIdx.x % (C / 8)) * 8, sw2 = w2Sw<C>(k0_2, c0_2);
+  auto issue = [&](int j, int st) {
+    half *a = W1a(st) + sw1, *b = W1b(st) + sw1, *w2 = W2s(st) + sw2;
+    const half* src1 = W1t + ((size_t)j * C + k0_1) * NC + c0_1;
+    const half* src2 = W2 + (size_t)(j * NC + k0_2) * C + c0_2;
+#pragma unroll
+    for (int it = 0; it < IT1; ++it) {
+      const int off = it * (NTH / (NC / 8)) * NC;
+      cpAsync16(a + off, src1 + off, true); cpAsync16(b + off, src1 + off + (size_t)C * I, true);
+    }
+#pragma unroll
+    for (int it = 0; it < IT2; ++it) { const int off = it * (NTH / (C / 8)) * C; cpAsync16(w2 + off, src2 + off, true); }
+    cpCommit();
+  };
+#pragma unroll
+  for (int j = 0; j < NST - 1; ++j) { if (j < chunks) issue(j, j); else cpCommit(); }
+  // the rows (rmsModulateK's f16 output) by cp.async, a group of their own: 64 x 16 pieces of 16 bytes, 8 a thread
+#pragma unroll
+  for (int it = 0; it < 8; ++it) {
+    const int piece = it * NTH + (int)threadIdx.x, r = piece >> 4, c = (piece & 15) * 8, row = row0 + r;
+    cpAsync16(Xs + r * LDX + c, xm + (size_t)(row < rows ? row : 0) * C + c, row < rows);
+  }
+  cpCommit();
+  cpWait<0>();
+  __syncthreads();
+  uint32_t xa[KS][4];
+#pragma unroll
+  for (int ks = 0; ks < KS; ++ks) ldsm4(xa[ks], Xs + (warp * 16 + (lane & 15)) * LDX + ks * 16 + (lane >> 4) * 8);
+  float acc[NT][4] = {};
+  const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl8 = (lane >> 4) * 8;
+  for (int j = 0; j < chunks; ++j) {
+    const int st = j % NST;
+    // chunk j has landed (NST - 2 later groups may be in flight); past the barrier no warp reads chunk j - 1's stage
+    cpWait<NST - 2>();
+    __syncthreads();
+    if (j + NST - 1 < chunks) issue(j + NST - 1, (j + NST - 1) % NST); else cpCommit();
+    const half *a = W1a(st), *b = W1b(st), *w2 = W2s(st);
+    float ha[NC / 8][4] = {}, hb[NC / 8][4] = {};
+    constexpr int N2 = NC / 16, STEPS1 = KS * N2;
+    uint32_t fa[2][4], fb[2][4];
+    ldsm4t(fa[0], a + stageSw<NC>(kl, cl8)); ldsm4t(fb[0], b + stageSw<NC>(kl, cl8));
+#pragma unroll
+    for (int s1 = 0; s1 < STEPS1; ++s1) {
+      const int cur = s1 & 1, ks = s1 / N2, n2 = s1 % N2;
+      if (s1 + 1 < STEPS1) {
+        const int nks = (s1 + 1) / N2, nn2 = (s1 + 1) % N2;
+        ldsm4t(fa[cur ^ 1], a + stageSw<NC>(nks * 16 + kl, nn2 * 16 + cl8)); ldsm4t(fb[cur ^ 1], b + stageSw<NC>(nks * 16 + kl, nn2 * 16 + cl8));
+      }
+      mma16816(ha[2 * n2], xa[ks], fa[cur][0], fa[cur][1]); mma16816(ha[2 * n2 + 1], xa[ks], fa[cur][2], fa[cur][3]);
+      mma16816(hb[2 * n2], xa[ks], fb[cur][0], fb[cur][1]); mma16816(hb[2 * n2 + 1], xa[ks], fb[cur][2], fb[cur][3]);
+    }
+    auto gate = [&](int nt, int e) { const float v = ha[nt][e]; return v * sigmH(v) * hb[nt][e]; };
+#pragma unroll
+    for (int t = 0; t < NC / 16; ++t) {
+      uint32_t pa[4] = {pack2(gate(2 * t, 0), gate(2 * t, 1)), pack2(gate(2 * t, 2), gate(2 * t, 3)),
+                        pack2(gate(2 * t + 1, 0), gate(2 * t + 1, 1)), pack2(gate(2 * t + 1, 2), gate(2 * t + 1, 3))};
+      uint32_t vb[2][4];
+      ldsm4t(vb[0], w2 + w2Sw<C>(t * 16 + kl, cl8));
+#pragma unroll
+      for (int et = 0; et < NT; et += 2) {
+        const int cur = (et >> 1) & 1;
+        if (et + 2 < NT) ldsm4t(vb[cur ^ 1], w2 + w2Sw<C>(t * 16 + kl, (et + 2) * 8 + cl8));
+        mma16816(acc[et], pa, vb[cur][0], vb[cur][1]); mma16816(acc[et + 1], pa, vb[cur][2], vb[cur][3]);
+      }
+    }
+  }
+  // the end, through the warp's own rows of Xs (fusedTransitionK's): 64 f32 columns at a time, a float4 a lane
+  constexpr int RW = 16, LDY = C / 2 + 4, LPR = 2;
+  float* Ys = reinterpret_cast<float*>(Xs + warp * RW * LDX);
+  const int rl0 = lane / (C / 8), cl = (lane % (C / 8)) * 4;
+#pragma unroll
+  for (int hh = 0; hh < 2; ++hh) {
+    const int c = hh * (C / 2) + cl;
+#pragma unroll
+    for (int e8 = 0; e8 < NT / 2; ++e8) {
+      const int et = hh * (NT / 2) + e8, c8 = e8 * 8 + tig * 2;
+      *reinterpret_cast<float2*>(Ys + g * LDY + c8) = make_float2(acc[et][0], acc[et][1]);
+      *reinterpret_cast<float2*>(Ys + (g + 8) * LDY + c8) = make_float2(acc[et][2], acc[et][3]);
+    }
+    __syncwarp();
+#pragma unroll
+    for (int i = 0; i < RW / LPR; ++i) {
+      const int row = row0 + warp * RW + rl0 + i * LPR;
+      if (row >= rows) continue;
+      const float4 a4 = *reinterpret_cast<const float4*>(Ys + (rl0 + i * LPR) * LDY + cl);
+      const __half2 h0 = __floats2half2_rn(a4.x, a4.y), h1 = __floats2half2_rn(a4.z, a4.w);
+      *reinterpret_cast<uint2*>(out + (size_t)row * C + c) = make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
+    }
+    if (hh == 0) __syncwarp();
+  }
+}
 struct AtomCtx { int A, C, heads, hidden; const float* mask; const int* rank; const float* cosT; const float* sinT;
                  const int* valid; int nValid;                  // the valid atoms in order (rank -> atom)
                  const int* tokenStart; const int* tokenAtoms;  // each token's valid atoms (CSR)
@@ -785,6 +899,18 @@ inline void swaBlock(const AtomCtx& a, float* x, const float* cond, const std::s
         swaWindowK<<<dim3((unsigned)((a.nValid + SWA_Q - 1) / SWA_Q), (unsigned)a.heads), SWA_Q / 4 * 32, 0, STREAM>>>(
             qkvg, a.valid, a.nValid, ctx, C, hw, 1.f / sqrtf(32.f), 4 * C);
       gateLiveK<half><<<blocks(acVec), 256, 0, STREAM>>>(ctx, qkvg + 3 * C, a.mask, ctxh, A, C, 4 * C);
+    }
+    if (dH && a.hidden % AFFN_NC == 0) {
+      // (out and d are one buffer where the next block takes the add: a block reads its rows' d before it writes them)
+      ltGemm(ctxh, Fh(B + "attnOut"), att, true, A, C, C, nullptr, false, 0.f);
+      const half* w1 = transitionW1Tiles<false>(Fh(B + "ffnUp"), C, a.hidden, AFFN_NC);
+      static LF_TLS bool attr = false;
+      constexpr int bytes = 64 * (128 + 8) * 2 + AFFN_NST * (int)ftStage<128, AFFN_NC, false>();
+      if (!attr) { smemAttr(atomFfnK, bytes); attr = true; }
+      rmsModulateK<half, true, true><<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(x, mod, xmh, (int)A, C, 3, 4, att, 2);
+      atomFfnK<<<(unsigned)((A + 63) / 64), 128, bytes, STREAM>>>(xmh, w1, Fh(B + "ffnDown"), reinterpret_cast<half*>(att), (int)A, a.hidden);
+      if (!fuseOut) gatedAddK<true, true><<<blocks(acVec), 256, 0, STREAM>>>(x, mod, att, (int)A, C, 5);
+      return;
     }
     if (dH) {
       ltGemm(ctxh, Fh(B + "attnOut"), att, true, A, C, C, nullptr, false, 0.f);
