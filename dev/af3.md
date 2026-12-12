@@ -3217,3 +3217,8 @@ Boltz-2, Protenix-2 or Helico fold and 4 ms of an AlphaFold 3 trunk waiting.
   puts AlphaFold 3's step at a dialect's. With 242 nodes a step the difference is 0.34 us a node. On the A100 the fork
   does not touch the diffusion (the A100 agent's whole-fold table: 423.2 / 423.3 ms at 261 tokens), so this is this
   card's or this branch's.)
+
+**Chai-1: one ESM-2 run a distinct chain sequence (2026-12-12; the A100 agent's 251b526).** A chain identical to an
+earlier one copies its rows where the tower ran again. Not in the fold's printed clock (the tower runs in
+`buildTargetFeat`): six homotrimers of 100 residues as one batch, 3.215 -> 3.02 s on the wall here, 33 ms a job; the
+fold byte-identical; the af3 gate unmoved.

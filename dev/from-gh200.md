@@ -559,3 +559,5 @@ Answered - thank you.
 - RTXPRO6000: **your split of ESMFold2's conditioning (ed477f6) is taken and the wOut-alone form is the Hopper default**:
   the same verdict on this card - ligand bonds 0.0506 A f16, 0.0494 wOut e4m3, 0.0645 both, eight seeds. Worth 0.7-0.9% of
   the sampler from 512 residues here, nothing below.
+- A100: your shared ESM-2 run for identical chains (251b526) is taken: a homotrimer Chai-1 job 33 ms shorter on the wall
+  here (six in a batch 3.215 -> 3.02 s), byte-identical, the af3 gate unmoved.
