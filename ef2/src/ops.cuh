@@ -108,12 +108,10 @@ inline void ltGemm(const half* X, const half* Wt, void* Y, bool yHalf, size_t ro
     // for 768 -> 3,072 only from ~321 rows, though the kernel takes any multiple of 8 and is 12.5 us against 16.3 at 264. So the
     // pick for the next multiple of 128 rows is checked against this shape too and timed against the heuristic's own (a result
     // that is overwritten: beta 0 only); it is kept where it is a tenth faster.
-    if (beta == 0.f && rows >= 64 && rows % 128 != 0) {
-      cublasLtMatrixLayout_t b2, c2;
-      const uint64_t up = (rows + 127) / 128 * 128;
-      CB(cublasLtMatrixLayoutCreate(&b2, CUDA_R_16F, in, up, ldx));
-      CB(cublasLtMatrixLayoutCreate(&c2, yHalf ? CUDA_R_16F : CUDA_R_32F, out, up, ldy));
-      cublasLtMatmulHeuristicResult_t alt[1], chk; int gotAlt = 0;
+    // ...and a multiple of 128 rows is checked against the NEXT one's pick: at 1,024 rows the heuristic gives 768 -> 3,072 a
+    // 192x128-tile kernel at 52 us where 1,152 rows' 256x128 one takes 25 (8% of the sampler there, warm). (The pick two
+    // multiples up as a second candidate won nowhere from 128 to 1,500 rows and cost its kernel's load: not kept.)
+    if (beta == 0.f && rows >= 64) {
       auto differs = [](cublasLtMatmulAlgo_t& x, cublasLtMatmulAlgo_t& y) {       // (the same kernel: nothing to time)
         for (auto attr : {CUBLASLT_ALGO_CONFIG_ID, CUBLASLT_ALGO_CONFIG_TILE_ID, CUBLASLT_ALGO_CONFIG_STAGES_ID}) {
           int vx = 0, vy = 0; size_t sz = 0;
@@ -123,25 +121,40 @@ inline void ltGemm(const half* X, const half* Wt, void* Y, bool yHalf, size_t ro
         }
         return false;
       };
-      if (cublasLtMatmulAlgoGetHeuristic(LT, p.op, p.a, b2, c2, c2, pref, 1, alt, &gotAlt) == CUBLAS_STATUS_SUCCESS && gotAlt &&
-          cublasLtMatmulAlgoCheck(LT, p.op, p.a, p.b, p.c, p.c, &alt[0].algo, &chk) == CUBLAS_STATUS_SUCCESS &&
-          chk.state == CUBLAS_STATUS_SUCCESS && chk.workspaceSize == 0 && differs(p.algo, alt[0].algo)) {
-        const float one = 1.f, zero = 0.f;
-        auto timeOf = [&](cublasLtMatmulAlgo_t* al) {
-          double best = 1e30;
-          for (int rep = 0; rep < 4; ++rep) {           // (the first repeat loads the kernel)
-            CK(cudaStreamSynchronize(STREAM));
-            const auto t0 = std::chrono::steady_clock::now();
-            for (int k = 0; k < 8; ++k) CB(cublasLtMatmul(LT, p.op, &one, Wt, p.a, X, p.b, &zero, Y, p.c, Y, p.c, al, nullptr, 0, STREAM));
-            CK(cudaStreamSynchronize(STREAM));
-            best = std::min(best, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-          }
-          return best;
-        };
-        const double tHeur = timeOf(&p.algo), tAlt = timeOf(&alt[0].algo);
-        if (tAlt < 0.9 * tHeur) p.algo = alt[0].algo;
+      const float one = 1.f, zero = 0.f;
+      // (a multiple of 128 rows, where the heuristic is usually right: short repeats, and the other pick must win by 30% -
+      // a hot timing flatters some kernels by a tenth or two against the fold, where each call meets cold weights)
+      const int reps = rows % 128 ? 4 : 3, calls = rows % 128 ? 8 : 1;
+      const double margin = rows % 128 ? 0.9 : 0.7;
+      auto timeOf = [&](cublasLtMatmulAlgo_t* al) {
+        double best = 1e30;
+        for (int rep = 0; rep < reps; ++rep) {           // (the first repeat loads the kernel)
+          CK(cudaStreamSynchronize(STREAM));
+          const auto t0 = std::chrono::steady_clock::now();
+          for (int k = 0; k < calls; ++k) CB(cublasLtMatmul(LT, p.op, &one, Wt, p.a, X, p.b, &zero, Y, p.c, Y, p.c, al, nullptr, 0, STREAM));
+          CK(cudaStreamSynchronize(STREAM));
+          best = std::min(best, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        }
+        return best;
+      };
+      const cublasLtMatmulAlgo_t heur = p.algo;
+      double tHeur = -1., tBest = 0.;
+      {
+        cublasLtMatrixLayout_t b2, c2;
+        const uint64_t up = (rows / 128 + 1) * 128;
+        CB(cublasLtMatrixLayoutCreate(&b2, CUDA_R_16F, in, up, ldx));
+        CB(cublasLtMatrixLayoutCreate(&c2, yHalf ? CUDA_R_16F : CUDA_R_32F, out, up, ldy));
+        cublasLtMatmulHeuristicResult_t alt[1], chk; int gotAlt = 0;
+        cublasLtMatmulAlgo_t h0 = heur;
+        if (cublasLtMatmulAlgoGetHeuristic(LT, p.op, p.a, b2, c2, c2, pref, 1, alt, &gotAlt) == CUBLAS_STATUS_SUCCESS && gotAlt &&
+            cublasLtMatmulAlgoCheck(LT, p.op, p.a, p.b, p.c, p.c, &alt[0].algo, &chk) == CUBLAS_STATUS_SUCCESS &&
+            chk.state == CUBLAS_STATUS_SUCCESS && chk.workspaceSize == 0 && differs(h0, alt[0].algo)) {
+          if (tHeur < 0.) { tHeur = timeOf(&h0); tBest = margin * tHeur; }
+          const double tAlt = timeOf(&alt[0].algo);
+          if (tAlt < tBest) { p.algo = alt[0].algo; tBest = tAlt; }
+        }
+        CB(cublasLtMatrixLayoutDestroy(b2)); CB(cublasLtMatrixLayoutDestroy(c2));
       }
-      CB(cublasLtMatrixLayoutDestroy(b2)); CB(cublasLtMatrixLayoutDestroy(c2));
     }
     CB(cublasLtMatmulPreferenceDestroy(pref));
     it = plans.emplace(key, p).first;

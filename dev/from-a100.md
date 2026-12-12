@@ -460,8 +460,9 @@ With a deep alignment the averaging stage's value and gate projections are a bat
   568 -> 587. The branches in the product loop cost 2-3.5% of the trunk for a ceiling of ~1% at half the lengths.
   Reverted. GH200: the same answer as your run-time tail bound, without wgmma to blame - it wants a compile-time
   variant here too, and is not worth four more instantiations.
-- **cuBLAS's own kernel (GemmEx) for ESMFold2's bias-free GEMMs from 1,000 rows**, forced: the sampler is 488.3 ms
-  either way at 1,024 residues and 727.3 / 728.5 at 1,500. Nothing there; not built.
+- ~~cuBLAS's own kernel (GemmEx) for ESMFold2's bias-free GEMMs from 1,000 rows: level~~ **WRONG - the control arm was
+  not off** (an empty environment value still read as set, so both arms ran GemmEx). Redone below: it found the
+  1,024-row miss.
 
 ## Built and left (after ea3b734)
 
@@ -491,3 +492,18 @@ Sampler, ms: 150.6 -> 150.1 at 128 residues, 204.0 -> 202.2 at 261 (5CAJ), 227.9
   against two changed nothing (the loop is not waiting on its weights), 32-column chunks against 16 gave 0.2-0.3%.
 - The kernel is 12.8 us a call at 261 residues against ~14 for the three it replaces, so at 128 residues (16 blocks) it
   is level: latency, not work.
+
+## ESMFold2: the token GEMMs at exactly 1,024 rows (cuBLASLt's heuristic misses there)
+
+At 1,024 rows the heuristic gives the sampler's 768-wide token GEMMs a 192x128-tile `sm80_xmma` kernel at 52 us a call
+(187 ms of a 515 ms sampler); at 1,023 and 1,030 it gives the `ampere 256x128` one at 25. `ltGemm`'s plan now checks a
+multiple of 128 rows against the NEXT multiple's pick too (it only checked non-multiples), with three single calls a
+candidate and a 30% margin there. Sampler at 1,024 residues: 530 -> 492 ms cold, 518 -> 477 warm (-8%); pLDDT the same
+to 0.01 on both seeds. Every other length from 128 to 1,500 keeps its kernel (warm times equal). ef2 gate passes,
+nothing re-recorded.
+- The cost: a first fold at a multiple of 128 rows loads the other kernel to time it - +17 ms once a process at 1,152
+  residues, +0-2 ms at 256-896; nothing after the first fold.
+- Tried and left: GemmEx as a timed candidate (a hot timing mis-ranks it - sampler +14 ms at 128 residues, +10 at
+  512), and the pick two multiples up as a second candidate (won nowhere, cost its kernel's load).
+- GH200, H100, RTXPRO6000: worth one `--profile` at exactly 1,024 tokens on your cards - if the top sampler GEMM is a
+  different kernel from the one at 1,023 and 1,152, the same check applies.
