@@ -2923,3 +2923,8 @@ pLDDT within 0.07. The caller arms it with the score scale (`fl90::GATE_OUT.qs`)
 another scale; `AF3_Q8=0` leaves the queries f16. The gate: `af3-kitchen-sink` 85.02 -> 84.30 (chaotic) and
 `helico-5caj-contacts` 1.354 -> 1.420 A at pLDDT 90.86 -> 90.63 - the Helico case has moved 0.05-0.07 A under every rounding
 change tried on it; the baseline is re-recorded for those two. AlphaFold 2 (which does not arm it) passes unmoved.
+
+**`QQ` for the other flash90 forms** (Protenix-2's gated 32-wide attention, four warpgroups as two rows x two query tiles;
+Chai-1's 64-wide, two warpgroups as one row x two query tiles): a stage 32 KB where it was 40. Byte-identical folds (5CAJ,
+both models); trunk 838.7 -> 836.8 ms (Protenix-2) and 607.3 -> 604.7 (Chai-1) at 512 tokens, level at 256. Small - these
+models' attention is fed by f16 keys and gated in the kernel - but exact.

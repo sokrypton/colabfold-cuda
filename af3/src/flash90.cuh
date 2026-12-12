@@ -152,7 +152,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
   uint64_t* qFull = empty + NST;
   uint64_t* qEmpty = qFull + 2;
   const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31, n = p.n;
-  constexpr int RR = QQ ? 2 : R, TQ = QQ ? 2 : 1;      // rows and query tiles an item
+  constexpr int RR = QQ ? R / 2 : R, TQ = QQ ? 2 : 1;  // rows and query tiles an item (warpgroup wg: row wg % RR, query tile wg / RR)
   const int QT = ((n + BQ - 1) / BQ + TQ - 1) / TQ, RG = (p.rows + RR - 1) / RR;
   const int tiles = (n + BK - 1) / BK, Wd = p.heads * D;
   if (tid == 0) {
@@ -180,9 +180,9 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
         barExpect(qFull + (kk & 1), Q8 ? R * 2048 : p.noGate ? L::QG / 2 : L::QG);
 #pragma unroll
         for (int r = 0; r < R; ++r) {
-          if constexpr (Q8) tma3(qg + r * 2 * KV_B, &p.mq8, qFull + (kk & 1), h * D, q0 + (r >> 1) * BQ, row0 + (r & 1));
-          else tma3(qg + r * 2 * KV_B, &p.mg, qFull + (kk & 1), h * D, QQ ? q0 + (r >> 1) * BQ : q0, QQ ? row0 + (r & 1) : row0 + r);
-          if (!p.noGate) tma3(qg + r * 2 * KV_B + KV_B, &p.mg, qFull + (kk & 1), 3 * Wd + h * D, q0, row0 + r);
+          if constexpr (Q8) tma3(qg + r * 2 * KV_B, &p.mq8, qFull + (kk & 1), h * D, q0 + (r / RR) * BQ, row0 + r % RR);
+          else tma3(qg + r * 2 * KV_B, &p.mg, qFull + (kk & 1), h * D, q0 + (r / RR) * BQ, row0 + r % RR);
+          if (!p.noGate) tma3(qg + r * 2 * KV_B + KV_B, &p.mg, qFull + (kk & 1), 3 * Wd + h * D, q0 + (r / RR) * BQ, row0 + r % RR);
         }
       };
       if ((int)blockIdx.x < p.items) issueQG(blockIdx.x, 0);
@@ -193,7 +193,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
           const int s = u % NST;
           if (u >= NST) barWait(empty + s, ((u / NST) - 1) & 1);
           const uint32_t st = su(smem) + s * L::STAGE;
-          barExpect(full + s, QQ ? TQ * BIAS_B + RR * (2048 + KV_B) : K8 ? L::STAGE - R * (KV_B - 2048) : L::STAGE);
+          barExpect(full + s, QQ ? TQ * BIAS_B + RR * ((K8 ? 2048 : KV_B) + KV_B) : K8 ? L::STAGE - R * (KV_B - 2048) : L::STAGE);
 #pragma unroll
           for (int tq = 0; tq < TQ; ++tq) tma3(st + tq * BIAS_B, &p.mb, full + s, t * BK, q0 + tq * BQ, h);
 #pragma unroll
@@ -216,7 +216,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
   half* Ys = reinterpret_cast<half*>(smem + L::YS) + (size_t)(wg * 4 + warp) * 16 * D;
   uint32_t u = 0, k = 0;
   for (int item = blockIdx.x; item < p.items; item += gridDim.x, ++k) {
-    const int wr = QQ ? (wg & 1) : wg, wq = QQ ? (wg >> 1) : 0;        // this warpgroup's row and query tile of the item
+    const int wr = wg % RR, wq = wg / RR;                              // this warpgroup's row and query tile of the item
     const int qt = item % QT, rest = item / QT, row0 = (rest % RG) * RR, h = rest / RG, q0 = (qt * TQ + wq) * BQ;
     const bool live = row0 + wr < p.rows;
     const int i0 = q0 + warp * 16 + g, i1 = i0 + 8;
@@ -275,7 +275,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
 #pragma unroll
       for (int nb = 0; nb < 8; nb += 2) {
         uint32_t r4[4];
-        ldsm4x(r4, st + (QQ ? (uint32_t)((wg >> 1) * BIAS_B) : 0u) + brow * 128 + ((((nb + bkb) ^ (brow & 7))) << 4));
+        ldsm4x(r4, st + (uint32_t)((wg / RR) * BIAS_B) + brow * 128 + ((((nb + bkb) ^ (brow & 7))) << 4));
         S[2 * nb] = r4[0]; S[2 * nb + 1] = r4[1]; S[2 * nb + 2] = r4[2]; S[2 * nb + 3] = r4[3];
       }
       if (t == tiles - 1) {                 // keys past n: -inf
@@ -286,7 +286,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
           if (jg + 1 >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
         }
       }
-      const uint32_t kS = st + TQ * BIAS_B + (QQ ? (wg & 1) : wg) * 2 * KV_B, vS = kS + KV_B;
+      const uint32_t kS = st + TQ * BIAS_B + (wg % RR) * 2 * KV_B, vS = kS + KV_B;
       fenceR(S);
       wgFence();
       if constexpr (K8) {
@@ -428,6 +428,18 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           continue;
         }
         flash90K<4, 3, OT, 1, 32, true><<<(unsigned)std::min(p.items, sms), L::THREADS, L::BYTES, STREAM>>>(p);
+        continue;
+      }
+    }
+    if constexpr ((D == 32 && R == 4 && NST == 3 && MB == 1) || (D == 64 && R == 2 && MB == 1)) {
+      // (two query tiles a block for these forms too - Protenix-2's gated 32-wide attention, chai-1's 64-wide: a stage 32 KB
+      // where it was 40, the same arithmetic. AF3_FL_QQ=0 for the rows-only arrangement)
+      static const bool qq2 = !(getenv("AF3_FL_QQ") && !atoi(getenv("AF3_FL_QQ")));
+      if (qq2) {
+        p.items = (int)((((size_t)n + BQ - 1) / BQ + 1) / 2 * ((r + R / 2 - 1) / (R / 2)) * heads);
+        static LF_TLS bool attrQ2 = false;
+        if (!attrQ2) { CK(cudaFuncSetAttribute((flash90K<R, NST, OT, MB, D, false, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); attrQ2 = true; }
+        flash90K<R, NST, OT, MB, D, false, true><<<(unsigned)std::min(p.items, sms * MB), L::THREADS, L::BYTES, STREAM>>>(p);
         continue;
       }
     }
