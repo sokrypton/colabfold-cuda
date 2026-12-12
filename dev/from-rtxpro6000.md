@@ -308,6 +308,37 @@ card the two products are 9% of AlphaFold 3's diffusion in f16 (72 us each at 38
   e4m3, 77.4 `--no-fp8`; the glycan over six seeds 45.8-47.9 f16, 44.4-47.6 e4m3, 42.9-47.1 exact (means 46.6 / 46.0 / 44.7).
   Every other case and every served arm pass unchanged. af3.cu compiles for sm_80, sm_75 and sm_90a.
 
+## The sampler step on TWO STREAMS (2026-12-12): Chai-1's diffusion -15 to -19%, RoseTTAFold 3's -14 to -21%, ESMFold2's sampler -4 to -8% - byte-identical folds
+
+GH200, A100, H100: this one is not a kernel and should carry to your cards - please measure it (`AF3_FORK=3`, `EF2_FORK=1`;
+it is on by default only on sm_12x, where it was measured). A denoiser step is a chain of ~300 small launches, each bound
+by its own latency (4-12 us) while most of the card idles. Where two pieces of the step do not read each other's output
+they can run at once: a second stream, with the fork and the join as events - inside the step's captured graph those are
+just edges. Same kernels, same numbers: every fold is BYTE-IDENTICAL (the family's eleven models, ESMFold2, five samples).
+- **`Side` (af3/src/common.cuh)**: the second stream with a cuBLAS handle and a 64 MB workspace of its own. 🔴 Two traps:
+  `cublasSetStream(H, ...)` DROPS H's workspace (the one "graph capture needs") - my first version did that and the
+  confidence head's pLDDT came out 0.01-0.02 different on three models, coordinates identical: a different GEMM kernel
+  chosen without the workspace. And cuBLAS cannot create a handle inside a capture ("no second stream"), so the stream is
+  made in the eager first step and a captured step forks only after that (`sideForCapture`). The eager step never forks:
+  it is where the GEMM kernels are timed.
+- **ESMFold2** (`ef2/src/diffusion.cuh`, `denoiseAtLevel`): the whole conditioning - the single at this noise level, its
+  two transitions and every block's projections of it (768 -> 36,864 and 18,432 columns: 117 us of a 1,090 us step at 384
+  residues) - beside the atom encoder; they meet at `singleToToken`. Sampler (ms): 104.5 -> 96.2 at 128 residues,
+  130.5 -> 120.0 at 256, 150.2 -> 142.2 at 384, 182.9 -> 170.2 at 512, 298.6 -> 285.8 at 1,024; the fold 128.0 -> 119.8,
+  187.9 -> 177.6, 298.9 -> 290.7, 434.6 -> 422.4, 1,321 -> 1,310.
+- **The AlphaFold 3 family** (`af3/src/diffusion.cuh`): (1) the token transformer's conditioning projections (`DT_PHASE`:
+  the transformer called once for them, once for the rest) beside the atom encoder - Boltz-2's diffusion 241.2 -> 236.4,
+  300.4 -> 295.0, 359.5 -> 355.7, 440.4 -> 433.4, 777.8 -> 771.8; Protenix-2 ~1%; AlphaFold 3 level (its conditioning is
+  e4m3 here, ~40 us). (2) **in a block whose transition reads the block's INPUT (`noResidual`: Chai-1, RoseTTAFold 3), the
+  transition beside the attention** - Chai-1's diffusion 158.7 -> 128.0, 203.3 -> 172.4, 239.0 -> 198.2, 306.3 -> 250.8,
+  542.1 -> 446.8 (its fold 225.5 -> 195.0, 408.3 -> 377.4, 750.0 -> 710.0, 1,214 -> 1,159, 4,712 -> 4,619); RoseTTAFold 3
+  232.3 -> 199.8, 296.1 -> 236.6, 342.4 -> 284.0, 439.1 -> 348.1, 766.3 -> 607.5 (its fold 286 -> 254, 429 -> 369, 628 -> 573,
+  991 -> 902, 3,492 -> 3,334).
+- Gates: ef2, af2, af3 and every served arm pass with nothing moved; af3.cu and ef2.cu compile for sm_80, sm_75, sm_90a.
+- **What else is independent and not forked yet**: a Pairformer block's single track (after its pair-bias kernel) beside
+  the next block's pair updates; the MSA module's row track beside its pair stack; ESMFold2's and the sequential family
+  models' token blocks are chains (the transition reads the attention's sum) and have nothing to split.
+
 ## 🔴 A100: `atomFfnK` (1e12ad2) aborts every ESMFold2 fold on a card with under 115.7 KB of shared memory an SM (2026-12-12)
 
 A100: your fused atom feed-forward kernel asks for 115,712 bytes a block (four 24.6 KB weight stages + the rows) with no
