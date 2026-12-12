@@ -1564,6 +1564,18 @@ inline bool flash2RWideKeys() {
 // 0.182 / 0.191 ms at 261 tokens, 0.294 / 0.318 at 330, level at 600, 4.343 / 4.245 at 1,000; AF2's MSA row attention
 // (512 rows, n keys) 0.280 / 0.293 at 261, 0.445 / 0.481 at 330, 0.928 / 0.999 at 600, 1.897 / 1.928 at 900, 1.193 / 1.134
 // at 700 (64 there)
+// The f16 P V accumulators (A16) where an SM holds FOUR blocks of the 48-key form (an A100's 164 KB). On an RTX PRO 6000
+// (sm_120, 100 KB an SM: two blocks either way) the form is the register squeeze without the blocks - Protenix-2 at 512
+// tokens, the kernel 0.79 -> 1.05 ms a call, 327 -> 435 ms of the fold - so it keeps the f32 accumulators there.
+inline bool flash2RA16() {
+  static const bool on = [] {
+    int dev = 0, perSm = 0; CK(cudaGetDevice(&dev));
+    CK(cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
+    const size_t block = std::max(2 * fa2Stage<32, 2, 48, 2, 2>(), (size_t)2 * 2 * 16 * 2 * (32 + 8) * 2);
+    return (size_t)perSm >= 4 * (block + 1024);
+  }();
+  return on;
+}
 inline bool flash2RWideKeysFor(int n) {
   if (!flash2RWideKeys()) return false;
   const int p64 = (n + 63) / 64 * 64, p48 = (n + 47) / 48 * 48;
@@ -2085,8 +2097,11 @@ inline bool flashGrid2RDirect(const half* qkvg, const half* bias, int stride, co
     // 2,048 33.9 / 31.9, 4,096 (256 rows) 15.8 / 14.8; relRMS from a float64 reference 6.0e-4 / 1.8e-3 at 256 to 3.7e-3 at 4,096
     // (the accumulator's rounding grows with the keys). Its order stays the default: the heads back to back (sw < 0) loses at 2,048
     if constexpr (!LF_ACC16) {
-      flashGrid2RRun<32, 2, 48, 2, 2, false, false, OT, true, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops);
-      return true;
+      static const bool a16 = getenv("AF3_A16") ? atoi(getenv("AF3_A16")) != 0 : flash2RA16();
+      if (a16) {
+        flashGrid2RRun<32, 2, 48, 2, 2, false, false, OT, true, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops);
+        return true;
+      }
     }
     if (flash2RWideKeysFor(n))
       flashGrid2RRun<32, 2, 64, 2, 2, false, false, OT, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops);
