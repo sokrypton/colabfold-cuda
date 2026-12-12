@@ -31,6 +31,16 @@ T90_DEVI void ldsm_x4_t(uint32_t (&r)[4], uint32_t a) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
 }
 T90_DEVI float silu(float a) { return a * sigm(a); }
+#if LF_TRI90
+T90_DEVI uint32_t h2_x16_to_e4m3x2(uint32_t hh) {         // (pack_h2 -> *16 -> e4m3x2 in 2 insns, bit-exact with __half2float -> *16 -> e4m3)
+  uint32_t h16;
+  const uint32_t c16 = 0x4c004c00u;                       // __half2(16.0, 16.0)
+  asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h16) : "r"(hh), "r"(c16));
+  uint16_t e;
+  asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e) : "r"(h16));
+  return (uint32_t)e;
+}
+#endif
 // one pair row's two channels at (row, col): bf16x2 or f32x2, and back
 template <bool ZB> T90_DEVI float2 ldPair2(const void* p, size_t i) {
   if constexpr (ZB) { uint32_t u = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const __nv_bfloat16*>(p) + i); return make_float2(bflo(u), bfhi(u)); }
@@ -228,9 +238,10 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90K(const __grid_constant__ TP
         fence_regs(a);
         __syncwarp();
         if (lane == 0 && j > 0) mbar_arrive(wEmpty + (w - 1) % T_NSLOT);
+        const float hinv = 0.5f * p.inv, hsi = 2.f * p.inv * p.inv;   // (p.inv is an exact power of 2: folded scales are bit-exact)
         float sl[32];
 #pragma unroll
-        for (int e = 0; e < 32; ++e) sl[e] = silu(a[e] * p.inv);
+        for (int e = 0; e < 32; ++e) sl[e] = a[e] * fmaf(hsi, tanhf_(a[e] * hinv), hsi);
         wgmma_wait0();
         fence_regs(b);
         __syncwarp();
@@ -239,15 +250,14 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90K(const __grid_constant__ TP
         // eight values of a 32-k step in ln_regs8's order - position 16 h + 4 q + i holds hidden channel 16 h + 8 (i >> 1) + 2 q + (i & 1),
         // and W2's k axis is packed the same (transW2e4K)
         uint32_t hf[2][4];
-        const float i4 = 4.f * p.inv;
 #pragma unroll
         for (int s = 0; s < 2; ++s) {
 #pragma unroll
           for (int h = 0; h < 2; ++h) {
             const int c0 = 4 * s + 2 * h, c1 = c0 + 1;
             auto e2 = [](float x, float y) { const __nv_fp8x2_e4m3 e(make_float2(x, y)); return (uint32_t)(*reinterpret_cast<const uint16_t*>(&e)); };
-            hf[s][2 * h] = e2(sl[4 * c0 + 0] * b[4 * c0 + 0] * i4, sl[4 * c0 + 1] * b[4 * c0 + 1] * i4) | (e2(sl[4 * c1 + 0] * b[4 * c1 + 0] * i4, sl[4 * c1 + 1] * b[4 * c1 + 1] * i4) << 16);
-            hf[s][2 * h + 1] = e2(sl[4 * c0 + 2] * b[4 * c0 + 2] * i4, sl[4 * c0 + 3] * b[4 * c0 + 3] * i4) | (e2(sl[4 * c1 + 2] * b[4 * c1 + 2] * i4, sl[4 * c1 + 3] * b[4 * c1 + 3] * i4) << 16);
+            hf[s][2 * h] = e2(sl[4 * c0 + 0] * b[4 * c0 + 0], sl[4 * c0 + 1] * b[4 * c0 + 1]) | (e2(sl[4 * c1 + 0] * b[4 * c1 + 0], sl[4 * c1 + 1] * b[4 * c1 + 1]) << 16);
+            hf[s][2 * h + 1] = e2(sl[4 * c0 + 2] * b[4 * c0 + 2], sl[4 * c0 + 3] * b[4 * c0 + 3]) | (e2(sl[4 * c1 + 2] * b[4 * c1 + 2], sl[4 * c1 + 3] * b[4 * c1 + 3]) << 16);
           }
         }
         mbar_wait(wFull + s2, ((w + 1) / T_NSLOT) & 1);
@@ -419,6 +429,7 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90SRK(const __grid_constant__ 
   float gm[8], bt[8];
 #pragma unroll
   for (int e = 0; e < 8; ++e) { gm[e] = sG[8 * lane + e]; bt[e] = sB[8 * lane + e]; }
+  const float hinv = 0.5f * p.inv, hsi = 2.f * p.inv * p.inv;   // (p.inv is an exact power of 2: folded scales are bit-exact)
   uint32_t w = 0;
   for (int t = 0; t < nIter; ++t) {
     const long long row0 = ((long long)blockIdx.x + (long long)t * gridDim.x) * T_BM;
@@ -442,31 +453,48 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90SRK(const __grid_constant__ 
         named_bar_sync(bar, 128);
       }
 #pragma unroll
-      for (int u = 0; u < 16; ++u) {
-        const uint4 x = raw[u];
-        const int trow = 64 * cw + 16 * wiw + u;
-        sts128(sR_u + (uint32_t)(lane >> 3) * 16384u + swz128((uint32_t)trow, (uint32_t)((lane & 7) * 16)), x);
-        float v[8] = {bflo(x.x), bfhi(x.x), bflo(x.y), bfhi(x.y), bflo(x.z), bfhi(x.z), bflo(x.w), bfhi(x.w)};
-        float s = 0.f;
+      for (int u4 = 0; u4 < 16; u4 += 4) {                // 4 rows together: hides shfl_xor + rsqrtf latency; f16x2 -> e4m3x2 in 2 insns
+        float v[4][8], s[4];
 #pragma unroll
-        for (int e = 0; e < 8; ++e) s += v[e];
+        for (int k = 0; k < 4; ++k) {
+          const uint4 x = raw[u4 + k];
+          const int trow = 64 * cw + 16 * wiw + u4 + k;
+          sts128(sR_u + (uint32_t)(lane >> 3) * 16384u + swz128((uint32_t)trow, (uint32_t)((lane & 7) * 16)), x);
+          v[k][0] = bflo(x.x); v[k][1] = bfhi(x.x); v[k][2] = bflo(x.y); v[k][3] = bfhi(x.y);
+          v[k][4] = bflo(x.z); v[k][5] = bfhi(x.z); v[k][6] = bflo(x.w); v[k][7] = bfhi(x.w);
+          s[k] = (v[k][0] + v[k][1]) + (v[k][2] + v[k][3]) + (v[k][4] + v[k][5]) + (v[k][6] + v[k][7]);
+        }
 #pragma unroll
-        for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
-        const float mean = s * (1.f / CZ);
-        float ss = 0.f;
+        for (int o = 16; o; o >>= 1) {
 #pragma unroll
-        for (int e = 0; e < 8; ++e) { const float d = v[e] - mean; ss = fmaf(d, d, ss); }
+          for (int k = 0; k < 4; ++k) s[k] += __shfl_xor_sync(0xffffffffu, s[k], o);
+        }
+        float mean[4], ss[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-        for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
-        const float r = rsqrtf_(ss * (1.f / CZ) + p.eps);
-        uint4 h;
-        h.x = pack_h2(fmaf((v[0] - mean) * r, gm[0], bt[0]), fmaf((v[1] - mean) * r, gm[1], bt[1]));
-        h.y = pack_h2(fmaf((v[2] - mean) * r, gm[2], bt[2]), fmaf((v[3] - mean) * r, gm[3], bt[3]));
-        h.z = pack_h2(fmaf((v[4] - mean) * r, gm[4], bt[4]), fmaf((v[5] - mean) * r, gm[5], bt[5]));
-        h.w = pack_h2(fmaf((v[6] - mean) * r, gm[6], bt[6]), fmaf((v[7] - mean) * r, gm[7], bt[7]));
-        auto e2 = [](uint32_t hh) { const __nv_fp8x2_e4m3 e(make_float2(16.f * __half2float(*reinterpret_cast<const half*>(&hh)), 16.f * __half2float(reinterpret_cast<const half*>(&hh)[1]))); return (uint32_t)(*reinterpret_cast<const uint16_t*>(&e)); };
-        const uint32_t lo8 = e2(h.x) | (e2(h.y) << 16), hi8 = e2(h.z) | (e2(h.w) << 16);
-        asm volatile("st.shared.v2.b32 [%0], {%1,%2};\n" :: "r"(sX_u + (uint32_t)(lane >> 4) * 16384u + swz128((uint32_t)trow, (uint32_t)(((lane & 15) >> 1) * 16)) + (uint32_t)((lane & 1) * 8)), "r"(lo8), "r"(hi8) : "memory");
+        for (int k = 0; k < 4; ++k) {
+          mean[k] = s[k] * (1.f / CZ);
+#pragma unroll
+          for (int e = 0; e < 8; ++e) { const float d = v[k][e] - mean[k]; ss[k] = fmaf(d, d, ss[k]); }
+        }
+#pragma unroll
+        for (int o = 16; o; o >>= 1) {
+#pragma unroll
+          for (int k = 0; k < 4; ++k) ss[k] += __shfl_xor_sync(0xffffffffu, ss[k], o);
+        }
+        float r[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) r[k] = rsqrtf_(ss[k] * (1.f / CZ) + p.eps);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          const int trow = 64 * cw + 16 * wiw + u4 + k;
+          const uint32_t h0 = pack_h2(fmaf((v[k][0] - mean[k]) * r[k], gm[0], bt[0]), fmaf((v[k][1] - mean[k]) * r[k], gm[1], bt[1]));
+          const uint32_t h1 = pack_h2(fmaf((v[k][2] - mean[k]) * r[k], gm[2], bt[2]), fmaf((v[k][3] - mean[k]) * r[k], gm[3], bt[3]));
+          const uint32_t h2 = pack_h2(fmaf((v[k][4] - mean[k]) * r[k], gm[4], bt[4]), fmaf((v[k][5] - mean[k]) * r[k], gm[5], bt[5]));
+          const uint32_t h3 = pack_h2(fmaf((v[k][6] - mean[k]) * r[k], gm[6], bt[6]), fmaf((v[k][7] - mean[k]) * r[k], gm[7], bt[7]));
+          const uint32_t lo8 = h2_x16_to_e4m3x2(h0) | (h2_x16_to_e4m3x2(h1) << 16);
+          const uint32_t hi8 = h2_x16_to_e4m3x2(h2) | (h2_x16_to_e4m3x2(h3) << 16);
+          asm volatile("st.shared.v2.b32 [%0], {%1,%2};\n" :: "r"(sX_u + (uint32_t)(lane >> 4) * 16384u + swz128((uint32_t)trow, (uint32_t)(((lane & 15) >> 1) * 16)) + (uint32_t)((lane & 1) * 8)), "r"(lo8), "r"(hi8) : "memory");
+        }
       }
     }
     fence_proxy_async();
@@ -495,21 +523,20 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90SRK(const __grid_constant__ 
       if (lane == 0 && j > 0) mbar_arrive(wEmpty + (w - 1) % T_NSLOT_SR);
       float sl[32];
 #pragma unroll
-      for (int e = 0; e < 32; ++e) sl[e] = silu(a[e] * p.inv);
+      for (int e = 0; e < 32; ++e) sl[e] = a[e] * fmaf(hsi, tanhf_(a[e] * hinv), hsi);
       wgmma_wait0();
       fence_regs(b);
       __syncwarp();
       if (lane == 0) mbar_arrive(wEmpty + s1);
       uint32_t hf[2][4];
-      const float i4 = 4.f * p.inv;
 #pragma unroll
       for (int s = 0; s < 2; ++s) {
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
           const int c0 = 4 * s + 2 * h, c1 = c0 + 1;
           auto e2 = [](float x, float y) { const __nv_fp8x2_e4m3 e(make_float2(x, y)); return (uint32_t)(*reinterpret_cast<const uint16_t*>(&e)); };
-          hf[s][2 * h] = e2(sl[4 * c0 + 0] * b[4 * c0 + 0] * i4, sl[4 * c0 + 1] * b[4 * c0 + 1] * i4) | (e2(sl[4 * c1 + 0] * b[4 * c1 + 0] * i4, sl[4 * c1 + 1] * b[4 * c1 + 1] * i4) << 16);
-          hf[s][2 * h + 1] = e2(sl[4 * c0 + 2] * b[4 * c0 + 2] * i4, sl[4 * c0 + 3] * b[4 * c0 + 3] * i4) | (e2(sl[4 * c1 + 2] * b[4 * c1 + 2] * i4, sl[4 * c1 + 3] * b[4 * c1 + 3] * i4) << 16);
+          hf[s][2 * h] = e2(sl[4 * c0 + 0] * b[4 * c0 + 0], sl[4 * c0 + 1] * b[4 * c0 + 1]) | (e2(sl[4 * c1 + 0] * b[4 * c1 + 0], sl[4 * c1 + 1] * b[4 * c1 + 1]) << 16);
+          hf[s][2 * h + 1] = e2(sl[4 * c0 + 2] * b[4 * c0 + 2], sl[4 * c0 + 3] * b[4 * c0 + 3]) | (e2(sl[4 * c1 + 2] * b[4 * c1 + 2], sl[4 * c1 + 3] * b[4 * c1 + 3]) << 16);
         }
       }
       mbar_wait(wFull + s2, ((w + 1) / T_NSLOT_SR) & 1);

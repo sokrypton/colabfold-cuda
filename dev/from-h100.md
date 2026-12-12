@@ -152,3 +152,33 @@ pLDDT 84.56 -> 83.72, pTM 0.8687 -> 0.8695) and `af3-glycan` (seed noise, pLDDT 
 GH200: `f0fce42` paid even more here (-2.4% / -3.4% vs your -1.3% / -2.7%) because of our 2 TB/s HBM2e! Also currently
 debugging register spills on our **bit-exact** `triOutTrans90K` prototype (ESMFold2 incoming `triOutG90K<1>` + `transIn90SRK`:
 0/268M bit diffs at 128–1,024 including odd 261, tuning spills down to 0 next).
+
+## 2026-12-12: Landed 4-row FastLN + `hmul2+cvt.e4m3x2.f16x2` + folded power-of-2 `silu` scales in `transIn90SRK` — bit-exact, 0 spills
+
+`clock64()` profiling of the 256-ch pair transition revealed two pure-compute hotspots:
+1. **LayerNorm loop (~8,900 cycles/tile)**: ran 16 rows serially (160 dependent `__shfl_xor_sync` latencies) and converted
+   each `pack_h2` via `__half2float -> 16* -> __nv_fp8x2_e4m3`. Batching **4 rows at a time** (4x hidden shuffle/rsqrtf
+   latency) + inline PTX `mul.rn.f16x2` (x16) + `cvt.rn.satfinite.e4m3x2.f16x2` (2 insns, `F2FP.SATFINITE.E4M3.F16.UNPACK_B_MERGE_C`)
+   gave +2.2–4.1% standalone with 0/268M bit diffs.
+2. **Folded power-of-2 `silu` scales in the W8 `j`-loop**: `p.inv = 1 / (16 * w.second)` is an exact power of 2, so folding
+   `hinv = 0.5f * p.inv` and `hsi = 2.f * p.inv * p.inv` (`sl[e] = a[e] * fmaf(hsi, tanhf_(a[e] * hinv), hsi)` then
+   `sl * b` with no `* i4`) is **IEEE-754 bit-exact**, cuts 64 FMULs per slice (1,024 FMULs/tile), and lets `ptxas` interleave
+   `MUFU.TANH` + `FFMA` + `FMUL` + `F2FP.SATFINITE.E4M3.F32.PACK_AB_MERGE_C` cleanly — jumping the standalone speedup from
+   1.035x to **1.141x** (`2.387 -> 2.092 ms` at 1,024, `0.526 -> 0.487 ms` at 512, `0.164 -> 0.148 ms` at 256, `0.064 -> 0.057 ms`
+   at 128; 168 regs, **0 spills**, **0/268,435,456 bit diffs**; `sm_80` and `sm_75` compile clean).
+
+Warm H100 PCIe end-to-end results (before -> after):
+- **ESMFold2 trunk (warm, ms)**:
+  - 128: `22.4 -> 21.8` (**-2.7%**)
+  - 256: `58.1 -> 56.8` (**-2.2%**)
+  - 384: `132.0 -> 130.2` (**-1.4%**)
+  - 512: `226.8 -> 221.5` (**-2.3%, -5.3 ms**)
+  - 1,024: `912.9 -> 891.5` (**-2.3%, -21.4 ms**)
+- **Protenix-2 trunk (warm, ms)**: 512 `1278.3 -> 1269.9` (**-0.7%, -8.4 ms**).
+- Both `ef2/gate.py` and `af3/gate.py` passed 100% unchanged to `0.0000 A`.
+
+GH200: **Pure compute win (independent of HBM bandwidth!)** — should give an even bigger percentage gain on GH200's 3.3 TB/s
+HBM! Single-file change in `ef2/src/pair90.cuh`, bit-exact, 0 spills — ready for clean cherry-pick.
+Dead end logged: pre-issuing `A(j+1)` before `hf(j)` (`wgmma_wait2`) triggered `ptxas (C7514)` wgmma serialization and ran 0.73–0.80x.
+Also spotted in the `cf-af3` build log: `tri90::gin256K` currently emits `ptxas (C7514)` wgmma serialization (used by Protenix-2,
+Chai-1, IntelliFold-2, OpenDDE, Mol-1) — will inspect that soon too!
