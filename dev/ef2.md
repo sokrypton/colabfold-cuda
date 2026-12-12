@@ -1086,3 +1086,20 @@ level at 1,024 (201.8). 5CAJ over six seeds 0.06 A from the f16 projection (one 
 pair 75.88 / 76.12 for 75.93 / 76.19, the real pair 94.56; the gate passes unmoved. `EF2_ATTOUT8=0` for f16. The sampler's
 8-bit products now stand at: attention output, widening (from 384), down projection; the q/k/v/gate projection and the
 per-step conditioning stay f16.
+
+## The two-barnase pair is retired as a probe; the triangle input is e4m3 again (2026-12-12)
+
+The user's ruling: a case that does not work to begin with is not a benchmark. 1BRS A:B (two barnase chains, pLDDT 77) had
+decided one default - the s8 triangle input over the e4m3 one, for 2.4 points on that fold. On targets that fold:
+
+| | s8 input | e4m3 input |
+|---|---|---|
+| 5CAJ, six seeds, against `--no-fp8` | 0.12 A, pLDDT -0.03 | 0.11 A, pLDDT -0.36 |
+| barnase-barstar (1BRS A:D), four seeds; exact 94.43 | 94.56-94.57 | 94.49-94.50 |
+| gate: 6mrr / 1qys / 5caj / 1brs-complex / 6mrr-gol-sep3 pLDDT | 77.29 / 84.24 / 90.86 / 94.55 / 80.16 | 77.30 / 84.02 / 90.54 / 94.49 / 79.70 |
+| trunk, 128 / 256 / 512 / 1,024 residues | 11.3 / 36.9 / 144.6 / 608.6 ms | 9.9 / 33.9 / 131.8 / 584.2 ms |
+
+At most 0.46 of pLDDT on a working case, every RMSD where it was, and 9-12% of the trunk to 512 residues (4% at 1,024). e4m3
+is the default again (`EF2_TRI_I8=1` for s8); the gate's `5caj` is re-recorded for it (90.86 -> 90.54, RMSD 1.907 -> 1.837).
+With the sampler's three FP8 products that is the whole of ESMFold2's 8-bit cost: under half a point on every case here.
+Every A:B figure quoted earlier in this file stands as measured and decides nothing.
