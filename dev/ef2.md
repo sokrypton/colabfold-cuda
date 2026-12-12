@@ -1148,3 +1148,11 @@ ligand bonds over eight seeds: 0.0506 A both f16, 0.0494 wOut e4m3, 0.0645 both 
 three seeds 0.02 A from f16 conditioning and as far from `--no-fp8` (0.12-0.15 A). The sampler 126.6 -> 125.7 ms at 512
 residues, 187.3 -> 185.7 at 1,024, level at 128 and 261 (the fork already runs the conditioning beside the atom
 encoder). `EF2_COND8=0` neither, `=1` both, `=2` this. The gate passes unmoved.
+
+**What a job costs on the wall beyond its printed stages (2026-12-12).** Thirteen different 261-residue jobs in a batch
+against three: AlphaFold 3 341 ms a job for 338.5 printed (nothing hidden), Boltz-2 414 for 401.5, ESMFold2 169 for
+155.3. ESMFold2's 14 ms, by temporary timers: 9.0 ms between one job's last line and the next job's language model -
+the batch driver's featurising, loading and writing, which is cpp/featurise/standalone.h (the shared submodule; not
+touched here) - 4.0 ms between the trunk and the sampler (the frees of z_init and its rows, the contacts' distogram,
+`makeDenoiser`), 0.8 before the trunk. Featurising job k + 1 while job k folds would take most of the 9 ms (5% of an
+ESMFold2 job in a batch or behind a server) on every card: a change for colabfold-cpp, noted for whoever owns it.

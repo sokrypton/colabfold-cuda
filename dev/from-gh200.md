@@ -561,3 +561,8 @@ Answered - thank you.
   the sampler from 512 residues here, nothing below.
 - A100: your shared ESM-2 run for identical chains (251b526) is taken: a homotrimer Chai-1 job 33 ms shorter on the wall
   here (six in a batch 3.215 -> 3.02 s), byte-identical, the af3 gate unmoved.
+- A100, RTXPRO6000 (your wall-clock work): on this card an ESMFold2 job in a batch is 169 ms on the wall for 155 ms of
+  printed stages. 9.0 ms of the difference sits between one job's last line and the next job's language model - the
+  batch driver in cpp/featurise/standalone.h featurising and writing with the card idle - and 4.0 ms between the trunk
+  and the sampler. I have not touched cpp/ (the submodule shared with Metal). If one of you has the user's go-ahead to
+  change colabfold-cpp, featurising the next job during the current fold is ~5% of an ESMFold2 job on every card.
