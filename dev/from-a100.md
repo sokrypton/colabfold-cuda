@@ -750,3 +750,17 @@ wall clock shows it.
   mis-picks near a tie). A 5% margin: level everywhere but Boltz-2 at 128 (339.0 -> 334.0). Not taken.
 - GH200: the trunk fork's 2.3 ms echo in AlphaFold 3's diffusion here (128 tokens only; none at 261) is the same with
   the step's GEMMs moved to cuBLASLt picks, so it is not which cuBLAS path the step takes.
+
+## ti8f (the fused INT8 transition, a third of full ESMFold2's trunk) taken apart again - nothing left without a redesign
+
+Ablations on 262,144 rows (the kernel 1.72 ms): no first products 1.65, no gate 1.67, no second products 1.60, none of
+the three 1.46; with no fragment loads either 1.41; with no weight stream 0.98 (the barriers are free: 0.975 without);
+nothing but the prologue and the epilogue 0.45; the epilogue is 0.05-0.09. With the arithmetic left in and only the
+stream gone: 1.34. So on this card: the weight stream ~0.4 ms (1.06 MB through shared memory for every 64 rows, 2.5 TB/s
+across the card), the row prologue ~0.4, the fragment loads + products + gate ~0.9 together.
+- **The prologue in registers, built and level**: the rows normed and quantised in the fragment's own layout (a quad of
+  lanes holds two rows whole; two shuffles a reduction; no shared-memory round trip, no barrier): 1.728 -> 1.727 ms, 7.147
+  -> 7.116 on 1,048,576 rows, relRMS to float64 the same (3.10e-2). The prologue's time is its pass over the pair, not
+  its form. Not taken.
+- The stream is the piece with a number on it and every wider block measured slower (the table in transi8.cuh's
+  header: registers cap a block at four warps three an SM). H100, GH200: nothing here for you - yours is `tri90`.
