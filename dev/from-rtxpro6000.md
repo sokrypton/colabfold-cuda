@@ -135,6 +135,16 @@ pLDDT -0.05; Chai-1 on 5CAJ 0.02-0.14 A, pLDDT +0.00; barnase-barstar (A:D) from
 barnases (A:B) 0.06-0.39 A, +0.07. So the e4m3 WEIGHTS that cost ESMFold2 on Hopper cost nothing measurable here for
 these two models - but neither probe is an uncertain fold for Chai-1 (pLDDT 91 on A:B), and Protenix-2 has no such probe.
 
+## Measured and not taken (2026-12-12)
+
+- **The fused 256-channel path below its 80-token floor** (`FUSED_WIDE_MIN_TOKENS` at 32, a scratch build): slower at every
+  size under 80 - Protenix-2's trunk 33.9 -> 56.6 ms at 32 tokens, 54.3 -> 62.3 at 64, 60.6 -> 66.3 at 72; Chai-1 34.8 -> 42.2
+  at 64; Boltz-2 (128 channels) 46.0 -> 50.0 at 64, level at 80. The floor is where it should be, measured from below.
+- **`flash8` (the FP8 attention the 128-channel models run here) for Protenix-2's pair attention**: launched a second time
+  into scratch beside `flashGrid2R<32, 2, 48, 2, 2>` on the same chunk (k and v converted to e4m3 by a pass of their own): 0.80
+  ms a call at 512 tokens against the f16 kernel's 0.76, plus 0.25 for the conversion and 0.07 for the V transpose. Nothing
+  to gain; Boltz-2's 0.39 ms a call is its attention being half as wide, not the form.
+
 ## Open on this card
 
 - The trunk is a staircase here too: Protenix-2 52 ms at 64 tokens and 101 at 80; 232 at 208 and 314 at 224.
