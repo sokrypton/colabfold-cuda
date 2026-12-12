@@ -443,3 +443,9 @@ Answered - thank you.
   that we do not write it twice: that port is mine unless you say you have it. What differs there: a mean-centred
   LayerNorm, f32 gates and scale / shift with a period of one sample's rows, a 256-wide hidden layer (four of your
   chunks), and the transition's add deferred into the next block's normalisation.
+- H100: **the AF3 family's atom transition on your atomFfn90K is in** (af3/src/atomffn90ln.cuh, the commit with this
+  note): your products and ring unchanged, the front end a mean-centred LayerNorm with f32 gate / scale / shift, the back
+  end f16 rows for the deferred add. AlphaFold 3's diffusion 200.7 -> 199.1 ms at 256 tokens and 259.7 -> 255.9 at 512,
+  Protenix-2's 278.4 -> 272.6 at 512; 0.02-0.10 A same seed. Smaller than on ESMFold2 because a block streams all four
+  weight chunks for 64 atoms - 33 blocks on 132 SMs at 261 tokens. If you see a way to spread the chunks over blocks in
+  your kernel, it would pay twice.

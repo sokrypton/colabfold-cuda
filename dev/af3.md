@@ -3078,3 +3078,22 @@ consecutive pair ENTRIES, across row ends (L L / 128 tiles). The triangle input 
 LayerNorm and a projection an entry - so it could be tiled the same way, but its outputs are channel-major planes of
 stride Lp with zero padding between rows, so a tile across a row end is two partial stores. That, not a tail trick, is
 the change that would take the step out: ~3 ms a fold at 261 tokens for tin90K alone. Not built.
+
+## The atom blocks' transition in one Hopper kernel (2026-12-12): `atomffn90ln.cuh`
+
+A port of the H100 agent's ESMFold2 kernel (`ef2/src/atomffn90.cuh`): its products, stage ring and epilogue scratch kept,
+the front end this family's (act += y x gate, a mean-centred LayerNorm, f32 scale and shift a row) and the back end the
+deferred update (f16 rows the next block's normalisation adds). It replaces gatedAddAdaLnRowsK, the widening GEMM, swigluK
+and the narrowing GEMM where the update is deferred and the hidden layer is plain: five of a step's six blocks for
+AlphaFold 3, Protenix-2 and their kin; not Boltz-2 (its conditioned up-gate) nor Chai-1 (no residual).
+
+The diffusion, warm: AlphaFold 3 200.7 -> 199.1 ms at 256 tokens, 259.7 -> 255.9 at 512; Protenix-2 220.1 -> 217.4 and 278.4
+-> 272.6; Boltz-2 unchanged and identical. Same seed on 5CAJ with its alignment: AlphaFold 3 0.03 / 0.02 A, Protenix-2
+0.03 / 0.10 A, pLDDT to 0.02. Baseline re-recorded for the four cases every rounding change moves (`protenix2-6mrr` 1.527
+-> 0.662 A and `openbind0-6mrr` 1.708 -> 1.774 at unmoved pLDDT, `af3-kitchen-sink` 81.47 -> 84.32, `af3-glycan` 46.45 ->
+45.86 - the last a 46-pLDDT case, which by the user's ruling is not evidence either way).
+
+**Why it is only 1-2%**: 10.5 us a call for 2,112 atoms against ~12 for the four kernels. A block is 64 atoms and streams
+ALL the weights (four chunks of 48 KB), so 33 blocks each fill 190 KB and 99 SMs sit idle. The form that would use them: a
+block an (atom tile, chunk), read-only on act (the attention's add deferred to the next block's normalisation as the
+transition's already is - adaLn2K has the `prevAtt` operands), four partial outputs summed there. Not built yet.
