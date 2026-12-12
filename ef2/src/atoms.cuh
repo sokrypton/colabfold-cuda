@@ -120,7 +120,8 @@ __global__ void siluK(const float* __restrict__ x, TY* __restrict__ y, size_t n)
   }
 }
 // rms(x) * (1 + mod[scale]) + mod[shift], a warp a row (C = 128); optionally fuses x += dMod[gateWhich] * d first
-template <class TY = float>
+// MH: mod / dMod stored as f16 (half the 79 MB at 512 residues -> fits in L2); DH: d stored as f16 (ltGemm yHalf)
+template <class TY = float, bool MH = false, bool DH = false>
 __global__ void rmsModulateK(float* __restrict__ x, const float* __restrict__ mod, TY* __restrict__ y,
                              int rows, int C, int shift, int scale,
                              const float* __restrict__ d = nullptr, int gateWhich = 0,
@@ -129,6 +130,42 @@ __global__ void rmsModulateK(float* __restrict__ x, const float* __restrict__ mo
   if (row >= rows) return;
   float* xr = x + (size_t)row * C;
   TY* yr = y + (size_t)row * C;
+  if constexpr (MH || DH) {
+    if (C == 128) {
+      auto ld4h = [](const half* p, int idx) -> float4 {
+        const uint2 u = __ldg(reinterpret_cast<const uint2*>(p) + idx);
+        const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&u.x)), b = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
+        return make_float4(a.x, a.y, b.x, b.y);
+      };
+      float4 v = __ldg(reinterpret_cast<const float4*>(xr) + lane);
+      if (d) {
+        const float4 dv = DH ? ld4h(reinterpret_cast<const half*>(d) + (size_t)row * 128, lane)
+                             : __ldg(reinterpret_cast<const float4*>(d + (size_t)row * 128) + lane);
+        const float* dmBase = dMod ? dMod : mod;
+        const float4 gv = MH ? ld4h(reinterpret_cast<const half*>(dmBase) + (size_t)row * 6 * 128 + gateWhich * 128, lane)
+                             : __ldg(reinterpret_cast<const float4*>(dmBase + (size_t)row * 6 * 128 + gateWhich * 128) + lane);
+        v.x += gv.x * dv.x; v.y += gv.y * dv.y; v.z += gv.z * dv.z; v.w += gv.w * dv.w;
+        reinterpret_cast<float4*>(xr)[lane] = v;
+      }
+      float s = (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
+      #pragma unroll
+      for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+      float inv = rsqrtf(s * (1.f / 128.f) + RMS_EPS);
+      const float4 sc = MH ? ld4h(reinterpret_cast<const half*>(mod) + (size_t)row * 6 * 128 + scale * 128, lane)
+                           : __ldg(reinterpret_cast<const float4*>(mod + (size_t)row * 6 * 128 + scale * 128) + lane);
+      const float4 sh = MH ? ld4h(reinterpret_cast<const half*>(mod) + (size_t)row * 6 * 128 + shift * 128, lane)
+                           : __ldg(reinterpret_cast<const float4*>(mod + (size_t)row * 6 * 128 + shift * 128) + lane);
+      if constexpr (std::is_same_v<TY, half>) {
+        __half2 h0 = __floats2half2_rn(v.x * inv * (1.f + sc.x) + sh.x, v.y * inv * (1.f + sc.y) + sh.y);
+        __half2 h1 = __floats2half2_rn(v.z * inv * (1.f + sc.z) + sh.z, v.w * inv * (1.f + sc.w) + sh.w);
+        reinterpret_cast<uint2*>(yr)[lane] = make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
+      } else {
+        reinterpret_cast<float4*>(yr)[lane] = make_float4(v.x * inv * (1.f + sc.x) + sh.x, v.y * inv * (1.f + sc.y) + sh.y,
+                                                          v.z * inv * (1.f + sc.z) + sh.z, v.w * inv * (1.f + sc.w) + sh.w);
+      }
+      return;
+    }
+  }
   const float* m = mod + (size_t)row * 6 * C;
   const float* dm = (dMod ? dMod : mod) + (size_t)row * 6 * C;
   const float* dr = d ? d + (size_t)row * C : nullptr;
@@ -616,8 +653,27 @@ __global__ void gateLiveK(const float* __restrict__ ctx, const float* __restrict
   if constexpr (std::is_same_v<TY, half>) out[t] = __float2half(val);
   else out[t] = val;
 }
+template <bool MH = false, bool DH = false>
 __global__ void gatedAddK(float* __restrict__ x, const float* __restrict__ mod, const float* __restrict__ d, int A, int C, int which) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if constexpr (MH || DH) {
+    int c4 = C >> 2;
+    size_t n4 = (size_t)A * c4;
+    if (t >= n4) return;
+    size_t a = (c4 == 32) ? (t >> 5) : (t / (size_t)c4);
+    int c = (c4 == 32) ? (int)(t & 31) : (int)(t % (size_t)c4);
+    auto ld4h = [](const half* p, size_t idx) -> float4 {
+      const uint2 u = __ldg(reinterpret_cast<const uint2*>(p) + idx);
+      const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&u.x)), f1 = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
+      return make_float4(f0.x, f0.y, f1.x, f1.y);
+    };
+    float4 xv = reinterpret_cast<const float4*>(x)[t];
+    float4 dv = DH ? ld4h(reinterpret_cast<const half*>(d), t) : __ldg(reinterpret_cast<const float4*>(d) + t);
+    float4 mv = MH ? ld4h(reinterpret_cast<const half*>(mod) + a * 6 * C + which * C, c)
+                   : __ldg(reinterpret_cast<const float4*>(mod + a * 6 * C + which * C) + c);
+    reinterpret_cast<float4*>(x)[t] = make_float4(xv.x + mv.x * dv.x, xv.y + mv.y * dv.y, xv.z + mv.z * dv.z, xv.w + mv.w * dv.w);
+    return;
+  }
   if ((C & 3) == 0 && (((uintptr_t)x | (uintptr_t)mod | (uintptr_t)d) & 15) == 0) {
     int c4 = C >> 2;
     size_t n4 = (size_t)A * c4;
@@ -642,12 +698,14 @@ struct AtomCtx { int A, C, heads, hidden; const float* mask; const int* rank; co
 
 inline void swaBlock(const AtomCtx& a, float* x, const float* cond, const std::string& B, int halfWindow,
                      const float* preMod = nullptr, const float* preSilu = nullptr,
-                     const float* prevMod = nullptr, bool fuseOut = false, bool zeroCtx = true) {
+                     const float* prevMod = nullptr, bool fuseOut = false, bool zeroCtx = true, bool modHalf = false) {
   size_t A = a.A; int C = a.C;
   size_t acVec = (C & 3) == 0 ? A * (size_t)(C >> 2) : A * C;
   const float* mod = preMod;
   float* att = scratch<float>("atom.att", A * C);
   if (GEMM16) {
+    const bool mH = modHalf && mod && C == 128;
+    const bool dH = mH && (a.hidden & 7) == 0;
     if (!mod) {
       half* sch = scratch<half>("atom.siluh", A * C);
       siluK<half><<<blocks(acVec), 256, 0, STREAM>>>(cond, sch, A * C);
@@ -656,8 +714,15 @@ inline void swaBlock(const AtomCtx& a, float* x, const float* cond, const std::s
       mod = modBuf;
     }
     half* xmh = scratch<half>("atom.xmh", A * C);
-    rmsModulateK<half><<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(x, mod, xmh, (int)A, C, 0, 1,
-                                                                    prevMod ? att : nullptr, 5, prevMod);
+    if (dH)
+      rmsModulateK<half, true, true><<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(x, mod, xmh, (int)A, C, 0, 1,
+                                                                                   prevMod ? att : nullptr, 5, prevMod);
+    else if (mH)
+      rmsModulateK<half, true, false><<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(x, mod, xmh, (int)A, C, 0, 1,
+                                                                                    prevMod ? att : nullptr, 5, prevMod);
+    else
+      rmsModulateK<half><<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(x, mod, xmh, (int)A, C, 0, 1,
+                                                                      prevMod ? att : nullptr, 5, prevMod);
     std::string wqkvg = concatColumns("f/" + B + "qkvg~", C, {{"f/" + B + "qkv", 3 * C, false},
                                                               {"f/" + B + "attnGate", C, false}});
     float* qkvg = scratch<float>("atom.qkv", A * 4 * C);
@@ -698,20 +763,34 @@ inline void swaBlock(const AtomCtx& a, float* x, const float* cond, const std::s
             qkvg, a.valid, a.nValid, ctx, C, hw, 1.f / sqrtf(32.f), 4 * C);
       gateLiveK<half><<<blocks(acVec), 256, 0, STREAM>>>(ctx, qkvg + 3 * C, a.mask, ctxh, A, C, 4 * C);
     }
-    gemmHPre(ctxh, Fh(B + "attnOut"), att, A, C, C);
-    rmsModulateK<half><<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(x, mod, xmh, (int)A, C, 3, 4, att, 2);
+    if (dH) {
+      ltGemm(ctxh, Fh(B + "attnOut"), att, true, A, C, C, nullptr, false, 0.f);
+      rmsModulateK<half, true, true><<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(x, mod, xmh, (int)A, C, 3, 4, att, 2);
+    } else {
+      gemmHPre(ctxh, Fh(B + "attnOut"), att, A, C, C);
+      if (mH) rmsModulateK<half, true, false><<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(x, mod, xmh, (int)A, C, 3, 4, att, 2);
+      else rmsModulateK<half><<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(x, mod, xmh, (int)A, C, 3, 4, att, 2);
+    }
     float* h = scratch<float>("atom.h", A * 2 * a.hidden);
     half* gh = scratch<half>("atom.gh", A * a.hidden);
     if ((a.hidden & 7) == 0 && (C & 7) == 0) {        // (f16 from the GEMM, as the token blocks' widening: diffusion.cuh)
       half* hh = reinterpret_cast<half*>(h);
       ltGemm(xmh, Fh(B + "ffnUp"), hh, true, A, C, 2 * a.hidden, nullptr, false, 0.f);
-      swigluRowsHK<<<blocks(A * (size_t)(a.hidden >> 2)), 256, 0, STREAM>>>(hh, gh, A, a.hidden);
+      swigluRowsH8K<<<blocks(A * (size_t)(a.hidden >> 3)), 256, 0, STREAM>>>(hh, gh, A, a.hidden);
     } else {
       gemmHPre(xmh, Fh(B + "ffnUp"), h, A, C, 2 * a.hidden);
       swigluK<half><<<blocks((a.hidden & 3) == 0 ? A * (size_t)(a.hidden >> 2) : A * a.hidden), 256, 0, STREAM>>>(h, gh, A, a.hidden);
     }
-    gemmHPre(gh, Fh(B + "ffnDown"), att, A, a.hidden, C);
-    if (!fuseOut) gatedAddK<<<blocks(acVec), 256, 0, STREAM>>>(x, mod, att, (int)A, C, 5);
+    if (dH) {
+      ltGemm(gh, Fh(B + "ffnDown"), att, true, A, a.hidden, C, nullptr, false, 0.f);
+      if (!fuseOut) gatedAddK<true, true><<<blocks(acVec), 256, 0, STREAM>>>(x, mod, att, (int)A, C, 5);
+    } else {
+      gemmHPre(gh, Fh(B + "ffnDown"), att, A, a.hidden, C);
+      if (!fuseOut) {
+        if (mH) gatedAddK<true, false><<<blocks(acVec), 256, 0, STREAM>>>(x, mod, att, (int)A, C, 5);
+        else gatedAddK<<<blocks(acVec), 256, 0, STREAM>>>(x, mod, att, (int)A, C, 5);
+      }
+    }
     return;
   }
   if (!mod) {
@@ -747,7 +826,7 @@ inline void swaBlock(const AtomCtx& a, float* x, const float* cond, const std::s
   if (!fuseOut) gatedAddK<<<blocks(acVec), 256, 0, STREAM>>>(x, mod, att, (int)A, C, 5);
 }
 inline void swaStack(const AtomCtx& a, float* x, const float* cond, const std::string& prefix, int blocksN, int halfWindow,
-                     const float* preModStack = nullptr) {
+                     const float* preModStack = nullptr, bool modHalf = false) {
   const float* sc = nullptr;
   if (!preModStack && blocksN > 0) {
     size_t A = a.A; int C = a.C;
@@ -758,11 +837,16 @@ inline void swaStack(const AtomCtx& a, float* x, const float* cond, const std::s
   }
   size_t modStride = (size_t)a.A * 6 * a.C;
   bool canFuse = preModStack != nullptr;
+  auto modAt = [&](int b) -> const float* {
+    if (!preModStack) return nullptr;
+    if (modHalf) return reinterpret_cast<const float*>(reinterpret_cast<const half*>(preModStack) + (size_t)b * modStride);
+    return preModStack + (size_t)b * modStride;
+  };
   for (int b = 0; b < blocksN; ++b) {
-    const float* curMod = preModStack ? preModStack + b * modStride : nullptr;
-    const float* prevMod = (canFuse && b > 0) ? (preModStack + (b - 1) * modStride) : nullptr;
+    const float* curMod = modAt(b);
+    const float* prevMod = (canFuse && b > 0) ? modAt(b - 1) : nullptr;
     swaBlock(a, x, cond, prefix + "/blocks/" + std::to_string(b) + "/", halfWindow,
-             curMod, sc, prevMod, canFuse && (b + 1 < blocksN), b == 0);
+             curMod, sc, prevMod, canFuse && (b + 1 < blocksN), b == 0, modHalf);
   }
 }
 

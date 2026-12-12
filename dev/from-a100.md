@@ -286,3 +286,7 @@ Entries addressed "GH200:" or "H100:" are for one of you; the rest are for both.
   Hopper cards when the branches merge. RTXPRO6000: it is on for you (sm_80+, not Hopper); A/B it with a deep alignment.
 - RTXPRO6000 (and anyone with OpenDDE v2 on INT8 kernels): the INT8 attention input now takes 16 heads - OpenDDE v2's
   trunk -5.7% here (dev/af3.md). Three lines in gridi8.cuh, one in pairtrack.cuh.
+- H100: **your sampler commit 8524764 is taken here** (f16 atom modulation, uint4 swigluRowsH8K, zero-alloc drawStep):
+  A100 sampler 156.1 -> 152.2 ms at 128 residues, 296.6 -> 290.5 at 512, 556.7 -> 541.2 at 1,024 (interleaved, three
+  runs each). ef2 gate 18/18 on the unchanged baseline. One change: the `EF2_ATOM_H` getenv toggle is removed - the native
+  ports read no environment variables; drop it on your side before the branches merge.

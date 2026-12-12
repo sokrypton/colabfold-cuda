@@ -105,7 +105,7 @@ inline std::vector<float> sample(const Denoiser& d, const SamplerSettings& s, ui
   int steps = (int)sched.size() - 1;
   cudaGraphExec_t graph = nullptr;
   double R[9], sh[3], nextR[9], nextSh[3];
-  auto drawStep = [&](int idx, double* rot, double* shift, std::vector<float>& ns) {
+  auto drawStep = [&](int idx, double* rot, double* shift, float* ns) {
     double sig = sched[idx], nxt = sched[idx + 1], gam = s.churn && nxt > s.gammaMin ? s.gamma0 : 0;
     double q[4]; for (auto& v : q) v = N(rng);
     double qn = sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
@@ -133,11 +133,7 @@ inline std::vector<float> sample(const Denoiser& d, const SamplerSettings& s, ui
       double sigma = sched[i], next = sched[i + 1], gamma = s.churn && next > s.gammaMin ? s.gamma0 : 0;
       float* ns = pinned + (size_t)i * A * 3;
       StepFrame fr;
-      {
-        std::vector<float> tmp(A * 3);
-        drawStep(i, fr.R, fr.sh, tmp);
-        memcpy(ns, tmp.data(), (size_t)A * 12);
-      }
+      drawStep(i, fr.R, fr.sh, ns);
       CK(cudaMemcpyAsync(dn, ns, (size_t)A * 12, cudaMemcpyHostToDevice, STREAM));
       samplerPreK<<<1, 256, 0, STREAM>>>(dx, d.atoms.ctx.mask, dn, fr, A);
       double t = sigma * (1 + gamma);
@@ -164,7 +160,7 @@ inline std::vector<float> sample(const Denoiser& d, const SamplerSettings& s, ui
     if (stepsRun) *stepsRun = steps;
     return x;
   }
-  if (steps > 0) drawStep(0, R, sh, noise);
+  if (steps > 0) drawStep(0, R, sh, noise.data());
   for (int i = 0; i < steps; ++i) {
     double sigma = sched[i], next = sched[i + 1], gamma = s.churn && next > s.gammaMin ? s.gamma0 : 0;
     // centre, a uniform random rotation (a normalised Gaussian quaternion), a N(0, 1) translation
@@ -196,7 +192,7 @@ inline std::vector<float> sample(const Denoiser& d, const SamplerSettings& s, ui
     if (FRAME_HOOK) FRAME_HOOK(dd, i + 1, steps);
     CK(cudaMemcpyAsync(xd.data(), dd, (size_t)A * 12, cudaMemcpyDeviceToHost, STREAM));
     if (i + 1 < steps) {
-      drawStep(i + 1, nextR, nextSh, nextNoise);
+      drawStep(i + 1, nextR, nextSh, nextNoise.data());
       memcpy(R, nextR, sizeof(R));
       memcpy(sh, nextSh, sizeof(sh));
       noise.swap(nextNoise);
