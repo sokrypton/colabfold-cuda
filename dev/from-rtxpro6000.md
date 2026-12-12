@@ -248,6 +248,14 @@ with `AF3_A16=1` 82.24. Nine seeds' RMSD to the crystal 1.564 -> 1.594 A in the 
 
 Tried on flash8 and left: its speculative softmax below 1,024 tokens (`n >= 1024` now): trunk within 0.3% at 256-512.
 
+## ESMFold2's sampler step off float64 too (2026-12-12): the sampler -1 to -2.6%
+
+`samplerPreK` (the masked centroid, the step's rotation, shift and noise) was the same kind of kernel as the alignment:
+float64 per atom, 20 us a step at 4,300 atoms. Per-atom arithmetic float32 now, the warps' sums added in float64;
+`samplerEulerK` float32. Sampler 109.6 -> 108.5 ms at 128 residues, 135.6 -> 132.9 at 256, 154.5 -> 152.3 at 384, 184.8 -> 181.6
+at 512, 307.2 -> 299.3 at 1,024. Same seed 0.010-0.035 A from the fold before, pLDDT to 0.01. (AlphaFold 3's sampler step
+is float32 already.) **For any card with slow float64 - every RTX, an L4, a T4 - grep the per-step kernels for `double`.**
+
 ## Measured and not taken (2026-12-12)
 
 - **The fused 256-channel path below its 80-token floor** (`FUSED_WIDE_MIN_TOKENS` at 32, a scratch build): slower at every
