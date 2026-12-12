@@ -705,7 +705,7 @@ inline void swaBlock(const AtomCtx& a, float* x, const float* cond, const std::s
     if ((a.hidden & 7) == 0 && (C & 7) == 0) {        // (f16 from the GEMM, as the token blocks' widening: diffusion.cuh)
       half* hh = reinterpret_cast<half*>(h);
       ltGemm(xmh, Fh(B + "ffnUp"), hh, true, A, C, 2 * a.hidden, nullptr, false, 0.f);
-      swigluRowsHK<<<blocks(A * (size_t)(a.hidden >> 2)), 256, 0, STREAM>>>(hh, gh, A, a.hidden);
+      swigluRowsHK<false><<<blocks(A * (size_t)(a.hidden >> 2)), 256, 0, STREAM>>>(hh, gh, A, a.hidden);
     } else {
       gemmHPre(xmh, Fh(B + "ffnUp"), h, A, C, 2 * a.hidden);
       swigluK<half><<<blocks((a.hidden & 3) == 0 ? A * (size_t)(a.hidden >> 2) : A * a.hidden), 256, 0, STREAM>>>(h, gh, A, a.hidden);

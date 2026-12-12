@@ -984,3 +984,14 @@ The pair kernels are persistent blocks, one an SM, a 128-row tile at a time: n^2
 more pairs, AlphaFold 3's 40.8 -> 60.1; again at 256 -> 272 (3.9 waves -> 4.4: 37.1 -> 48.2, 94.5 -> 128.7). Between steps the
 trunk is nearly flat. A tile is a warpgroup's 64 rows and takes its time whatever else the SM is doing, so a short last
 wave is not made faster by the idle SMs; no change found for it. Worth knowing when reading any single-size number.
+
+## The sampler's down projection as an FP8 GEMM after all (2026-12-12): it was the scale
+
+The first attempt (above, "Not taken") gave a fold 167 A away and was written off as a layout bug. It was not: run beside the
+f16 GEMM on the same input the e4m3 one is right (relRMS 1.2-3.3e-2). The gated activation was CLIPPED - AlphaFold 3's x4
+saturates at 112 and this sampler's activations run to the thousands. Same seed against the f16 down projection on 5CAJ:
+x4 162 A, x1 82 A, x1/4 3.8 A (pLDDT 89.8 for 90.9), x1/16 0.05 A, x1/64 0.07 A. Shipped at x1/32 where the card's FP8
+forms are on (`swigluRowsHK<true>`, cuBLASLt; `EF2_DOWN8=0` for f16): six seeds 0.05 A from the f16 projection, pLDDT +0.01,
+against `--no-fp8` 0.10 A / -0.04; the two-barnase pair 75.93 / 76.20 for 75.95 / 76.17 and the real pair 94.56 unchanged;
+the gate passes unmoved. The sampler 101.1 -> 99.2 ms at 128 residues, 112.4 -> 111.2 at 256, 145.2 -> 142.3 at 512, 211.6 ->
+210.3 at 1,024. Small - and the fourth time a clipped 8-bit operand passed for something else.

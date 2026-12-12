@@ -1014,13 +1014,38 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
     if ((Hd & 7) == 0 && (C & 7) == 0) {
       half* wh = reinterpret_cast<half*>(w);
       ltGemm(xh, Fh(B + "transition/swishWeights"), wh, true, T, C, 2 * Hd, nullptr, false, 0.f);
-      swigluRowsHK<<<blocks((size_t)T * (Hd >> 2)), 256, 0, STREAM>>>(wh, gh, T, Hd);
+      // (a Hopper card's FP8 forms: the down projection an e4m3 GEMM, as AlphaFold 3's denoiser has it - the SwiGLU writes its
+      // gated output e4m3, the weight e4m3, cuBLASLt multiplies them. 🔴 The scale is 1/32: this sampler's gated activations run
+      // to the thousands, and at AlphaFold 3's x4 (a clip at 112) the fold flew apart - 162 A from the f16 one on 5CAJ; x1 82 A,
+      // x1/4 3.8 A, x1/16 and x1/64 0.05-0.07 A with pLDDT to 0.01. EF2_DOWN8=0 for the f16 GEMM)
+      static const bool on8 = fp8TriHopper() && !(getenv("EF2_DOWN8") && !atoi(getenv("EF2_DOWN8")));
+      if (on8 && oH && T >= 64) {
+        constexpr float dsc = 1.f / 32.f;
+        static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight: forgotten with it)
+        static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
+        (void)hook;
+        const half* w2 = Fh(B + "transition/outWeights");
+        auto& w8 = packed8[w2];
+        if (!w8.first) {                                   // [C (n)][Hd (k)] e4m3 at a power of two
+          const half* km = tri90::transposed(w2, Hd, C);
+          const size_t e = (size_t)Hd * C;
+          const float mx = tri90::absMaxH(km, e);
+          w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+          w8.first = wpool<uint8_t>(e);
+          tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
+        }
+        swigluRowsHK<true><<<blocks((size_t)T * (Hd >> 2)), 256, 0, STREAM>>>(wh, gh, T, Hd, dsc);
+        fp8GemmTN(C, (int)T, Hd, 1.f / (dsc * w8.second), w8.first, Hd, 0, gh, Hd, 0, o, C, 0, 1, CUDA_R_16F);
+        goto downDone;
+      }
+      swigluRowsHK<false><<<blocks((size_t)T * (Hd >> 2)), 256, 0, STREAM>>>(wh, gh, T, Hd);
     } else {
     gemmHPre(xh, Fh(B + "transition/swishWeights"), w, T, C, 2 * Hd);
     swigluK<half><<<blocks((Hd & 3) == 0 ? (size_t)T * (Hd >> 2) : (size_t)T * Hd), 256, 0, STREAM>>>(w, gh, T, Hd);
     }
     if (oH) ltGemm(gh, Fh(B + "transition/outWeights"), o, true, T, Hd, C, nullptr, false, 0.f);
     else gemmHPre(gh, Fh(B + "transition/outWeights"), o, T, Hd, C);
+    downDone:;
     if (b + 1 == nb) {
       if (oH && (C & 3) == 0 && (ld & 3) == 0)
         gateAddK<true, true><<<blocks(tcVec), 256, 0, STREAM>>>(a, o, reinterpret_cast<const float*>(reinterpret_cast<const half*>(d.G) + (size_t)(4 * nb + 2 * b + 1) * C),
