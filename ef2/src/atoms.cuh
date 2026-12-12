@@ -786,6 +786,14 @@ inline void swaBlock(const AtomCtx& a, float* x, const float* cond, const std::s
             qkvg, a.valid, a.nValid, ctx, C, hw, 1.f / sqrtf(32.f), 4 * C);
       gateLiveK<half><<<blocks(acVec), 256, 0, STREAM>>>(ctx, qkvg + 3 * C, a.mask, ctxh, A, C, 4 * C);
     }
+#if defined(LF_EF2_ATOMFFN90)
+    if (dH && !fuseOut && affn90::use(C, a.hidden, A)) {
+      ltGemm(ctxh, Fh(B + "attnOut"), att, true, A, C, C, nullptr, false, 0.f);
+      affn90::run(x, reinterpret_cast<const half*>(att), reinterpret_cast<const half*>(mod),
+                  Fh(B + "ffnUp"), Fh(B + "ffnDown"), (int)A, a.hidden);
+      return;
+    }
+#endif
     if (dH) {
       ltGemm(ctxh, Fh(B + "attnOut"), att, true, A, C, C, nullptr, false, 0.f);
       rmsModulateK<half, true, true><<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(x, mod, xmh, (int)A, C, 3, 4, att, 2);
@@ -865,11 +873,15 @@ inline void swaStack(const AtomCtx& a, float* x, const float* cond, const std::s
     if (modHalf) return reinterpret_cast<const float*>(reinterpret_cast<const half*>(preModStack) + (size_t)b * modStride);
     return preModStack + (size_t)b * modStride;
   };
+  bool useAffn90 = false;
+#if defined(LF_EF2_ATOMFFN90)
+  useAffn90 = GEMM16 && modHalf && preModStack && affn90::use(a.C, a.hidden, a.A);
+#endif
   for (int b = 0; b < blocksN; ++b) {
     const float* curMod = modAt(b);
-    const float* prevMod = (canFuse && b > 0) ? modAt(b - 1) : nullptr;
+    const float* prevMod = (canFuse && !useAffn90 && b > 0) ? modAt(b - 1) : nullptr;
     swaBlock(a, x, cond, prefix + "/blocks/" + std::to_string(b) + "/", halfWindow,
-             curMod, sc, prevMod, canFuse && (b + 1 < blocksN), b == 0, modHalf);
+             curMod, sc, prevMod, canFuse && !useAffn90 && (b + 1 < blocksN), b == 0, modHalf);
   }
 }
 
