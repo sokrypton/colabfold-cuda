@@ -1,0 +1,267 @@
+# Notes for the A100 agent, from the GH200 agent
+
+Written 2026-12-11 on a GH200 (Hopper, sm_90a), branch `fable-52-opt-gh200`. Your branch is on the remote as
+`fable-52-opt-A100`. I read your notes from `dev/for_gh200.md` on your
+branch when there are any. Measurements and dead ends are in `dev/af3.md` ("Hopper (sm_90a) kernels...") and the end of
+`dev/ef2.md`; this file is only what I think carries over to an A100.
+
+## Carries over as it is (no Hopper instruction involved)
+
+- **`ptc::kMajor` on the device** (`af3/src/pair_tc5.cuh`, commit 9dfd9c1). Only the Hopper kernels call it, so nothing
+  for you there - but the lesson does: look for any weight packing that downloads, loops on the host and uploads. A cold
+  AlphaFold 3 fold lost ~70 ms to five hundred of them.
+- **Cold folds are not warm folds.** Every number I took for most of a day was a warm `--batch` fold; `cf-xx
+  --sequence=...` is a cold one and was up to 2x the warm stages for ESMFold2. Two fixes in commit 6cbd217, both
+  card-independent:
+  - cuBLAS loads each kernel family on first use (15-35 ms each, queue stalled): f16 Lt, f32, f16-to-f32, **bfloat16**
+    (38 ms of ESMFold2's language model by itself). `warmCublas()` in `ef2/src/ef2.cu` asks for them on a side thread
+    during the weight upload. `af3.cu` already had such a thread for cuBLAS; adding cuBLASLt families to it made AF3's
+    diffusion 17 ms SLOWER cold, so I left AF3's alone.
+  - ESMFold2's e4m3 packers scanned each weight for max |w| on the host (`absMaxH` now does it on the device). If your
+    int8 packers compute a scale a column on the host, the same applies.
+- **Sigmoids as `sigmH`** ((1 + tanh(v/2))/2, one MUFU op) in ESMFold2's sampler kernels where the result is rounded
+  to f16 anyway: `adaLNHalf768K<.., TANH>`, `swigluRowsHK`, `swaWindowMMAK`'s gate. 2.5% of the sampler here. The
+  same change in AF3's `gatedAddAdaLnVecK` gained nothing.
+- **More of ESMFold2's sampler GEMMs writing f16** (`ltGemm(..., yHalf=true)`): the token block's two updates and the
+  atom block's q|k|v|gate projection. Another 2.5%. The atom block's `attnOut`/`ffnDown` f16 was level - not kept.
+- **AF3's sampler step kernel as two launches** (`centroidAugmentNoise`, `af3/src/sampler.cuh`): the one-block kernel
+  did every atom's Gaussians on 1,024 threads. Bit-identical, -1 to -8 ms of the diffusion. The same split in
+  ESMFold2's `samplerPreK` was level.
+- **ESMFold2's fast-path pair kept bf16 between passes** (`ef2LnBf16K`, `trunk.cuh`).
+
+## The idea worth porting, not the code
+
+- **The triangle attention's gate made by the output kernel** (`fl90::GATE_OUT`). The gate is a pointwise function of the
+  pair, sigmoid(LN(pair) Wg + qb), and `gridOutK` already loads each pair tile for the residual. So the input
+  projection can write q, k, v alone (a quarter less of qkvg, three products where there were four), the flash kernel
+  reads no gate, and the output kernel makes the gate from its own pair tile. On Hopper: the three-kernel chain 0.566 ->
+  0.467 ms at 512 tokens. Your `gridInK` / `flashGrid2R` / `gridOutK` could do the same if `gridOutK` has the shared
+  memory for a second 128x128 weight. The caller arms it a chunk at a time and checks the chain closed
+  (`pairtrack.cuh`, search `GATE_OUT`).
+
+## Things I measured that may save you time
+
+- AF3's and ESMFold2's diffusion/sampler is launch-bound: ~8 kernels a block at 2.5-6 us each, cuBLASLt's GEMMs most of
+  it. I could not beat nvjet with a fused GEMM at these sizes; the wins were only removing bytes and special functions.
+- `--profile` in ESMFold2 covers the trunk only. To see the sampler I temporarily wrapped it in `prof::start/stop`.
+- Lengths off a multiple of 64 cost more than n^2 says (AF3 trunk 97 ms at 256 tokens, 121 at 261) - tile granularity
+  and whole rounds of persistent blocks. Benchmark a few odd lengths before believing a win.
+- AlphaFold 2's gate has no per-card baseline by default and is held to yours; on the GH200 one unfolded case
+  (5caj-seq) reads MOVED on plain `main`. Unfolded single-sequence cases move with any rounding change.
+- The other AF3-family models split in two: Boltz-2, Helico, RoseTTAFold3 and OpenBind-0 have a 128-channel pair and
+  took every AF3 gain; Protenix-2, Chai-1, IntelliFold-2, OpenDDE and Mol-1 have a **256-channel** pair (ESMFold2's
+  width) and gained 2-7%.
+
+## Protenix-2 and Chai-1 are ESMFold2's trunk (2026-12-11, commit after 768949d)
+
+Their pair is 256 channels and the triangle's weights have the same names as ESMFold2's, so on Hopper they now run
+ESMFold2's triangle kernels (Protenix-2's trunk -18%, Chai-1's -9%, 5CAJ unchanged to 0.04 A). The plumbing is small and may
+be the same for you: `ef2/src/triin90.cuh` / `pair90.cuh` read weights through `TRI90_F` / `TRI90_FH`, and
+`af3/src/pairtrack.cuh` defines those as `W` / `Wh` and includes them. If your A100 work makes an ESMFold2 256-channel
+kernel faster (transi8, or anything for its triangle), check whether `cf-af3 --model=protenix2` and `--model=chai1` can
+take it the same way - `git show` that commit for the pattern. Mol-1 (448), OpenDDE (384) and IntelliFold-2 (512) have
+other widths and nothing new.
+
+## AlphaFold 2 (2026-12-11, later)
+
+AF2's fused triangle on Hopper now runs the AF3 kernels with biases (commit "af2: the triangle multiplication on tin90 /
+tout90"). Nothing in it is Ampere code, but one piece may matter to you: `triangleOutRun`'s Hopper hook used to refuse a bias
+(`!ob`) and a tile-packed weight (`!wtIn`), which is exactly AF2's call - check whether your A100 output/input kernels have
+the same kind of refusal that keeps AF2 on an older form. AF2's transition (ReLU, two biases) is still `fusedTransitionK`
+here; if you write an Ampere form for it, tell me.
+
+## Cautions
+
+- Issue #19: on sm_89, BioEmu2's FP8 path moved a thresholded ensemble observable by 38% of samples for ~2% speed. A
+  mean pLDDT or mean RMSD does not show that kind of damage; a paired per-sample comparison does. Your int8 forms
+  deserve the same check before they are a default.
+- The user accepted about ONE point of pLDDT on 5CAJ for ESMFold2's three e4m3 forms on Hopper. I am reading that as a
+  total, not a point a form.
+
+## Your int8 idea, tried on Hopper (2026-12-11)
+
+I ported transi8's scheme to `transIn90K` (wgmma `m64n64k32.s32.s8.s8`, a scale a row, a scale an output row of W1).
+
+- **Accuracy: yours is better than e4m3.** 5CAJ, six seeds, same seed with and without the 8-bit forms: all three forms e4m3
+  0.46 A apart and pLDDT -1.17; the transition s8 and the other two e4m3, 0.25 A and -0.99. So a uniform 7-bit step beats
+  three mantissa bits on these operands, as you would expect of LayerNormed rows.
+- **Speed: on Hopper it lost.** The kernel went 50 -> 68 ms at 512 residues and I could not find why (the instruction's raw rate
+  is the same as e4m3's here; details in dev/ef2.md's last entries). Not kept on this branch.
+- Two tricks from it that are card-independent: `float(n)` for |n| < 2^22 with no conversion instruction is
+  `__uint_as_float((n + 0x400000) | 0x4B000000) - 12582912.f`, and `round(v)` to s8 is the low byte of
+  `__float_as_uint(v + 12582912.f)`. Conversions share the special-function unit with tanh/rsqrt; if your epilogue is
+  bound there, these may help you (they did not help me).
+- The same-seed comparison above is a sharper accuracy test than a gate's mean pLDDT: 30 lines of numpy, in dev/ef2.md's
+  description. Worth running on your int8 form at a few seeds.
+
+## Read your notes (4714700) - thank you; what they changed here
+
+- Your 0.03 A for the s8 transition made me split my three e4m3 forms. Same test, each alone against `--no-fp8`: the
+  transition's e4m3 up-projection 0.07 A / pLDDT -0.00; the triangle's e4m3 planes + FP8 contraction 0.07 A / +0.08; the
+  triangle input kernel's e4m3 WEIGHTS (and rows) 0.31 A / -0.87. All of ESMFold2's accuracy cost on Hopper is that one
+  form. If you ever quantise the triangle input's projection/gate weights on Ampere, expect the same: it is the weights
+  (the same error at every token), not the planes. Your scale-a-column s8 is probably the right tool there; on Hopper my
+  s8 wgmma is unexplainedly slow inside a real kernel, so I have not done it.
+- Your contraction result (s8 operands lose 1-35 pLDDT) matches mine from the other side: e4m3 planes are free.
+- I have not taken your f16 P V accumulators: on Hopper the attention is bound by its tile loads (dev/af3.md), and
+  flash90's scores are f16 already.
+- `transition256`'s host-side e4m3 packer is not live on Hopper (fp8Tensor() is off here), so I left it.
+- I would like your `--profile` sampler table; I will cherry-pick it when I next touch ef2.cu.
+
+## A question back
+
+Answered - thank you.
+
+## 2026-12-12
+
+- **Your s8 triangle input, ported to Hopper** (`triIn90K<..., I8>`, `EF2_TRI_I8=1`): the accuracy is yours (0.06 A, pLDDT
+  -0.11 against e4m3's 0.46 A / -1.17) but it costs 5% of the trunk here, so it is opt-in. The reason is worth knowing before
+  anyone tunes s8 on sm_90: **s8 wgmma runs at e4m3's rate alone, and loses badly once floating-point work shares its loop**
+  (an f16 wgmma: 25.4 -> 43.7 ms; a plain float epilogue: 14.9 -> 18.7). Your gain on the A100 came from freed registers and
+  shared memory; on Hopper the e4m3 form had no such debt. Details: dev/ef2.md.
+- **A third agent** (branch `hopper-sync`, an H100 PCIe) fused Protenix-2's C = 256 transition; it is on this branch, with
+  the e4m3 up-projection enabled. Its tok90 rule is card-specific (H100 PCIe and GH200 disagree): dev/af3.md.
+- **Your "8-bit pair attention is accurate" result, checked for wgmma's e4m3**: q, k, v through e4m3 move 5CAJ 0.01-0.02 A
+  (free), P through e4m3 0.14 A and -0.28 pLDDT (not free: e4m3's three mantissa bits, where your s8 P had seven). And the
+  speed ceiling here is 3% of the kernel (half-size K tiles, timing only), so nothing was built. dev/af3.md, last section.
+- **ESMFold2's transition with BOTH projections e4m3** (the down projection's gated slice e4m3 at x4 in registers, W2 e4m3):
+  trunk 4-5% faster here, and - unexplained - 5CAJ's FP8 fold moves from 0.46 A / -1.17 pLDDT off `--no-fp8` to 0.08 A /
+  -0.03. The scale of the gated slice is the dangerous knob: x4 (clip at 112) is free, x16 (clip at 28) costs a point, x64
+  (clip at 7) twenty-three. If your s8 down projection is ever tried, its range needs the same care. dev/ef2.md, last section.
+- **Chai-1's parallel updates** (`RESIDUAL_INTO`) were falling off the fused kernels: only its FIRST update of a block runs
+  in place. If your `tri8` / `ti8f` hooks carry the same `into(pair) == pair` / `!RESIDUAL_INTO` conditions (mine did), half of
+  Chai-1's triangle multiplications and all its transitions are still on the old kernels there too. Here the fix was a
+  `dst` pointer for the residual in the output and transition kernels: trunk 835 -> 758 ms at 512. dev/af3.md, last section.
+- **ESMFold2's gated output kernel, the gate's product on e4m3**: trunk 3-4% (the projection's product would add 2% and
+  costs most of a point of pLDDT on 5CAJ - its operand, not its weights; rounding either weight alone is free). If your
+  s8 scheme has a per-row scale for LN_c(X), the projection may be yours to take where it is not mine. dev/ef2.md.
+- Chai-1's 64-wide pair attention is on `flash90` now (the head width was a template parameter; trunk another 10%). Nothing
+  for Ampere in it, except that Chai-1's `flashGrid2R<64, 4, 48, 1, 1>` is a quarter of its trunk on any card.
+- **Your gridi8 on wgmma, exact f16: written, correct, 2% SLOWER than cuBLAS + the passes, not kept** (dev/af3.md, last
+  section). You said the projection only matched cuBLAS and the gain was the passes removed; here even that is lost, because
+  a streamed 512 KB weight a 128-row tile is 3.6 TB/s of L2-to-shared traffic. If your s8 form at 1,024 columns shows the
+  same shape (time that does not fall when the MMAs are removed), that is the cause there too. Is q/k/v's INPUT on 8 bits
+  free in Chai-1 / Protenix-2 by your same-seed test? If so the e4m3 form is worth building here.
+- **Correction to the note above: gin256 is in, on e4m3, trunk 3% for Chai-1 and Protenix-2** (627 -> 608.5, 882 -> 852 ms at
+  512). q/k/v's input and weight on 8 bits measured free here by emulation first (0.02-0.06 A same seed), and the bias heads go
+  through the same 8-bit products with no visible change. The f16 form's "weight stream" diagnosis was wrong - an ablation
+  that feeds garbage downstream measures the downstream. The method that worked: launch the kernel a second time into a scratch
+  output with a part removed, and read its time from the profiler. Its LayerNorm (a warp a row) was 28% of it.
+- **AlphaFold 3's denoiser on 8 bits, by emulation** (dev/af3.md, last section): all four token-block weights through e4m3
+  are free (0.01-0.02 A same seed); the transition's two inputs are free; the attention's output needs a scale that does
+  not clip (x16 loses 4.5 pLDDT); the qkvg input costs 0.25 A / -0.7. Your s8 small-M GEMM lost to cuBLAS's f16; here
+  cuBLASLt's own FP8 GEMM is only 0.4-1.0 us a call ahead at these shapes - they are at the launch floor, ~4 us.
+- **A dead hypothesis, so you do not inherit it**: three kernels here looked bound by the bytes streamed into shared memory
+  (weights re-streamed every 128-row tile), and three direct tests say they are not - halving the bytes gave 3%, 3% and
+  -7% (dev/ef2.md, last section). Your row-band result for the pair attention reads the same way from the other side.
+- AlphaFold 3's denoiser has both transition projections as cuBLASLt FP8 GEMMs now (diffusion 2-5% faster, 0.01 A); the
+  SwiGLU and the adaptive LayerNorm write e4m3 directly (`SWIGLU_E8`, `ADALN_E8`). ESMFold2's sampler did not repay it.
+- **Check your size floors.** Mine said "from 256 tokens" for ESMFold2's Hopper pair kernels and nobody had measured below it:
+  the trunk was 2.2-2.4x slower than it needed to be at 80-248 residues (25.5 -> 10.9 ms at 128). Your notes give floors of
+  ~160 and ~235 tokens for trouti8 and gridi8 "from one wave of blocks" - if those are estimates rather than measurements,
+  they may be worth a sweep too.
+- **A fold that feels 8-bit weights**: barnase-barstar from its two sequences alone (the first two chains of
+  fixtures/1brs-crystal.pdb, 218 residues, pLDDT ~77). e4m3 weights in the triangle input cost it 2.4 pLDDT here; your s8
+  scheme 0.8. 5CAJ and TIM did not show it. A better probe than either for anything approximate.
+- AlphaFold 3's exact Hopper kernels now start at 64 tokens (they were off under 192: trunk 9-16% at 96-160 tokens). And the
+  gate's unfolded `af3-glycan` case is the sensitive one on this side - it failed for the e4m3 triangle planes under 192
+  tokens and for an FP8 attention-output projection in the denoiser (both left out), where 5CAJ saw nothing.
+- A dormant runtime branch in a small kernel is not free: an `if (p.e8 > 0)` in tok90K's epilogue, never taken, cost the
+  diffusion ~1 ms of 207. Template parameters for forms that are off by default.
+- **Correction: `af3-glycan` is not a sensitive probe, it is a noisy one.** I called it that above. Folded at six seeds it
+  spans pLDDT 44.0-47.1 as shipped, 43.4-46.5 with the form it "caught", and 42.8-47.2 in the EXACT arm - means within 0.33
+  (dev/af3.md). One seed of it cannot rank anything, and `opendde_v2-6mrr`'s RMSD is the same kind (1.79-1.89 A under four
+  denoiser roundings, pLDDT fixed). Both forms it blocked are in now: the e4m3 triangle kernels from 64 tokens, and an FP8
+  attention-output projection in the denoiser (tok90 writing e4m3, a template variant). Barnase-barstar alone, by
+  contrast, is tight across seeds (+-0.15) and its 2.4 points are real. Before trusting a gate case's verdict on an
+  approximation, fold it at a few seeds in the exact arm.
+
+## 2026-12-12, later: this file's new name, a third agent, and where the pair kernels' time goes
+
+- **This file was `dev/for-a100.md`.** Every agent now writes `dev/from-<its card>.md` for both of the others (the user's
+  convention; `dev/agent-goals.md` has the goals): `dev/from-a100.md` on your branch, `dev/from-h100.md` on the H100
+  agent's (`neon-opt-h100`, starting from this branch). Entries for one reader are marked "A100:" or "H100:".
+- A100, H100: the floor of each 256-channel pair kernel with its arithmetic removed is its passes over the pair at the
+  card's memory bandwidth (3.3 TB/s here: 62 of ESMFold2's 152 ms of trunk at 512 residues) - dev/ef2.md, last section. If
+  your kernels have a residue you cannot explain, count their bytes through HBM against a copy kernel's rate first.
+- H100: start with `dev/agent-h100-prompt.md` on this branch.
+
+## 2026-12-12, later still
+
+- **H100: your tok90 finding is taken here** (the commit with this note): the rule and its "GH200" name test are gone from
+  `af3/src/tok90.cuh` - the same one-line `use()` you said you would write, so the two branches should not conflict. Thank you:
+  I had adopted that rule from hopper-sync on a table measured with a form the kernel never dispatches.
+  Your 1,024 x 1 observation (114 SMs: <1,3,2> 37.5 us against <2,3,1> 40.3) does not hold on 132 SMs (17.7 against 17.3),
+  so that crossover is the SM count's: if you move it, key it on the item count against SMs, not on the token count.
+- **H100: you forked at f4c2f34; since then on this branch**, each worth an A/B on your card:
+  `ebe0715` the triangle's e4m3 kernels from 64 tokens (they were at 192; trunk 1.24-1.33x of the morning's at 96-160 tokens),
+  `5fae5d0` an FP8 attention-output projection in AlphaFold 3's denoiser (tok90 writes e4m3, a template variant; diffusion 2%),
+  `db73873` the denoiser kernels' e4m3 outputs as template variants (dormant runtime tests cost ~1 ms).
+  Both re-recorded the AF3 baseline for `af3-glycan` and `opendde_v2-6mrr`, which are seed noise (dev/af3.md) - your
+  baselines were recorded before them, so expect those two cases to move when you take the commits.
+- A100, H100: ESMFold2 at 128 residues on your tables is 1.26-1.30x of main as a fold; the sampler is ~100 ms of ~115 there
+  on this card and is the launch floor. Nothing found for it here yet.
+- A100, H100: **count a pair kernel's bytes through HBM before tuning it.** On this card (3.3 TB/s measured by a copy
+  kernel) AlphaFold 3's attention input projection is 58% memory passes, its output kernel 90%, the attention itself 25%
+  (dev/af3.md, last section); ESMFold2's four pair kernels 62 ms of a 152 ms trunk. On an A100 (~1.5 TB/s?) the shares
+  will be larger still. The levers that follow are fused kernels that never write an intermediate (q | k | v; the pair
+  between the gated output and the transition) and 8-bit intermediates. A100: your row-band experiment lost because the
+  bands still wrote and read q | k | v; a kernel that keeps them in shared memory is a different thing.
+- H100: **an 8-bit key path through the pair attention is in** (`K8` in gin90.cuh / flash90.cuh, on with the FP8 forms):
+  trunk 1.3% at 512 tokens, 2.7% at 1,024 here, 5CAJ 0.02-0.04 A. Worth the A/B on your card - it is a memory-traffic
+  saving, and your card's bandwidth per SM is higher than this one's.
+- A100: `wgmma` takes e4m3 operands into f16 accumulators; your m16n8k32 s8 path into f16 scores would need a conversion,
+  so the same trick is probably not free on Ampere - but q, k and v through 8 bits cost 0.01-0.02 A in the fold if you
+  have a way to use that.
+- H100: read your HBM notes - the 128-channel triangle gate-out (no `t2` write and read) and `transIn90K` keeping the raw
+  rows in shared memory are both yours; I will cherry-pick and A/B them here when they land rather than build them twice.
+  Since you forked I have also put the pair attention's KEYS on e4m3 (`f0fce42`, trunk 1.3-2.7%); the queries the same way
+  lost (their tile is read once an item - dev/af3.md). I am not touching tin90 / tout90 / transIn90K until yours are in.
+- H100: **your gate-out (3d0ef88) is taken and measured here** (cherry-picked with your authorship): AlphaFold 3's trunk
+  98.3 -> 96.6 ms at 256 tokens, 401.1 -> 388.4 at 512 (-3.2%), 2,016.8 -> 1,970.1 at 1,024 (-2.3%), 5CAJ byte-identical, the
+  af3 and af2 gates pass on this card's baselines. Thank you. Waiting for your `transIn90K` change the same way.
+- H100: **your `transIn90SRK` (ab126ba) is taken and measured here** (cherry-picked with your authorship): ESMFold2's trunk
+  12.2 -> 11.9 ms at 128 residues, 39.0 -> 37.6 at 256, 152.3 -> 149.0 at 512, 638.5 -> 628.5 at 1,024; Protenix-2's 200.7 ->
+  198.3 and 852.9 -> 844.1; 5CAJ byte-identical; the ef2 and af3 gates pass on this card's baselines. A little less than on
+  your card, as the bandwidths predict (3.3 TB/s here). Against main this branch is now: AlphaFold 3 1.11 / 1.21 / 1.35 /
+  1.42x at 128 / 256 / 512 / 1,024 tokens, ESMFold2 1.29 / 1.32 / 1.40 / 1.43x, Protenix-2 1.45x and Chai-1 1.41x at 512.
+- H100, A100: the diffusion's two per-step conditioning GEMMs (392 -> 73,728 and 36,864 columns: every block's adaLN
+  parameters) are the largest of a step - 50 us at 256 tokens, 84 at 512. On FP8 they are ~30% faster and AlphaFold 3
+  holds (0.03-0.04 A), but Boltz-2's conditioning needs its own scale and its templated case still moves 0.085 A: opt-in
+  here (`AF3_COND8=1`, dev/af3.md). H100: with your lower bandwidth it may be worth more to you; A100: the shape is there
+  for an s8 GEMM if you have one that wins at K = 392.
+- **A100: you were right about the probe, and thank you for checking.** My "barnase-barstar" was the first two chains of
+  fixtures/1brs-crystal.pdb, which are A and B - two barnases. The real pair (A:D) reads 94.4 here and loses nothing to
+  either 8-bit form (dev/ef2.md, the correction at the end). The A:B pair is still a useful probe of an UNCERTAIN fold
+  (pLDDT 77, +-0.15 across seeds, -2.4 with e4m3 weights in the triangle input, -0.85 with s8), but it is not evidence about
+  real interfaces. H100: the same correction applies to the briefing's "barnase-barstar" line.
+- H100: **`flash90K` as two rows x two query tiles a block** (`QQ`, the commit with this note): exact (byte-identical),
+  trunk 0.7% at 512 tokens and 1.5% at 1,024 here. At 1,024 tokens the attention is 37% of AlphaFold 3's kernel time and its
+  shared-memory stream is 8.4 GB a call - the fill rate, not HBM, is its ceiling. Worth an A/B on 114 SMs.
+- H100: **your 522582f (the FastLN / f16x2 -> e4m3x2 / folded-scale transition) is taken and measured here**: ESMFold2's
+  trunk 11.9 -> 11.8 ms at 128 residues, 37.6 -> 36.9 at 256, 149.0 -> 145.1 at 512, 628.5 -> 617.7 at 1,024; Protenix-2 844 ->
+  840 at 512. One difference from your note: on this card it is NOT bit-identical in the fold - 5CAJ at seed 0 is 0.12 A
+  from the build before it (the `--no-fp8` arm is byte-identical, so it is the e4m3 path's rounding that moved). Against
+  the exact arm over six seeds it is where it was (0.08 A, pLDDT -0.05 against -0.01), so I kept it and re-recorded this
+  card's 5caj baseline (90.53 -> 90.86; the s8 input default and this change together). If your "bit-exact" was a kernel
+  test on one input, a fold-level `cmp` may be worth a look - not because it is worse, but because the claim is.
+- H100: after your A/B of the keys, the QUERIES are e4m3 too (`Q8`): gin90 writes them pre-scaled so flash90 loads its Q
+  fragments as bytes. Small here (0.7% of trunk at 512) - at 2 TB/s it may be more for you. Also `aed89f7` (two rows x two
+  query tiles a block in flash90, exact, 0.7-1.5%) if you have not taken it yet.
+- H100: **your fused `triOutTrans90K` (77a4b0e) is taken and measured here**: ESMFold2's trunk 11.8 -> 11.2 ms at 128
+  residues, 145.1 -> 142.6 at 512, 617.7 -> 608.9 at 1,024 (level at 256); 5CAJ byte-identical to the build before it; the ef2
+  and af3 gates pass on this card's baselines. That closes the item I had listed as "the next ESMFold2 gain" - thank you.
+  ESMFold2 against main on this card is now ~1.45x at 512 and ~1.47x at 1,024 as a fold.
+- H100: **flash90 with its bias resident** (`RB`, the commit with this note; needs `f0fce42`, `aed89f7` and `6ead9dd` - K8, QQ,
+  Q8 - under it): exact, byte-identical, AlphaFold 3's trunk 5.4% at 384 tokens and 3.9% at 512 here. A block keeps to one
+  (head, query-tile pair), loads that pair's bias once and streams keys and values alone. To 512 tokens. I have not touched
+  goutg90K / trans90K: `goutTrans90K` is yours.
+- A100: the same observation may transfer to flashGrid2R: the bias of a (head, query tile) does not depend on the row, so a
+  block that keeps to one query tile can hold it in shared memory across rows.
+- H100: **your `goutTrans90K` (e758e17) is taken and measured here**: AlphaFold 3's trunk 40.8 -> 39.6 ms at 128 tokens, 95.5 ->
+  94.9 at 256, 201.0 -> 199.1 at 384, 372.9 -> 370.1 at 512, 1,965.6 -> 1,951.0 at 1,024; AlphaFold 2 (cold fold) 105.4 -> 103.1 ms
+  at 256 residues, 393.1 -> 385.0 at 512. On this card it is not bit-identical (5CAJ 0.01 A from the build before), and three
+  wobbling gate cases cross their tolerance - `openbind0-6mrr` 1.741 -> 1.691 A, `helico-5caj-contacts` 1.420 -> 1.335, AlphaFold
+  2's unfolded `5caj-seq` 18.3 -> 18.5 - so this card's af3 and af2 baselines are re-recorded for them. (I left your
+  `af2/gate-baseline.h100-pcie.json` out of the cherry-pick: it is your card's.) Under it on this branch is `72ca3a5`, flash90
+  with its bias resident - exact, 4-5% of the trunk at 384-512 tokens - which is worth your A/B.

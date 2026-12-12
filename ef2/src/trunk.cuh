@@ -211,8 +211,8 @@ inline void pairTransition(float* pair, int L, int C, const std::string& Tn) { r
 #include "fp8tri.cuh"
 #include "pair90.cuh"      // (Hopper: the triangle's input and output kernels and the pair transition on wgmma and TMA)
 template <class TA, class TP>
-inline void triangle256As(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing,
-                          cudaDataType ta, cudaDataType tp) {
+inline bool triangle256As(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing,
+                          cudaDataType ta, cudaDataType tp, const std::string& fuseTrans = "") {
   int Lp = (L + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
   // the Hopper path's planes padded to 16 tokens: cuBLAS's contraction is up to 5% faster on rows of a multiple of 32 bytes (a GH200 at
   // 1,410 MHz: 3,000 tokens 21.64 ms a call on 3,000-wide planes, 20.50 on 3,008; 2,500: 12.43 on 2,504, 12.19 on 2,512)
@@ -248,7 +248,7 @@ inline void triangle256As(float* pair, const float* mask, int L, int C, const st
       // 152 ms of a 783-token fold, the fold 684 -> 674; 8-warp blocks lost, 167. dev/ef2.md)
       if (ccMajor() == 12) triangleOut<4, TP, F8, 32>(prod, F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), t2q, pair, L, Lp);
       else triangleOut<4, TP, F8>(prod, F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), t2q, pair, L, Lp);
-      return;
+      return false;
     }
   }
   TA *a, *b;
@@ -263,8 +263,9 @@ inline void triangle256As(float* pair, const float* mask, int L, int C, const st
       TP* prod8 = scratch<TP>("ftri.prod", plane * C);
       if (outgoing) triContractTN(Lp, plane, C, 1.f, a8, b8, prod8, true);
       else triContractTN(Lp, plane, C, 1.f, b8, a8, prod8, true);
+      if (!fuseTrans.empty() && tri90::triOutTrans(prod8, pair, L, Lp, Tn, fuseTrans)) return true;
       tri90::triOutGated(prod8, pair, L, Lp, Tn);
-      return;
+      return false;
     }
     if (C == tri90::CZ && tri90::use(L)) {
       a = scratch<TA>("ftri.ab90", 2 * plane * C); b = a + plane * C;
@@ -306,18 +307,20 @@ inline void triangle256As(float* pair, const float* mask, int L, int C, const st
     if (done) {
       if (PAIR16) tri90::triOutGated(prod, pair, L, Lp, Tn);
       else tri90::triOut(prod, t2, pair, L, Lp, Tn);
-      return;
+      return false;
     }
   }
   triangleOut<4>(prod, F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), t2, pair, L, Lp);
+  return false;
 }
 inline bool bf16Mma() {          // bf16 MMA: Ampere on (a T4's contraction stays f16 into f32)
   static int major = ccMajor();
   return major >= 8;
 }
-inline void triangle256(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing) {
-  if (bf16Mma()) triangle256As<__nv_bfloat16, __nv_bfloat16>(pair, mask, L, C, Tn, outgoing, CUDA_R_16BF, CUDA_R_16BF);
-  else triangle256As<half, float>(pair, mask, L, C, Tn, outgoing, CUDA_R_16F, CUDA_R_32F);
+inline bool triangle256(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing,
+                        const std::string& fuseTrans = "") {
+  if (bf16Mma()) return triangle256As<__nv_bfloat16, __nv_bfloat16>(pair, mask, L, C, Tn, outgoing, CUDA_R_16BF, CUDA_R_16BF, fuseTrans);
+  return triangle256As<half, float>(pair, mask, L, C, Tn, outgoing, CUDA_R_16F, CUDA_R_32F, fuseTrans);
 }
 #include "transf8.cuh"
 #include "transi8.cuh"
@@ -730,8 +733,8 @@ inline void trunkBlock(float* pair, const float* mask, int L, int C, const std::
   // 261: 368 / 320; 476: 1131 / 953
   if (FAST && C == 256 && L >= fused256MinTokens() && fused256Fits()) {
     triangle256(pair, mask, L, C, B + "triangleMultiplicationOutgoing/", true);
-    triangle256(pair, mask, L, C, B + "triangleMultiplicationIncoming/", false);
-    transition256(pair, (size_t)L * L, C, B + "pairTransition/");
+    if (!triangle256(pair, mask, L, C, B + "triangleMultiplicationIncoming/", false, B + "pairTransition/"))
+      transition256(pair, (size_t)L * L, C, B + "pairTransition/");
     return;
   }
   if (FAST) {

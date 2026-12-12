@@ -13,22 +13,26 @@
 #include <cuda_fp8.h>
 
 namespace tin90 {
-constexpr int C = 128, KS = C / 16, R = 2, NTHR = R * 128, STG = 16384, WCH = 640 * 128;      // (a 64-channel k-chunk of the weight: 80 KB)
-constexpr int W_O = R * 2 * STG, GB_O = W_O + 2 * WCH, BAR_O = GB_O + 2 * C * 4, SMEM = BAR_O + (R * 2 + 1) * 8 + 1024;
-static_assert(SMEM <= 232448, "tin90 shared memory");
+constexpr int C = 128, KS = C / 16, R = 2, NTHR = R * 128, STG = 16384;
+template <bool GATE = true, int NST = 2> struct Lay {
+  static constexpr int NB = GATE ? 5 : 4, WCH = NB * 128 * 128;      // (a 64-channel k-chunk of the weight: 80 KB with gate, 64 KB without)
+  static constexpr int W_O = R * NST * STG, GB_O = W_O + 2 * WCH, BAR_O = GB_O + 2 * C * 4, SMEM = BAR_O + (R * NST + 1) * 8 + 1024;
+};
+static_assert(Lay<true, 2>::SMEM <= 232448 && Lay<false, 2>::SMEM <= 232448 && Lay<false, 3>::SMEM <= 232448, "tin90 shared memory");
 
 struct Params {
   CUtensorMap mp;            // the pair bf16 [L][L][C]: dims {C, L, L}, box {64, 64, 1} (T: {64, 1, 64}), 128B swizzle
   CUtensorMap ma, mb;        // the planes e4m3 [C][Lp][Lp]: dims {Lp, Lp, C}, box {64, 1, 64}
-  CUtensorMap mt;            // the gate f16 [Lp][Lp][C]: dims {C, Lp, Lp}, box {64, 64, 1} (T: {64, 1, 64}), 128B swizzle
-  CUtensorMap mw;            // the weights K-major f16 [640 (n): Wp, Wgate, Wg][C (k)]: dims {C, 640, 1}, box {64, 128, 1}, 128B swizzle
+  CUtensorMap mt;            // the gate f16 [Lp][Lp][C]: dims {C, Lp, Lp}, box {64, 64, 1} (T: {64, 1, 64}), 128B swizzle (unused when !GATE)
+  CUtensorMap mw;            // the weights K-major f16 [640 or 512 (n)][C (k)]: dims {C, 640|512, 1}, box {64, 128, 1}, 128B swizzle
   const float* gamma; const float* beta; const float* mask;
+  const float* bias;         // (AlphaFold 2's: the projection's [2 C], the gate's [2 C], the gating linear's [C], in the weights' column order; or null)
   int L, Lp, tilesRow, tiles; bool T;
 };
 
 #if LF_GIN90
-// one m64n128 product of the fragments against weight rows 128 G .. (k-chunks 80 KB apart)
-template <int G>
+// one m64n128 product of the fragments against weight rows 128 G .. (k-chunks WCH bytes apart)
+template <int G, int WCH>
 __device__ __forceinline__ void prod(float (&acc)[64], const uint32_t (&fa)[KS][4], uint32_t lo, uint32_t hi) {
   using tr90::mmaRS;
   mmaRS<G * 16384>(acc, fa[0], lo, hi); mmaRS<G * 16384 + 32>(acc, fa[1], lo, hi); mmaRS<G * 16384 + 64>(acc, fa[2], lo, hi); mmaRS<G * 16384 + 96>(acc, fa[3], lo, hi);
@@ -37,27 +41,29 @@ __device__ __forceinline__ void prod(float (&acc)[64], const uint32_t (&fa)[KS][
 }
 #endif
 
+template <bool GATE = true, int NST = 2>
 __global__ void __launch_bounds__(NTHR, 1) tin90K(const __grid_constant__ Params p) {
 #if LF_GIN90
   using namespace tr90;
+  using LY = Lay<GATE, NST>;
   extern __shared__ __align__(1024) uint8_t smem_raw[];
   uint8_t* smem = reinterpret_cast<uint8_t*>(((uintptr_t)smem_raw + 1023) & ~(uintptr_t)1023);
-  uint8_t* sW = smem + W_O;
-  float* sG = reinterpret_cast<float*>(smem + GB_O);
+  uint8_t* sW = smem + LY::W_O;
+  float* sG = reinterpret_cast<float*>(smem + LY::GB_O);
   float* sB = sG + tin90::C;
-  uint64_t* full = reinterpret_cast<uint64_t*>(smem + BAR_O);
-  uint64_t* wBar = full + R * 2;
+  uint64_t* full = reinterpret_cast<uint64_t*>(smem + LY::BAR_O);
+  uint64_t* wBar = full + R * NST;
   const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, q = lane & 3;
   for (int i = tid; i < tin90::C; i += NTHR) { sG[i] = p.gamma[i]; sB[i] = p.beta[i]; }
   if (tid == 0) {
-    for (int s = 0; s < R * 2; ++s) barInit(full + s, 1);
+    for (int s = 0; s < R * NST; ++s) barInit(full + s, 1);
     barInit(wBar, 1);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
-    barExpect(wBar, 2 * WCH);
+    barExpect(wBar, 2 * LY::WCH);
 #pragma unroll
     for (int kc = 0; kc < 2; ++kc) {
 #pragma unroll
-      for (int b = 0; b < 5; ++b) tma3(su(sW) + kc * WCH + b * 16384, &p.mw, wBar, 64 * kc, 128 * b);
+      for (int b = 0; b < LY::NB; ++b) tma3(su(sW) + kc * LY::WCH + b * 16384, &p.mw, wBar, 64 * kc, 128 * b);
     }
   }
   __syncthreads();
@@ -65,7 +71,7 @@ __global__ void __launch_bounds__(NTHR, 1) tin90K(const __grid_constant__ Params
   const int nIter = first < p.tiles ? (p.tiles - first + stride - 1) / stride : 0;
   const bool issuer = wiw == 0 && lane == 0;
   auto issue = [&](int k) {
-    const int t = first + k * stride, s = wg * 2 + (k & 1), i = t / p.tilesRow, j0 = (t % p.tilesRow) * 64;
+    const int t = first + k * stride, s = wg * NST + (k % NST), i = t / p.tilesRow, j0 = (t % p.tilesRow) * 64;
     const uint32_t st = su(smem) + s * STG;
     barExpect(full + s, STG);
 #pragma unroll
@@ -76,13 +82,13 @@ __global__ void __launch_bounds__(NTHR, 1) tin90K(const __grid_constant__ Params
   auto store3 = [&](const CUtensorMap* m, uint32_t src, int c0, int c1, int c2) {
     asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n" :: "l"(m), "r"(src), "r"(c0), "r"(c1), "r"(c2) : "memory");
   };
-  if (issuer) { if (nIter > 0) issue(0); if (nIter > 1) issue(1); }
+  if (issuer) for (int k = 0; k < NST && k < nIter; ++k) issue(k);
   barWait(wBar, 0);
   const uint64_t dw = desc(su(sW));
   const uint32_t wlo = (uint32_t)dw, whi = (uint32_t)(dw >> 32);
   auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
   for (int k = 0; k < nIter; ++k) {
-    const int t = first + k * stride, s = wg * 2 + (k & 1), i = t / p.tilesRow, j0 = (t % p.tilesRow) * 64;
+    const int t = first + k * stride, s = wg * NST + (k % NST), i = t / p.tilesRow, j0 = (t % p.tilesRow) * 64;
     const uint32_t st = su(smem) + s * STG;
     uint8_t* stp = smem + s * STG;
     // this thread's two positions and their masks (a position past the chain: 0)
@@ -96,7 +102,7 @@ __global__ void __launch_bounds__(NTHR, 1) tin90K(const __grid_constant__ Params
 #pragma unroll
     for (int e = 0; e < 64; ++e) { accP[e] = 0.f; accG[e] = 0.f; }
     fenceF(accP); fenceF(accG);
-    barWait(full + s, (k >> 1) & 1);
+    barWait(full + s, (k / NST) & 1);
     // ---- the pair tile ([64 positions][64 channels] twice, swizzled) into the A fragments, then the LayerNorm in registers
     uint32_t fa[KS][4];
     {
@@ -157,8 +163,10 @@ __global__ void __launch_bounds__(NTHR, 1) tin90K(const __grid_constant__ Params
 #pragma unroll
         for (int m = 0; m < 4; ++m) {
           const int nb = n4 + m;
-          const __nv_fp8x2_e4m3 ea(make_float2(accP[4 * nb] * sg(accG[4 * nb]) * mA, accP[4 * nb + 2] * sg(accG[4 * nb + 2]) * mB));
-          const __nv_fp8x2_e4m3 eb(make_float2(accP[4 * nb + 1] * sg(accG[4 * nb + 1]) * mA, accP[4 * nb + 3] * sg(accG[4 * nb + 3]) * mB));
+          float2 bp = make_float2(0.f, 0.f), bg = bp;      // (this thread's two columns of the block: a's channel and b's)
+          if (p.bias) { bp = __ldg(reinterpret_cast<const float2*>(p.bias + blk * 128 + 8 * nb + 2 * q)); bg = __ldg(reinterpret_cast<const float2*>(p.bias + 256 + blk * 128 + 8 * nb + 2 * q)); }
+          const __nv_fp8x2_e4m3 ea(make_float2((accP[4 * nb] + bp.x) * sg(accG[4 * nb] + bg.x) * mA, (accP[4 * nb + 2] + bp.x) * sg(accG[4 * nb + 2] + bg.x) * mB));
+          const __nv_fp8x2_e4m3 eb(make_float2((accP[4 * nb + 1] + bp.y) * sg(accG[4 * nb + 1] + bg.y) * mA, (accP[4 * nb + 3] + bp.y) * sg(accG[4 * nb + 3] + bg.y) * mB));
           pk[m] = (uint32_t)(*reinterpret_cast<const uint16_t*>(&ea)) | ((uint32_t)(*reinterpret_cast<const uint16_t*>(&eb)) << 16);
         }
         const uint32_t ch = 4u * (uint32_t)(n4 + (lane >> 3)) + mch;
@@ -173,7 +181,7 @@ __global__ void __launch_bounds__(NTHR, 1) tin90K(const __grid_constant__ Params
       }
     };
     wgFence();
-    prod<0>(accP, fa, wlo, whi); prod<2>(accG, fa, wlo, whi);
+    prod<0, LY::WCH>(accP, fa, wlo, whi); prod<2, LY::WCH>(accG, fa, wlo, whi);
     wgCommit();
     wgWait0();
     planes(0);
@@ -181,41 +189,52 @@ __global__ void __launch_bounds__(NTHR, 1) tin90K(const __grid_constant__ Params
     for (int e = 0; e < 64; ++e) { accP[e] = 0.f; accG[e] = 0.f; }
     fenceF(accP); fenceF(accG);
     wgFence();
-    prod<1>(accP, fa, wlo, whi); prod<3>(accG, fa, wlo, whi);
+    prod<1, LY::WCH>(accP, fa, wlo, whi); prod<3, LY::WCH>(accG, fa, wlo, whi);
     wgCommit();
     wgWait0();
     planes(1);
-    // ---- the gating linear, raw (the output kernel takes its sigmoid), staged f16 in the stage once the planes' stores have read it
+    if constexpr (GATE) {
+      // ---- the gating linear, raw (the output kernel takes its sigmoid), staged f16 in the stage once the planes' stores have read it
 #pragma unroll
-    for (int e = 0; e < 64; ++e) accP[e] = 0.f;
-    fenceF(accP);
-    wgFence();
-    prod<4>(accP, fa, wlo, whi);
-    wgCommit();
-    if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
-    wgWait0();
-    fenceF(accP);
+      for (int e = 0; e < 64; ++e) accP[e] = 0.f;
+      fenceF(accP);
+      wgFence();
+      prod<4, LY::WCH>(accP, fa, wlo, whi);
+      wgCommit();
+      if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+      wgWait0();
+      fenceF(accP);
 #pragma unroll
-    for (int ks = 0; ks < KS; ++ks) fenceR4(fa[ks]);
-    barSync(1 + wg);
-    {
-      const uint32_t rl = 16 * wiw + g;
+      for (int ks = 0; ks < KS; ++ks) fenceR4(fa[ks]);
+      barSync(1 + wg);
+      {
+        const uint32_t rl = 16 * wiw + g;
 #pragma unroll
-      for (int nb = 0; nb < 16; ++nb) {
-        const uint32_t off = (uint32_t)(nb >> 3) * 8192u + swz(rl, (uint32_t)((nb & 7) * 16)) + 4u * q;
-        *reinterpret_cast<uint32_t*>(stp + off) = packH(accP[4 * nb], accP[4 * nb + 1]);
-        *reinterpret_cast<uint32_t*>(stp + off + 1024) = packH(accP[4 * nb + 2], accP[4 * nb + 3]);
+        for (int nb = 0; nb < 16; ++nb) {
+          const uint32_t off = (uint32_t)(nb >> 3) * 8192u + swz(rl, (uint32_t)((nb & 7) * 16)) + 4u * q;
+          float2 bl = make_float2(0.f, 0.f);
+          if (p.bias) bl = __ldg(reinterpret_cast<const float2*>(p.bias + 512 + 8 * nb + 2 * q));
+          *reinterpret_cast<uint32_t*>(stp + off) = packH(accP[4 * nb] + bl.x, accP[4 * nb + 1] + bl.y);
+          *reinterpret_cast<uint32_t*>(stp + off + 1024) = packH(accP[4 * nb + 2] + bl.x, accP[4 * nb + 3] + bl.y);
+        }
       }
-    }
-    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-    barSync(1 + wg);
-    if (issuer) {
+      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+      barSync(1 + wg);
+      if (issuer) {
 #pragma unroll
-      for (int sl = 0; sl < 2; ++sl) store3(&p.mt, st + sl * 8192, 64 * sl, p.T ? i : j0, p.T ? j0 : i);
-      asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
-      if (k + 2 < nIter) {                 // (the stage's next tile once the gate's store has read it)
+        for (int sl = 0; sl < 2; ++sl) store3(&p.mt, st + sl * 8192, 64 * sl, p.T ? i : j0, p.T ? j0 : i);
+        asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+        if (k + NST < nIter) {                 // (the stage's next tile once the gate's store has read it)
+          asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+          issue(k + NST);
+        }
+      }
+    } else {
+#pragma unroll
+      for (int ks = 0; ks < KS; ++ks) fenceR4(fa[ks]);
+      if (issuer && k + NST < nIter) {         // (the stage's next tile once the planes' stores have read it)
         asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
-        issue(k + 2);
+        issue(k + NST);
       }
     }
   }
@@ -236,26 +255,67 @@ inline const half* packed(const half* Wp, const half* Wgate, const half* Wg) {
   CK(cudaMemcpyAsync(d + (size_t)512 * C, ptc::kMajor(Wg, C, C), (size_t)128 * C * 2, cudaMemcpyDeviceToDevice, STREAM));
   return made[Wp] = d;
 }
+// ...the projection and gate alone, [512][C] K-major (when the output kernel computes the gate: tout90::runGated)
+inline const half* packed4(const half* Wp, const half* Wgate) {
+  static LF_TLS std::map<const half*, half*> made;
+  static LF_TLS bool hooked = false;
+  if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& [k, v] : made) CK(cudaFreeAsync(v, STREAM)); made.clear(); }); hooked = true; }
+  auto it = made.find(Wp);
+  if (it != made.end()) return it->second;
+  half* d; CK(cudaMalloc(&d, (size_t)512 * C * 2));
+  CK(cudaMemcpyAsync(d, ptc::kMajor(Wp, C, 2 * C), (size_t)256 * C * 2, cudaMemcpyDeviceToDevice, STREAM));
+  CK(cudaMemcpyAsync(d + (size_t)256 * C, ptc::kMajor(Wgate, C, 2 * C), (size_t)256 * C * 2, cudaMemcpyDeviceToDevice, STREAM));
+  return made[Wp] = d;
+}
+// ...from AlphaFold 2's layout: the projection and the gate as ONE [C][4 C] (a and b interleaved already: af2/src/fast.cuh's
+// interleaveTriK) and the gating linear's [C][C]
+__global__ void packConcatK(const half* __restrict__ wpg, const half* __restrict__ Wg, half* __restrict__ out) {
+  const unsigned e = blockIdx.x * blockDim.x + threadIdx.x;
+  if (e >= 640u * C) return;
+  const unsigned n = e / C, k = e - n * C;
+  out[e] = n < 512u ? wpg[(size_t)k * 512 + n] : Wg[(size_t)k * C + (n - 512u)];
+}
+inline const half* packedConcat(const half* wpg, const half* Wg) {
+  static LF_TLS std::map<const half*, half*> made;
+  static LF_TLS bool hooked = false;
+  if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& [k, v] : made) CK(cudaFreeAsync(v, STREAM)); made.clear(); }); hooked = true; }
+  auto it = made.find(wpg);
+  if (it != made.end()) return it->second;
+  half* d; CK(cudaMalloc(&d, (size_t)640 * C * 2));
+  packConcatK<<<(640 * C + 255) / 256, 256, 0, STREAM>>>(wpg, Wg, d);
+  return made[wpg] = d;
+}
 // where it runs: a Hopper card in a build that holds the kernel, a bf16 pair, planes padded to 16 (the FP8 contraction's)
+// (t2 == nullptr skips the gating linear so tout90::runGated computes it; packedW: [640][C] if t2 else [512][C]; bias: Params' bias)
 inline bool run(bool pair16, const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const half* Wp, const half* Wgate,
-                const half* Wg, uint8_t* a, uint8_t* b, half* t2, int L, int Lp, bool T) {
+                const half* Wg, uint8_t* a, uint8_t* b, half* t2, int L, int Lp, bool T, const half* packedW = nullptr, const float* bias = nullptr) {
   static const bool hopper = hopperKernels();
-  if (!hopper || !pair16 || L < 192 || Lp % 16 || !t2) return false;
+  if (!hopper || !pair16 || L < h90TriMin() || Lp % 16) return false;
   const uint64_t plane = (uint64_t)Lp * Lp;
   Params p;
   p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, (uint64_t)L, (uint64_t)L }, { (uint64_t)C * 2, (uint64_t)L * C * 2 },
                     T ? std::array<uint32_t, 3>{ 64, 1, 64 } : std::array<uint32_t, 3>{ 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.ma = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, a, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp, plane }, { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_NONE);
   p.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, b, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp, plane }, { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_NONE);
-  p.mt = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, t2, { (uint64_t)C, (uint64_t)Lp, (uint64_t)Lp }, { (uint64_t)C * 2, (uint64_t)Lp * C * 2 },
-                    T ? std::array<uint32_t, 3>{ 64, 1, 64 } : std::array<uint32_t, 3>{ 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, packed(Wp, Wgate, Wg), { (uint64_t)C, 640, 1 }, { (uint64_t)C * 2, (uint64_t)640 * C * 2 },
-                    { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.gamma = lnScale; p.beta = lnOffset; p.mask = mask; p.L = L; p.Lp = Lp; p.tilesRow = (Lp + 63) / 64; p.tiles = Lp * p.tilesRow; p.T = T;
+  p.gamma = lnScale; p.beta = lnOffset; p.mask = mask; p.bias = bias; p.L = L; p.Lp = Lp; p.tilesRow = (Lp + 63) / 64; p.tiles = Lp * p.tilesRow; p.T = T;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  static LF_TLS bool attr = false;
-  if (!attr) { smemAttrNamed(tin90K, (size_t)SMEM, "tin90::tin90K"); attr = true; }
-  tin90K<<<(unsigned)std::min((p.tiles + R - 1) / R, sms), NTHR, SMEM, STREAM>>>(p);
+  if (t2) {
+    p.mt = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, t2, { (uint64_t)C, (uint64_t)Lp, (uint64_t)Lp }, { (uint64_t)C * 2, (uint64_t)Lp * C * 2 },
+                      T ? std::array<uint32_t, 3>{ 64, 1, 64 } : std::array<uint32_t, 3>{ 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+    p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, packedW ? packedW : packed(Wp, Wgate, Wg), { (uint64_t)C, 640, 1 }, { (uint64_t)C * 2, (uint64_t)640 * C * 2 },
+                      { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+    static LF_TLS bool attr = false;
+    constexpr int SM = Lay<true, 2>::SMEM;
+    if (!attr) { smemAttrNamed((tin90K<true, 2>), (size_t)SM, "tin90::tin90K"); attr = true; }
+    tin90K<true, 2><<<(unsigned)std::min((p.tiles + R - 1) / R, sms), NTHR, SM, STREAM>>>(p);
+  } else {
+    p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, packedW ? packedW : packed4(Wp, Wgate), { (uint64_t)C, 512, 1 }, { (uint64_t)C * 2, (uint64_t)512 * C * 2 },
+                      { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+    static LF_TLS bool attr = false;
+    constexpr int SM = Lay<false, 3>::SMEM;
+    if (!attr) { smemAttrNamed((tin90K<false, 3>), (size_t)SM, "tin90::tin90K<false,3>"); attr = true; }
+    tin90K<false, 3><<<(unsigned)std::min((p.tiles + R - 1) / R, sms), NTHR, SM, STREAM>>>(p);
+  }
   return true;
 }
 }  // namespace tin90

@@ -1164,6 +1164,32 @@ Hopper ones (persistent blocks, TMA, `wgmma`) and the triangle's contraction is 
   TMA load of a {32, 64, 4} box, and its V tiles as another (three loads a stage where there were nine) - the same bits, 0.324
   against 0.326 ms at 512 tokens, folds within their noise: it is the bytes, not the load count. The projection `gin90K` measured the same way: with its products removed 0.100 ms against 0.102
   - it is its LayerNorm, loads and stores, at 268 MB a call.
+- **AlphaFold 2's triangle multiplication on `tin90` / `tout90`** (2026-12-11). On this card AlphaFold 2 took `flash90`, `gin90`
+  and `gout90` and still ran `triIn256K`, a bf16 contraction, `triangleOutK` and `fusedTransitionK`: its linears have biases
+  and its transition is a ReLU. `tin90K` and `tout90K` take a bias now (read from global memory in the epilogue: the projection's
+  and the gate's, the gating linear's, the output projection's), `tin90::packedConcat` packs AF2's interleaved [C][4 C]
+  projection-and-gate, and af2/src/evoformer.cuh's fused triangle runs e4m3 planes, the FP8 contraction and `tout90` where
+  `fp8TriHopper()`. Cold folds of four passes: 256 residues 134 -> 123 ms (main: 142), 512 532 -> 458 (566), 1,024 2,474 -> 2,170
+  (2,756); 6MRR x12 1,585 -> 1,393. Every folded gate case within 0.2 pLDDT, 5CAJ with its alignment 95.88 / 95.89 and 0.06 A from
+  the old kernels' structure; the two unfolded cases move as they do with any change, and AF2's GH200 baseline is recorded again.
+  And the transition: `trans90K` is a template of its form now, and form 2 is AlphaFold 2's - one up-projection of I columns, a
+  bias and a ReLU where the others have a's SiLU times b, a bias on the way out (`tr90::runRelu`): 122.5 -> 118.5 ms at 256
+  residues, 456 -> 436 at 512, 2,170 -> 2,079 at 1,024; 5CAJ the same pLDDT, 0.02 A away. AlphaFold 2 against main on this
+  card, cold: 142 -> 118.5 ms (1.20x), 566 -> 436 (1.30x), 2,756 -> 2,079 (1.33x).
+  And the triangle attention's gate made by the output kernel (`GATE_OUT`, armed in `triangleAttentionGrid`'s one-pass form as
+  the pair stack arms it; `goutg90K` already took the gate's bias and the output's): 118.6 -> 109.8 ms, 436 -> 409, 2,082 -> 1,995;
+  5CAJ 95.89 / 95.87, 0.02 A. Against main, cold: 142 -> 110 ms (1.29x), 566 -> 409 (1.38x), 2,756 -> 1,995 (1.38x).
+- **The family's 256-channel models on ESMFold2's Hopper triangle kernels** (2026-12-11). Tested across the family, the day's
+  kernels reached the 128-channel models alone (Boltz-2, Helico, RoseTTAFold3, OpenBind-0: folds 1.15-1.3x) - Protenix-2 and
+  Chai-1 have a 256-channel pair, Mol-1 448, OpenDDE 384, IntelliFold-2 512, and gained 2-7%. ESMFold2's trunk IS this pairformer
+  at 256 channels, its weights under the same names, and its Hopper kernels existed: `ef2/src/triin90.cuh` and `pair90.cuh` now
+  find their weights through `TRI90_F` / `TRI90_FH` (ESMFold2's accessors, or this build's `W` / `Wh` defined before the include),
+  `packK` takes the projection and the gate as two weights, and pairtrack.cuh's FP8 branch calls `tri90::triIn` (e4m3 planes, e4m3
+  weights), the FP8 contraction and `tri90::triOutGated` where it ran `triIn256K` and `triangleOutK<256>`. Trunk, warm: Protenix-2
+  301 -> 246 ms at 256 tokens, 1,220 -> 1,020 at 512; Chai-1 216 -> 196, 913 -> 835. 5CAJ with its alignment, old kernels against
+  new: Protenix-2 pLDDT 94.90 / 94.89, RMSD 2.123 / 2.114 A, the two structures 0.04 A apart; Chai-1 93.76 / 93.77, 1.574 / 1.575,
+  0.04 A (and 0.02 A without the alignment). From 256 tokens only (`tri90::use`); the gate's cases for these models are 68
+  residues and do not reach it - the 5CAJ comparison above is the evidence.
 - **The K-major weight copies made on the device** (`ptc::kMajor`, pair_tc5.cuh; 2026-12-11). Each was a download, a host loop and
   an upload - ~350 us with the queue stalled - and a fold's first pass makes some five hundred (every Hopper kernel's resident
   weights). Now one small kernel a weight on the fold's stream (a stream of its own, waited for, while a graph is capturing) into
@@ -2707,3 +2733,290 @@ configuration difference, not carried state.
 - The 32-wide pair attention's geometry again (2026-12-11, Protenix-2's trunk at 512 / 1,024 tokens, `<32, 2, 48, 2, 2>` 2,073 /
   10,163 ms): `<4, 48, 2, 1>` 2,117 / 10,432, `<4, 32, 2, 1>` (the 64-wide form's winner) 2,115 / 10,527, `<2, 32, 2, 2>` 2,087 /
   10,301, `<2, 64, 2, 2>` 2,066 / 10,143 (inside the drift). Nothing taken.
+## hopper-sync (2026-12-12): Protenix-2's transition fused, and a rule that is one card's
+
+Milot Mirdita's commit (an H100 PCIe) sends the C = 256, I = 1,024 transition to `tri90::transition` in place of glu90 + cuBLAS,
+and turns tok90 off for five or more samples from 1,024 tokens. Measured on the GH200:
+- the transition: Protenix-2's warm trunk 245 -> 225 ms at 256 tokens, 1,020 -> 944 at 512 with the f16 form; with the e4m3
+  up-projection ESMFold2 runs (measured free there, and here: 5CAJ pLDDT 94.89 / 94.87 / 95.02 for glu90 / f16 / e4m3, all
+  within 0.03 A) **214 and 907 ms**. So the e4m3 form is on where the FP8 forms are. Chai-1 does not take this path (byte-equal).
+- tok90 against flashGridHalf at those shapes is the OTHER way round here: 75.1 against 116.0 us at 1,024 x 5, 119.4 / 173.0
+  at 1,024 x 8, 202.6 / 286.2 at 1,664 x 5 (the H100 PCIe: 178.2 / 160.5, 432.5 / 388.0). The rule is kept for every Hopper
+  card but one named "GH200". Unexplained - CLAUDE.md's "a hand kernel's win is one card's", between two cards of one architecture.
+
+## Not built: 8-bit keys for `flash90` (2026-12-12)
+
+The A100 branch's emulation said an 8-bit pair attention is accurate; `flash90K` is two thirds loads; so: K (and Q) as e4m3,
+2 KB key tiles and one k32 score product a tile. Measured before building anything:
+- **accuracy, emulated** (q, k, v rounded through e4m3 x16 in place before the kernel; P rounded through e4m3 x256 in it;
+  5CAJ with its alignment, seeds 0-2, same seed against the f16 kernel, where two seeds are 0.23-0.45 A apart):
+  q, k, v **0.01-0.02 A**, pLDDT +0.02; P alone 0.14-0.15 A, pLDDT -0.28; both 0.14 A. So 8-bit operands are free and an
+  e4m3 P is not (three mantissa bits on the weights themselves) - V must stay f16, since an 8-bit V needs an 8-bit P.
+- **the most it could win, timing only** (the K tiles loaded as {16, 64} boxes - half the bytes - and one k16 score product in
+  place of two; wrong numbers, right traffic; `test_flash90`, ms a call): 256 tokens 0.063 -> 0.061, 512 0.323 -> 0.312,
+  1,024 2.032 -> 2.102. Three percent of the kernel at best, nothing at 1,024.
+So a fifth fewer bytes a tile is NOT a fifth less load time: with the bias, K and V tiles of four rows asked for together a
+stage, it is the stage's latency out of L2 that the softmax waits on, not the byte count (as the merged-loads test said
+from the other side). Not built.
+
+## Chai-1's parallel updates on the Hopper kernels (2026-12-12): trunk 9-11% faster
+
+Chai-1 sums its block's updates over the block's INPUT (trunk.cuh, `parallelPairUpdates`): every update after the first reads
+a copy of z0 and adds into the pair (`RESIDUAL_INTO`). The tri90 paths were in-place only, so half its triangle
+multiplications ran `triIn256K` / `triangleOutK` (0.62 + 0.39 ms a call at 512 tokens against 0.21 + 0.22) and every
+transition glu90 + cuBLAS. Now `triOutG90K` and `transIn90K` take a `dst`: the output kernel reads the residual's values
+straight from the other pair (the tile it LayerNorms for the gate stays the one read) and stores there; the transition's
+epilogue adds there. Warm trunk on a GH200: **196 -> 175 ms at 256 tokens, 835 -> 758 at 512**; 5CAJ with its alignment 0.04 A
+from the fold before, pLDDT 93.77 both.
+
+**...and its 64-wide pair attention on `flash90`** (`flashGrid2R<64>` was a quarter of the trunk). The head width was already a
+template parameter; 64 needed an 8 KB K or V tile under the 128B swizzle, four k-steps of Q K^T, an m64n64 P V product with 32
+accumulators, and two rows a block where 32-wide heads have four (`Lay<2, 3, 64>`, 208 KB). Warm trunk **175 -> 164 ms at 256
+tokens, 751 -> 671 at 512**; 5CAJ 0.02 A from the fold beside it, pLDDT 93.76 both. Chai-1's trunk on this card since
+yesterday: 913 -> 671 ms at 512 tokens.
+
+**...and its transition, whose hidden width is 512** (`transIn90K<.., TIK>`: the width a template parameter - as a kernel
+argument it cost ESMFold2's trunk 1%): glu90 + cuBLAS -> the fused kernel with both projections e4m3. **164 -> 152 ms at 256
+tokens, 671 -> 627 at 512**; 5CAJ 0.06 A from yesterday's fold, pLDDT 93.77 -> 93.79, 1.575 -> 1.590 A to the crystal.
+Chai-1's trunk at 512 tokens: 913 ms two days ago, 627 now (1.46x). What is left: the attention's projections
+(`lnNormHeadsK` and cuBLAS, a fifth of the trunk: gin90 / gout90 are 128 channels only).
+
+## Written and not taken: the 256-channel attention projection in one Hopper kernel (2026-12-12)
+
+What is left of Chai-1's and Protenix-2's trunks outside the kernels above is the pair attention's input: `lnNormHeadsK` (the
+normed pair and the raw bias), a bias-layout pass, a transposed gather, cuBLAS's f16 GEMM into q | k | v | gate and a gate-bias
+pass - a fifth of Chai-1's trunk at 512 tokens (40 + 85 ms and the small passes, of 627). The A100 branch fused these on s8
+(`gridi8.cuh`) for 4%. The same on wgmma, f16 and exact: `gin256K`, gin90's contract with ESMFold2's transition's front half -
+a 128-row tile LayerNormed into shared memory by two warpgroups, the weight streamed a 64-column block a ring slot, m64n64k16
+chains, two blocks in flight, staged blocks stored by TMA, the bias heads from a resident [16][256] weight. It folds right
+(5CAJ: Chai-1 0.07 A and Protenix-2 0.03 A from the old path, pLDDT within 0.05) and is SLOWER:
+
+| warm trunk, ms | Chai-1 256 / 512 | Protenix-2 256 / 512 |
+|---|---|---|
+| the old path | 152 / 627 | 208 / 882 |
+| `gin256K` | 153 / 639 | 209 / 892 |
+
+In a 512-token Chai-1 trunk the kernel is 143 ms where what it replaces is ~130. Taken apart by the profiler's own time for
+it: without its products 92 ms; without the row loads 132; without the bias 138; every slot loading the SAME weight block
+(hot in L2) 143.5. So two thirds of it is not products, and not L2 misses: it is the weight's stream into shared memory.
+A 128-row tile takes the whole [1,024][256] f16 weight through each block's ring - 512 KB a tile, 1 GB a call, 3.6 TB/s
+across the card while nothing else runs - where gin90 at 128 channels holds its 128 KB resident. Three things changed
+nothing or made it worse: the rows loaded a tile ahead (642 -> 642 ms), three staging buffers so no block waits on the
+store before it (642 -> 639), and plain 16-byte stores from per-warp staging in place of TMA's (642 -> 701: the 0.5 GB of
+output a call must go by TMA). What would work is fewer weight bytes a row: 256-row tiles (no room beside f16 slots) or
+e4m3 operands (a quarter of the traffic with both) - an approximation on q, k and v's inputs that nobody has measured in
+these models, so not built on a guess. Code not kept.
+
+**...and then built on e4m3, after measuring that it is free: trunk 3% (`af3/src/gin256.cuh`).** The accuracy first, emulated in
+the old path (the normed rows through e4m3 x16 before cuBLAS's GEMM, the weight through e4m3; 5CAJ with its alignment, two
+seeds, same seed against the exact path): Chai-1 0.02-0.05 A, pLDDT within 0.05; Protenix-2 0.02-0.06 A with the rows
+rounded, 0.03-0.26 A with the weight too (the 0.26 nearer the crystal), pLDDT within 0.02. So the kernel is an FP8 form
+(`fp8TriHopper`; `--no-fp8` takes the old path): the tile e4m3, the weight e4m3 in 16 KB blocks, m64n64k32 chains.
+
+As first written on e4m3 it only tied (631 ms against 627: halving the products and the weight's bytes moved it 143 -> 139 ms, so
+the f16 form's "weight stream" above was the wrong reading of its own ablation). Taken apart properly - a SECOND launch into a
+scratch output with parts removed, so nothing downstream sees garbage - of 120 ms: the LayerNorm alone 34, the products 35, the
+16 four-byte staging stores a block 29, the TMA stores 5, the row loads 6; and the pair bias as exact f32 dot products in the
+LayerNorm's registers another 25. What it became:
+- the LayerNorm two rows a pass (a half-warp a row, 16 channels a lane: four shuffle levels for five, gin90's shape): 120 -> 110;
+- the staging as four `stmatrix` a block: nothing (the stores were not the cost; the conversions and the gate bias are);
+- the bias in registers moved to shared-memory weights: 110 -> 209 ms (!), so the bias is a seventeenth block of the same e4m3
+  products instead (its heads the block's first columns): 3 ms, and no measurable change in the folds.
+
+| warm trunk, ms | Chai-1 256 / 512 | Protenix-2 256 / 512 |
+|---|---|---|
+| the old path | 152 / 627 | 208 / 882 |
+| `gin256K` | **147 / 608.5** | **200 / 852** |
+
+5CAJ, two seeds, same seed against the old path: Chai-1 0.02 / 0.04 A (pLDDT 93.79 / 93.70 against 93.82 / 93.74), Protenix-2
+0.04 / 0.06 A (94.87 / 94.66 against 94.87 / 94.71). From 192 x 192 pairs. Lessons that outlive the kernel: time a part by
+launching the kernel a second time without it, never by removing it from the fold; a warp a row is a slow LayerNorm HERE (the same change in ESMFold2's
+`transIn90K`, whose rows are not loaded a tile ahead, was 2% SLOWER - 143.5 -> 146.3 ms of trunk at 512 - and is not in); f32 work in the LayerNorm's registers is not free next to products.
+
+## The diffusion's token products on 8 bits: what the denoiser tolerates, and what cuBLASLt's FP8 GEMM gives (2026-12-12)
+
+A token block is eight launches (the qkvg GEMM, tok90, the output GEMM, the gated add + adaLN, the transition's up GEMM, SwiGLU,
+its down GEMM, the gated add + adaLN), 32 us at 256 tokens, 24 blocks a step, 200 steps: 210 of a 319 ms fold.
+**Measured by emulation** (the f16 GEMMs kept; their weights and/or inputs rounded through e4m3 first; 5CAJ with its alignment,
+same seed against the exact fold, two seeds of which are 0.23 A apart):
+
+| rounded | CA RMSD to the exact fold | pLDDT |
+|---|---|---|
+| all four weights | 0.01-0.02 A (three seeds) | -0.02 |
+| the transition's up input (x16) | 0.01 A | +0.01 |
+| the transition's down input, the gated activation (x1, x4, x16) | 0.00-0.01 A | -0.01 |
+| the attention's output, before its projection (x16: clips at 28) | 1.16 A | -4.5 |
+| the qkvg GEMM's input (x16) | 0.25 A | -0.7 |
+| those three inputs at x4 | 0.26 A | -0.85 |
+| ...at x64 (clips at 7) | 26 A | -40 |
+
+So the TRANSITION's two GEMMs can be 8-bit for nothing, the attention's output needs a scale that does not clip, and the
+qkvg input is the sensitive one. **What an FP8 GEMM is worth there** (cuBLASLt e4m3 -> f16 against cublasGemmEx f16, us a
+call, eager; scratch `t/g8.cu`): 256 x 768 -> 3,072: 4.67 / 5.06; 256 x 1,536 -> 768: 4.30 / 5.33; 512 rows 5.42 / 6.43 and
+4.75 / 5.85; 1,024 rows 7.72 / 9.54 and 5.72 / 6.51; 256 x 768 -> 768: 3.99 / 4.80. About 1.4 us a block at 256 tokens and
+2.1 at 512 - 2% and 1.4% of a fold - because a GEMM this small is ~4 us whatever its operands: the launch floor (a gated add
++ adaLN, which computes almost nothing, is 2.5 us). Eight launches at that floor are 20 of a block's 32 us. The lever is the
+NUMBER of launches, and every fusion needs a GEMM of our own that matches cuBLAS at 256-1,024 rows by 768 - cuBLAS moves
+~33 MB of tiles into shared memory in the ~2.5 us it has after its launch, several times the rate any TMA ring here has
+reached, so that is the thing to learn before writing one. Also measured and closed this round: a fourth ring stage for
+`flash90` in the room the gate's tiles left (trunk 406.7 -> 405.4 ms at 512 tokens: nothing).
+
+**Taken: the transition's DOWN projection as an FP8 GEMM** (diffusion.cuh, where the card's FP8 forms are on): the 1,536-wide
+SwiGLU kernel writes its gated output e4m3 at x4 (a flag, `SWIGLU_E8`), the weight is e4m3, cuBLASLt multiplies them into the
+f16 residual. The fold: 320 -> 316 ms at 256 tokens, 488 -> 486 at 384, 717 -> 709 at 512, 2,597 -> 2,593 at 1,024 (the
+diffusion 210.6 -> 207.3, 282.0 -> 272.4, 431.7 -> 427.1). 5CAJ with its alignment, three seeds, same seed against the exact
+fold: 0.01 / 0.01 / 0.00 A, pLDDT 95.21 / 95.36 / 95.31 against 95.24 / 95.34 / 95.31. The gate passes unchanged.
+(🔴 its first version asked for `krows == grows` and so never ran at 261 tokens, whose rows are padded - the three seeds read
+0.00 A because the files were byte-identical. A same-seed 0.00 A at an 8-bit form means the form did not run.)
+
+**...and its UP projection** (the adaptive LayerNorm ahead of it writes e4m3 at x16 into bytes of its own - `ADALN_E8` - the
+weight e4m3, cuBLASLt's FP8 GEMM into the f16 widening): the diffusion 207.5 -> 206.3 ms at 256 tokens, 245.2 -> 240.6 at 384,
+272.7 -> 267.8 at 512, 428.0 -> 420.9 at 1,024. 5CAJ, three seeds, same seed against the exact fold: 0.01 A each, pLDDT 95.22 /
+95.36 / 95.30 against 95.24 / 95.34 / 95.31 (the files differ from the down-only build's: it ran). With both, the diffusion is
+210.6 -> 206.3, 248.8 -> 240.6, 282.0 -> 267.8 and 431.7 -> 420.9 ms: 1.4%, 1.7%, 2.0% and 0.4% of the fold.
+The gate's `opendde_v2-6mrr` (whose denoiser takes both forms) moved past its RMSD tolerance - 1.86 A in the baseline, 1.885
+with the down projection alone, 1.798 with both, pLDDT 86.82 and pTM 0.8307 unmoved throughout - and the GH200 baseline is
+re-recorded for it: the first gate case to say anything about these forms, and what it says is 0.06 A nearer the crystal.
+
+## The Hopper kernels' size floors were unmeasured from below (2026-12-12)
+
+ESMFold2's "from 256 tokens" hid a 2.2-2.4x trunk under 256 residues (dev/ef2.md); AlphaFold 3's kernels said "from 192". Swept
+with one knob (`h90Min()`, common.cuh; `AF3_H90_MIN`), warm trunk ms on a GH200:
+
+| tokens | 64 | 80 | 96 | 128 | 160 |
+|---|---|---|---|---|---|
+| floor 192 (before) | 36.4 | 42.6 | 48.8 | 54.9 | 77.4 |
+| every kernel from 64 | 35.3 | 37.9 | 38.7 | 41.1 | 59.8 |
+| the exact kernels from 64 (shipped) | | | 44.6 | 47.3 | 64.9 |
+
+"Every kernel" includes tin90 / tout90, the triangle's e4m3 planes: with them the gate's glycan case (pLDDT 45.9, unfolded)
+reads 44.1 and fails, so those two stay at 192 and the exact ones (flash90, gin90, gout90, trans90, lnh90, gin256, the
+256-channel transition) go to 64: all three gates pass on unchanged baselines. A fold is 242 -> 234 ms at 128 tokens, 273 -> 260
+at 160 - the diffusion is three quarters of it there. Left on the table and measured: another 6 ms of trunk at 128 tokens
+for an approximation one unfolded case can see.
+
+**Built and not kept: the attention's output projection as an FP8 GEMM** (6f49074's `AF3_OUT8=1`; `tok90K` writes its output e4m3 at x2 -
+`TOK90_E8` - and cuBLASLt projects it). The diffusion 182.6 -> 177.6 ms at 128 tokens, 208.2 -> 204.5 at 256, 269.6 -> 266.1 at
+512, 422.3 -> 420.0 at 1,024. 5CAJ, three seeds: 0.02 A from the exact fold, pLDDT 95.23 / 95.38 / 95.30 against 95.24 / 95.34 /
+95.31 (the emulation at x0.5 to x8 said the same). But the gate's unfolded glycan case reads pLDDT 44.77 for 45.93 and its
+ligand measure 0.020 for 0.014 - the case that also kept tin90 / tout90 at their floor - and `opendde_v2-6mrr` swings back
+0.06 A. Two gate cases for 1% of a fold: not taken - and not kept behind a switch either: with the switch off the dormant
+branch in tok90K's epilogue cost the diffusion ~1 ms (208.1 against 206.6-207.8 ms at 256 tokens, 269.6 against 267.3-268.1 at 512).
+The code is in 6f49074 if a card or a model ever wants it (as a template parameter, not a runtime flag).
+
+**The triangle's e4m3 kernels from 64 tokens too (2026-12-12, later): the glycan case that held them back is seed noise.**
+`af3-glycan` (RNase B with its glycan, ~130 tokens, unfolded) read pLDDT 44.1 for 45.9 with tin90 / tout90 under 192 tokens and
+failed the gate. Folded at six seeds in three arms, pLDDT:
+
+| seed | 0 | 1 | 2 | 3 | 4 | 5 | mean |
+|---|---|---|---|---|---|---|---|
+| tin90 / tout90 from 192 | 46.44 | 47.08 | 44.66 | 44.12 | 43.96 | 46.25 | 45.42 |
+| ...from 64 | 46.02 | 46.49 | 45.85 | 43.55 | 43.42 | 45.19 | 45.09 |
+| the exact arm (`--no-fp8`) | 45.41 | 47.22 | 44.58 | 46.29 | 42.83 | 44.37 | 45.12 |
+
+A seed moves it three points; the exact arm differs from the shipped one by up to 2.2 at one seed, in both directions; the
+three means are within 0.33. One seed of this case cannot rank forms. So `h90TriMin()` is 64 as well: the trunk 44.6 -> 39.3 ms
+at 96 tokens, 47.0 -> 41.2 at 128, 65.9 -> 58.9 at 160 (from 48.8 / 54.9 / 77.4 this morning: 1.24-1.33x), a fold 242 -> 228 ms
+at 128 tokens. The GH200 baseline's glycan is re-recorded (45.93 -> 44.11); every other case passes unmoved, AlphaFold 2's too.
+The FP8 attention-output projection (6f49074, removed) was turned down on this same case's word and is worth a second look as
+a template variant.
+
+**...and so the FP8 attention-output projection is in after all, as a template variant** (`tok90K<.., E8>`, `TOK90_E8`;
+`AF3_OUT8=0` for f16). With the switch a template parameter the f16 arm costs nothing (205.7 ms of diffusion at 256 tokens,
+as before) and the e4m3 one is 180.3 -> 175.9 ms at 128 tokens, 205.7 -> 202.0 at 256, 268.4 -> 263.3 at 512. 5CAJ, three
+seeds: 0.02 A from the exact fold, pLDDT 95.23 / 95.38 / 95.30 (exact 95.24 / 95.34 / 95.31). The glycan case over six seeds:
+45.92 47.12 44.47 46.32 43.08 44.05 with it, 46.02 46.49 45.85 43.55 43.42 45.19 without (means 45.16 / 45.09).
+`opendde_v2-6mrr` goes back to 1.863 A from 1.792 - it has now read 1.86, 1.885, 1.798 and 1.863 under four denoiser
+roundings with pLDDT 86.8 every time. Baseline re-recorded for those two. The diffusion since this morning: 224.8 -> 202 ms at
+256 tokens against main, 307.3 -> 263 at 512.
+
+## AlphaFold 3's pair attention counted in passes over memory (2026-12-12)
+
+ESMFold2's pair kernels turned out to sit on their bytes through HBM at the card's bandwidth (dev/ef2.md: 3.3 TB/s by a copy
+kernel, `t/bw.cu`; a 512-token bf16 pair at 128 channels is 67 MB, 0.02 ms a pass). The same count for one triangle
+attention at 512 tokens (424 a fold), against each kernel's measured time:
+
+| kernel | reads | writes | at 3.3 TB/s | measured | share |
+|---|---|---|---|---|---|
+| `gin90K` | the pair 67 MB | q, k, v 151 MB (the gate's quarter is gout90's) | 0.066 ms | 0.113 ms | 58% |
+| `flash90K` | q, k, v 151-201 MB (the bias is L2's) | the gathered output 67 MB | ~0.08 ms | 0.32 ms | 25% |
+| `goutg90K` | the gathered 67 MB, the pair 67 MB | the pair 67 MB | 0.06 ms | 0.066 ms | 90% |
+
+So the projection and the output kernels ARE memory passes, and the attention is a quarter one. What that says about the
+ideas already tried: holding K and V resident in `flash90` moved no bytes off HBM (they were still read from it) and won
+nothing; a fourth ring stage could not help. And what is left, in bytes:
+- **q | k | v never written**: a block that owns (row, head) LayerNorms the pair row and projects its own keys and values in
+  shared memory. It removes qkvg's write and read (~350 MB) and adds three more reads of the pair row (one a head, 201 MB):
+  net ~150-200 MB an attention, ~0.05 ms, ~20-25 ms of a 700 ms fold at 512 tokens, to ~768 tokens (a head's K and V are 128 B
+  a key). My earlier "4%, not 10%" was the right size for the wrong reason (I counted shared-memory traffic).
+- **q and k e4m3, v f16** (the emulation: q, k, v through e4m3 are 0.01-0.02 A; P is not free, so V stays): a third of
+  qkvg's bytes, written and read - ~130 MB an attention, ~15 ms a fold. Checked for whoever builds it:
+  `wgmma ... m64n64k32.f16.e4m3.e4m3` assembles and runs (flash90's f16 scores seeded from the bias can stay as they are);
+  K goes in as a 2 KB tile of 32-byte rows under the 32B swizzle (the 16-wide form's `desc32`); the two scales must
+  multiply to one because the bias seeds the accumulators unscaled - K x4 and Q x1/4 keep both in e4m3's normal range
+  (x16 on K was used in the emulation without clipping); q can stay f16 in memory and be converted in the registers where
+  its bias and scale are already applied, which is half the saving (~6 ms) for a third of the work.
+Neither built yet.
+
+**Built: the keys e4m3 between `gin90K` and `flash90K`** (`K8`, an FP8 form under `fl90::GATE_OUT`; `AF3_K8=0` for f16).
+gin90 writes the keys' block e4m3 at x4 - bytes at the head of its quarter, half that block's bytes - and flash90 takes a
+2 KB key tile and one `m64n64k32.f16.e4m3.e4m3` product a tile for its scores, Q converted to e4m3 x1/4 in the registers where
+its bias and scale are applied (q itself still f16 in memory). Trunk 406.3 -> 401.1 ms at 512 tokens, 2,073.5 -> 2,016.8 at
+1,024, level at 256 - the byte count's prediction (~6 ms at 512). 5CAJ with its alignment, three seeds, same seed against
+the f16 keys: 0.02 / 0.02 / 0.04 A, pLDDT 95.26 for 95.23. The gate: `af3-kitchen-sink` reads pLDDT 85.02 for 83.62 (the
+case the 2026-11-15 notes found chaotic under any rounding, 64 to 83) and `af3-glycan` 45.93 for 44.88 (seed noise, above):
+the baseline is re-recorded for those two; AlphaFold 2, which takes the same kernels, passes unmoved. The queries' block
+e4m3 in memory as well (decoded by hand in flash90 where q's bias and scale are applied) was built next and is NOT a win:
+0.01-0.03 A, but the trunk 98.3 -> 99.5 ms at 256 tokens, 401.1 -> 404.3 at 512, 2,016.8 -> 2,026.4 at 1,024 - a query tile is read
+once an item, where a key tile is read once a query tile, so its bytes were never the cost and its decode is. Reverted.
+
+**Built, opt-in (`AF3_COND8=1`): the diffusion's two per-step conditioning products as FP8 GEMMs.** Each step projects the
+tokens' conditioning into every block's adaptive-LayerNorm scale, shift and gates: 392 -> 73,728 and 36,864 columns, the two
+largest GEMMs of a step (33 + 17 us at 256 tokens, 55 + 29 at 512). As e4m3 (one kernel converts both inputs, their rows
+padded to 416 - cuBLASLt has no FP8 algorithm for a K of 392 - and the weights e4m3): 24 + 12 us and 39 + 22. The diffusion
+175.6 -> 173.5 ms at 128 tokens, 201.7 -> 199.3 at 256, 263.1 -> 259.0 at 512, 418.5 -> 411.0 at 1,024. AlphaFold 3 on 5CAJ, three
+seeds: 0.03-0.04 A from the fold beside it, pLDDT within 0.05. 🔴 The operands' scale has to come from their range: at a
+fixed x4 Boltz-2's conditioning clipped and its 6mrr lost 3.7 pLDDT (0.58 -> 0.72 A); with the scale taken from the first
+eager step's maximum that case passes. But the family's gate cases still move - boltz2-5caj-template 0.285 -> 0.370 A at an
+unmoved pLDDT 97.7, intellifold2 / openbind0 / helico 6mrr-type cases 0.05-0.12 A either way - and a per-step GEMM this wide
+is not worth five re-recorded cases. Off by default; the host-side switch costs the kernels nothing.
+
+**`flash90K` as two rows x two query tiles a block (2026-12-12, `QQ`): exact, trunk 0.7-1.5%.** At 1,024 tokens the attention
+is 37% of all kernel time (911 ms, 1.07 ms a call), and its stream into shared memory counted out is its whole time: 16,384
+items x 16 key tiles x 32 KB a stage = 8.4 GB a call, 7.8 TB/s against the ~8 a block can fill at (`t/fill.cu`). A stage was
+one bias tile shared by four rows (8 KB) and four rows' keys and values (4 x 6 KB with the keys e4m3). Two rows x two query
+tiles is two bias tiles and two rows' keys and values: 28 KB, an eighth less, the same arithmetic on the same tiles.
+Byte-identical folds (5CAJ at 261 tokens, an odd tile count); trunk 212.6 -> 210.4 ms at 384 tokens, 389.1 -> 386.4 at 512,
+1,971 -> 1,941 at 1,024, level at 256. A quarter of what the byte count promised at 1,024 (30 of ~110 ms), so the fill rate
+is a ceiling there, not the whole story. `AF3_FL_QQ=0` for four rows. What the count says would pay much more and is an
+approximation: V e4m3 (a third of a stage's bytes), which needs P e4m3 - 0.14 A / -0.28 pLDDT on 5CAJ, emulated - and a
+transposed copy of each V tile in shared memory, since wgmma has no transposed B for 8-bit operands.
+
+**The queries e4m3 after all - written already scaled (`Q8`, 2026-12-12).** The first attempt stored q e4m3 at x16 and decoded
+it by hand in `flash90K`, and lost. The pair attention's queries carry no bias, so `gin90K` can write them as the very bytes
+the score product wants - e4m3 of q x (scale log2 e / 4) - and `flash90K` loads a 2 KB tile a row and reads its Q fragments
+out of it with four 4-byte loads: no decode, no conversion, half the bytes written and read. Trunk 96.4 -> 96.0 ms at 256
+tokens, 387.0 -> 384.4 at 512, 1,936 -> 1,933 at 1,024. 5CAJ, three seeds, same seed against f16 queries: 0.02 / 0.03 / 0.02 A,
+pLDDT within 0.07. The caller arms it with the score scale (`fl90::GATE_OUT.qs`) and flash90 refuses a query bias or
+another scale; `AF3_Q8=0` leaves the queries f16. The gate: `af3-kitchen-sink` 85.02 -> 84.30 (chaotic) and
+`helico-5caj-contacts` 1.354 -> 1.420 A at pLDDT 90.86 -> 90.63 - the Helico case has moved 0.05-0.07 A under every rounding
+change tried on it; the baseline is re-recorded for those two. AlphaFold 2 (which does not arm it) passes unmoved.
+
+**`QQ` for the other flash90 forms** (Protenix-2's gated 32-wide attention, four warpgroups as two rows x two query tiles;
+Chai-1's 64-wide, two warpgroups as one row x two query tiles): a stage 32 KB where it was 40. Byte-identical folds (5CAJ,
+both models); trunk 838.7 -> 836.8 ms (Protenix-2) and 607.3 -> 604.7 (Chai-1) at 512 tokens, level at 256. Small - these
+models' attention is fed by f16 keys and gated in the kernel - but exact.
+
+## `flash90K` with its bias RESIDENT (2026-12-12, `RB`): exact, trunk 4-5% at 384-512 tokens
+
+After the keys and queries went e4m3 and the blocks to two rows x two query tiles, 16 of a stage's 28 KB were the two bias
+tiles - and the bias of a (head, query-tile pair) is the same for every row group. So a block now keeps to ONE such pair:
+block c takes pair c % NC (NC = heads x pairs: 16 at 512 tokens) and every J-th row group from c / NC, loads the pair's
+2 x tiles bias tiles once (128 KB at 512 tokens) and then streams keys and values alone, 12 KB a stage. The room comes from
+a tighter layout (stages of keys and values only, 2 KB query slots): 211 KB in all.
+Byte-identical folds (5CAJ at 261 tokens, an odd tile count). Warm trunk: 41.5 -> 41.1 ms at 128 tokens, 96.8 -> 95.9 at 256,
+212.2 -> 200.8 at 384, 391.3 -> 375.9 at 512. To 512 tokens (eight key tiles: the two query tiles' bias is 128 KB); above that
+the streamed form runs as before. One query tile's bias at 1,024 tokens is 128 KB too, and that form was built as well
+(four rows, a ring of two stages, the shared memory within 512 bytes of the limit): the same folds, and the trunk 969.8 ->
+1,067.5 ms at 768 tokens, 1,968.4 -> 1,968.6 at 1,024 - the ring of two costs what the bias saves. Not kept. `AF3_FL_RB=0` for the
+streamed bias.

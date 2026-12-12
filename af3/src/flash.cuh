@@ -2094,6 +2094,12 @@ inline bool flashGrid2RDirect(const half* qkvg, const half* bias, int stride, co
       flashGrid2RRun<32, 2, 48, 2, 2, false, false, OT, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops);
     return true;
   }
+  // (a Hopper card: flash90.cuh's 64-wide form - chai-1's warm trunk on a GH200 174 -> 164 ms at 256 tokens, 749 -> 671 at 512,
+  // 5CAJ 0.02 A from the fold beside it)
+  if (D == 64 && rows >= 64 && fl90::use(n, rows)) {
+    fl90::run<OT, 64>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops);
+    return true;
+  }
   // (64 wide - Chai-1, IntelliFold-2: two query tiles a warp over 32-key tiles. Chai-1's trunk against <4, 48, 1, 1>: 378.1 ->
   // 375.9 ms at 256 tokens, 1452 -> 1427 at 512, 7227 -> 6944 at 1,024; <4, 48, 2, 1> 1440 and 7054, <4, 32, 1, 1> 1447 and
   // 7160, <2, 32, 2, 2> 1446 and 7066, <2, 48, 2, 2> 1451 and 7163; behind: <4, 64, 1, 1>, <4, 16, 2, 1>, <4, 48, 2, 2>,

@@ -829,6 +829,12 @@ inline void transition(float* x, size_t rows, int C, const std::string& T, int b
                              PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk),
                              P(T + "/transition1/bias", blk), P(T + "/transition2/bias", blk)))
     return;
+  // (a Hopper card, the bf16 pair: af3's trans90.cuh in its ReLU form - a cold fold of four passes 122.5 -> 118.5 ms at 256
+  // residues, 456 -> 436 at 512, 2,170 -> 2,079 at 1,024; 5CAJ with its alignment the same pLDDT and 0.02 A away)
+  if (FAST && tr90::runRelu(PAIR16, x, rows, C, I, P(T + "/input_layer_norm/scale", blk), P(T + "/input_layer_norm/offset", blk),
+                                      PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk),
+                                      P(T + "/transition1/bias", blk), P(T + "/transition2/bias", blk)))
+    return;
   if (FAST && fusedTransitionRaw<true>(x, rows, C, I, P(T + "/input_layer_norm/scale", blk), P(T + "/input_layer_norm/offset", blk),
                                        PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk),
                                        P(T + "/transition1/bias", blk), P(T + "/transition2/bias", blk)))
@@ -1048,6 +1054,7 @@ __global__ void opmPackTbfK(const half* __restrict__ T, const float* __restrict_
 // deepest alignment it takes.
 inline constexpr int OPM_SHALLOW = 128;
 #include "../../af3/src/tricontract.cuh"   // (bf16Gemms: past 1e10 multiply-adds a channel, the one-channel pick; fp8GemmTN)
+#include "../../af3/src/tin90.cuh"         // (Hopper: the triangle input kernel, with this model's biases)
 // the deep contraction's operands transposed to [L*O][Sp], the rows contiguous (the one layout an FP8 GEMM takes), e4m3,
 // the rows past rowsN zero
 __global__ void opmToF8K(const half* in, __nv_fp8_e4m3* out, int rowsN, int Sp, int LO) {
@@ -1639,6 +1646,25 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
     // FP8 operands where the card has FP8 tensor instructions (fp8Tensor), as af3's triangle: both directions in the
     // outgoing layout (the incoming input kernel reading the pair transposed, RectMap's T), through an e4m3 GEMM into
     // the bf16 product, on a plane padded to 16 (an FP8 GEMM's leading dimensions)
+    // (a Hopper card: af3's tin90.cuh with this model's biases - the planes e4m3, the FP8 contraction - and tout90.cuh behind
+    // triangleOutRun, as AlphaFold 3's 128-channel models run them)
+    // (a GH200, a cold fold of four passes: 134 -> 123 ms at 256 residues, 532 -> 458 at 512, 2,474 -> 2,170 at 1,024, the output
+    // kernel's share ~a third of it; 5CAJ with its alignment pLDDT 95.88 / 95.89, the two structures 0.06 A apart)
+    if (fp8TriHopper() && PAIR16) {
+      const int np8 = (L + 15) / 16 * 16; const size_t cs8 = (size_t)np8 * np8;
+      uint8_t* a8 = scratch<uint8_t>("ftri.a8", cs8 * C); uint8_t* b8 = scratch<uint8_t>("ftri.b8", cs8 * C);
+      if (tin90::run(true, pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk), nullptr, nullptr, nullptr,
+                     a8, b8, nullptr, L, np8, !outgoing, ptc::kMajor(w.wpg, C, 4 * C), w.bias)) {
+        __nv_bfloat16* pb = scratch<__nv_bfloat16>("ftri.pbf", cs8 * C);
+        if (outgoing) triContractTN(np8, cs8, C, 1.f, a8, b8, pb, true);
+        else triContractTN(np8, cs8, C, 1.f, b8, a8, pb, true);
+        tout90::runGated(true, pb, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
+                         P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk),
+                         PH(T + "/output_projection/weights", blk), PH(T + "/gating_linear/weights", blk),
+                         pair, L, np8, P(T + "/output_projection/bias", blk), P(T + "/gating_linear/bias", blk));
+        return;
+      }
+    }
     if (fp8Tensor()) {
       using F8 = __nv_fp8_e4m3;
       const int np8 = (L + 15) / 16 * 16; const size_t cs8 = (size_t)np8 * np8;
@@ -1938,6 +1964,13 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
     uint8_t* kv8 = f8 ? scratch<uint8_t>("fatt.kv8", pairs * 2 * Wp) : nullptr;
     // (sm_12x: V written straight into flash8's transposed form, no fp8VtK pass - the same bytes)
     uint8_t* vt8 = f8 && ccMajor() == 12 ? scratch<uint8_t>("attn.vt8", (size_t)L * Wp * ((L + 63) / 64 * 64)) : nullptr;
+    // (a Hopper card, all three kernels its own: the gate made by the output kernel - af3/src/flash90.cuh's GATE_OUT, as
+    // AlphaFold 3's pair stack arms it)
+    // (a cold fold of four passes: 118.6 -> 109.8 ms at 256 residues, 436 -> 409 at 512, 2,082 -> 1,995 at 1,024; 5CAJ with its
+    // alignment pLDDT 95.89 / 95.87, 0.02 A away)
+    static const bool gateOutOn = hopperKernels();
+    fl90::GATE_OUT = fl90::GateOut{};
+    fl90::GATE_OUT.want = gateOutOn && !f8 && PAIR16 && !mask && H == 4 && w.Dp == 32 && L >= 192;
     if (!f8p::gridIn8(A + "#" + std::to_string(blk), pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, 0, pairs, tr, Wb, bias, H, stride, tr, kv8, vt8, C, 4 * Wp))
       if (!gridInSets(pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, pairs, tr, Wb, bias, H, stride, kv8, C, 4 * Wp, tr))
         gridInRaw<C>(pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, 0, pairs, tr, Wb, bias, H, stride, tr, kv8, ccMajor() == 12, vt8);
@@ -1951,6 +1984,8 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
     // candidates found none without it)
     if (!tr && !PAIR16 && ccMajor() != 12) ltGemm(o, w.out, pair, false, pairs, Wp, C, ob, false, 1.f);
     else gridOutRaw<C>(o, w.out, ob, pair, L, 0, pairs, tr, true, true);
+    if (fl90::GATE_OUT.in && !fl90::GATE_OUT.out) { fprintf(stderr, "triangle attention: gin90 wrote no gate and no kernel after it made one\n"); lfExit(1); }
+    fl90::GATE_OUT = fl90::GateOut{};
     return;
   }
   {   // the bias, all of it before any row is attended (and before any is written): LN + the 16-column
@@ -2108,8 +2143,17 @@ inline void evoformerBlock(Trunk& t, bool extraStack, int blk) {
   triangleMultiplication(t.pair, t.pairMask, t.L, 128, S, blk, true, t.pairOnes);
   triangleMultiplication(t.pair, t.pairMask, t.L, 128, S, blk, false, t.pairOnes);
   triangleAttention(t.pair, t.pairMask, t.L, 128, S, blk, true, t.pairOnes);
+  const std::string trT = S + "pair_transition";
+  if (FAST && PAIR16 && (int)dimW(trT + "/transition1/weights", 2) == 512) {
+    gout90::FUSE_TRANS = { true, false, true, 0, P(trT + "/input_layer_norm/scale", blk), P(trT + "/input_layer_norm/offset", blk),
+                           P(trT + "/transition1/bias", blk), P(trT + "/transition2/bias", blk),
+                           PH(trT + "/transition1/weights", blk), PH(trT + "/transition2/weights", blk) };
+  }
   triangleAttention(t.pair, t.pairMask, t.L, 128, S, blk, false, t.pairOnes);
-  transition(t.pair, (size_t)t.L * t.L, 128, S + "pair_transition", blk);
+  const bool transDone = gout90::FUSE_TRANS.doneRows == (size_t)t.L * t.L;
+  if (gout90::FUSE_TRANS.doneRows && !transDone) { fprintf(stderr, "evoformerBlock: partial goutTrans90 fusion\n"); lfExit(1); }
+  gout90::FUSE_TRANS = {};
+  if (!transDone) transition(t.pair, (size_t)t.L * t.L, 128, trT, blk);
   PAIR16 = false;
 }
 // whether every update both stacks run takes a bf16 pair (each route below has a bf16 form; the f32-only ones

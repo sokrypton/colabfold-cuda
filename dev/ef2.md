@@ -813,3 +813,211 @@ compute capability 8.0 to 8.8; `--no-fp8` turns it off with the FP8 forms) is th
   0.544 -> 0.356 ms at 512 tokens, 2.064 -> 1.297 at 1,024 (f16: 0.735 and 2.868); a, b and t2 within the whole form's
   7.3e-3..7.8e-3 of the f16 kernel on both rectangle orientations.
   In the fold: a 4,096-token trunk 59,409 -> 54,226 ms (66,909 before the INT8 rectangle forms), pLDDT 61.78 and the chain's geometry as before. Both gates pass.
+- **What the FP8 forms do to a fold, sample for sample** (2026-12-11, after issue #19). 5CAJ, six seeds, each folded with the three
+  e4m3 forms and with `--no-fp8`: the SAME seed's two structures are 0.46 A apart (0.23-0.56), which is what two seeds of one arm
+  are (0.25-0.66); pLDDT 1.17 lower. A fold's mean hides nothing here, but an ensemble statistic would see a second seed's worth
+  of noise from the arithmetic alone.
+- **Written, measured and NOT taken: the transition's up-projection on s8** (wgmma `m64n64k32.s32.s8.s8`, borrowed from the A100
+  branch's transi8.cuh: a LayerNormed row at a scale of its own, 127 / its largest |x|; W1 at a scale an output row; int32
+  accumulators). MORE ACCURATE: with that one form s8 and the other two e4m3, the same-seed distance to `--no-fp8` is 0.25 A
+  (0.15-0.54) where all-e4m3 is 0.46, pLDDT -0.99 against -1.17. And SLOWER: `transIn90K` 50.2 -> 68.5 ms at 512 residues, the
+  trunk 156 -> 171, 671 -> 715 at 1,024 - most of what the e4m3 form had gained. Not the instruction's rate (a loop of them: s8
+  and e4m3 both ~1,900 T(FL)OP/s on this card, alone or with an f16 chain in flight), not the int-to-float conversions (replaced by
+  a bit trick: the same), not the scale loads (constants: 167), not zeroing the accumulators a slice (scale-d 0 on a chain's first
+  product: the same) - but the SAME kernel with the e4m3 opcode in place of the s8 one is 160. Unexplained; the code is not in the
+  tree. If the accuracy is ever wanted more than the speed, it is `git show` of this note's commit away in the scratch notes only.
+  Two things that DID fall out: (a) a bug class - one warpgroup staging its residual through shared memory the OTHER still reads
+  its row scales from gave finite garbage, an f16 overflow and NaN three kernels later; (b) `wgmma`'s scale-d of 0 makes a chain's
+  first product overwrite its accumulators, so they need no zeroing (no gain in `transIn90K`, identical bits).
+- **Which FP8 form costs the accuracy: the triangle input's e4m3 WEIGHTS, and nothing else** (2026-12-11; prompted by the A100
+  branch finding its s8 transition 0.03 A from f16). 5CAJ, six seeds, each form alone against `--no-fp8` at the same seed
+  (distance between the two structures; pLDDT difference; trunk ms at 512 / 1,024 residues, none 202 / 878, all three 157 / 674):
+
+  | form on | same-seed distance | pLDDT | trunk |
+  |---|---|---|---|
+  | the transition's e4m3 up-projection alone | 0.07 A | -0.00 | 184 / 806 |
+  | the triangle's e4m3 planes and FP8 contraction alone (f16 weights in `triIn90K`) | 0.07 A | +0.08 | 194 / 808 |
+  | ...and its e4m3 weights and LayerNormed rows (`triIn90K`'s W8) | 0.31 A | -0.87 | 172 / 752 |
+  | all three | 0.46 A | -1.17 | 157 / 674 |
+
+  So the point of pLDDT the user accepted buys the 22 ms (512) that W8 is worth in `triIn90K`; the other two forms are inside
+  0.07 A, a sixth of the seed-to-seed spread. A weight's quantisation is the same error at every token, where an activation's
+  is noise - and the contraction then sums products of two such projections. An s8 form of those weights (a scale an output row)
+  is the obvious repair if the s8 wgmma's slowness in a real kernel (above) is ever explained. The switches used for this table
+  are not in the tree.
+
+
+## An s8 triangle input on Hopper (2026-12-12): the accuracy back, 5% of the trunk - opt-in, `EF2_TRI_I8=1`
+
+The FP8 forms' whole accuracy cost is the triangle input's e4m3 WEIGHTS (the per-form table above). `triIn90K<..., I8>` runs
+that kernel on `wgmma ... s32.s8.s8` instead: a LayerNormed row s8 at its own scale (127 / its largest |x|, two passes over the
+raw fragments in registers), a weight row s8 at its own scale (`pack8sK`), the s32 sums back through a bit trick and the two
+inverse scales. The A100 branch's scheme (`trii8.cuh`), in W8's layout.
+
+| 5CAJ, six seeds, against `--no-fp8` at the same seed | CA RMSD | pLDDT | trunk 256 / 512 / 1,024 |
+|---|---|---|---|
+| e4m3 weights (the default) | 0.46 A | -1.17 | 37.8 / 155 / 665 ms |
+| s8 (`EF2_TRI_I8=1`) | 0.06 A | -0.11 | 41 / 164 / 694 ms |
+
+So it is accurate and SLOWER, and the one point was accepted: it stays off. Where the time goes (kernel 40.1 -> 50.7 ms of a
+512 fold; registers 168 and no spills in both):
+- not the quantisation arithmetic (the row maximum stubbed out, the scale table stubbed out: 164.6 -> 161.9 ms of 164.6);
+- **an s8 product and floating-point work do not interleave freely on this card.** Microbenchmarks (scratch `rate3d`, `rate5`):
+  s8 chains alone run at e4m3's rate exactly (19.6 / 19.6 ms; 16.8 / 16.9); with an f16 wgmma in the same loop e4m3 25.4 ms
+  and s8 43.7; with only a floating-point EPILOGUE between chains (tanh and multiplies) e4m3 14.9 and s8 18.7. That second
+  case is this kernel. Batching two blocks' products before their two epilogues did not help (166.7 ms).
+- the first case is why the s8 TRANSITION lost here (its f16 down-projection shares the loop).
+
+## The transition's DOWN projection on e4m3 too (2026-12-12): trunk 4-5% faster, and the FP8 fold back on the exact one
+
+`transIn90K<.., W8>` kept its down projection f16 (four m64n256k16 a slice, W2 a 32 KB slice). Now the gated slice goes into
+the k32 fragment's registers as e4m3 at x4 (saturating at +-112) and W2 is e4m3 (`transW2e4K`, a 16 KB slice under the 64B
+swizzle, its k axis in the fragment's order): two m64n256k32 a slice, and no f16 product left in the kernel.
+
+| | trunk 256 / 512 / 1,024 | 5CAJ, six seeds, against `--no-fp8` | TIM dimer (494), six seeds |
+|---|---|---|---|
+| before | 37.8 / 155 / 668 ms | 0.46 A, pLDDT -1.17 | 0.10 A, -0.61 |
+| now | 36.7 / 148.7 / 634.7 | **0.08 A, -0.03** | 0.09 A, -0.52 |
+
+(The ceiling measured first, timing only - half the f16 down products: 143.8 / 631.8.) Protenix-2, which runs this kernel
+since hopper-sync: trunk 214 -> 210 ms at 256 tokens, 907 -> 891 at 512, 5CAJ 0.04 A from the glu90 form.
+
+🔴 **The accuracy result is not understood, only measured.** The emulation that preceded it (f16 products, the gated slice
+and W2 rounded through e4m3) said the same: at x4 0.07 A / -0.10; the slice alone 0.12 A / +0.02; W2 alone 0.20 A / -0.51;
+and the scale matters enormously - x16 (saturating at +-28) -1.04 pLDDT, x64 (+-7) -23.5. So the FP8 forms' "one point" on
+5CAJ was not the triangle input's e4m3 weights ALONE, as the per-form table above reads: it needs the f16 down projection
+next to them, and goes away when the gated slice is rounded to three mantissa bits or clipped at 112. Not explained; two
+targets; the gate's other cases are under 256 tokens and do not run these kernels. The real kernel's scale swept on 5CAJ
+(same seed against `--no-fp8`, pLDDT): x1 -0.98, x2 -0.55, **x4 -0.03**, x8 -0.31, x16 -1.04, every one within 0.08-0.12 A -
+small values lost below 2^-6 on one side, clipping on the other, and a smooth optimum between. The baseline's 5caj is re-recorded
+(pLDDT 89.73 -> 90.90, `--no-fp8` 90.9).
+
+## The output kernel's GATE product on e4m3 (2026-12-12): trunk another 3-4%
+
+`triOutG90K<E8M>`: bit 0 puts the gate's product (LN_in(z) W_og, under a sigmoid) on e4m3 - the raw pair fragments through
+`ln_regs8` as the input kernel's W8 does, W_og e4m3 in 8 KB blocks (`pack8K`) - and bit 1 the projection's (LN_c(X) W_o).
+The ceiling measured first (half of both f16 chains, timing only) was 140.4 / 603.8 ms at 512 / 1,024.
+
+| | trunk 512 / 1,024 | 5CAJ, six seeds, against `--no-fp8` | TIM dimer |
+|---|---|---|---|
+| neither (before) | 147.9 / 640 ms | 0.08 A, pLDDT -0.03 | 0.09 A, -0.52 |
+| **the gate (shipped where the FP8 forms are on)** | **142.4 / 611** | 0.07 A, -0.37 | 0.06 A, -0.48 |
+| the projection | 146.9 / 631 | 0.20 A, -0.88 | |
+| both (`EF2_OUT8=3`) | 139.2 / 601 | 0.28 A, -0.98 | 0.07 A, -0.51 |
+
+The gate is two thirds of the time and a third of the cost, so it alone ships (`EF2_OUT8=0` is the f16 kernel). What costs
+in the projection is its OPERAND, not its weights: W_og, W_o or both rounded through e4m3 inside the f16 kernel read
+-0.06 / -0.11 / +0.01 pLDDT at 0.12-0.14 A. The gate baseline's 5caj re-recorded again (90.90 -> 90.53; RMSD 1.897 -> 1.842).
+Whole trunk since this morning: 37.8 / 155 / 668 -> 36.0 / 143.5 / 616 ms at 256 / 512 / 1,024. Protenix-2 891 -> 882 ms
+at 512, Chai-1 758 -> 751; both within 0.04 A of their first folds.
+
+## Where the trunk stands after the e4m3 forms (2026-12-12), so nobody measures it again
+
+At 512 / 1,024 residues the trunk is 143.5 / 616 ms: the transition 30%, the triangle's input 26%, its gated output 26%, the
+FP8 contraction 16% (cuBLASLt, 1,040 TOP/s at 1,024 - 55% of the e4m3 peak; no hand kernel tried against it). The transition
+taken apart, timing only: without its SiLU 140.2 / 601.8 (the special functions are 2%); with one of its two up chains and
+half its down products gone 129.1 / 559.6 - so its products are ~28 of its ~40 ms at 512, 412 GFLOP a call at ~1,400 TOP/s,
+three quarters of the card's 8-bit peak. What is left of it is the LayerNorm, the conversions and the residual: the kernel
+is the tensor cores' now. The sampler (146 ms at 512, as large as the trunk) is small kernels at their launch floor - 6.5 us
+for a 512 x 768 x 3,072 GEMM - and its row-local chain cannot be fused without giving up the columns' parallelism at these
+row counts (four 64-row tiles for 132 SMs).
+
+## Not taken: the sampler's down projection as an FP8 GEMM (2026-12-12)
+
+AlphaFold 3's denoiser took this for 1% of a fold (af3/src/diffusion.cuh; dev/af3.md). The same in the sampler's token blocks
+(`swigluRowsHK` writing e4m3, cuBLASLt's FP8 GEMM into `o`) is worth 1-2 ms of the sampler at any length (112.6 -> 111.6 ms at
+256 residues, 145.8 -> 144.1 at 512, 211.8 -> 210.9 at 1,024) - twelve blocks a step where AlphaFold 3 has twenty-four, and 138
+steps - and as first written it was wrong as well (the folds 167 A apart: a layout not run down). Half a percent of a fold is
+not worth an approximation in the sampler; reverted.
+
+## Written and not taken: two row tiles a pass of the weight in `triIn90K` (2026-12-12), and a hypothesis that is now dead
+
+The input kernel timed by a second launch into a scratch output (512 residues, of ~50 ms for 192 launches in the instrumented
+build): without its products -19, without its epilogue arithmetic -7, without its LayerNorm -4, without its TMA stores -1, and
+~21 left with all of those gone - the loads, the ring and the barriers. A 128-row tile takes the whole e4m3 weight (256 KB)
+through the ring, and a shared-memory fill benchmark (`t/fill.cu`: ~60 GB/s an SM by TMA, cp.async or plain loads alike) put
+that stream at ~16 ms. So: `triIn90K<.., R2>` - four pair rows a tile, each warpgroup two row sets against ONE pass of the
+weight, the second tile in the room the e4m3 ring leaves, one set's epilogue under the other's products. Byte-identical folds,
+and SLOWER: trunk 35.8 -> 38.5 ms at 256 residues, 142.6 -> 153.0 at 512, 614 -> 636 at 1,024 (with the epilogues not
+overlapped at all: the same 153). It spilled as first written (432 bytes of stack); freeing the dead raw fragments changed
+nothing.
+🔴 **Halving a kernel's bytes into shared memory has now failed to speed it up three times** - `gin256K` f16 -> e4m3 (143 ->
+139 ms), `flash90K` with half-size key tiles (3%), and this. The fill benchmark is a ceiling for a block that does nothing
+else, not what these kernels wait on; whatever the ~20 ms "with everything removed" is, it is not the weight's bytes. Not
+understood. Do not design from that number.
+
+## 🔴 The Hopper trunk kernels from 64 tokens, not 256 (2026-12-12): the trunk 2.2-2.4x faster under 256 residues
+
+`tri90::use` and `useTrans` said "from 256 tokens", a floor nobody had measured below - and every fold under 256 residues, the
+commonest sizes, took the old kernels. On a GH200, warm trunk ms, before -> the floor at 64 (e4m3 triangle input):
+
+| residues | 80 | 96 | 128 | 160 | 192 | 224 | 248 |
+|---|---|---|---|---|---|---|---|
+| before | 22.6 | 23.5 | 25.5 | 42.6 | 62.7 | 69.7 | 84.4 |
+| now | 10.1 | 10.4 | 10.9 | 18.9 | 26.7 | 29.0 | 35.3 |
+
+Under ~80 tokens the fused bf16 trunk is not taken at all (`fused256MinTokens`) and nothing changes. The gate passes on the
+unchanged baseline (its cases are these sizes: 1qys 83.95 -> 84.00, 1brs-complex 94.43 -> 94.48). `--no-fp8` under 256 is the
+f16 forms of the same kernels: 0.01-0.2 A from the old path. (The sampler is ~100 ms at these sizes, so a 128-residue fold is
+~127 -> ~113 ms.)
+
+**...and the s8 triangle input is the DEFAULT now (ESMFold2's build; `EF2_TRI_I8=0` for e4m3).** The small sizes brought a
+case that 5CAJ and the TIM dimer were not: barnase-barstar from its two sequences alone (218 residues, a weak interface,
+pLDDT 76.9 exact). Same seed, three seeds, pLDDT: exact 76.73 / 76.91 / 76.93; the e4m3 forms 74.49 / 74.46 / 74.20 (**-2.4**,
+and the complex placed 0.7-16 A away); with the gate product f16 the same; with the s8 triangle input 75.95 / 76.17 / 76.04
+(-0.8). So the input kernel's e4m3 WEIGHTS are what an uncertain fold feels - the first per-form table was right - and two
+points is past the one point accepted. s8 costs 5% of the trunk (10.9 -> 12.3 ms at 128 residues, 35.7 -> 38.5 at 256, 144.5 ->
+152 at 512, 614 -> 637 at 1,024) and reads 0.08 A / -0.01 pLDDT on 5CAJ. Protenix-2 and Chai-1 keep e4m3 (0.03-0.06 A there,
+and s8 costs their trunks 3.5%).
+
+**Not taken: the bf16 trunk itself from 64 tokens** (`fused256MinTokens`, 80 on this card). With the Hopper kernels it is ahead
+from ~60 tokens - the trunk 11.3 -> 10.8 ms at 64, 13.6 -> 11.6 at 72; behind at 48 (9.2 against 11.2) - but that is 0.5-2 ms of
+a ~105 ms fold, and it moves the gate's 68-token 6mrr (pLDDT 77.29 -> 78.15, RMSD unmoved) onto the bf16 pair and its 8-bit
+forms. Not worth a re-recorded baseline.
+
+**The output kernel's projection on e4m3, re-measured with the s8 input kernel the default** (`EF2_OUT8=3`): still not taken.
+Trunk 152.3 -> 148.3 ms at 512 residues; 5CAJ 0.12 A / -0.18 pLDDT (default 0.08 A / -0.01); barnase-barstar alone 74.65 /
+74.25 / 74.54 against the default's 75.95 / 76.17 / 76.04 and the exact 76.73 / 76.91 / 76.93 - the weak interface loses 1.6
+points to that one operand. By form on that fold, pLDDT below exact: the default -0.85, with the gate product f16
+(`EF2_OUT8=0`) -0.6, with the projection e4m3 -2.4, with the e4m3 triangle input (`EF2_TRI_I8=0`) -2.4.
+
+## What the pair kernels' "everything removed" time is: passes over the pair at the card's memory bandwidth (2026-12-12)
+
+The retired hypothesis above left ~20 ms of `triIn90K` unexplained. `triOutG90K` taken apart the same way (a second launch, its
+residual and output a scratch pair; 512 residues, 192 launches, 55.8 ms in that mode): the gate's products 2.3, the
+projection's 4.4, the TMA stores 5.8, the two LayerNorms 7.9 - and 32 ms with all of that gone. A plain copy kernel gives the
+card's bandwidth: 3.3-3.4 TB/s read, read + write or update in place (`t/bw.cu`), 0.04 ms for one pass over a 512-token bf16
+pair (134 MB). Counted in passes:
+
+| kernel, a call at 512 residues | bytes through memory | x calls a trunk | at 3.3 TB/s |
+|---|---|---|---|
+| triangle input: the pair in, two e4m3 planes out | 268 MB | 192 | 15.6 ms |
+| contraction: two planes in, the bf16 product out | 268 MB | 192 | 15.6 ms |
+| gated output: the product and the pair in, the pair out | 402 MB | 192 | 23.4 ms |
+| transition: the pair in and out | 268 MB | 96 | 7.8 ms |
+
+62 ms of a 152 ms trunk is the pair, its planes and its product crossing memory at the card's bandwidth, and each kernel's
+floor with its arithmetic removed is its own row of this table. That is why halving the bytes into SHARED memory (weights)
+never mattered, and it says what would: fewer passes. A gated output fused with the transition that follows it (both are
+128-row-tile-local) saves a write and a read of the pair a block, 13 GB a trunk, ~4 ms; an 8-bit product would save 8 ms and
+is an approximation on the update itself. Neither built. Also measured here: the output kernel in its redirected-residual
+mode (Chai-1's parallel updates: the residual read straight from another pair) is 45% slower than in place, and prefetching
+those rows into L2 a tile ahead changed nothing (Chai-1's trunk 609 -> 610 ms).
+
+## 🔴 Correction: the "barnase-barstar" probe was two BARNASE chains (2026-12-12)
+
+The A100 agent folded 1BRS A:D and read pLDDT 96.8 where these notes quote ~77 for "barnase-barstar from its two sequences
+alone". It was right to ask: the probe above was "the first two chains of `fixtures/1brs-crystal.pdb`", and that file's
+chains are A, B, C barnase and D, E, F barstar - so A:B, two barnases, a pair that does not exist. Everything measured on it
+stands as measured, but it is a probe of an UNCERTAIN fold (pLDDT 77, tight across seeds), not of a weak real interface.
+The real pair, A:D, on this card, three seeds: exact 94.43 / 94.44 / 94.43, the s8 default 94.55 / 94.56 / 94.56, the e4m3
+triangle input (`EF2_TRI_I8=0`) 94.48 / 94.49 / 94.48. Neither form costs it anything.
+So by target, pLDDT below the exact arm with the e4m3 input kernel: 5CAJ -0.37, the TIM dimer -0.5, barnase-barstar +0.05,
+and the non-physical barnase pair -2.4 (s8: -0.01, about the same, +0.12, -0.85). The s8 default was chosen on the last of
+those. It stays for now - it is the form that does not lose confidence on a fold the model is unsure of - but the case
+for it is "uncertain inputs", not "a real complex lost two points", and e4m3 is 5% of the trunk.
+
+**The confidence head profiled (`--profile` prints a third table now).** 31 ms at 1,024 residues, 8 at 512: four pair blocks
+on the trunk's own Hopper kernels (the fused output + transition 8.4 ms, the triangle input 7.5, the FP8 contraction 3.7,
+the outgoing triangle's output 3.0), then seventeen f32 GEMMs (1.7) and the head's own small kernels. Nothing in it that
+the trunk does not already have.

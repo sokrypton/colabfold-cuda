@@ -558,14 +558,15 @@ __global__ void gatedAddAdaLnWarpK(float* act, const float* y, const float* gate
 }
 // A block a row, one float4 a thread (C/4 threads), the row held in registers. TI: y, gate,
 // scale and shift (f16 on the fast path - half the bytes of a kernel that is all bytes).
-template <class TO, class TI, bool RAW = false, int NW = 0>
+// (E8: the 768-wide f16 form's e4m3 `out` - a template parameter, not a runtime test)
+template <class TO, class TI, bool RAW = false, int NW = 0, bool E8 = false>
 __global__ void __launch_bounds__((NW == 6 && std::is_same_v<TO, half> && std::is_same_v<TI, half>) ? 96 : (NW ? NW * 32 : 1024),
                                   (NW == 6 || NW == 3) ? 8 : 1)
 gatedAddAdaLnVecK(float* __restrict__ act, const TI* __restrict__ y, const TI* __restrict__ gate, int ldg,
                   const TI* __restrict__ scale, const TI* __restrict__ shift, int lds, TO* __restrict__ out,
                   int C, int period, bool noRes = false,
                   const TI* __restrict__ scale2 = nullptr, const TI* __restrict__ shift2 = nullptr, TO* __restrict__ out2 = nullptr,
-                  const TI* __restrict__ y2 = nullptr, const TI* __restrict__ gate2 = nullptr) {
+                  const TI* __restrict__ y2 = nullptr, const TI* __restrict__ gate2 = nullptr, float e8 = 0.f) {
   if constexpr (NW == 6 && std::is_same_v<TO, half> && std::is_same_v<TI, half>) {
     __shared__ float2 red3[3];
     unsigned r = blockIdx.x, pr = r < (unsigned)period ? r : r % (unsigned)period;
@@ -617,6 +618,12 @@ gatedAddAdaLnVecK(float* __restrict__ act, const TI* __restrict__ y, const TI* _
     o2[1] = __floats2half2_rn(sc1.x * n0z + sh1.x, sc1.y * n0w + sh1.y);
     o2[2] = __floats2half2_rn(sc2_.x * n1x + sh2_.x, sc2_.y * n1y + sh2_.y);
     o2[3] = __floats2half2_rn(sc3.x * n1z + sh3.x, sc3.y * n1w + sh3.y);
+    if constexpr (E8) {    // (the output e4m3 at that scale, a byte an element at the element's index: the FP8 up projection's operand)
+      auto q2 = [&](float a, float b) { const __nv_fp8x2_e4m3 e(make_float2(a * e8, b * e8)); return (uint32_t)(*reinterpret_cast<const uint16_t*>(&e)); };
+      const uint32_t lo = q2(sc0.x * n0x + sh0.x, sc0.y * n0y + sh0.y) | (q2(sc1.x * n0z + sh1.x, sc1.y * n0w + sh1.y) << 16);
+      const uint32_t hi = q2(sc2_.x * n1x + sh2_.x, sc2_.y * n1y + sh2_.y) | (q2(sc3.x * n1z + sh3.x, sc3.y * n1w + sh3.y) << 16);
+      *(uint2*)((uint8_t*)out + (size_t)r * 768 + c) = make_uint2(lo, hi);
+    } else
     *(uint4*)(out + (size_t)r * 768 + c) = o8;
     if (out2) {
       uint4 sc8b = __ldg(reinterpret_cast<const uint4*>(scale2 + (size_t)pr * lds + c));
@@ -671,6 +678,35 @@ gatedAddAdaLnVecK(float* __restrict__ act, const TI* __restrict__ y, const TI* _
     store4(out2 + (size_t)r * CC + c, sc2.x * nx + sh2.x, sc2.y * ny + sh2.y, sc2.z * nz + sh2.z, sc2.w * nw_ + sh2.w);
   }
 }
+// two f16 arrays [rows][K] to e4m3 at `sc` with their rows padded to Kp (zeros), eight elements a thread: the conditioning
+// products' operands (cuBLASLt's FP8 GEMM has no algorithm for a K of 392)
+__global__ void condE8K(const half* __restrict__ a, const half* __restrict__ b, uint8_t* __restrict__ a8, uint8_t* __restrict__ b8, size_t rows, int K, int Kp, float sc) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const unsigned g8 = (unsigned)(Kp >> 3);
+  if (t >= rows * g8) return;
+  const size_t r = t / g8; const int c = (int)(t - r * g8) * 8;
+  auto cv = [&](const half* src, uint8_t* dst) {
+    uint2 o = make_uint2(0u, 0u);
+    if (c < K) {
+      const uint4 x = __ldg(reinterpret_cast<const uint4*>(src + r * K + c));
+      const half2* h = reinterpret_cast<const half2*>(&x);
+      uint16_t* o16 = reinterpret_cast<uint16_t*>(&o);
+#pragma unroll
+      for (int k = 0; k < 4; ++k) { const float2 f = __half22float2(h[k]); const __nv_fp8x2_e4m3 e(make_float2(f.x * sc, f.y * sc)); o16[k] = *reinterpret_cast<const uint16_t*>(&e); }
+    }
+    *reinterpret_cast<uint2*>(dst + r * Kp + c) = o;
+  };
+  cv(a, a8); cv(b, b8);
+}
+// a K-major f16 weight [N][K] to e4m3 at `scale`, its rows padded to Kp
+__global__ void condW8K(const half* __restrict__ w, uint8_t* __restrict__ out, float scale, size_t N, int K, int Kp) {
+  const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (e >= N * Kp) return;
+  const size_t n = e / Kp; const int k = (int)(e - n * Kp);
+  const __nv_fp8_e4m3 v(k < K ? __half2float(w[n * K + k]) * scale : 0.f);
+  out[e] = *reinterpret_cast<const uint8_t*>(&v);
+}
+inline LF_TLS float ADALN_E8 = 0.f;        // (set around a call: the 768-wide f16 form writes `out` e4m3 at this scale)
 // (gate, scale and shift shared by the samples: row r reads row r % period)
 template <class TO, class TI>
 void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* scale, const TI* shift,
@@ -682,6 +718,9 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
       constexpr bool R = decltype(rawTag)::value;
       if (C == 768) {
         constexpr unsigned th = (std::is_same_v<TO, half> && std::is_same_v<TI, half>) ? 96u : 192u;
+        if constexpr (std::is_same_v<TO, half> && std::is_same_v<TI, half>) {
+          if (ADALN_E8 > 0.f) { gatedAddAdaLnVecK<TO, TI, R, 6, true><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, ADALN_E8); return; }
+        }
         gatedAddAdaLnVecK<TO, TI, R, 6><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2);
       } else if (C == 384) gatedAddAdaLnVecK<TO, TI, R, 3><<<rows, 96, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 384, period, noRes, scale2, shift2, out2, y2, gate2);
       else gatedAddAdaLnVecK<TO, TI, R, 0><<<rows, C / 4, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, C, period, noRes, scale2, shift2, out2, y2, gate2);
@@ -1293,8 +1332,62 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     T* cn = scratch<T>("dt.cn", (size_t)n * Ca);
     T* condT = scratch<T>("dt.condT", (size_t)n * Ca);
     layerNormPlainOnesK<T><<<(unsigned)((held + 7) / 8), 256, 0, STREAM>>>(at(cond, Cc), at(cn, Ca), at(condT, Ca), held, Cc, Ca);
+    // (a Hopper card's FP8 forms: the step's two conditioning products - every block's adaptive-LayerNorm scale, shift and gates
+    // from the tokens' conditioning, 384 -> 73,728 and 36,864 columns - as e4m3 GEMMs: both inputs converted by one kernel at x4,
+    // the weights e4m3. cuBLASLt is 33.4 -> 24.1 and 16.7 -> 12.2 us a call at 256 tokens, 54.8 -> 39.3 and 29.2 -> 21.9 at 512.
+    // Emulated at x2 and x8: 5CAJ 0.03 A from the fold beside it; x32 clips and loses 8 pLDDT)
+    bool cond8 = false;
+    if constexpr (std::is_same_v<T, half>) {
+      // (OFF unless AF3_COND8=1: AlphaFold 3 itself is 0.03-0.04 A from its fold with it and its gate cases hold, but the
+      // family's do not all - boltz2-5caj-template 0.285 -> 0.370 A, three 6mrr cases 0.05-0.12 A - for 1-2% of the diffusion)
+      static const bool on = fp8TriHopper() && getenv("AF3_COND8") && atoi(getenv("AF3_COND8"));
+      if (on && !tok && held >= 64 && (Ca & 7) == 0) {
+        const int Kp = (Ca + 31) / 32 * 32;
+        static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
+        static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
+        (void)hook;
+        auto pack = [&](const std::string& wn, int N) -> std::pair<uint8_t*, float>& {
+          const half* w = Wh(wn);
+          auto& w8 = packed8[w];
+          if (!w8.first) {                                 // [N (n)][Ca (k)] e4m3 at a power of two
+            const half* km = ptc::kMajor(w, Ca, N);
+            const size_t e = (size_t)N * Ca, ep = (size_t)N * Kp;
+            const float mx = tri90::absMaxH(km, e);
+            w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+            w8.first = tri90_wpool8(ep);
+            condW8K<<<blocks(ep), 256, 0, STREAM>>>(km, w8.first, w8.second, (size_t)N, Ca, Kp);
+          }
+          return w8;
+        };
+        auto& wn8 = pack(tc.wNorm, ldn); auto& wr8 = pack(tc.wRaw, ldr);
+        const size_t ne = (size_t)held * Kp;
+        uint8_t* c8 = scratch<uint8_t>("dt.cond8", 2 * ne);
+        // (the operands' scale from their own range, measured at the model's first eager step with a factor of four to spare:
+        // AlphaFold 3's conditioning fits x4, Boltz-2's does not - at a fixed x4 its 6mrr lost 3.7 pLDDT)
+        static std::map<const half*, float> scales;
+        static const bool hook2 = (FORGET_HOOKS.push_back([] { scales.clear(); }), true);
+        (void)hook2;
+        float& sc = scales[Wh(tc.wNorm)];
+        if (sc == 0.f) {
+          cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+          CK(cudaStreamIsCapturing(STREAM, &cap));
+          if (cap == cudaStreamCaptureStatusNone) {
+            const float mx = std::max(tri90::absMaxH(ADA_RAW ? condT : cn, (size_t)held * Ca), tri90::absMaxH(condT, (size_t)held * Ca));
+            sc = mx > 0 ? exp2f(floorf(log2f(112.f / mx))) : 1.f;
+          }
+        }
+        if (sc > 0.f) {
+        condE8K<<<blocks(ne / 8), 256, 0, STREAM>>>(ADA_RAW ? condT : cn, condT, c8, c8 + ne, (size_t)held, Ca, Kp, sc);
+        fp8GemmTN(ldn, (int)held, Kp, 1.f / (sc * wn8.second), wn8.first, Kp, 0, c8, Kp, 0, gNorm, ldn, 0, 1, CUDA_R_16F);
+        fp8GemmTN(ldr, (int)held, Kp, 1.f / (sc * wr8.second), wr8.first, Kp, 0, c8 + ne, Kp, 0, gRaw, ldr, 0, 1, CUDA_R_16F);
+        }
+        cond8 = sc > 0.f;
+      }
+    }
+    if (!cond8) {
     linear<T, T>(ADA_RAW ? at(condT, Ca) : at(cn, Ca), at(gNorm, ldn), held, Ca, ldn, tc.wNorm);      // (chai: the raw conditioning)
     linear<T, T>(at(condT, Ca), at(gRaw, ldr), held, Ca, ldr, tc.wRaw);
+    }
   }
   // the key mask once per sample (the flash kernel reads it per row of its batch)
   const float* maskRows = mask;
@@ -1340,6 +1433,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
 
   const float one = 1.f, zero = 0.f;
   auto algo = std::is_same_v<T, float> ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
+  uint8_t* o8 = nullptr;       // (the attention's output e4m3, where the FP8 output projection takes it)
   for (int b = 0; b < tc.nblocks; ++b) {
     std::string B = Tn + ".superBlocks." + std::to_string(b / perSuper) + ".blocks." + std::to_string(b % perSuper);
     const T* g = gNorm + (size_t)b * 4 * C; const T* z = gRaw + (size_t)b * 2 * C;
@@ -1386,6 +1480,20 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if (tc.pn16 && tc.oneBlock) refreshBlockBias(b, n);
       else if (tc.pn16 && b % perSuper == 0 && b / perSuper >= tc.kept) refreshSuperBlockBias(b / perSuper, n);
       if (shardedQ) { FLASH_QLO = sh::DLO; FLASH_QHI = sh::DLO + sh::DROWS; FLASH_BIAS_ROWS = sh::DROWS; }
+      // (a Hopper card's FP8 forms: the attention's output e4m3 at x2 straight out of tok90 - its own instantiation - for an FP8
+      // output projection below. 5CAJ is 0.02 A from the exact fold with it; emulated at x0.5 to x8 the same; x16 clips and
+      // loses 4.5 pLDDT. AF3_OUT8=0 for the f16 projection)
+      static const bool o8on = fp8TriHopper() && !(getenv("AF3_OUT8") && !atoi(getenv("AF3_OUT8")));
+      o8 = nullptr;
+      if (o8on && !tok && !shardedQ && MASK_ALL_ONES && D == 48 && tc.stride % 8 == 0 && !FLASH_QHI && tk90::use(n, NS) && krows >= 64) {
+        o8 = scratch<uint8_t>("dt.o8", prows * Wd);
+        zeroOnce(o8, prows * Wd);
+        tk90::TOK90_E8 = 2.f; tk90::TOK90_RAN = false;
+        flashGrid<half>(qkvg, tc.biasHalf[b], tc.stride, nullptr, reinterpret_cast<half*>(o8), n, heads, D, 0, NS, false,
+                        1.f / sqrtf((float)D), kqNorm ? nullptr : W(B + ".qBias"));
+        tk90::TOK90_E8 = 0.f;
+        if (!tk90::TOK90_RAN) { fprintf(stderr, "diffusion: tok90 did not take the attention it was asked to write e4m3\n"); lfExit(1); }
+      } else
       if (!shardedQ || sh::DROWS)
         flashGrid<half>(qkvg, tc.biasHalf[b], tc.stride, MASK_ALL_ONES ? nullptr : maskRows, o, n, heads, D, 0, NS, false,
                         1.f / sqrtf((float)D), kqNorm ? nullptr : W(B + ".qBias"));
@@ -1414,15 +1522,91 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       gateTK<T><<<blocks(rows * Wd), 256, 0, STREAM>>>(o, qkvg, (int)rows, Wd);
     }
     // (chai has no gating query: its zero weights gate by exactly 0.5, undone here)
+    if (grows && o8) {
+      if constexpr (std::is_same_v<T, half>) {
+        static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
+        static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
+        (void)hook;
+        const half* wo = Wh(B + ".Transition2");
+        auto& w8 = packed8[wo];
+        if (!w8.first) {                                   // [C (n)][Wd (k)] e4m3 at a power of two
+          const half* km = ptc::kMajor(wo, Wd, C);
+          const size_t e = (size_t)Wd * C;
+          const float mx = tri90::absMaxH(km, e);
+          w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+          w8.first = tri90_wpool8(e);
+          tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
+        }
+        fp8GemmTN(C, (int)grows, Wd, (ADA_RAW ? 2.f : 1.f) / (2.f * w8.second), w8.first, Wd, 0, o8, Wd, 0, att, C, 0, 1, CUDA_R_16F);
+      }
+    } else
     if (grows) linear<T, T>(at(o, Wd), at(att, C), grows, Wd, C, B + ".Transition2", false, 0.f, ADA_RAW ? 2.f : 1.f);
-    if (krows && !noResidual) {
+    bool up; std::string w1 = upGatedTransition1(B, C, I, up);
+    // (a Hopper card's FP8 forms: the up projection an e4m3 GEMM too - the adaptive LayerNorm writes its output e4m3 at x16 into
+    // bytes of its own, the weight e4m3. Emulated: 5CAJ 0.01 A from the exact fold at the same seed, dev/af3.md)
+    bool up8 = false;
+    if constexpr (std::is_same_v<T, half>) {
+      static const bool on = fp8TriHopper() && !(getenv("AF3_UP8") && !atoi(getenv("AF3_UP8")));
+      if (on && !tok && !noResidual && C == 768 && krows >= 64 && (ldr % 4) == 0 && (ldn % 4) == 0) {
+        const int N = up ? 3 * I : 2 * I;
+        static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
+        static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
+        (void)hook;
+        const half* wu = Wh(w1);
+        auto& w8 = packed8[wu];
+        if (!w8.first) {                                   // [N (n)][C (k)] e4m3 at a power of two
+          const half* km = ptc::kMajor(wu, C, N);
+          const size_t e = (size_t)N * C;
+          const float mx = tri90::absMaxH(km, e);
+          w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+          w8.first = tri90_wpool8(e);
+          tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
+        }
+        uint8_t* tn8 = scratch<uint8_t>("dt.tn8", prows * C);
+        zeroOnce(tn8, prows * C);
+        ADALN_E8 = 16.f;
+        gatedAddAdaLn<T>(act, att, z, ldr, g + 2 * C, g + 3 * C, ldn, reinterpret_cast<T*>(tn8), krows, C, n, false);
+        ADALN_E8 = 0.f;
+        fp8GemmTN(N, (int)grows, C, 1.f / (16.f * w8.second), w8.first, C, 0, tn8, C, 0, wide, N, 0, 1, CUDA_R_16F);
+        up8 = true;
+      }
+    }
+    if (krows && !noResidual && !up8) {
       gatedAddAdaLn<T>(at(act, C), at(att, C), at(z, ldr), ldr, at(g + 2 * C, ldn), at(g + 3 * C, ldn), ldn, at(tn, C), krows, C, n, false);
     }
-    bool up; std::string w1 = upGatedTransition1(B, C, I, up);
     if (grows) {
-      linear<T, T>(at(tn, C), at(wide, (size_t)(up ? 3 : 2) * I), grows, C, up ? 3 * I : 2 * I, w1);
-      swiglu<T>(at(wide, (size_t)(up ? 3 : 2) * I), at(gated, I), krows, I, up);
-      linear<T, T>(at(gated, I), at(proj, C), grows, I, C, B + ".ffwTransition2");
+      if (!up8) linear<T, T>(at(tn, C), at(wide, (size_t)(up ? 3 : 2) * I), grows, C, up ? 3 * I : 2 * I, w1);
+      // (a Hopper card's FP8 forms: the down projection an e4m3 GEMM - the gated activation written e4m3 at x4 by the SwiGLU, the
+      // weight e4m3. Emulated, both are free in the fold - 5CAJ 0.00-0.02 A from the exact one at the same seed, dev/af3.md - and
+      // cuBLASLt's FP8 GEMM is ~1 us a call ahead of the f16 one at these shapes)
+      bool down8 = false;
+      if constexpr (std::is_same_v<T, half>) {
+        static const bool on = fp8TriHopper() && !(getenv("AF3_DOWN8") && !atoi(getenv("AF3_DOWN8")));
+        if (on && !tok && I == 1536 && krows >= 64) {      // (the padded rows past krows: bytes nobody reads the products of)
+          static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
+          static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
+          (void)hook;
+          const half* w2 = Wh(B + ".ffwTransition2");
+          auto& w8 = packed8[w2];
+          if (!w8.first) {                                   // [C (n)][I (k)] e4m3 at a power of two
+            const half* km = ptc::kMajor(w2, I, C);
+            const size_t e = (size_t)I * C;
+            const float mx = tri90::absMaxH(km, e);
+            w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+            w8.first = tri90_wpool8(e);
+            tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
+          }
+          SWIGLU_E8 = 4.f;
+          swiglu<T>(wide, gated, krows, I, up);
+          SWIGLU_E8 = 0.f;
+          fp8GemmTN(C, (int)grows, I, 1.f / (4.f * w8.second), w8.first, I, 0, gated, I, 0, proj, C, 0, 1, CUDA_R_16F);
+          down8 = true;
+        }
+      }
+      if (!down8) {
+        swiglu<T>(at(wide, (size_t)(up ? 3 : 2) * I), at(gated, I), krows, I, up);
+        linear<T, T>(at(gated, I), at(proj, C), grows, I, C, B + ".ffwTransition2");
+      }
     }
   }
   // the last block's transition residual
