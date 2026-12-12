@@ -12,16 +12,19 @@
 #pragma once
 namespace pwa {
 constexpr int R = 64, KC = 32;
-template <int D> struct Geo {
+// NARROW: 128 output columns a block under 32-wide heads too - 30 KB a block where the 256-column block is 50. An sm_12x
+// SM has 100 KB: it holds ONE 256-column block (Boltz-2's and Chai-1's heads; has() refused it and they kept the three-
+// kernel cuBLAS path, and forced on at one block an SM it was 1% slower than that) and three of the narrow ones.
+template <int D, bool NARROW = false> struct Geo {
   // (the output columns a block: 256, or 128 under 32-wide heads - their rows' padding would not leave three blocks an SM)
-  static constexpr int N = D >= 32 ? 256 : 128, SG = N / D, NT = N / 8, LDA = KC * 2 + 16, LDB = D * 2 + 16;
+  static constexpr int N = D >= 32 && !NARROW ? 256 : 128, SG = N / D, NT = N / 8, LDA = KC * 2 + 16, LDB = D * 2 + 16;
   static constexpr size_t STAGE = (size_t)R * LDA + (size_t)SG * KC * LDB;
   static constexpr size_t smem() { return 2 * STAGE; }
 };
-template <int D>
+template <int D, bool NARROW = false>
 __global__ void __launch_bounds__(128, 3) pwaK(const half* __restrict__ v, const half* __restrict__ gate, const half* __restrict__ w,
     half* __restrict__ out, int S, int n, int ldw, int heads) {
-  using G = Geo<D>;
+  using G = Geo<D, NARROW>;
   constexpr int N = G::N, SG = G::SG, NT = G::NT, LDA = G::LDA, LDB = G::LDB;
   static_assert(D % 8 == 0 && N % D == 0 && (R * KC / 8) % 128 == 0 && (SG * KC * D / 8) % 128 == 0, "whole 16-byte pieces a thread");
   extern __shared__ __align__(16) unsigned char sm[];
@@ -96,26 +99,32 @@ __global__ void __launch_bounds__(128, 3) pwaK(const half* __restrict__ v, const
     }
   }
 }
+// (32-wide heads in narrow blocks where the SM does not hold the wide ones' - an sm_12x card; PWA_NARROW=0 for the wide form)
+inline bool narrow32() {
+  static const bool on = ccMajor() == 12 && !(getenv("PWA_NARROW") && !atoi(getenv("PWA_NARROW")));
+  return on;
+}
 // whether this card and head width have the kernel (three blocks an SM)
 inline bool has(int d) {
   // (not on a Hopper card: the GH200 measured it behind cuBLAS there - Boltz-2's trunk 281.5 -> 284.5-286.4 ms)
   if (ccMajor() < 8 || hopperKernels() || (d != 8 && d != 16 && d != 32 && d != 64)) return false;
-  const size_t bytes = d == 8 ? Geo<8>::smem() : d == 16 ? Geo<16>::smem() : d == 32 ? Geo<32>::smem() : Geo<64>::smem();
+  const size_t bytes = d == 8 ? Geo<8>::smem() : d == 16 ? Geo<16>::smem() : d == 32 ? (narrow32() ? Geo<32, true>::smem() : Geo<32>::smem()) : Geo<64>::smem();
   return smHolds(3, bytes);
 }
-template <int D>
+template <int D, bool NARROW = false>
 inline void launch(const half* v, const half* gate, const half* w, half* out, int S, int n, int ldw, int heads) {
-  using G = Geo<D>;
+  using G = Geo<D, NARROW>;
   static LF_TLS bool attr = false;
-  if (!attr) { smemAttr((pwaK<D>), (int)G::smem()); attr = true; }
+  if (!attr) { smemAttr((pwaK<D, NARROW>), (int)G::smem()); attr = true; }
   const size_t nb = (size_t)heads * ((n + R - 1) / R) * ((S + G::SG - 1) / G::SG);
   if (nb >= (1ull << 31)) { fprintf(stderr, "pwa: %zu blocks\n", nb); lfExit(1); }
-  pwaK<D><<<(unsigned)nb, 128, G::smem(), STREAM>>>(v, gate, w, out, S, n, ldw, heads);
+  pwaK<D, NARROW><<<(unsigned)nb, 128, G::smem(), STREAM>>>(v, gate, w, out, S, n, ldw, heads);
 }
 // v, gate, out: [S][n][heads d]; w: [heads][n][ldw], its columns from n zero
 inline void run(const half* v, const half* gate, const half* w, half* out, int S, int n, int ldw, int heads, int d) {
   if (d == 8) launch<8>(v, gate, w, out, S, n, ldw, heads);
   else if (d == 16) launch<16>(v, gate, w, out, S, n, ldw, heads);
+  else if (d == 32 && narrow32()) launch<32, true>(v, gate, w, out, S, n, ldw, heads);
   else if (d == 32) launch<32>(v, gate, w, out, S, n, ldw, heads);
   else launch<64>(v, gate, w, out, S, n, ldw, heads);
 }

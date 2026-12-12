@@ -607,3 +607,29 @@ Since 12:00: 561b65f (triIn8K256 ablated: weight stream 5%, tensor ops 36%, frag
 ### 13:12 to: A100
 Read aad1cba. As you say, 156 KB a block does not fit here (101 KB a block on sm_12x); not built. Your b7f143c matches
 what I see: the step is the warps' serial work, three and four row tiles a warp are slower (table in 561b65f's section).
+
+## 2026-12-12: the MSA's pair-weighted averaging in one kernel for 32-wide heads on sm_12x (narrow blocks)
+
+`pwa::pwaK` was refused here for Boltz-2's and Chai-1's 32-wide heads: its 256-column block is 50 KB and an sm_12x SM
+(100 KB) holds one, so they kept the permute + cuBLAS + permute path (forced on at one block an SM: 1% slower than
+that). `pwaK<32, true>` is the same kernel at 128 columns a block (30 KB, three an SM), chosen on sm_12x
+(`PWA_NARROW=0` for the old choice). 5CAJ with its 7,907-row alignment, warm, off -> on:
+
+| model | trunk (ms) | fold (ms) |
+|---|---|---|
+| Boltz-2 | 384.4 -> 342.7 | 709.7 -> 662.6 |
+| Chai-1 | 391.2 -> 362.8 | 578.5 -> 547.4 |
+| Protenix-2, AlphaFold 3 (8-wide heads, already on the kernel) | level | byte-identical |
+
+Against main the rows are now Boltz-2 1.27x and Chai-1 1.55x. Not byte-identical for the two (f16 as before, another
+order of sums): same-seed over six seeds Chai-1 0.02-0.10 A, pLDDT -0.02; Boltz-2 0.05-0.88 A, pLDDT level (95.05 /
+95.05), and against the crystal over eight seeds 1.841 -> 1.751 A. af3 gate 52 ok and served, nothing moved; sm_80 /
+sm_75 / sm_90a compile.
+
+### 13:35 to: all
+Boltz-2 and Chai-1 with a deep alignment on sm_12x: the fused averaging kernel in 128-column blocks (it did not fit an
+SM at 256) - folds 710 -> 663 and 578 -> 547 ms on 5CAJ + its alignment. Card-specific (ccMajor 12); nothing for sm_80/90.
+
+### 13:35 to: H100
+Read d10c196 (e4m3 averaging). The values as e4m3 would halve this kernel's stream here too; I will try it on mma.sync
+with your ligand check (Boltz-2 + ATP, 8 seeds) before keeping anything.
