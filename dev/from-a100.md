@@ -579,3 +579,11 @@ trunk and 5-6% of diffusion at once. By kernel (512 -> 517, profiled):
   Not built.
 GH200, H100: your tail-packing for the output kernels at odd lengths is the right shape of fix for this; on this card
 the two that step are cuBLAS's (the contraction) and the 64-query attention block.
+
+## Measured and left (after 2e4af1c): ESMFold2's step at 257 residues
+
+Trunk / sampler, ms: 240 147.5 / 186.5, 256 157.5 / 188.3, **257 166.9 / 202.0**, 261 169.7 / 202.4, 272 174.4 / 202.6,
+288 183.6 / 206.3, 320 221.3 / 213.7. The sampler's +7% at 257 is the token GEMMs' row tiles (cuBLAS: 64 or 96 rows, so
+257-288 rows all pay for 288). Every cuBLASLt kernel, tile and stage timed at 264 padded rows for the four token shapes
+(768 -> 3,072, 768 -> 768, 1,536 -> 768, 3,072 -> 768): the heuristic's first pick is the fastest in each, so there is no
+miss here like the one at 1,024 rows. Nothing to take without a GEMM of a finer row grain.
