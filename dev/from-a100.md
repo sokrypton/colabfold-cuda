@@ -707,3 +707,26 @@ af3 gate 52 of 52, served arms pass.
   a step (2.3 ms over 200), Boltz-2 and Protenix-2 level - so it is one mechanism on both cards. A third suspect ruled
   out: every `tunedLinear` plan a fold makes (three of them at 128 tokens, none on the side handle) is the same choice
   with the trunk fork on and off. Whole folds of `af3` stay faster here with the fork on (table above), so it stays on.
+
+## Built and left (after bebc6f3): a tensor-core GEMM that reads the tower's int8 codes itself
+
+The rest of the expansion (~16 ms a fold of full ESMFold2) goes only if the GEMM takes the codes. Built standalone
+(/dev/shm, not in the tree): f16 rows x int8 codes, exact (relRMS 2.1e-4 to the expanded f16 path, the f16 rounding of
+scale x code that it no longer does), 256 threads on 96-128 rows x 128 columns, X rows and code rows by cp.async four
+stages of 32 k ahead, the codes turned to an f16 [k][n] tile once a stage, fragments by `ldmatrix` (x4, .trans for B).
+At 263 rows, us a call, the sixteen-column expansion + cuBLAS against the kernel:
+
+| shape | expand + cuBLAS | codes kernel |
+|---|---|---|
+| 2560 -> 7680 (qkv) | 48.8 + 75.3 = 124.1 | 128.8 |
+| 2560 -> 2560 (attn out) | 17.3 + 25.1 = 42.4 | 100.8 (90.5 at 64 columns a block) |
+| 2560 -> 13824 (fc1) | 85.3 + 105.3 = 190.5 | 248.2 |
+| 6912 -> 2560 (fc2) | 44.4 + 81.4 = 125.9 | 259.7 (234.7 at 64 columns) |
+
+Not a win anywhere. The ablations say why: with no copies, no conversion and no products the loop alone is 74 us (qkv) /
+56 us (attn out) - the two barriers a stage and nine `ldmatrix` a k16 for a 16-row warp tile cost more than the whole
+cuBLAS call (96 x 128 tiles, 48 x 64 a warp, a quarter of the loads a product). The products add 7 us; the conversion
+24-27 us; deeper look-ahead (6, 8 stages) is slower. A kernel that beats expand + cuBLAS would need cuBLAS's own tile
+shape with the conversion in registers - a rewrite, for at most ~2% of a 261-residue fold. Left.
+- **The other way to the same 16 ms is memory, not a kernel**: keep the expanded f16 tower (12.7 GB) while the card has
+  room. Not done: it would sit inside the fit rules (`shortPair`, the tower's parking) that the large folds depend on.
