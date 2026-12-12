@@ -28,9 +28,9 @@ template <class PT, class TG, int MINB = 2>
 __global__ void __launch_bounds__(WARPS * 32, MINB)
 transitionUpI8K(const float* __restrict__ x, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
                 const unsigned char* __restrict__ W1q, TG* __restrict__ gated, size_t rows, int I) {
-  extern __shared__ __align__(16) unsigned char smem[];
-  unsigned char* stages = smem;
-  half* Xs = (half*)(smem + STAGE);
+  extern __shared__ __align__(16) unsigned char sm[];
+  unsigned char* stages = sm;
+  half* Xs = (half*)(sm + STAGE);
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
   const size_t row0 = (size_t)blockIdx.x * R;
   const int chunks = I / NC;
@@ -162,9 +162,9 @@ transitionUpI8WK(const float* __restrict__ x, const float* __restrict__ lnScale,
   constexpr int C = CW, R = G::R, XR = G::XR, ROUNDS = G::ROUNDS, LDX = G::LDX, LDW = G::LDW;
   constexpr size_t STAGE = G::STAGE, CHUNK = G::CHUNK, WBYTES = G::WBYTES;
   static_assert(R % XR == 0 && XR % WARPS == 0 && (2 * NC * C / 16) % (WARPS * 32) == 0 && CHUNK % 16 == 0 && STAGE % 16 == 0, "whole rounds; whole pieces a thread");
-  extern __shared__ __align__(16) unsigned char smem[];
-  unsigned char* stages = smem;
-  half* Xs = (half*)(smem + STAGE);
+  extern __shared__ __align__(16) unsigned char sm[];
+  unsigned char* stages = sm;
+  half* Xs = (half*)(sm + STAGE);
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
   const size_t row0 = (size_t)blockIdx.x * R;
   const int chunks = I / NC;
@@ -314,9 +314,9 @@ __global__ void __launch_bounds__(WARPS * 32, 3)
 transitionI8K(const float* x, float* dst, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
               const unsigned char* __restrict__ Wq, size_t rows, int I) {
   // dst: the rows the update is added to - x itself, or another pair's (Chai-1's parallel updates read the block's input)
-  extern __shared__ __align__(16) unsigned char smem[];
-  unsigned char* stages = smem;
-  half* Xs = (half*)(smem + STAGE);
+  extern __shared__ __align__(16) unsigned char sm[];
+  unsigned char* stages = sm;
+  half* Xs = (half*)(sm + STAGE);
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
   const size_t row0 = (size_t)blockIdx.x * R;
   const int chunks = I / NC;

@@ -344,3 +344,6 @@ kernels as one sample.
 - OpenDDE (384 channels) has no INT8 forms; gridi8.cuh already records 384 losing to the GEMM (three blocks an SM). Not retried.
 - pwa::pwaK with warps of 32 tokens x N/2 columns (10 ldmatrix for 32 products in place of 17): Boltz-2's 73 -> 110 ms
   (two row fragments beside 128 accumulator registers spill), level at 8-wide heads. Not taken.
+
+RTXPRO6000: the CUDA 13 warning at `ef2/src/transi8.cuh(31)` is gone - the three kernels' shared-memory array is `sm`
+now, no longer the namespace's `smem()`. Folds are atom-for-atom identical here (ESMFold2, Protenix-2); ef2 gate 18/18.
