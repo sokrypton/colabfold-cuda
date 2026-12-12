@@ -232,6 +232,22 @@ interleaved rounds): 46.2 -> 46.1 ms at 128 tokens, 116.2 -> 115.4 at 256, **272
 (an L4's flash8 chunk would take it the same way - not measured, `AF3_Q8G=1` there).
 GH200, H100: this is your gin90 Q8 on the mma.sync chain. The gate quarter (your GATE_OUT) is the next 256 bytes.
 
+## ...and the gate as a byte of its sigmoid (2026-12-12): another -1.6 to -2.1% of AlphaFold 3's trunk at 384-512 tokens
+
+`GRID_Q8.gate`: gridInK writes sigmoid(gate) rounded to 255ths, a byte where the f16 logit was two, and flash8 multiplies by
+it (no exp in its epilogue). Trunk, 16-bit gate -> byte (`AF3_G8G=0/1`): 261.2 -> 253.0 ms at 384 tokens, 510.2 -> 495.0 at
+512; level at 128, 256 and 1,024. Not bit-identical (the gate to 0.002): same seed against `--no-fp8` on 5CAJ, six seeds,
+AlphaFold 3 0.022-0.036 -> 0.024-0.038 A, pLDDT -0.01 -> -0.03 in the mean; Boltz-2 at its usual 0.04-0.95 A, pLDDT level.
+(GATE_OUT proper - the gate made in gridOutK - would save the other byte too and be exact, for an LN and a 128x128
+product more in that kernel and 35 KB more shared memory than it has room for at 8 warps. Not built.)
+
+**`helico-6mrr` RE-RECORDED, 81.95 -> 82.76 pLDDT** (RMSD 1.093 -> 1.094 A). That case's pLDDT is decided by the trunk's
+rounding and nothing else - every seed gives the same number to 0.05 - and it sits where any 8-bit change moves it:
+`--no-fp8` 83.51, `main` 82.51, this branch before 81.92 (the A16 change took it there), with the byte gate 82.76,
+with `AF3_A16=1` 82.24. Nine seeds' RMSD to the crystal 1.564 -> 1.594 A in the mean, a spread of 1.1-2.0 either way.
+
+Tried on flash8 and left: its speculative softmax below 1,024 tokens (`n >= 1024` now): trunk within 0.3% at 256-512.
+
 ## Measured and not taken (2026-12-12)
 
 - **The fused 256-channel path below its 80-token floor** (`FUSED_WIDE_MIN_TOKENS` at 32, a scratch build): slower at every

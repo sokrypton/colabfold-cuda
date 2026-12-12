@@ -1677,7 +1677,7 @@ __global__ void __launch_bounds__(256) fp8VtK(const uint8_t* __restrict__ V8, ui
 template <int WARPS, int BK, int MT, int RR, bool SPEC = false>
 __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8,
     const uint8_t* __restrict__ Vt8, const half* __restrict__ bias, int biasStride, half* __restrict__ out, int n, int NK,
-    int heads, size_t rows, float scale, const float* __restrict__ qBias, int sw, bool q8 = false) {   // q8: the queries are e4m3 already (GRID_Q8)
+    int heads, size_t rows, float scale, const float* __restrict__ qBias, int sw, int q8 = 0) {   // q8: 1 the queries are e4m3 already, 3 and the gate its sigmoid in bytes (GRID_Q8)
 #if LF_FP8_DEVICE
   constexpr int D = 32, BQ = 16 * MT * WARPS, NT = WARPS * RR * 32, NTR = WARPS * 32, LDB = BK + 8;
   constexpr int KROW = D, VROW = BK;                                  // bytes: a key's row, a dim's row of the tile
@@ -1855,6 +1855,20 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
 #pragma unroll
     for (int et = 0; et < D / 8; ++et) {
       int e = et * 8 + tig * 2;
+      if (q8 & 2) {
+        constexpr float u = 1.f / 255.f;
+        if (live && i0 < n) {
+          const uint8_t* gp = reinterpret_cast<const uint8_t*>(qkvg + (rl * n + i0) * (size_t)(4 * W) + 3 * W) + h * D + e;
+          *reinterpret_cast<half2*>(out + (rl * n + i0) * (size_t)W + h * D + e) =
+            __floats2half2_rn(o[mt][et][0] / l0 * (gp[0] * u), o[mt][et][1] / l0 * (gp[1] * u));
+        }
+        if (live && i1 < n) {
+          const uint8_t* gp = reinterpret_cast<const uint8_t*>(qkvg + (rl * n + i1) * (size_t)(4 * W) + 3 * W) + h * D + e;
+          *reinterpret_cast<half2*>(out + (rl * n + i1) * (size_t)W + h * D + e) =
+            __floats2half2_rn(o[mt][et][2] / l1 * (gp[0] * u), o[mt][et][3] / l1 * (gp[1] * u));
+        }
+        continue;
+      }
       if (live && i0 < n) {
         float2 a = __half22float2(*reinterpret_cast<const half2*>(base + (size_t)i0 * (4 * W) + 3 * W + e));
         *reinterpret_cast<half2*>(out + (rl * n + i0) * (size_t)W + h * D + e) =
@@ -1894,7 +1908,7 @@ inline bool fp8Attn() {
 // 7.62 / 67.6 - every geometry byte-identical. Kept)
 inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, const half* bias, int stride, half* out, int n,
                       int heads, size_t rows, float scale, const float* qBias, int spec = -1, bool vtDone = false,
-                      bool tc = true, bool q8 = false) {
+                      bool tc = true, int q8 = 0) {
   // vtDone: V8 is flash8's transposed V already (gridInK's vt8), and fp8VtK is skipped; tc false: flash8 (mma.sync) where
   // tcgen05 would run (a B200), which --bench-grid and test_flash_tc5 compare it against
   constexpr int WARPS = 4, BK = 64, MT = 1, RR = 3, BQ = 16 * MT * WARPS;

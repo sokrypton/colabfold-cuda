@@ -67,9 +67,9 @@
   "rmsd": 1.314
  },
  "helico-6mrr": {
-  "plddt": 81.95,
-  "ptm": "0.7042",
-  "rmsd": 1.093
+  "plddt": 82.76,
+  "ptm": "0.7112",
+  "rmsd": 1.094
  },
  "intellifold2-6mrr": {
   "plddt": 85.4,

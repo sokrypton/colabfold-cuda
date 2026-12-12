@@ -1028,7 +1028,7 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
                                                  // [grid row][dim][NK], each 64-key group in vtPerm64's order, its padding zero
     size_t wlo = 0, size_t whi = SIZE_MAX,       // q, k, v and gate for rows [wlo, whi) only (out, kv8 and vt8 from wlo, whole
                                                  // grid rows); every row's LN, and its bias where `bias` - see gridInRaw
-    float q8s = 0.f) {                           // q8s (with kv8): q written e4m3 too - GRID_Q8 below
+    float q8s = 0.f, bool g8 = false) {          // q8s (with kv8): q written e4m3 too; g8: the gate as its sigmoid, a byte - GRID_Q8 below
   constexpr int R = 16 * WARPS * MT, XR = 16 * WARPS, NTH = 32 * WARPS, LDX = C + 8, NC = NCI, LDW = NC + 8, KS = C / 16;   // NC: weight columns a stage
   extern __shared__ __align__(16) unsigned char smem[];
   // stage 0 of Wst sits at smem[0 .. C*LDW); Xs sits right after stage 0 during the prologue (aliasing stage 1 of Wst + YsBase,
@@ -1226,6 +1226,22 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
             uint4 h = *reinterpret_cast<const uint4*>(Ys + r * LDW + c);
             *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(out + (row - wlo) * NQ) + j * NC + c) =
               make_uint2(q2(h.x) | q2(h.y) << 16, q2(h.z) | q2(h.w) << 16);
+          }
+        }
+      } else if (kv8 && g8 && j * NC >= 3 * WQ) {          // the gate: sigmoid(gate) in 255ths, bytes at the head of its quarter
+        auto s2 = [](uint32_t h) -> uint32_t {
+          const float2 a = __half22float2(*reinterpret_cast<const half2*>(&h));
+          const uint32_t lo = (uint32_t)__float2int_rn(255.f / (1.f + __expf(-a.x))), hi = (uint32_t)__float2int_rn(255.f / (1.f + __expf(-a.y)));
+          return lo | hi << 8;
+        };
+#pragma unroll
+        for (int i = 0; i < 16 * (NC / 8) / 32; ++i) {
+          int r = i * (32 / (NC / 8)) + lane / (NC / 8), c = (lane % (NC / 8)) * 8;
+          size_t row = tileRow0 + r;
+          if (row < rows && row >= wlo && row - wlo < wRows) {
+            uint4 h = *reinterpret_cast<const uint4*>(Ys + r * LDW + c);
+            *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(out + (row - wlo) * NQ + 3 * WQ) + (j * NC - 3 * WQ) + c) =
+              make_uint2(s2(h.x) | s2(h.y) << 16, s2(h.z) | s2(h.w) << 16);
           }
         }
       } else {
@@ -1884,7 +1900,9 @@ constexpr int GI_WARPS = 8, GO_WARPS = 8;
 // qkvg's q quarter, 128 bytes a position where it wrote 256, and flash8 loads them as they are. The caller arms qs;
 // gridInAt - gridInK's launcher, the only kernel that knows - passes it on and says so (`done`), and the caller tells
 // flash8Run. Any other projection (the warp sets, a B200's, Hopper's) leaves `done` down and the queries f16.
-struct GridQ8 { float qs = 0.f; bool done = false; };
+// `gate`: the gate quarter the same way - sigmoid(gate) rounded to 255ths, a byte where the f16 logit was two, and flash8
+// multiplies by it (NOT bit-identical: the gate to 0.002).
+struct GridQ8 { float qs = 0.f; bool gate = false, done = false; };
 inline LF_TLS GridQ8 GRID_Q8;
 // the launchers on raw pointers (AF2 calls these with its own weights and biases), then AF3's by name
 template <int WARPS, int NCI = 64, int C = 128, int MT = 1>
@@ -1897,7 +1915,7 @@ void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, co
     static LF_TLS bool attr = false;
     if (!attr) { smemAttr((gridInK<C, NQ, WARPS, PT, NCI, MT>), (int)smem); attr = true; }
     gridInK<C, NQ, WARPS, PT, NCI, MT><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
-      pair, lnScale, lnOffset, Wq, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, qb, kv8, vt8, wlo, whi, kv8 ? GRID_Q8.qs : 0.f));
+      pair, lnScale, lnOffset, Wq, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, qb, kv8, vt8, wlo, whi, kv8 ? GRID_Q8.qs : 0.f, kv8 && GRID_Q8.qs != 0.f && GRID_Q8.gate));
   if (kv8 && GRID_Q8.qs != 0.f) GRID_Q8.done = true;
 }
 inline size_t gridOutSmem(int warps, int C = 128) { return (size_t)C * (C + 8) * 2 + (size_t)16 * warps * (C + 8) * 2; }
