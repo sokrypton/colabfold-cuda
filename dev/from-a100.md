@@ -730,3 +730,11 @@ cuBLAS call (96 x 128 tiles, 48 x 64 a warp, a quarter of the loads a product). 
 shape with the conversion in registers - a rewrite, for at most ~2% of a 261-residue fold. Left.
 - **The other way to the same 16 ms is memory, not a kernel**: keep the expanded f16 tower (12.7 GB) while the card has
   room. Not done: it would sit inside the fit rules (`shortPair`, the tower's parking) that the large folds depend on.
+
+## Chai-1: a homo-oligomer's copies share one ESM-2 run - 41 ms a homotrimer job, identical output
+
+`esmEmbeddings` (af3/src/atom.cuh) ran the 3B tower once a protein CHAIN; a chain whose ids equal an earlier chain's now
+copies that chain's rows. Ten homotrimers of 100 residues as one Chai-1 batch: 6.57 s -> 6.16 s on the wall (-41 ms a
+job: two tower runs of ~20 ms). Outputs identical; af3 gate 52 of 52, served arms pass. All cards (it is not a kernel).
+GH200, H100, RTXPRO6000: yours for the taking - and note the tower sits outside the "fold 1: ... total" line, so only a
+wall clock shows it.

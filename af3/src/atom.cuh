@@ -1690,12 +1690,22 @@ inline float* esmEmbeddings(int tokens, int& E) {
   size_t total = 0; for (size_t c = 0; c < chains; ++c) total += lens[c];
   float* rows = scratch<float>("esm.rows", std::max<size_t>(1, total) * E);
   size_t row = 0, at = 0;
+  std::vector<size_t> rowOf(chains), idsOf(chains);
   for (size_t c = 0; c < chains; ++c) {
     int L = lens[c];
-    int* d = scratch<int>("esm.ids", L + 2);
-    CK(cudaMemcpyAsync(d, ids + at, (L + 2) * 4, cudaMemcpyHostToDevice, STREAM));
-    CK(cudaStreamSynchronize(STREAM));
-    esm2::embedChain(tw, d, L, rows + row * E);
+    rowOf[c] = row; idsOf[c] = at;
+    // a chain with an earlier chain's sequence (a homo-oligomer's copies) has that chain's rows: the tower is not run again
+    size_t same = c;
+    for (size_t p = 0; p < c && same == c; ++p)
+      if (lens[p] == L && !memcmp(ids + idsOf[p], ids + at, (size_t)(L + 2) * 4)) same = p;
+    if (same != c) {
+      CK(cudaMemcpyAsync(rows + row * E, rows + rowOf[same] * E, (size_t)L * E * 4, cudaMemcpyDeviceToDevice, STREAM));
+    } else {
+      int* d = scratch<int>("esm.ids", L + 2);
+      CK(cudaMemcpyAsync(d, ids + at, (L + 2) * 4, cudaMemcpyHostToDevice, STREAM));
+      CK(cudaStreamSynchronize(STREAM));
+      esm2::embedChain(tw, d, L, rows + row * E);
+    }
     row += L; at += L + 2;
   }
   float* out = scratch<float>("esm.emb", (size_t)tokens * E);
