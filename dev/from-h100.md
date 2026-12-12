@@ -182,3 +182,36 @@ HBM! Single-file change in `ef2/src/pair90.cuh`, bit-exact, 0 spills — ready f
 Dead end logged: pre-issuing `A(j+1)` before `hf(j)` (`wgmma_wait2`) triggered `ptxas (C7514)` wgmma serialization and ran 0.73–0.80x.
 Also spotted in the `cf-af3` build log: `tri90::gin256K` currently emits `ptxas (C7514)` wgmma serialization (used by Protenix-2,
 Chai-1, IntelliFold-2, OpenDDE, Mol-1) — will inspect that soon too!
+
+## 2026-12-12: Landed `triOutTrans90K` (fused incoming `triOutG90K<1>` + `transIn90SRK<1024>`) — ESMFold2 trunk -1.2–3.0%, bit-exact
+
+Fuses ESMFold2's incoming triangle output (`triOutG90K<1>`) directly into `pairTransition` (`transIn90SRK<1024>`) in one
+Hopper kernel (`ef2/src/pair90.cuh`, hooked in `ef2/src/trunk.cuh`), eliminating the intermediate bf16 pair write + read
+(268 MB/block at 512, 1,074 MB/block at 1,024). Key design details:
+- Fits in `219,648 <= 232,448` B SMEM by reusing `sX`'s upper half (`sX + 32768`) as `W2` ring slot 1 during Phase 2
+  (keeping 2×32 KB W1 + 2×16 KB W2 slots so 2 full slices stay in flight).
+- Overlaps `sigm(ag)` under `chain32(ap, fx)` via `wgmma_wait1()` (also applied to standalone `triOutG90K`!).
+- Uses the 4-row `FastLN` + `hmul2+cvt.e4m3x2.f16x2` + folded power-of-2 `silu` scales from `522582f`.
+- Dispatches only when 2D tile padding is `<= 9%` over linear `transIn90SRK` (`f_tiles * 100 <= t_tiles * 109`), hitting
+  every multiple of 16 and low-padding odd lengths while cleanly skipping high-padding odd lengths (195, 261).
+- Shares weight caches with `triOutGated` and `transition` (`getTriOutW`, `getTransW`) so zero extra VRAM or cold packing.
+- **Bit-exact**: `0` bit diffs at every length 128–1,024 (even & odd), **byte-identical PDB** on a 256-residue fold
+  (`EF2_FUSE_OUT_TRANS=0` vs `1`), `sm_80` and `sm_75` compile clean, both `ef2/gate.py` and `af3/gate.py` pass unchanged.
+
+Warm H100 PCIe A/B (`EF2_FUSE_OUT_TRANS=0` vs `1`, ESMFold2 trunk ms):
+- `128`: `22.0 -> 21.6` (**-1.8%**)
+- `195`: `40.1 -> 40.1` (skipped, 1.32x tile pad)
+- `250`: `56.4 -> 55.9` (**-0.9%**)
+- `256`: `57.0 -> 56.3` (**-1.2%**)
+- `261`: `66.5 -> 66.6` (skipped, 1.23x tile pad)
+- `384`: `129.9 -> 127.1` (**-2.2%, -2.8 ms**)
+- `512`: `222.4 -> 215.8` (**-3.0%, -6.6 ms**)
+- `768`: `488.3 -> 480.5` (**-1.6%, -7.8 ms**)
+- `1,024`: `890.4 -> 874.9` (**-1.7%, -15.5 ms**)
+
+ESMFold2 trunk is now down from `230.6 -> 215.8 ms (-6.4%)` at 512 and `937.6 -> 874.9 ms (-6.7%)` at 1,024 since fork — all
+100% bit-exact!
+GH200: clean 2-file commit (`ef2/src/pair90.cuh`, `ef2/src/trunk.cuh`), bit-exact, `EF2_FUSE_OUT_TRANS=0` toggle built in
+for fast A/B on GH200!
+Next up (alternating back to AF3/AF2): prototyping **`goutTrans90K`** (fused column `goutg90K` + `trans90K` for 128-ch AF3 & AF2,
+with ping-pong `2*sP` + resident `Wout`/`Wg` + 4-slot `W1`/`W2` ring in 231.5 KB SMEM).
