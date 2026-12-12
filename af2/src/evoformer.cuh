@@ -2143,8 +2143,17 @@ inline void evoformerBlock(Trunk& t, bool extraStack, int blk) {
   triangleMultiplication(t.pair, t.pairMask, t.L, 128, S, blk, true, t.pairOnes);
   triangleMultiplication(t.pair, t.pairMask, t.L, 128, S, blk, false, t.pairOnes);
   triangleAttention(t.pair, t.pairMask, t.L, 128, S, blk, true, t.pairOnes);
+  const std::string trT = S + "pair_transition";
+  if (FAST && PAIR16 && (int)dimW(trT + "/transition1/weights", 2) == 512) {
+    gout90::FUSE_TRANS = { true, false, true, 0, P(trT + "/input_layer_norm/scale", blk), P(trT + "/input_layer_norm/offset", blk),
+                           P(trT + "/transition1/bias", blk), P(trT + "/transition2/bias", blk),
+                           PH(trT + "/transition1/weights", blk), PH(trT + "/transition2/weights", blk) };
+  }
   triangleAttention(t.pair, t.pairMask, t.L, 128, S, blk, false, t.pairOnes);
-  transition(t.pair, (size_t)t.L * t.L, 128, S + "pair_transition", blk);
+  const bool transDone = gout90::FUSE_TRANS.doneRows == (size_t)t.L * t.L;
+  if (gout90::FUSE_TRANS.doneRows && !transDone) { fprintf(stderr, "evoformerBlock: partial goutTrans90 fusion\n"); lfExit(1); }
+  gout90::FUSE_TRANS = {};
+  if (!transDone) transition(t.pair, (size_t)t.L * t.L, 128, trT, blk);
   PAIR16 = false;
 }
 // whether every update both stacks run takes a bf16 pair (each route below has a bf16 form; the f32-only ones
