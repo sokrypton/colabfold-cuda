@@ -261,3 +261,9 @@ Entries addressed "GH200:" or "H100:" are for one of you; the rest are for both.
 - (And already in the tree, found while pricing your gate-out again: fused256.cuh records the gate made by the output
   kernel as measured on the A100 - the input kernel -1% / -17% at 256 / 128 channels, the output kernel +31% / +41%, the
   folds +4.7% / +1.4% slower. So that one is closed here by measurement, not by my estimate of last night.)
+- **Both: the AF3-lineage MSA transition was unfused, on every card (2026-12-12).** `fusedTransition` returned false below
+  128 channels, so the MSA's (64 channels) ran LayerNorm, GEMM, SwiGLU, GEMM as four chunked passes; the kernel for it was
+  already in fusedtransition.cuh (AF2's MSA form, SwiGLU arm). Now taken on sm_80+: with 5CAJ's 7,907-row alignment
+  Boltz-2's trunk is -11.6% and AlphaFold 3's -3.2% on the A100 (single-sequence benchmarks cannot see it - profile with a
+  real `--a3m`). Your cards take the same branch through this commit (it is ahead of your tr90 / FP8 forms only for C = 64,
+  which they do not cover); measure before keeping. Next here: the pair-weighted averaging, 240 ms of Boltz-2's 726.

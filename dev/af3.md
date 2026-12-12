@@ -3020,3 +3020,13 @@ the streamed form runs as before. One query tile's bias at 1,024 tokens is 128 K
 (four rows, a ring of two stages, the shared memory within 512 bytes of the limit): the same folds, and the trunk 969.8 ->
 1,067.5 ms at 768 tokens, 1,968.4 -> 1,968.6 at 1,024 - the ring of two costs what the bias saves. Not kept. `AF3_FL_RB=0` for the
 streamed bias.
+- **The MSA's transition in one kernel (2026-12-12)**: the 64-channel MSA transition took the general path - LayerNorm, the
+  widening GEMM, SwiGLU, the second GEMM, four passes over [rows, 64..512] in chunks - where fusedtransition.cuh already held
+  a 64-channel form (`fusedTransitionK<64, 4, RELU, 1, 16>`, AF2's MSA kernel, its SwiGLU arm unused). `fusedTransition`
+  takes it now on sm_80 and later (float MSA, not under a redirected residual). 5CAJ with its 7,907-row alignment on an
+  A100, the four kernels 153 ms -> 23.5: Boltz-2's trunk 821 -> 726 ms (-11.6%), AlphaFold 3's 372 -> 360 (-3.2%),
+  Protenix-2 unchanged (793). Same seed: 0.06-0.07 A all-atom from the four-pass folds, pLDDT within 0.01. Gate: 51 of 52
+  unchanged; af3-glycan's pLDDT 45.13 -> 46.00 (pTM 0.4028 -> 0.4129, its ligand bonds 0.017 both) re-recorded - the
+  accumulation order of a 46-pLDDT fold's MSA update, nothing else moved. With a real alignment Boltz-2's MSA stack was
+  45% of its trunk here: the pair-weighted averaging (the value/gate GEMM, two permutes, a cuBLAS product at ~56 TFLOP/s
+  on its strided operand, the output projection) is the 240 ms that is left.
