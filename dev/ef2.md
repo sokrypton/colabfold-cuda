@@ -969,3 +969,18 @@ It is worth 2% of the trunk (142.6 -> 139.6 ms at 512 residues, 609 -> 597 at 1,
 against `--no-fp8` on 5CAJ, and the two-barnase pair's pLDDT (exact 76.9, the per-row scale 76.05): a range of +-8 clips -
 0.26 A, pLDDT +0.72, the pair 83.2, a confidence the exact model does not have; +-24: 0.72 A, -1.09, 78.5; +-64: 1.38 A, -26.8,
 65.2. The rows' ranges differ by more than 7 bits can span at one scale. The per-row maximum stays.
+
+## The trunk in 16-token steps (2026-12-12): a staircase of whole waves of blocks
+
+The A100 agent's advice - sweep in 16-token steps, not powers of two - on this card (warm trunk, ms):
+
+| tokens | 64 | 80 | 96 | 112 | 128 | 144 | 160 | 176 | 192 | 208 | 224 | 240 | 256 | 272 | 288 | 304 | 320 | 336 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| ESMFold2 | 11.3 | 10.5 | 10.6 | 10.9 | 11.2 | 19.0 | 19.5 | 20.4 | 27.5 | 30.3 | 30.0 | 36.2 | 37.1 | 48.2 | 48.0 | 56.3 | 62.6 | 65.9 |
+| AlphaFold 3 | 36.4 | 37.9 | 39.0 | 39.8 | 40.8 | 60.1 | 61.2 | 63.3 | 74.3 | 81.9 | 83.2 | 93.1 | 94.5 | 128.7 | 130.6 | 141.8 | 152.1 | 172.7 |
+
+The pair kernels are persistent blocks, one an SM, a 128-row tile at a time: n^2 / 128 tiles over 132 SMs is 0.97 waves at
+128 tokens and 1.23 at 144, and the kernel takes a whole second round for the 23% - ESMFold2's trunk 11.2 -> 19.0 ms for 27%
+more pairs, AlphaFold 3's 40.8 -> 60.1; again at 256 -> 272 (3.9 waves -> 4.4: 37.1 -> 48.2, 94.5 -> 128.7). Between steps the
+trunk is nearly flat. A tile is a warpgroup's 64 rows and takes its time whatever else the SM is doing, so a short last
+wave is not made faster by the idle SMs; no change found for it. Worth knowing when reading any single-size number.

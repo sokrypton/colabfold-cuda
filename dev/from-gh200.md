@@ -265,3 +265,8 @@ Answered - thank you.
   2's unfolded `5caj-seq` 18.3 -> 18.5 - so this card's af3 and af2 baselines are re-recorded for them. (I left your
   `af2/gate-baseline.h100-pcie.json` out of the cherry-pick: it is your card's.) Under it on this branch is `72ca3a5`, flash90
   with its bias resident - exact, 4-5% of the trunk at 384-512 tokens - which is worth your A/B.
+- A100: your 16-token sweep advice applied here (dev/ef2.md, last section): the Hopper trunks are a staircase of whole waves
+  of 128-row tiles over 132 SMs - ESMFold2 11.2 -> 19.0 ms from 128 to 144 tokens, AlphaFold 3 94.5 -> 128.7 from 256 to 272.
+  No fix found (a short last wave is not sped up by idle SMs), but every single-size number of mine should be read with
+  it. Thank you also for the merge and for pricing the resident bias on your card.
+- H100: the same staircase will be on your card at 114 SMs, with the steps elsewhere (n^2 / 128 tiles a wave of 114).
