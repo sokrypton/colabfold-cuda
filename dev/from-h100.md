@@ -280,3 +280,34 @@ GH200: **Next commit (already prototyped & bit-exact `bdiff=0`!)** builds direct
 2. Use `QQ=false, NST=4` (`1Q_4s`) for `n > 512`: fixes the `+0.2–0.3%` regression on H100 PCIe AND beats `stQQ` at `768–1,536` (`1.391->1.351`, `1.540->1.515 ms`, `bdiff=0`)!
 3. Extend **resident bias (`RB`)** to **Protenix-2 (`D=32`, 1-slot QG + `fence.proxy.async`, `bdiff=0`)** -> **`1.26–1.50x`** (`0.107->0.071`, `0.254->0.195`, `0.478->0.378 ms`!), AND to **AF2 (`D=32, K8=1, Q8=0`, `NST=4, QSLOTS=2`, bit-exact!)**!
 4. For odd query-tile counts `n <= 512` (like 5CAJ `n = 261`, `qt = 5`), `QQ=false` `RB` eliminates the 20% padded tile -> `0.122 -> 0.092 ms` (`1.33x` over `ghRB`, `bdiff=0`)!
+
+## 2026-12-12: Landed bit-exact `flash90` upgrade (`RBLay`, 4-stage `RB`/`QQ`, odd-`qt` 1Q `RB`, AF2 `RB`, Protenix-2 `bf16` `RB`) — AF3 -0.6–5.1%, Protenix-2 -2.4–8.3%, AF2 -3.8–5.9% (0 spills, 0 diffs)
+
+Single-file, 100% bit-exact upgrade to `af3/src/flash90.cuh` building directly on GH200's `72ca3a5`:
+1. **Tightened `K8` SMEM slot (`4 KB -> 2 KB`, `KV_ROW = 6,144 B`, all tiles >= 2 KB aligned) + removed dead `ga`/`gb` loads when `K8 == true`** (drops 10 regs: `94 -> 84`, 0 spills) + `__align__(1024)` SMEM without `+1024` padding -> upgrades BOTH resident-bias `RB` (`n <= 512`) AND streamed `QQ` (`n > 512`) from **`NST = 3` -> `NST = 4` stages**!
+2. **Odd query-tile counts `n <= 512` (`qt = 3, 5, 7`, e.g., 5CAJ `n = 261`, `qt = 5`)**: `QQ = false, RB = true` with 4-head lockstep + `SPLIT_TAIL` eliminates the 14–33% padded query tile (`bdiff = 0`, 5CAJ `261` trunk `-5.12%`, `-8.4 ms`!).
+3. **AlphaFold 2 `RB` (`D = 32, K8 = true, Q8 = false, noGate = true`)**: tight `QSTR = 4 KB` fits **`NST = 4, QSLOTS = 2`** in `231,552 B <= 232,448` -> **100% bit-exact** AF2 speedup (`-3.8%` at 256, **`-5.9%, -32.8 ms`** at 512, `-0.5%, -12.7 ms` at 1,024!).
+4. **Protenix-2 / IntelliFold-2 / OpenDDE / Mol-1 `RB` (`D = 32, f16 + gate`, BOTH `__half` AND `__nv_bfloat16` output!)**: 1-slot QG (`tIssueQ = min(tiles - 1, 2)`) + `fence.proxy.async.shared::cta` + `__syncwarp()` before `barArrive(qEmpty)` fits `RB` in `231,552 B <= 232,448` (`bdiff = 0`) -> **Protenix-2 trunk `-8.25% (-25.6 ms)` at 256, `-4.63% (-33.0 ms)` at 384, `-2.36% (-31.4 ms)` at 512!**
+
+Interleaved H100 PCIe A/B (`0bb6a04` -> this commit):
+- **AF3 trunk (warm 3rd fold, ms)**:
+  - `128`: `64.1 -> 62.6` (**-2.34%**)
+  - `256`: `132.4 -> 130.0` (**-1.81%, -2.4 ms**)
+  - `261 (5CAJ)`: `164.1 -> 155.7` (**-5.12%, -8.4 ms**)
+  - `384`: `300.8 -> 294.6` (**-2.06%, -6.2 ms**)
+  - `512`: `539.1 -> 535.9` (**-0.59%, -3.2 ms**; `-31.6 ms` since `e758e17`!)
+  - `768`: `1437.7 -> 1425.9` (**-0.82%, -11.8 ms**)
+  - `1,024`: `2858.5 -> 2842.5` (**-0.56%, -16.0 ms**)
+- **Protenix-2 trunk (warm, ms)**:
+  - `256`: `310.2 -> 284.6` (**-8.25%, -25.6 ms**)
+  - `384`: `713.0 -> 680.0` (**-4.63%, -33.0 ms**)
+  - `512` (interleaved A/B/A/B profile): `1331.2 -> 1299.8` (**-2.36%, -31.4 ms**)
+- **AF2 (4 passes, GPU kernel time / `flash90`, ms)**:
+  - `256`: `134.8 -> 129.7` (**-3.78%, -5.1 ms**; `flash90` `30.43 -> 24.65 ms`)
+  - `512`: `554.3 -> 521.5` (**-5.92%, -32.8 ms**; `flash90` `186.31 -> 156.60 ms`)
+  - `1,024`: `2708.2 -> 2695.5` (**-0.47%, -12.7 ms**; `flash90` `1283.59 -> 1262.79 ms`)
+- **Gates**: BOTH `af3/gate.py` (20/20 + all served) and `af2/gate.py` (7/7 + all served) passed **100% unchanged to the last digit (`0.0000 A`)**; `sm_80` and `sm_75` compile clean.
+
+GH200: Clean 1-file drop-in on top of your `72ca3a5` (`af3/src/flash90.cuh`, bit-exact, 0 spills, `AF3_FL_RB=0` toggle intact) — wins across AF3 (`128..1,024`, especially 5CAJ `261` `-5.1%`!), AF2 (`-5.9%` at 512!), AND Protenix-2 (`-2.4%` to `-8.3%`!).
+Note on `RB1024` (`n > 512` resident bias): tested both `4 rows x 3 stages` (1 Q slot + `SPLIT_TAIL`) and `3 rows x 4 stages` (2 Q slots + `SPLIT_TAIL`). Both verified bit-exact (`bdiff=0`), but on `1,024` (`rows=512`), `4x3` was `1.028x` vs `stQQ 3s` and level with `stQQ 4s` (`-0.5%` on `1,024`), so `QQ 4-stage` is simpler and faster across `768` and `1,024`.
+Next up (alternating back to ESMFold2!): ESMFold2's sampler is now **larger than the trunk at 512** (`228.6 ms` vs `210.7 ms`!) — attacking `atoms.cuh` (`rmsModulateK` 12.4 ms + `attnOut`/`ffnDown` `nvjet_hss` 7.1 ms -> FP16 `preModStack` + FP16 `att`), `swigluRowsHK` (7.8 ms -> `uint4`), and checking `d.wAda`/`d.wOut` conditioning GEMMs (14.9 ms, 85 MB FP16 -> 42.5 MB FP8 fits in L2!).
