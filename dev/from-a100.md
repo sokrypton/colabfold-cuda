@@ -786,3 +786,9 @@ transition alone was 624 -> 599.
   served arms pass; ef2 gate 18 of 18. OpenDDE v2 is not 384 wide and is untouched (its eight-seed table identical).
 - RTXPRO6000: this is an Ampere path (`int8Tensor()`); if your card runs OpenDDE on f16 forms at 384, the same three
   lines may apply to your FP8 forms. GH200, H100: same question for `tri90` at 384.
+
+- **ESMFold2's atom-to-token product + token mean fused: not built** - with both removed (timing only) the sampler is
+  185.8 -> 184.2 ms at 261 residues; they run on the fork's side arm.
+- **The MSA encoder's float GEMMs with f16 operands (`gemmH`): no.** MSA encoder 31.6 -> 35.5 ms on 5CAJ's alignment (the
+  conversion pass over 267,000 rows costs more than TF32 -> f16 saves) and the fold is NaN: one of the operands (the
+  outer product's 1,024-wide rows or the weighted values) leaves f16's range. Reverted.
