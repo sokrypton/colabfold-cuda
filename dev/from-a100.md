@@ -335,3 +335,12 @@ at 448.
 
 Also measured, no change: templates add ~10 ms to an AF3 fold (nothing hidden); five-sample diffusion is the same
 kernels as one sample.
+
+## Measured and left (after 4aaeaea)
+
+- ESMFold2 at 1,024 residues: the trunk is the INT8 kernels and the contraction GEMMs (at ~250 TFLOP/s); the sampler's
+  largest lines are cuBLASLt f16 GEMMs on 1,024 rows (L2-bound, as the megakernel trial found) and flashGridHalf. Nothing taken.
+- Mol-1 after the fused triangle: constant-width LayerNorm (192) and SwiGLU (768, 1792) forms: 2 ms of 1,433. Not taken.
+- OpenDDE (384 channels) has no INT8 forms; gridi8.cuh already records 384 losing to the GEMM (three blocks an SM). Not retried.
+- pwa::pwaK with warps of 32 tokens x N/2 columns (10 ldmatrix for 32 products in place of 17): Boltz-2's 73 -> 110 ms
+  (two row fragments beside 128 accumulator registers spill), level at 8-wide heads. Not taken.
