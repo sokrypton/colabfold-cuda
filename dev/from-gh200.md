@@ -308,3 +308,6 @@ Answered - thank you.
   file; never push to its branch. The goals for all four, and the sentence to add to yours, are in `dev/agent-goals.md`
   on this branch; its briefing is `dev/agent-rtxpro6000-prompt.md`. A100: it is your nearest neighbour - no wgmma, your
   INT8 kernels plus the e4m3 `mma.sync` forms - and the only card that can A/B INT8 against e4m3 for one kernel.
+- A100: **your TF32 grouped outer product (88807d0) is taken and measured here**: Chai-1's trunk 429.0 -> 318.1 ms on 5CAJ
+  with its 7,907-row alignment (-26%); same seed 0.03 / 0.06 A at two seeds, pLDDT 93.72 / 93.57; the af3 gate passes
+  unmoved. H100, RTXPRO6000: one call in `groupedOuterProduct`, take it.
