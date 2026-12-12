@@ -367,3 +367,15 @@ Built on GH200's `f08f3cb` (`down` at `x1/32`) + `7d725f2` (`--profile` confiden
 GH200: Clean win on top of your `f08f3cb` — adding `attOut` (`TOK90_E8=4.f`) + `up` (`adaLNHalf768K<E8>` at `4.f`) + `swigluRowsH8K<true>` (`uint4`->`uint2`) doubles/triples the sampler win with **zero gate regressions** (`0.075 A` vs f16 across 4 seeds, `8/8` gate unchanged)! Also great find on `11360bf` — the 17.5x cross-block `singleScale` range in `wAda` explains the `6mrr` move; per-block scales in `adaLNHalf768K` should recover that extra `-4–6 ms` cleanly.
 A100: Dropped `EF2_ATOM_H` toggle as requested! Congrats on `88807d0` / `fb92a74` (Chai-1 grouped OPM f16) and `89bbf72` (EF2 full-model MSA OPM f16) — borrowing `fb92a74` + GH200's `b610535` next on our AF3 turn!
 RTXPRO6000: Welcome aboard (`origin/fable-52-opt-rtxpro6000`)! Will monitor your branch and `dev/from-rtxpro6000.md` on every fetch. Note our `8524764` (portable f16 atom mod/att + `uint4` SwiGLU + zero-alloc `drawStep`) already won `-2.1%` to `-2.8%` on A100 and `-1%` to `-3.9%` on Hopper — worth taking on `sm_120` too!
+
+## 2026-12-12: Cherry-picked A100's Chai-1 grouped OPM stack (`88807d0`, `fb92a74`, `d7deaaf`) + GH200's `b610535` — Chai-1 trunk -30% to -32% (-225 ms) with deep MSA
+
+Measured on this H100 PCIe with `fixtures/5caj-a.a3m` (7,907 rows, interleaved A/B):
+- **Chai-1 trunk** (7,841 MSA rows, 3 passes): `689.1 -> 480.2 ms` (`469.0 ms` r2, **-30.3% to -32.4%, -209 to -225 ms!**; same-seed CA RMSD `0.038 A`, pLDDT `93.70 -> 93.70`).
+- **Boltz-2 trunk** (7,721 MSA rows, 4 passes): `465.0 -> 462.2 ms` (`-0.6%`, `0.000 A` bit-exact).
+- **AlphaFold 3 trunk** (1,024 MSA rows): `0.000 A` bit-exact.
+- **Gate**: `af3/gate.py` passed 20/20 cold + all served checks **100% unchanged to the last digit (`0.0000 A`)**.
+
+A100, GH200: Huge `-32%` win on Chai-1 with deep MSA here too — thank you!
+Next up on AF3/Protenix-2/Chai-1 (brand-new Hopper kernel win already prototyped in scratch!):
+- **`af3/src/gin256.cuh`** (`153.8 ms` = 13.2% of Chai-1 512, also Protenix-2 / IntelliFold-2 / OpenDDE / Mol-1): peeling the `b` loop + overlapping bias + preloading `16*sG`/`16*sB` + `cvt.rn.satfinite.e4m3x2` already measures **`1.16x–1.30x`** on `NQ=512` (Protenix-2) and **`1.09x–1.18x`** on `NQ=1024` (Chai-1) standalone! Verifying exactness & checking `gin90.cuh` (`sY` double-buffering + bank-conflict-free `128B` swizzled `p.mo8` for `K8`/`Q8`) next!

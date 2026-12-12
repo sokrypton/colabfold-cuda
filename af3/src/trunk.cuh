@@ -1493,8 +1493,9 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
 // P = LN(P; eps 0.1, scale, offset) over its G*K*K; pair += P Wout + b. f32 throughout: the sum grows with
 // the alignment's depth before the norm.
 // [S][n][G*K] * msaMask[S][n] -> [G][S][n][K] for both L and R in one pass
+// (Lg, Rg in f16: the product's operands, half the bytes of both and the f16 tensor-core kernel's rate)
 __global__ void groupMajorDualK(const float* __restrict__ L, const float* __restrict__ R, const float* __restrict__ mask,
-                                float* __restrict__ Lg, float* __restrict__ Rg, int S, int n, int G, int K) {
+                                half* __restrict__ Lg, half* __restrict__ Rg, int S, int n, int G, int K) {
   if ((K & 3) == 0) {
     int K4 = K >> 2;
     size_t t4 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -1507,10 +1508,9 @@ __global__ void groupMajorDualK(const float* __restrict__ L, const float* __rest
     size_t srcIdx4 = (sn * G + g) * K4 + k4;
     float4 lv = reinterpret_cast<const float4*>(L)[srcIdx4];
     float4 rv = reinterpret_cast<const float4*>(R)[srcIdx4];
-    lv.x *= m; lv.y *= m; lv.z *= m; lv.w *= m;
-    rv.x *= m; rv.y *= m; rv.z *= m; rv.w *= m;
-    reinterpret_cast<float4*>(Lg)[t4] = lv;
-    reinterpret_cast<float4*>(Rg)[t4] = rv;
+    struct H4 { half2 a, b; };
+    reinterpret_cast<H4*>(Lg)[t4] = H4{__floats2half2_rn(lv.x * m, lv.y * m), __floats2half2_rn(lv.z * m, lv.w * m)};
+    reinterpret_cast<H4*>(Rg)[t4] = H4{__floats2half2_rn(rv.x * m, rv.y * m), __floats2half2_rn(rv.z * m, rv.w * m)};
     return;
   }
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -1519,8 +1519,8 @@ __global__ void groupMajorDualK(const float* __restrict__ L, const float* __rest
   size_t sn = (size_t)s * n + i;
   float m = mask[sn];
   size_t srcIdx = (sn * G + g) * K + k;
-  Lg[t] = L[srcIdx] * m;
-  Rg[t] = R[srcIdx] * m;
+  Lg[t] = __float2half(L[srcIdx] * m);
+  Rg[t] = __float2half(R[srcIdx] * m);
 }
 // Pg [G][(i,k)][(j,l)] (bi query rows) -> out [(i,j)][(g,k,l)]
 __global__ void groupedPermuteK(const float* P, float* out, int bi, int n, int G, int K) {
@@ -1602,7 +1602,7 @@ __global__ void layerNormEpsK(float* x, int rows, int C, const float* scale, con
 // groupMajorDualK for rows [s0, s0 + sc) of an S-row alignment: L, R hold just those rows, Lg, Rg the whole group-major
 // [g][s][i][k] (groupedOuterProduct's blocked form)
 __global__ void groupMajorDualRowsK(const float* __restrict__ L, const float* __restrict__ R, const float* __restrict__ mask,
-                                    float* __restrict__ Lg, float* __restrict__ Rg, int s0, int sc, int S, int n, int G, int K) {
+                                    half* __restrict__ Lg, half* __restrict__ Rg, int s0, int sc, int S, int n, int G, int K) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)sc * n * G * K) return;
   int k = (int)(t % K); size_t r = t / K;
@@ -1611,8 +1611,9 @@ __global__ void groupMajorDualRowsK(const float* __restrict__ L, const float* __
   size_t sn = (size_t)(s0 + s) * n + i;
   float m = mask[sn];
   size_t dst = (((size_t)g * S + s0 + s) * n + i) * K + k;
-  Lg[dst] = L[t] * m; Rg[dst] = R[t] * m;
+  Lg[dst] = __float2half(L[t] * m); Rg[dst] = __float2half(R[t] * m);
 }
+#include "gopmin.cuh"
 inline void groupedOuterProduct(Trunk& t, const std::string& pre) {
   int n = t.n, S = t.S, Cm = t.Cm, C = t.C;
   int O = (int)M.meta(pre + ".outerChannels"), G = (int)M.meta(pre + ".groups"), K = O / G, per = G * K * K;
@@ -1620,8 +1621,14 @@ inline void groupedOuterProduct(Trunk& t, const std::string& pre) {
   // (its two whole group-major buffers a lever, so the MSA transition's whole-rows lever - decided after it in the first
   // block - leaves them their room: near the card's limit they are given back after each block, and on a 40 GB A100
   // chai-1's 9oeg (1,456 tokens, 10,000 rows) had the transition's 22 GB taken where the next block's gopm.rg wanted 3.73)
-  lever("gopm.whole", 2 * (size_t)t.Smax * n * O * sizeof(float), {"gopm.lg", "gopm.rg"});
-  float* Lg = scratch<float>("gopm.lg", rows * O); float* Rg = scratch<float>("gopm.rg", rows * O);
+  lever("gopm.whole", 2 * (size_t)t.Smax * n * O * sizeof(half), {"gopm.lg", "gopm.rg"});
+  half* Lg = scratch<half>("gopm.lg", rows * O); half* Rg = scratch<half>("gopm.rg", rows * O);
+  if (gopm::has(Cm, O, K)) {      // (the LayerNorm, both projections, the mask and the layout in one kernel)
+    for (const char* w : {".leftProjection", ".rightProjection"})
+      if (lenW(pre + w) != (size_t)Cm * O) { fprintf(stderr, "%s%s is not %d x %d\n", pre.c_str(), w, Cm, O); lfExit(1); }
+    gopm::run(t.msa, W(pre + ".layerNormInputScale"), W(pre + ".layerNormInputOffset"), Wh(pre + ".leftProjection"),
+              Wh(pre + ".rightProjection"), t.msaMask, Lg, Rg, rows);
+  } else {
   // the LayerNorm and the two projections a block of rows at a time where the whole alignment's would not fit (chai-1
   // reads every row: at 11,431 rows and 839 tokens they were 7.4 GB beside the 4.9 GB the products need) - each row's own
   // arithmetic, so the same values either way
@@ -1638,6 +1645,7 @@ inline void groupedOuterProduct(Trunk& t, const std::string& pre) {
     if (!blocked) groupMajorDualK<<<blocks((K & 3) == 0 ? (rows * O >> 2) : rows * O), 256, 0, STREAM>>>(L, R, t.msaMask, Lg, Rg, S, n, G, K);
     else groupMajorDualRowsK<<<blocks(cr * O), 256, 0, STREAM>>>(L, R, t.msaMask, Lg, Rg, s0, sc, S, n, G, K);
   }
+  }
   int Bi = (int)std::max<size_t>(1, std::min<size_t>(n, CHUNK / ((size_t)n * per * 2 + (size_t)n * C)));
   float* P = scratch<float>("gopm.P", (size_t)Bi * n * per);
   float* Pp = scratch<float>("gopm.Pp", (size_t)Bi * n * per);
@@ -1646,9 +1654,11 @@ inline void groupedOuterProduct(Trunk& t, const std::string& pre) {
   for (int i0 = 0; i0 < n; i0 += Bi) {
     int bi = std::min(Bi, n - i0);
     // per group, row-major P_g [(i,k)][(j,l)] = sum_s L_g[s,i,k] R_g[s,j,l]: col-major P^T = R_g (n*K x S) L_blk^T
-    CB(cublasSgemmStridedBatched(H, CUBLAS_OP_N, CUBLAS_OP_T, n * K, bi * K, S, &one, Rg, n * K, (long long)S * n * K,
-                                 Lg + (size_t)i0 * K, n * K, (long long)S * n * K, &zero, P, n * K,
-                                 (long long)bi * K * n * K, G));
+    // (f16 operands on the tensor cores, the sum over the alignment and P in f32: cublasSgemm's plain FP32 kernel was 38% of
+    // chai-1's trunk at 7,907 rows, TF32 over f32 operands 2.2x this one's time)
+    CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_T, n * K, bi * K, S, &one, Rg, CUDA_R_16F, n * K, (long long)S * n * K,
+                                  Lg + (size_t)i0 * K, CUDA_R_16F, n * K, (long long)S * n * K, &zero, P, CUDA_R_32F, n * K,
+                                  (long long)bi * K * n * K, G, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     if (G == 8 && K == 8) {
       groupedPermuteNormK<8><<<(unsigned)(((size_t)bi * n + 7) / 8), 256, 0, STREAM>>>(
         P, Pp, bi, n, W(pre + ".productNormScale"), W(pre + ".productNormOffset"), 0.1f);
@@ -1783,11 +1793,14 @@ __global__ void msaVToHeadsV(const T* v, T* out, int S, int n, int heads, int d,
   const unsigned d8 = (unsigned)d / 8, groups = (unsigned)S * np * heads * d8;
   const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= groups) return;
-  unsigned e8 = t % d8, rest = t / d8, s = rest % S; rest /= S;
-  unsigned j = rest % np, h = rest / np;
+  // (the threads in the SOURCE's order - a position, a row, then the row's heads - so a warp reads whole 128-byte lines
+  // of v and writes a run of rows to each head's plane. In the destination's order each thread took 16 bytes of a line
+  // that seven other blocks came back for: 0.77 ms a call on a GH200 with 7,721 rows where the bytes are 0.16 ms' worth)
+  const unsigned Wd8 = (unsigned)heads * d8;
+  unsigned c8 = t % Wd8, rest = t / Wd8, s = rest % S, j = rest / S, h = c8 / d8, e8 = c8 % d8;
   uint4 val = make_uint4(0, 0, 0, 0);
   if (j < (unsigned)n) val = *reinterpret_cast<const uint4*>(v + ((size_t)s * n + j) * heads * d + h * d + e8 * 8);
-  *reinterpret_cast<uint4*>(out + (size_t)t * 8) = val;
+  *reinterpret_cast<uint4*>(out + (((size_t)h * np + j) * S + s) * d + e8 * 8) = val;
 }
 // o [h][i][s][e] -> [s][i][h*d+e], times sigmoid(gate)
 template <class T>
@@ -1795,9 +1808,11 @@ __global__ void msaFromHeadsV(const T* o, const T* gate, T* out, int S, int n, i
   const unsigned Wd8 = (unsigned)heads * d / 8, d8 = (unsigned)d / 8;
   const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (unsigned)S * n * Wd8) return;
-  unsigned c8 = t % Wd8, si = t / Wd8, i = si % n, s = si / n, h = c8 / d8, e8 = c8 % d8;
+  // (the threads a position, a row, then the row's heads - as msaVToHeadsV: runs of rows from each head's plane)
+  unsigned c8 = t % Wd8, si = t / Wd8, s = si % S, i = si / S, h = c8 / d8, e8 = c8 % d8;
+  const size_t at = (((size_t)s * n + i) * Wd8 + c8) * 8;
   const uint4 ov = *reinterpret_cast<const uint4*>(o + (((size_t)h * n + i) * S + s) * d + e8 * 8);
-  const uint4 gv = *reinterpret_cast<const uint4*>(gate + (size_t)t * 8);
+  const uint4 gv = *reinterpret_cast<const uint4*>(gate + at);
   uint4 r;
   if constexpr (std::is_same_v<T, half>) {
     const half2* op2 = reinterpret_cast<const half2*>(&ov);
@@ -1814,7 +1829,7 @@ __global__ void msaFromHeadsV(const T* o, const T* gate, T* out, int S, int n, i
 #pragma unroll
     for (int k = 0; k < 8; ++k) rp[k] = fromF<T>(toF(op[k]) * (1.f / (1.f + expf(-toF(gp[k])))));
   }
-  *reinterpret_cast<uint4*>(out + (size_t)t * 8) = r;
+  *reinterpret_cast<uint4*>(out + at) = r;
 }
 // o [h][i][s][e] -> [s][i][h*d+e], times sigmoid(gate)
 template <class T>
