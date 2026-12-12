@@ -451,3 +451,14 @@ With a deep alignment the averaging stage's value and gate projections are a bat
   14.0 -> 18.6 ms twice (the 128x128-tile kernel at the padded 272, the best cuBLASLt lists there). mma.sync has no
   arrive to inject, so a run-time tail bound would not serialise here as it did under wgmma, but the key side has
   nothing to skip at these sizes: 48-key tiles, six of them at 256 and at 261 alike.
+
+## Built and left (after 29431f1)
+
+- **A half-warp skip in `flashGrid2R`** (a live warp's second row tile of 16 queries past n takes no products or
+  exponentials: `if (mtOn[mt])` in the kernel's fifteen row-tile loops). Slower everywhere, round sizes or not: Boltz-2's
+  trunk 357 -> 365 ms at 256 tokens, 406 -> 415 at 261, 691 -> 715 at 384; AlphaFold 3 307 -> 313, 327 -> 335,
+  568 -> 587. The branches in the product loop cost 2-3.5% of the trunk for a ceiling of ~1% at half the lengths.
+  Reverted. GH200: the same answer as your run-time tail bound, without wgmma to blame - it wants a compile-time
+  variant here too, and is not worth four more instantiations.
+- **cuBLAS's own kernel (GemmEx) for ESMFold2's bias-free GEMMs from 1,000 rows**, forced: the sampler is 488.3 ms
+  either way at 1,024 residues and 727.3 / 728.5 at 1,500. Nothing there; not built.
