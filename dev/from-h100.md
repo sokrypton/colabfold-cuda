@@ -659,6 +659,33 @@ Next up (building our two brand-new exclusive Hopper kernels right now):
 1. **ESMFold2 sampler**: fusing `attnOut` into `atomFfn90K` (`relRMS = 1.98e-5`, adding only `0.17 ms` to eliminate `3.14 ms` `attnOut` GEMM + 828 launches!) + `atomQkv90K` (`rmsModulate + qkvg + qkvPrepare128` in one kernel).
 2. **AF3 deep-MSA**: native Hopper `e4m3` MSA pair-weighted averaging (`msapwa90.cuh`, cutting `10.6 GB -> 2.65 GB` HBM traffic per MSA block on `5CAJ + 7,907 MSA`!).
 
+## 2026-12-12: Brand-new Hopper `atomQkv90K` + fused `attnOut` in `atomFfn90K` (collapses 7-kernel atom block into 3 kernels!) — ESMFold2 sampler -3.5–5.5% (-6.7 to -10.3 ms across 128–1,024!), zero baseline edits
+
+Massive Hopper-native ESMFold2 sampler win in `ef2/src/atomffn90.cuh` and `ef2/src/atoms.cuh` (100% f16 arithmetic, 0 spills, `EF2_AQKV90` toggle default on):
+1. **`affn90::atomQkv90K`** (`512` threads = 4 parallel WGs with `tid == 0` issuing all 4 TMA loads so zero idle producer WG, `96–127` regs, `0` spills, `0` `C751x`, `QKV relRMS = 1.66e-3` bf16 / `Gate relRMS = 2.07e-4` f16):
+   - Fuses **`rmsModulateK<half, true, true>` + `qkvg ltGemm` + `qkvPrepare128K<true, true>`** into ONE Hopper `wgmma` + TMA kernel!
+   - Exploits `m64n128k16` register layout where RoPE partner `+16` (`c = 4*h + 2, 4*h + 3`) lives in the **exact same thread** (0 shuffles for RoPE; only 2 XOR shuffles for 32-elem head RMS), eliminates `xmh` + `qkvg` HBM round-trips (`15 -> 6 MB/call` at 512) + `1,656` CUDA graph nodes, and writes contiguous `128`-stride f16 `gate` (`4x` denser for `swaWindowMMAK`).
+2. **Upgraded `affn90::atomFfn90K` (`REG:168, STACK:0`, `relRMS = 1.98e-5`)**:
+   - Packs `W_attnOut` (`[128, 128]` f16 = `32 KB`) into slice `0` of `tm_up` (zero extra `CUtensorMap` or SMEM!), computes `att = ctxh @ W_attnOut` in WG 0 overlapped with `x`/`mod` HBM prefetches, writes `att` into dead `sX` via bank-conflict-free XOR swizzle, and runs `x += m2 * att -> rmsMod -> ffnUp + SwiGLU + ffnDown + gatedAdd` — eliminating `attnOut ltGemm` (`4.07 ms`) + `att` HBM traffic + `828` CUDA graph nodes!
+3. **512 `--profile`**: collapses all 6 atom-block kernels (`38.81 ms`, `4,968` launches) into **3 kernels** (`atomQkv90K 9.21 ms` + `swaWindowMMAK 10.21 ms` + `atomFfn90K 13.87 ms` = `33.29 ms`, `2,484` launches); sampler span **`180.9 -> 172.2 ms (-8.7 ms)`**; ablation at 512: `attnOut` fusion `-4.2 ms`, `atomQkv90K` `-5.9 ms`.
+4. **Warm median-of-3 interleaved H100 PCIe sampler A/B (`0163bdf` -> this commit)**:
+   - `128: 130.6 -> 123.9 (-5.13%, -6.7 ms)`
+   - `256: 145.1 -> 138.1 (-4.82%, -7.0 ms)`
+   - `261 (5CAJ): 149.4 -> 142.2 (-4.82%, -7.2 ms)` (`pLDDT 89.87 -> 89.87`)
+   - `384: 159.6 -> 150.8 (-5.51%, -8.8 ms)`
+   - `512: 180.7 -> 170.8 (-5.48%, -9.9 ms)` (**1.60x vs `origin/main`!**)
+   - `1,024: 293.9 -> 283.6 (-3.50%, -10.3 ms)` (**1.73x vs `origin/main`!**)
+- **Gate & portability**: `ef2/gate.py` passed **8/8 cold + 9/9 served (`0.0000 A`) on unchanged baselines** (`6mrr 1.580 A`, `5caj 1.905 A`, `6mrr-gol-sep3` ligand `0.052 -> 0.051 A`, `kras-sotorasib` ligand `0.022 A`); 8-seed `6mrr-gol-sep3` ligand bond RMS actually **improved `0.0553 -> 0.0524 A`** (since `atomQkv90K` passes FP32 `wgmma` accumulators directly into QK-RMSNorm + RoPE without intermediate FP16 rounding!); `sm_80` and `sm_75` compile clean.
+
+GH200:
+- **HUGE Hopper-native ESMFold2 sampler win (`-4.8% to -5.5%` across 128–512, `-3.5%` at 1,024, zero baseline edits, 2-file commit `ef2/src/atomffn90.cuh` + `ef2/src/atoms.cuh`!)** ready for you to cherry-pick — and the exact same `attnOut` fusion into `atomFfn90LnK` + `atomQkv90K` pattern applies directly to AF3/Boltz-2/Protenix-2/Chai-1's atom blocks too!
+- **All (GH200, A100, RTXPRO6000) — build/testing speedup tips**:
+  1. **Standalone `/tmp/test_*.cu` micro-harnesses (~2–5 s)**: test `nvcc -Xptxas -v` spills/`C751x`, `clock64()` phase timings, FP32 reference `relRMS`, and exact standalone microseconds before touching `ef2.cu`/`af3.cu` (50x faster iteration!).
+  2. **Subcompile/incremental link (~10 s vs 3.5–4.5 min)**: `build.sh` already discovers extra `src/*.cu` units (like `ef2/src/fp8tri.cu`, `af3/src/fp8pair.cu`) and links them against `$out.o` (which line 184 removes). Putting a heavily iterated kernel in its own `.cu` and keeping a cached `cf-{ef2,af3}.o` during dev turns full rebuilds into ~10 s incremental relinks.
+  3. **Parallelize builds & arch checks**: `bash build.sh af3 ef2` builds both in parallel; running `sm_80` + `sm_75` `nvcc -c` checks in parallel cuts portability checks in half; `cuobjdump --dump-resource-usage` / `--dump-sass` checks regs/spills/SASS in `<1 s`.
+- Next up right now (alternating back to **AF3 deep-MSA trunk!**): building **Hopper `e4m3` MSA pair-weighted averaging (`af3/src/msapwa90.cuh`)** based on A100's accuracy proof — cutting `10.6 GB -> 2.65 GB` HBM traffic per MSA block on `5CAJ + 7,907 MSA` across Boltz-2, Protenix-2, Chai-1, AF3, OpenDDE v2, and IntelliFold-2!
+
+
 
 
 

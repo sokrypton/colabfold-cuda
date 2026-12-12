@@ -736,64 +736,84 @@ inline void swaBlock(const AtomCtx& a, float* x, const float* cond, const std::s
       gemmHPre(sch, Fh(B + "adaln"), modBuf, A, C, 6 * C);
       mod = modBuf;
     }
-    half* xmh = scratch<half>("atom.xmh", A * C);
-    if (dH)
-      rmsModulateK<half, true, true><<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(x, mod, xmh, (int)A, C, 0, 1,
-                                                                                   prevMod ? att : nullptr, 5, prevMod);
-    else if (mH)
-      rmsModulateK<half, true, false><<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(x, mod, xmh, (int)A, C, 0, 1,
-                                                                                    prevMod ? att : nullptr, 5, prevMod);
-    else
-      rmsModulateK<half><<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(x, mod, xmh, (int)A, C, 0, 1,
-                                                                      prevMod ? att : nullptr, 5, prevMod);
     std::string wqkvg = concatColumns("f/" + B + "qkvg~", C, {{"f/" + B + "qkv", 3 * C, false},
                                                               {"f/" + B + "attnGate", C, false}});
-    float* qkvg = scratch<float>("atom.qkv", A * 4 * C);
     half* ctxh = scratch<half>("atom.ctxh", A * C);
     int hw = std::min(halfWindow, (int)A);
-    // qH: q | k | v | gate written f16 by the GEMM (4.4 MB a block at 4,256 atoms where the f32 rows were 8.7), read so by the
-    // preparation and by the attention's gate
-    // (the sampler 115.5 -> 113.1 ms at 256 residues, 149.0 -> 146.5 at 512, 217.5 -> 212.0 at 1,024)
     const bool qH = (ATOM_BF16 || FAST) && hw <= 64 && a.heads == 4 && C == 128 && bf16Kernels();
-    if (qH) ltGemm(xmh, Wh(wqkvg), qkvg, true, A, C, 4 * C, nullptr, false, 0.f);
-    else gemmHPre(xmh, Wh(wqkvg), qkvg, A, C, 4 * C);
-    if ((ATOM_BF16 || FAST) && hw <= 64 && a.heads == 4 && C == 128) {
+#if defined(LF_EF2_ATOMFFN90)
+    if (mH && !prevMod && qH && affn90::useQkv(C, A)) {
       uint16_t* qkv16 = scratch<uint16_t>("atom.qkv16", A * 3 * C);
-      if (qH) {
-        qkvPrepare128K<true, true><<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(qkvg, a.cosT, a.sinT, (int)A, 4 * C, qkv16);
-        if (zeroCtx && a.nValid < (int)A) CK(cudaMemsetAsync(ctxh, 0, A * C * 2, STREAM));
-        if (a.nValid)
-          swaWindowMMAK<true, true><<<dim3((unsigned)((a.nValid + SWA_MMA_Q - 1) / SWA_MMA_Q), 4u), 32, 0, STREAM>>>(
-              qkv16, reinterpret_cast<const float*>(reinterpret_cast<const half*>(qkvg) + 3 * C), a.valid, a.nValid, nullptr, ctxh, C, hw, 1.f / sqrtf(32.f), 4 * C);
-      } else if (bf16Kernels()) {
-        qkvPrepare128K<true><<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(qkvg, a.cosT, a.sinT, (int)A, 4 * C, qkv16);
-        if (zeroCtx && a.nValid < (int)A) CK(cudaMemsetAsync(ctxh, 0, A * C * 2, STREAM));
-        if (a.nValid)
-          swaWindowMMAK<true><<<dim3((unsigned)((a.nValid + SWA_MMA_Q - 1) / SWA_MMA_Q), 4u), 32, 0, STREAM>>>(
-              qkv16, qkvg + 3 * C, a.valid, a.nValid, nullptr, ctxh, C, hw, 1.f / sqrtf(32.f), 4 * C);
-      } else {
-        qkvPrepare128K<false><<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(qkvg, a.cosT, a.sinT, (int)A, 4 * C, qkv16);
-        if (zeroCtx && a.nValid < (int)A) CK(cudaMemsetAsync(ctxh, 0, A * C * 2, STREAM));
-        if (a.nValid)
-          swaWindowMMAK<false><<<dim3((unsigned)((a.nValid + SWA_MMA_Q - 1) / SWA_MMA_Q), 4u), 32, 0, STREAM>>>(
-              qkv16, qkvg + 3 * C, a.valid, a.nValid, nullptr, ctxh, C, hw, 1.f / sqrtf(32.f), 4 * C);
-      }
-    } else {
-      qkvPrepareK<<<blocks(A * a.heads * 32, 256), 256, 0, STREAM>>>(qkvg, a.cosT, a.sinT, (int)A, C, a.heads, ATOM_BF16, 4 * C);
-      float* ctx = scratch<float>("atom.ctx", A * C);
+      half* gateH = scratch<half>("atom.gateh", A * C);
+      affn90::runQkv(x, reinterpret_cast<const half*>(mod), a.cosT, a.sinT, Wh(wqkvg), qkv16, gateH, (int)A);
+      if (zeroCtx && a.nValid < (int)A) CK(cudaMemsetAsync(ctxh, 0, A * C * 2, STREAM));
       if (a.nValid)
-        swaWindowK<<<dim3((unsigned)((a.nValid + SWA_Q - 1) / SWA_Q), (unsigned)a.heads), SWA_Q / 4 * 32, 0, STREAM>>>(
-            qkvg, a.valid, a.nValid, ctx, C, hw, 1.f / sqrtf(32.f), 4 * C);
-      gateLiveK<half><<<blocks(acVec), 256, 0, STREAM>>>(ctx, qkvg + 3 * C, a.mask, ctxh, A, C, 4 * C);
+        swaWindowMMAK<true, true><<<dim3((unsigned)((a.nValid + SWA_MMA_Q - 1) / SWA_MMA_Q), 4u), 32, 0, STREAM>>>(
+            qkv16, reinterpret_cast<const float*>(gateH), a.valid, a.nValid, nullptr, ctxh, C, hw, 1.f / sqrtf(32.f), C);
+      if (dH && !fuseOut && affn90::use(C, a.hidden, A)) {
+        affn90::run(x, ctxh, reinterpret_cast<const half*>(mod),
+                    Fh(B + "attnOut"), Fh(B + "ffnUp"), Fh(B + "ffnDown"), (int)A, a.hidden);
+        return;
+      }
+      goto afterAttn;
+    }
+#endif
+    {
+      half* xmh = scratch<half>("atom.xmh", A * C);
+      if (dH)
+        rmsModulateK<half, true, true><<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(x, mod, xmh, (int)A, C, 0, 1,
+                                                                                     prevMod ? att : nullptr, 5, prevMod);
+      else if (mH)
+        rmsModulateK<half, true, false><<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(x, mod, xmh, (int)A, C, 0, 1,
+                                                                                      prevMod ? att : nullptr, 5, prevMod);
+      else
+        rmsModulateK<half><<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(x, mod, xmh, (int)A, C, 0, 1,
+                                                                        prevMod ? att : nullptr, 5, prevMod);
+      float* qkvg = scratch<float>("atom.qkv", A * 4 * C);
+      // qH: q | k | v | gate written f16 by the GEMM (4.4 MB a block at 4,256 atoms where the f32 rows were 8.7), read so by the
+      // preparation and by the attention's gate
+      // (the sampler 115.5 -> 113.1 ms at 256 residues, 149.0 -> 146.5 at 512, 217.5 -> 212.0 at 1,024)
+      if (qH) ltGemm(xmh, Wh(wqkvg), qkvg, true, A, C, 4 * C, nullptr, false, 0.f);
+      else gemmHPre(xmh, Wh(wqkvg), qkvg, A, C, 4 * C);
+      if ((ATOM_BF16 || FAST) && hw <= 64 && a.heads == 4 && C == 128) {
+        uint16_t* qkv16 = scratch<uint16_t>("atom.qkv16", A * 3 * C);
+        if (qH) {
+          qkvPrepare128K<true, true><<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(qkvg, a.cosT, a.sinT, (int)A, 4 * C, qkv16);
+          if (zeroCtx && a.nValid < (int)A) CK(cudaMemsetAsync(ctxh, 0, A * C * 2, STREAM));
+          if (a.nValid)
+            swaWindowMMAK<true, true><<<dim3((unsigned)((a.nValid + SWA_MMA_Q - 1) / SWA_MMA_Q), 4u), 32, 0, STREAM>>>(
+                qkv16, reinterpret_cast<const float*>(reinterpret_cast<const half*>(qkvg) + 3 * C), a.valid, a.nValid, nullptr, ctxh, C, hw, 1.f / sqrtf(32.f), 4 * C);
+        } else if (bf16Kernels()) {
+          qkvPrepare128K<true><<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(qkvg, a.cosT, a.sinT, (int)A, 4 * C, qkv16);
+          if (zeroCtx && a.nValid < (int)A) CK(cudaMemsetAsync(ctxh, 0, A * C * 2, STREAM));
+          if (a.nValid)
+            swaWindowMMAK<true><<<dim3((unsigned)((a.nValid + SWA_MMA_Q - 1) / SWA_MMA_Q), 4u), 32, 0, STREAM>>>(
+                qkv16, qkvg + 3 * C, a.valid, a.nValid, nullptr, ctxh, C, hw, 1.f / sqrtf(32.f), 4 * C);
+        } else {
+          qkvPrepare128K<false><<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(qkvg, a.cosT, a.sinT, (int)A, 4 * C, qkv16);
+          if (zeroCtx && a.nValid < (int)A) CK(cudaMemsetAsync(ctxh, 0, A * C * 2, STREAM));
+          if (a.nValid)
+            swaWindowMMAK<false><<<dim3((unsigned)((a.nValid + SWA_MMA_Q - 1) / SWA_MMA_Q), 4u), 32, 0, STREAM>>>(
+                qkv16, qkvg + 3 * C, a.valid, a.nValid, nullptr, ctxh, C, hw, 1.f / sqrtf(32.f), 4 * C);
+        }
+      } else {
+        qkvPrepareK<<<blocks(A * a.heads * 32, 256), 256, 0, STREAM>>>(qkvg, a.cosT, a.sinT, (int)A, C, a.heads, ATOM_BF16, 4 * C);
+        float* ctx = scratch<float>("atom.ctx", A * C);
+        if (a.nValid)
+          swaWindowK<<<dim3((unsigned)((a.nValid + SWA_Q - 1) / SWA_Q), (unsigned)a.heads), SWA_Q / 4 * 32, 0, STREAM>>>(
+              qkvg, a.valid, a.nValid, ctx, C, hw, 1.f / sqrtf(32.f), 4 * C);
+        gateLiveK<half><<<blocks(acVec), 256, 0, STREAM>>>(ctx, qkvg + 3 * C, a.mask, ctxh, A, C, 4 * C);
+      }
     }
 #if defined(LF_EF2_ATOMFFN90)
+    afterAttn:;
     if (dH && !fuseOut && affn90::use(C, a.hidden, A)) {
-      ltGemm(ctxh, Fh(B + "attnOut"), att, true, A, C, C, nullptr, false, 0.f);
-      affn90::run(x, reinterpret_cast<const half*>(att), reinterpret_cast<const half*>(mod),
-                  Fh(B + "ffnUp"), Fh(B + "ffnDown"), (int)A, a.hidden);
+      affn90::run(x, ctxh, reinterpret_cast<const half*>(mod),
+                  Fh(B + "attnOut"), Fh(B + "ffnUp"), Fh(B + "ffnDown"), (int)A, a.hidden);
       return;
     }
 #endif
+    half* xmh = scratch<half>("atom.xmh", A * C);
     if (dH) {
       ltGemm(ctxh, Fh(B + "attnOut"), att, true, A, C, C, nullptr, false, 0.f);
       rmsModulateK<half, true, true><<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(x, mod, xmh, (int)A, C, 3, 4, att, 2);
