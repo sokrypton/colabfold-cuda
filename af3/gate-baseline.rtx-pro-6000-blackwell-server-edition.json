@@ -1,0 +1,57 @@
+{
+ "boltz2-5caj-template": {
+  "plddt": 97.74,
+  "ptm": "0.9761",
+  "rmsd": 0.264
+ },
+ "boltz2-6mrr": {
+  "plddt": 96.49,
+  "ptm": "0.8108",
+  "rmsd": 0.577
+ },
+ "helico-5caj-contacts": {
+  "plddt": 90.16,
+  "ptm": "0.9253",
+  "rmsd": 1.314
+ },
+ "helico-6mrr": {
+  "plddt": 82.73,
+  "ptm": "0.7141",
+  "rmsd": 1.1
+ },
+ "intellifold2-6mrr": {
+  "plddt": 85.4,
+  "ptm": "0.7017",
+  "rmsd": 1.59
+ },
+ "mol1-6mrr": {
+  "plddt": 88.27,
+  "ptm": "0.8954",
+  "rmsd": 1.497
+ },
+ "openbind0-6mrr": {
+  "plddt": 84.0,
+  "ptm": "0.7982",
+  "rmsd": 1.69
+ },
+ "opendde-6mrr": {
+  "plddt": 89.57,
+  "ptm": "0.8723",
+  "rmsd": 0.816
+ },
+ "opendde_v2-6mrr": {
+  "plddt": 86.82,
+  "ptm": "0.8304",
+  "rmsd": 1.857
+ },
+ "protenix2-6mrr": {
+  "plddt": 87.66,
+  "ptm": "0.8820",
+  "rmsd": 1.504
+ },
+ "rosettafold3-6mrr": {
+  "plddt": 81.31,
+  "ptm": "0.8035",
+  "rmsd": 1.034
+ }
+}
