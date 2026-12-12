@@ -221,6 +221,39 @@ __global__ void expandColumnsInt8K(const signed char* __restrict__ q, const floa
     w[idx] = __float2half(__ldg(scale + (size_t)(row / g) * out + col) * (float)__ldg(q + idx));
   }
 }
+// ...sixteen columns a thread (out a multiple of 16, the codes and w 16-byte aligned): a 16-byte read of codes, the
+// scales as four float4, two 16-byte stores - the same numbers as expandColumnsInt8K, at the card's memory speed
+__global__ void expandColumnsInt8V16K(const signed char* __restrict__ q, const float* __restrict__ scale, __half* __restrict__ w,
+                                      int out, int g, size_t groups) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= groups) return;
+  const int o16 = out >> 4;
+  const size_t row = t / o16; const int col = (int)(t - row * o16) << 4;
+  const size_t idx = row * out + col;
+  const uint4 c = __ldg(reinterpret_cast<const uint4*>(q + idx));
+  const float4* sc = reinterpret_cast<const float4*>(scale + (row / g) * out + col);
+  const unsigned cw[4] = { c.x, c.y, c.z, c.w };
+  __half2 h[8];
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float4 s4 = __ldg(sc + i);
+    const unsigned u = cw[i];
+    h[2 * i] = __floats2half2_rn(s4.x * (float)(signed char)(u & 255), s4.y * (float)(signed char)((u >> 8) & 255));
+    h[2 * i + 1] = __floats2half2_rn(s4.z * (float)(signed char)((u >> 16) & 255), s4.w * (float)(signed char)(u >> 24));
+  }
+  uint4* dst = reinterpret_cast<uint4*>(w + idx);
+  dst[0] = *reinterpret_cast<const uint4*>(&h[0]);
+  dst[1] = *reinterpret_cast<const uint4*>(&h[4]);
+}
+// (the launch: the sixteen-column form where the shapes and addresses allow it)
+inline void expandColumnsInt8(const signed char* q, const float* scale, __half* w, int in, int out, int g) {
+  if ((out & 15) == 0 && (((uintptr_t)q | (uintptr_t)scale | (uintptr_t)w) & 15) == 0) {
+    const size_t groups = (size_t)in * (out >> 4);
+    expandColumnsInt8V16K<<<blocks(groups), 256, 0, STREAM>>>(q, scale, w, out, g, groups);
+    return;
+  }
+  expandColumnsInt8K<<<dim3((unsigned)((out + 255) / 256), (unsigned)in), 256, 0, STREAM>>>(q, scale, w, out, g);
+}
 // a block matrix the device holds as int8 codes, an export's ([out, in], "<name>T") or the blob's ([in, out])
 inline bool towerResident(const std::string& w) { return M.isResident("c/" + w + "T") || M.isResident(towerKey(w)); }
 // --fast on a card with FP8 tensor instructions (Ada, Hopper, Blackwell: cuBLASLt's e4m3 GEMMs, wgmma on Hopper): the
@@ -348,7 +381,7 @@ inline TowerW8 towerW8(const std::string& w, int in, int out) {
       }
       __half* e = scratch<__half>("tower.w16", r.elements);
       const int g = (int)((r.rows + r.rowBlocks - 1) / r.rowBlocks);
-      expandColumnsInt8K<<<dim3((unsigned)((out + 255) / 256), (unsigned)in), 256, 0, STREAM>>>(r.codes, r.scales32, e, out, g);
+      expandColumnsInt8(r.codes, r.scales32, e, in, out, g);
       w16 = e;
     } else w16 = Wh(towerKey(w));                        // the f16 mirror, [in, out]
     towerColAmaxK<<<(unsigned)((out + 255) / 256), 256, 0, STREAM>>>(w16, sw, in, out);
@@ -430,7 +463,7 @@ inline void towerGemmPre(const half* xh, const std::string& w, float* Y, size_t 
     }
     __half* w16 = scratch<__half>("tower.w16", r.elements);
     const int g = (int)((r.rows + r.rowBlocks - 1) / r.rowBlocks);
-    expandColumnsInt8K<<<dim3((unsigned)((out + 255) / 256), (unsigned)in), 256, 0, STREAM>>>(r.codes, r.scales32, w16, out, g);
+    expandColumnsInt8(r.codes, r.scales32, w16, in, out, g);
     CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, out, (int)rows, in, &alpha, w16, CUDA_R_16F, out, xh, CUDA_R_16F, in, &beta,
                     Y, CUDA_R_32F, out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     return;

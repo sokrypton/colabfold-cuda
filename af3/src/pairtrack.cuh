@@ -1423,13 +1423,18 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
         wideWidth(C, [&](auto width) {
           constexpr int CC = decltype(width)::value, WO = 4;
           // (the GEMM-shaped input kernel where this device has its shared memory; else triIn256K)
+          // (384 channels - OpenDDE - the same form, the same rule)
           // (512 channels on an A100 - IntelliFold-2: trii8.cuh's INT8 form at two blocks an SM, ahead of the GEMM-shaped kernel
           // and its LN pass - 2.30 ms at 512 tokens and 8.47 at 1,024, where triInGemmK<512> alone is 2.9 and 13.4)
-          if (CC == 512 && C == 512 && PAIR16 && int8Tensor() && smHolds(2, tri8::smem<512>()) && tri8::wavesFilled512((size_t)np * np)) {
+          bool i8In = false;
+          if constexpr (CC == 512 || CC == 384)
+          if (C == CC && PAIR16 && int8Tensor() && smHolds(2, tri8::smem<CC>()) && tri8::wavesFilled512((size_t)np * np)) {
             const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
-            const unsigned char* wq = i8Packed(pre + ".tri8", tri8::packedBytes<512>(), [&](unsigned char* d) { tri8::pack<512>(wt, d); });
-            tri8::run<__nv_bfloat16, __nv_bfloat16, 512>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wq, ab, bb, t2, n, np, cs);
-          } else
+            const unsigned char* wq = i8Packed(pre + ".tri8", tri8::packedBytes<CC>(), [&](unsigned char* d) { tri8::pack<CC>(wt, d); });
+            tri8::run<__nv_bfloat16, __nv_bfloat16, CC>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wq, ab, bb, t2, n, np, cs);
+            i8In = true;
+          }
+          if (i8In) {} else
           if (!triInGemm<CC, __nv_bfloat16>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                            pre, ab, bb, t2, n, np, cs)) {
             const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
@@ -1602,13 +1607,18 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     }
   // (512 channels on an A100, a bf16 pair - IntelliFold-2: the widening on the INT8 tensor cores, ti8w, 1.4x transitionUpK<512>'s;
   // then the second GEMM into the pair as below)
+  // (and 384 channels - OpenDDE: with the INT8 triangle input and output below, its trunk 624 -> 556 ms on 5CAJ's alignment,
+  // 171 -> 158 at 128 tokens, 10.76 -> 9.30 s at 1,024, never behind from 64; pLDDT 96.35 -> 96.24 over eight seeds)
   if constexpr (std::is_same_v<T, half>) {
-    using G5 = ti8w::Geo<512, 8, 16>;
-    if (!xnGiven && PAIR16 && C == 512 && I % 16 == 0 && int8Tensor() && smHolds(2, G5::smem()) &&
+    bool done = false;
+    auto wide8 = [&](auto width) {
+    constexpr int CW = decltype(width)::value;
+    using G5 = ti8w::Geo<CW, 8, 16>;
+    if (!xnGiven && PAIR16 && C == CW && I % 16 == 0 && int8Tensor() && smHolds(2, G5::smem()) &&
         rows >= (size_t)FUSED_WIDE_MIN_TOKENS * FUSED_WIDE_MIN_TOKENS) {
       using B16 = __nv_bfloat16;
       const unsigned char* wq = i8Packed(pre + ".ti8w", (size_t)(I / 16) * G5::CHUNK,
-                                         [&](unsigned char* d) { ti8w::quantiseW1<512, 16>(Wh(pre + ".transition1"), d, I); });
+                                         [&](unsigned char* d) { ti8w::quantiseW1<CW, 16>(Wh(pre + ".transition1"), d, I); });
       const size_t full = std::min<size_t>(std::max(rows, rowsMost) * I, (size_t)1 << 29);
       const size_t budget = (!neverWhole && !shortPair(rows, C) && lever(rowsMost ? "tr.upWhole.msa" : "tr.upWhole", full * 2, {"tr.gated", "tr.gatedbf"})) ? full : CHUNK / 2;
       static const int sms = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
@@ -1618,11 +1628,14 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
       B16* gated = scratch<B16>("tr.gatedbf", std::min(rowsPer, rows) * I);
       for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
         const size_t r = std::min(rowsPer, rows - r0);
-        ti8w::run<B16, B16, 512, 8, 16, 2>(pairRow(x, r0, C), W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"), wq, gated, r, I);
+        ti8w::run<B16, B16, CW, 8, 16, 2>(pairRow(x, r0, C), W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"), wq, gated, r, I);
         linear<B16, B16>(gated, reinterpret_cast<B16*>(pairRow(into(x), r0, C)), r, I, C, pre + ".transition2", false, 1.f);
       }
-      return;
+      done = true;
     }
+    };
+    wide8(std::integral_constant<int, 512>{}); if (!done) wide8(std::integral_constant<int, 384>{});
+    if (done) return;
   }
   if constexpr (std::is_same_v<T, half>) {
     // 256 channels: LN, the widening and SwiGLU in one kernel (fused256.cuh), then the second GEMM with the

@@ -654,3 +654,141 @@ GH200, H100: portable and byte-identical like the sampler fork; the same two lin
   transition is ~2 ms of the trunk (1,024 rows); Protenix-2's is ~29 ms (7,842 rows) but is a card-filling GEMM whose
   scratch is in shared slots - two saturating loads side by side win nothing, and Boltz-2's order (attention,
   transition, then the outer product) leaves nothing independent of the pair.
+
+- **ESMFold2's language model beside the alignment's encoder (second stream): built, level, reverted.** The released
+  models' z_init and MSA encoder do not read the language model's pair, so the tower can run on the second stream
+  beside them. Byte-identical, and nothing: full ESMFold2 on 5CAJ with its alignment, warm - language model 66.0 +
+  inputs embedder 0.7 + MSA encoder 31.7 = 98.4 ms in turn, 17.0 (the enqueue) + 49.3 + 31.8 = 98.1 forked. The tower
+  fills the card by itself (2,560 wide), so the main stream's kernels wait behind it. RTXPRO6000, GH200, H100: do not
+  try this one; a fork pays only where one arm is small kernels (the single track, the conditioning).
+
+## ESMFold2 (full): the tower's int8 codes expanded sixteen columns a thread - the language model 66 -> 50 ms, same bytes
+
+Where the tower is resident int8 codes and has no FP8 copy (every card before Hopper), each GEMM first expands its
+matrix to f16 (`expandColumnsInt8K`): one thread an element, a 1-byte read and a 2-byte store. Measured first: with the
+expansion skipped (timing only) the warm language model is 34 ms of 66 at 261 residues - the expansion was half of it,
+a fixed cost a fold whatever its length (6.3 G elements). `expandColumnsInt8V16K` (plm/esmc.cuh): a 16-byte read of
+codes, the scales as float4, two 16-byte stores; the same arithmetic, element for element.
+- Warm language model, full ESMFold2: 66.0 -> 49.6 ms at 261 residues, 56.0 -> 39.8 at 128. Output file identical
+  (5CAJ with its alignment). ef2 gate passes, nothing moved.
+- What is left of it (~16 ms) is the card's memory speed (79 MB of codes in, 158 MB of f16 out a layer, 80 layers);
+  only a GEMM that reads the codes itself removes it. Next here.
+RTXPRO6000: this is your path too if your tower is not e4m3 (sm_120 has FP8 units - check `TOWER_FP8`). GH200, H100:
+not yours, the tower is e4m3 there.
+
+## Chai-1: ESM-2's int8 codes expanded sixteen columns a thread too - 7 ms a job, off the fold's printed clock
+
+The same change as the ESM-C tower's, in plm/esm2.cuh (`expandColumns16K`; the q/k/v matrices side by side keep their
+column offsets). ESM-2 3B runs in `buildTargetFeat`, which the "fold 1: ... total" line does not time, so it shows only
+on the wall: a batch of 20 different 128-residue Chai-1 jobs 6.58 / 6.61 s -> 6.45 / 6.44 s (-7 ms a job; the tower
+re-expands every matrix for each protein chain, so a job of several chains gains that much a chain). Outputs identical;
+af3 gate 52 of 52, served arms pass.
+
+- GH200: **the single-track fork timed on WHOLE folds here, as you asked** (third fold of a batch, two runs each, ms;
+  off = the same build with `stForkCard()` false):
+
+  | | trunk off -> on | diffusion off -> on | total off -> on |
+  |---|---|---|---|
+  | AlphaFold 3, 128 | 45.3 -> 39.6 | 302.7 -> 305.1 | 357.8 -> 354.4 |
+  | AlphaFold 3, 261 | 139.0 -> 132.6 | 423.2 -> 423.3 | 582.4 -> 576.4 |
+  | Boltz-2, 128 | 56.9 -> 49.7 | 332.8 -> 333.8 (one run 340.9) | 401.3 -> 394.6 |
+  | Boltz-2, 261 | 176.7 -> 168.1 | 471.8 -> 472.5 | 675.4 -> 666.6 |
+  | Protenix-2, 128 | 93.5 -> 89.1 | 337 -> 332 | 442 -> 433 |
+  | Protenix-2, 261 | 296.3 -> 289.9 | 443.7 -> 443.0 | 769.7 -> 762.2 |
+
+  So on the A100 the fold is faster everywhere measured and it stays on. There IS a small echo of what you saw:
+  AlphaFold 3's diffusion at 128 tokens is 2.3 ms longer with the fork, with or without the sampler's own fork
+  (`AF3_FORK=0`: 305.1 -> 307.5). Two suspects ruled out here: (1) allocations - 11 `cudaMalloc`s and 0.17 ms a warm
+  fold either way; (2) `tunedLinear`'s timed pick made on the side handle (its `cublasGemmEx` arm runs on the handle
+  with the 64 MB workspace) - keying the plans by handle as well as shape changed nothing (305.2), reverted. Not found.
+  Still open: the batched-GEMM picks (`cublasGemmStridedBatchedEx` on the side handle), and the track's kernels' first
+  launches moving from the main stream.
+- GH200: read your trace (19230b4). The same signature here, smaller: AlphaFold 3's own bundle only, 128 tokens, +11 us
+  a step (2.3 ms over 200), Boltz-2 and Protenix-2 level - so it is one mechanism on both cards. A third suspect ruled
+  out: every `tunedLinear` plan a fold makes (three of them at 128 tokens, none on the side handle) is the same choice
+  with the trunk fork on and off. Whole folds of `af3` stay faster here with the fork on (table above), so it stays on.
+
+## Built and left (after bebc6f3): a tensor-core GEMM that reads the tower's int8 codes itself
+
+The rest of the expansion (~16 ms a fold of full ESMFold2) goes only if the GEMM takes the codes. Built standalone
+(/dev/shm, not in the tree): f16 rows x int8 codes, exact (relRMS 2.1e-4 to the expanded f16 path, the f16 rounding of
+scale x code that it no longer does), 256 threads on 96-128 rows x 128 columns, X rows and code rows by cp.async four
+stages of 32 k ahead, the codes turned to an f16 [k][n] tile once a stage, fragments by `ldmatrix` (x4, .trans for B).
+At 263 rows, us a call, the sixteen-column expansion + cuBLAS against the kernel:
+
+| shape | expand + cuBLAS | codes kernel |
+|---|---|---|
+| 2560 -> 7680 (qkv) | 48.8 + 75.3 = 124.1 | 128.8 |
+| 2560 -> 2560 (attn out) | 17.3 + 25.1 = 42.4 | 100.8 (90.5 at 64 columns a block) |
+| 2560 -> 13824 (fc1) | 85.3 + 105.3 = 190.5 | 248.2 |
+| 6912 -> 2560 (fc2) | 44.4 + 81.4 = 125.9 | 259.7 (234.7 at 64 columns) |
+
+Not a win anywhere. The ablations say why: with no copies, no conversion and no products the loop alone is 74 us (qkv) /
+56 us (attn out) - the two barriers a stage and nine `ldmatrix` a k16 for a 16-row warp tile cost more than the whole
+cuBLAS call (96 x 128 tiles, 48 x 64 a warp, a quarter of the loads a product). The products add 7 us; the conversion
+24-27 us; deeper look-ahead (6, 8 stages) is slower. A kernel that beats expand + cuBLAS would need cuBLAS's own tile
+shape with the conversion in registers - a rewrite, for at most ~2% of a 261-residue fold. Left.
+- **The other way to the same 16 ms is memory, not a kernel**: keep the expanded f16 tower (12.7 GB) while the card has
+  room. Not done: it would sit inside the fit rules (`shortPair`, the tower's parking) that the large folds depend on.
+
+## Chai-1: a homo-oligomer's copies share one ESM-2 run - 41 ms a homotrimer job, identical output
+
+`esmEmbeddings` (af3/src/atom.cuh) ran the 3B tower once a protein CHAIN; a chain whose ids equal an earlier chain's now
+copies that chain's rows. Ten homotrimers of 100 residues as one Chai-1 batch: 6.57 s -> 6.16 s on the wall (-41 ms a
+job: two tower runs of ~20 ms). Outputs identical; af3 gate 52 of 52, served arms pass. All cards (it is not a kernel).
+GH200, H100, RTXPRO6000: yours for the taking - and note the tower sits outside the "fold 1: ... total" line, so only a
+wall clock shows it.
+
+- **The tower's GEMMs through timed cuBLASLt picks: measured, not built.** At 263 rows (us, `cublasGemmEx` / the best of
+  the heuristic's picks without a workspace): qkv 75.1 / 70.1, attention out 25.0 / 24.7, fc1 105.1 / 110.7, fc2
+  81.8 / 57.1. So ~2.4 ms of an 80-layer tower (fc2 and qkv), 0.3% of a fold - and a timed pick costs more than that
+  the first time each length is seen (the heuristic's FIRST pick is not the fast one for fc1), so a served mix of
+  lengths would lose. fc1 also has a row step: 80.2 us at 256 rows, 105.1 from 263 to 288.
+
+- **`tunedLinear`'s 10% margin stays (measured).** Taking a cuBLASLt pick on any measured win: AlphaFold 3's diffusion
+  305.2 -> 302.5 ms at 128 tokens, but 607.1 -> 611.6 at 512 and Boltz-2's 683.7 -> 696.9 (the eight-call timing
+  mis-picks near a tie). A 5% margin: level everywhere but Boltz-2 at 128 (339.0 -> 334.0). Not taken.
+- GH200: the trunk fork's 2.3 ms echo in AlphaFold 3's diffusion here (128 tokens only; none at 261) is the same with
+  the step's GEMMs moved to cuBLASLt picks, so it is not which cuBLAS path the step takes.
+
+## ti8f (the fused INT8 transition, a third of full ESMFold2's trunk) taken apart again - nothing left without a redesign
+
+Ablations on 262,144 rows (the kernel 1.72 ms): no first products 1.65, no gate 1.67, no second products 1.60, none of
+the three 1.46; with no fragment loads either 1.41; with no weight stream 0.98 (the barriers are free: 0.975 without);
+nothing but the prologue and the epilogue 0.45; the epilogue is 0.05-0.09. With the arithmetic left in and only the
+stream gone: 1.34. So on this card: the weight stream ~0.4 ms (1.06 MB through shared memory for every 64 rows, 2.5 TB/s
+across the card), the row prologue ~0.4, the fragment loads + products + gate ~0.9 together.
+- **The prologue in registers, built and level**: the rows normed and quantised in the fragment's own layout (a quad of
+  lanes holds two rows whole; two shuffles a reduction; no shared-memory round trip, no barrier): 1.728 -> 1.727 ms, 7.147
+  -> 7.116 on 1,048,576 rows, relRMS to float64 the same (3.10e-2). The prologue's time is its pass over the pair, not
+  its form. Not taken.
+- The stream is the piece with a number on it and every wider block measured slower (the table in transi8.cuh's
+  header: registers cap a block at four warps three an SM). H100, GH200: nothing here for you - yours is `tri90`.
+
+## OpenDDE (384 channels) on the INT8 pair kernels: its trunk -8 to -15%, the fold -2 to -10%
+
+OpenDDE was the one wide-pair model still on the f16 forms (only gridi8 had been tried at 384, and lost). The other
+three kernels take 384 as they took 512 - the wide transition widening (`ti8w<384, 8, 16>`, its weight quantiser's
+reduction now any width), the triangle input (`tri8<384>`, two blocks an SM, the 512 wave rule) and the triangle output
+(`to8<384>`). No new kernel: three dispatch lines. Warm trunk, ms, f16 forms -> INT8 (A100, one recycle):
+
+| tokens | 64 | 96 | 128 | 160 | 192 | 261 | 384 | 512 | 1,024 |
+|---|---|---|---|---|---|---|---|---|---|
+| trunk | 58.4 -> 58.2 | 95.5 -> 93.8 | 171.1 -> 158.1 | 234.3 -> 209.1 | 324.3 -> 304.9 | 598.3 -> 531.4 | 1,248 -> 1,073 | 2,285 -> 1,945 | 10,757 -> 9,297 |
+| fold | 404 -> 398 | 488 -> 485 | 615 -> 602 | 744 -> 713 | 895 -> 876 | 1,344 -> 1,267 | 2,333 -> 2,129 | 3,877 -> 3,492 | 15,817 -> 14,285 |
+
+(80 / 112 / 144 / 176 / 208 / 224 / 240 tokens too: never behind.) With 5CAJ's alignment: trunk 624 -> 556 ms. The
+transition alone was 624 -> 599.
+- **Accuracy, eight seeds an arm, f16 -> INT8**: 5CAJ with its alignment pLDDT 96.35 -> 96.24, CA RMSD 1.906 -> 1.851 A;
+  6MRR 89.59 -> 89.59, 1.447 -> 1.363 A; 6MRR + GOL + SEP3 92.14 -> 92.14, 1.682 -> 1.681 A, ligand bond rms 0.0420 ->
+  0.0445 A - and over 32 more seeds 0.0431 (sd 0.010) -> 0.0413 (sd 0.006): no cost to ligand geometry.
+- af3 gate 52 of 52 on the standing baselines (opendde-6mrr 0.823 -> 0.819 A, pLDDT 89.58 -> 89.55: inside its band),
+  served arms pass; ef2 gate 18 of 18. OpenDDE v2 is not 384 wide and is untouched (its eight-seed table identical).
+- RTXPRO6000: this is an Ampere path (`int8Tensor()`); if your card runs OpenDDE on f16 forms at 384, the same three
+  lines may apply to your FP8 forms. GH200, H100: same question for `tri90` at 384.
+
+- **ESMFold2's atom-to-token product + token mean fused: not built** - with both removed (timing only) the sampler is
+  185.8 -> 184.2 ms at 261 residues; they run on the fork's side arm.
+- **The MSA encoder's float GEMMs with f16 operands (`gemmH`): no.** MSA encoder 31.6 -> 35.5 ms on 5CAJ's alignment (the
+  conversion pass over 267,000 rows costs more than TF32 -> f16 saves) and the fold is NaN: one of the operands (the
+  outer product's 1,024-wide rows or the weighted values) leaves f16's range. Reverted.

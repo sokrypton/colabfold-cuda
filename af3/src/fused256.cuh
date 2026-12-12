@@ -1165,7 +1165,8 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
     if (sizeof(TP) != 2) { fprintf(stderr, "triangleOutRun: an e4m3 gate wants the bf16 tile and product\n"); lfExit(1); }
   if (rm.J && sizeof(TP) != 2) { fprintf(stderr, "triangleOutRun: a rectangle wants the bf16 product and tile\n"); lfExit(1); }
   // (and at 512 channels - IntelliFold-2 - two blocks an SM: 1.21x of the f16 form at 256 tokens, 1.33x at 512, 1.40x at 1,024)
-  if constexpr ((C == 256 || C == 512) && std::is_same_v<TP, __nv_bfloat16>)
+  // (and at 384 - OpenDDE)
+  if constexpr ((C == 256 || C == 384 || C == 512) && std::is_same_v<TP, __nv_bfloat16>)
     if (tc && !rm.T && (!rm.J || !rm.stride || rm.stride == rm.size) && !wtIn && !ob && to8::run<T2, C>(prod, sc, of, Wout, t2, pair, L, Lp, rm)) return;
   constexpr int R = 16 * WARPS;
   size_t P = (size_t)L * L;

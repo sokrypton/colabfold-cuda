@@ -25,6 +25,38 @@ __global__ void expandColumnsK(const signed char* q, const float* scale, __half*
   if (col >= out) return;
   w[(size_t)row * ld + col0 + col] = __float2half((float)q[(size_t)row * out + col] * scale[(size_t)(row / g) * out + col]);
 }
+// ...sixteen columns a thread where the shapes and addresses allow (plm/esmc.cuh's expandColumnsInt8V16K, with this
+// tower's side-by-side matrices): a 16-byte read of codes, the scales as float4, two 16-byte stores - the same numbers
+__global__ void expandColumns16K(const signed char* __restrict__ q, const float* __restrict__ scale, __half* __restrict__ w,
+                                 int out, int g, int ld, int col0, size_t groups) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= groups) return;
+  const int o16 = out >> 4;
+  const size_t row = t / o16; const int col = (int)(t - row * o16) << 4;
+  const size_t idx = row * out + col;
+  const uint4 c = __ldg(reinterpret_cast<const uint4*>(q + idx));
+  const float4* sc = reinterpret_cast<const float4*>(scale + (row / g) * out + col);
+  const unsigned cw[4] = { c.x, c.y, c.z, c.w };
+  __half2 h[8];
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float4 s4 = __ldg(sc + i);
+    const unsigned u = cw[i];
+    h[2 * i] = __floats2half2_rn((float)(signed char)(u & 255) * s4.x, (float)(signed char)((u >> 8) & 255) * s4.y);
+    h[2 * i + 1] = __floats2half2_rn((float)(signed char)((u >> 16) & 255) * s4.z, (float)(signed char)(u >> 24) * s4.w);
+  }
+  uint4* dst = reinterpret_cast<uint4*>(w + row * ld + col0 + col);
+  dst[0] = *reinterpret_cast<const uint4*>(&h[0]);
+  dst[1] = *reinterpret_cast<const uint4*>(&h[4]);
+}
+inline void expandColumns(const signed char* q, const float* scale, __half* w, int rows, int out, int g, int ld, int col0) {
+  if ((out & 15) == 0 && (ld & 7) == 0 && (col0 & 7) == 0 && (((uintptr_t)q | (uintptr_t)scale | (uintptr_t)w) & 15) == 0) {
+    const size_t groups = (size_t)rows * (out >> 4);
+    expandColumns16K<<<(unsigned)((groups + 255) / 256), 256, 0, STREAM>>>(q, scale, w, out, g, ld, col0, groups);
+    return;
+  }
+  expandColumnsK<<<dim3((unsigned)((out + 255) / 256), (unsigned)rows), 256, 0, STREAM>>>(q, scale, w, out, g, ld, col0);
+}
 __global__ void embedK(const int* ids, const float* table, float* x, int rows, int C, float scale) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < (size_t)rows * C) x[t] = table[(size_t)ids[t / C] * C + t % C] * scale;
@@ -224,8 +256,7 @@ inline void gemm(const float* X, const std::vector<std::string>& names, float* Y
       fprintf(stderr, "e/%s is not a [%d, *] int8 matrix of the blob's\n", name.c_str(), in); exit(1);
     }
     int g = (int)((r.rows + r.rowBlocks - 1) / r.rowBlocks);
-    expandColumnsK<<<dim3((unsigned)((r.block + 255) / 256), (unsigned)r.rows), 256, 0, STREAM>>>(r.codes, r.scales32, w,
-                                                                                               r.block, g, out, col0);
+    expandColumns(r.codes, r.scales32, w, (int)r.rows, r.block, g, out, col0);
     col0 += r.block;
   }
   if (col0 != out) { fprintf(stderr, "e/%s...: %d columns, not %d\n", names[0].c_str(), col0, out); exit(1); }
