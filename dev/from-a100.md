@@ -744,3 +744,9 @@ wall clock shows it.
   81.8 / 57.1. So ~2.4 ms of an 80-layer tower (fc2 and qkv), 0.3% of a fold - and a timed pick costs more than that
   the first time each length is seen (the heuristic's FIRST pick is not the fast one for fc1), so a served mix of
   lengths would lose. fc1 also has a row step: 80.2 us at 256 rows, 105.1 from 263 to 288.
+
+- **`tunedLinear`'s 10% margin stays (measured).** Taking a cuBLASLt pick on any measured win: AlphaFold 3's diffusion
+  305.2 -> 302.5 ms at 128 tokens, but 607.1 -> 611.6 at 512 and Boltz-2's 683.7 -> 696.9 (the eight-call timing
+  mis-picks near a tie). A 5% margin: level everywhere but Boltz-2 at 128 (339.0 -> 334.0). Not taken.
+- GH200: the trunk fork's 2.3 ms echo in AlphaFold 3's diffusion here (128 tokens only; none at 261) is the same with
+  the step's GEMMs moved to cuBLASLt picks, so it is not which cuBLAS path the step takes.
