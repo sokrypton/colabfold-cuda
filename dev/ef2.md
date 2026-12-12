@@ -1100,3 +1100,8 @@ For the record, that real case on this card now: language model 14.1 ms, MSA enc
 - (Not it: the count product `mask mask^T` moved to f16 operands on a guess that it was the encoder's 297 us TF32
   `align1` GEMM. Byte-identical and no change - that GEMM is the outer product's f32 projection over all S T rows, which
   is real work; the count is too small to show. Reverted.)
+- (The sampler's own step at an odd length - 103.8 ms at 256 residues, 110.1 at 261 - is cuBLASLt's pick for the token
+  block's wide f16 GEMMs: `96x64_64x8` at 4.98 us a call for 256 rows, `128x56_64x9` at 6.02 for 261, 3,312 calls. Running
+  those GEMMs over rows padded to 8, 32, 64 or 128 does not get the fast kernel back on this card: the sampler at 150 / 195
+  / 261 / 300 / 350 residues is 94.9 / 102.8 / 108.7 / 113.5 / 117.6 ms unpadded and within 1 ms of that at every padding,
+  but for 195 padded to 256 (100.5). Reverted - the A100's row padding (43e9724) again, the same answer by another route.)
