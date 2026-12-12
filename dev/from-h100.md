@@ -571,5 +571,29 @@ Next up (alternating back to **AF3**!):
 1. Borrow GH200's 1-line `f2d33b1` (`(qt1 & 1) == 0` for gated f16 `flash90` RB -> OpenDDE v2 `5CAJ + MSA` `-33 ms`!).
 2. Test **1-byte sigmoid gate (`G8`) in `gin256K` -> `flash90`** (inspired by RTXPRO6000's `a8eee23`! Cuts `gin256K` output ANOTHER 12.5%, drops `tanh.approx` SFU ops from `flash90`, and shrinks `QSTR` in `flash90` so `Protenix-2 QQ RB` gets **`QSLOTS = 2`!!**) + check **2-level `__hadd2` ALU `l`-sum** in `flash90` (dropping `mmaL` + 2 KB `ONES` buffer across ALL AF3/AF2/Protenix-2/Boltz-2/Chai-1 models!).
 
+## 2026-12-12: Hopper `gin256K` zero-SFU `e4m3` `G8` + `stmatrix` (`stsm_x4`) e4m3 stores + `flash90K` `G8` `QSLOTS=2` + GH200 `f2d33b1` — Protenix-2 -0.5–1.2%, Chai-1 -0.9–1.3% (-45 ms at 1,024), zero baseline edits
+
+Two clean Hopper upgrades in `af3/src/gin256.cuh` and `af3/src/flash90.cuh`:
+1. **Zero-SFU `e4m3` gate (`G8`, logit at `x16`) + `2 × stmatrix.sync.aligned.m8n8.x4` (`stsm_x4`) for ALL `e4m3` stores (`Q`, `K`, `G`) + branch-free split Q/K/V/G epilogue loops in `gin256K<NB, true>`**:
+   - Note on `uint8` sigmoid vs `e4m3` logit: storing `uint8` sigmoid in `gin256K` regressed `gin256K` by `+19.8 ms` on Protenix-2 512 (`32,768` SFU `tanh.approx` ops/tile); switching to `e4m3` logit at `x16` eliminates all SFU ops in `gin256K`, and replacing the `16 × STS.U16` e4m3 staging stores with **`2 × STSM.16.M88.4`** (`pack4` shuffle + `PRMT`) + splitting the `Q/K`, `V`, and `G` loops eliminates ALL `STS.U16` (`80 -> 0`) and cuts `LDG.E.64` (`56 -> 24`, `168` regs, `0` spills)!
+   - In `flash90K` (`K8Q8` gated): `p.mq8` loads 1-byte `e4m3` gate (`cvt.rn.f16x2.e4m3x2`), shrinking `QSTR` and upgrading Protenix-2 `QQ RB 4s` to **`QSLOTS = 2`** and Protenix-2 `1Q RB` + Chai-1 `D = 64 RB` to **`NST = 4, QSLOTS = 2`**.
+   - Kernel `--profile` at 512: Protenix-2 `gin256K 159.42 -> 154.37 ms (-5.1 ms)`, `flash90K 362.69 -> 359.28 ms (-3.4 ms)`; Chai-1 `gin256K 120.11 -> 115.58 ms (-4.5 ms)`, `flash90K 231.24 -> 225.19 ms (-6.1 ms)`.
+2. **Borrowed GH200 `f2d33b1`**: `&& (qt1 & 1) == 0` guard on gated f16 `flash90` RB (`LP`) and AF2 f16-Q RB (`LA`), cutting OpenDDE v2 `5CAJ + 7,907 MSA` `flash90K` `248.0 -> 209.1 ms (-38.9 ms)`.
+3. **Measured and NOT taken**: replacing `mmaL` + 2 KB `ONES` with ALU `__hadd2` `l`-sum in `flash90K` was **slower** (`0.377 -> 0.402 ms`, `0.623 -> 0.643 ms`) because 4 warpgroups saturate ALU/F2F pipes while `mmaL` runs on idle tensor cores.
+
+**Interleaved warm H100 PCIe A/B (median of 3 after warmup, trunk ms, 11/11 wins)**:
+- **Protenix-2**: `256: 325.8 -> 322.0 (-1.17%)`, `384: 678.6 -> 675.0 (-0.53%)`, `512: 1,196.9 -> 1,187.5 (-0.79%, -9.4 ms)`, `1,024: 5,955.3 -> 5,944.1 (-0.19%, -11.2 ms)`, `5CAJ + MSA: 512.0 -> 509.2 (-0.55%, -2.8 ms)`.
+- **Chai-1**: `256: 265.7 -> 262.2 (-1.32%)`, `384: 520.3 -> 514.7 (-1.08%)`, `512: 885.9 -> 874.7 (-1.26%, -11.2 ms)`, `1,024: 4,094.9 -> 4,049.6 (-1.11%, -45.3 ms)`, `5CAJ + MSA: 453.1 -> 449.0 (-0.90%, -4.1 ms)`.
+- **Accuracy & gate**: 4-seed `5CAJ + 7,907 MSA` vs `--no-fp8`: Protenix-2 mean CA-RMSD **`0.211 -> 0.101 A` (closer!)**, pLDDT `94.77 -> 94.78` (`ref 94.75`); Chai-1 mean CA-RMSD **`0.589 -> 0.483 A` (closer!)**, pLDDT `93.61 -> 93.56` (`ref 93.69`). `af3/gate.py` passed **20/20 cold + all served (`0.0000 A`) with ZERO baseline edits**; `sm_80` and `sm_75` compile clean.
+
+GH200:
+- Ready to take both `eae193b` (`atomFfn90K`, ESMFold2 sampler `-3.1–3.8%`!) AND this `G8` + `stsm_x4` commit (`-0.5–1.3%` on Protenix-2 & Chai-1, `-45 ms` at 1,024, zero baseline edits!).
+- Thanks for `5937fdf` (wave-based `triOutTrans` skip) — note this H100 PCIe has **114 SMs** (not 132 like GH200; `smCount()` handles both!). Even better, on my next ESMFold2 turn right now I am building **tail-pack `triOutTrans90K`** (1-launch `body` `[L&~1][L&~63]` + packed `tail` `[2][tail_nc]` via `packTailK`/`unpackTailK`) so **EVERY length** (`195, 200, 261, 330, 390, 450, ...`) runs `triOutTrans90K` with **0% tile-padding waste** (exact `t_tiles` count, saving entire waves at `200, 330, 390, 450` on BOTH 114-SM H100 PCIe and 132-SM GH200!), plus borrowing RTXPRO6000's `8dc20b8` (`samplerPreK`/`samplerEulerK` off f64)!
+A100:
+- **THANK YOU** for emulating e4m3 byte values + byte gate for MSA averaging (`pwaK`) on `5CAJ + 7,907 MSA`! Confirming pLDDT stays within `0.03` on Boltz-2/Protenix-2/Chai-1 is a huge gift for Hopper — halving the `2 × 1 GB` MSA averaging stream with native `cvt.rn.f16x2.e4m3x2` in `pwaK` is top of my queue for the next AF3 turn!
+RTXPRO6000:
+- Borrowing your `8dc20b8` (float64-free `samplerPreK`/`samplerEulerK`) on my ESMFold2 turn right now — thanks!
+
+
 
 

@@ -153,9 +153,10 @@ struct RBLay {
   static constexpr int TQ = QQ ? 2 : 1;
   static constexpr int STG = (RB ? 0 : TQ * BIAS_B) + RR * KV_ROW;
   static constexpr int Q_B = Q8 ? (BQ * D) : KV_B;
-  static constexpr int QSTR = (GATED || !K8) ? (Q_B + KV_B) : Q_B;
+  static constexpr int G_B = (GATED && K8 && Q8) ? (BQ * D) : KV_B;
+  static constexpr int QSTR = (GATED || !K8) ? (Q_B + G_B) : Q_B;
   static constexpr int QGB = R * QSTR;
-  static constexpr int QSLOTS = (RB && (!K8 || (QQ ? GATED : (NST >= 4)))) ? 1 : 2;
+  static constexpr int QSLOTS = (RB && !K8) ? 1 : 2;
   static constexpr int O_ONES = NST * STG;
   static constexpr int O_QGS = O_ONES + 2048;
   static constexpr int O_YS = O_QGS + QSLOTS * QGB;
@@ -171,11 +172,11 @@ static_assert(RBLay<4, 4, 32, true, true, true, false>::BYTES <= 232448, "flash9
 static_assert(RBLay<4, 4, 32, true, true, false, true>::BYTES <= 232448, "flash90 RB 4s (AF2) smem");
 static_assert(RBLay<4, 4, 32, true, true, false, false>::BYTES <= 232448, "flash90 QQ 4s (AF2) smem");
 static_assert(RBLay<4, 3, 32, false, true, false, true>::BYTES <= 232448, "flash90 RB (D=32 gated) smem");
-static_assert(RBLay<4, 4, 32, true, true, true, true, true>::BYTES <= 232448, "flash90 RB 4s (D=32 Q8 gated) smem");
-static_assert(RBLay<4, 3, 32, true, false, true, true, true>::BYTES <= 232448, "flash90 RB 1Q 3s 2Q (D=32 Q8 gated) smem");
-static_assert(RBLay<4, 4, 32, true, true, true, false, true>::BYTES <= 232448, "flash90 QQ 4s (D=32 Q8 gated) smem");
-static_assert(RBLay<2, 3, 64, true, false, true, true, true>::BYTES <= 232448, "flash90 RB 3s 2Q (D=64 Q8 gated) smem");
-static_assert(RBLay<2, 4, 64, true, false, true, false, true>::BYTES <= 232448, "flash90 4s (D=64 Q8 gated) smem");
+static_assert(RBLay<4, 4, 32, true, true, true, true, true>::BYTES <= 232448, "flash90 RB 4s 2Q (D=32 Q8/G8 gated) smem");
+static_assert(RBLay<4, 4, 32, true, false, true, true, true>::BYTES <= 232448, "flash90 RB 1Q 4s 2Q (D=32 Q8/G8 gated) smem");
+static_assert(RBLay<4, 4, 32, true, true, true, false, true>::BYTES <= 232448, "flash90 QQ 4s (D=32 Q8/G8 gated) smem");
+static_assert(RBLay<2, 4, 64, true, false, true, true, true>::BYTES <= 232448, "flash90 RB 4s 2Q (D=64 Q8/G8 gated) smem");
+static_assert(RBLay<2, 4, 64, true, false, true, false, true>::BYTES <= 232448, "flash90 4s (D=64 Q8/G8 gated) smem");
 
 template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false>
 __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_constant__ Params p) {
@@ -276,12 +277,14 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
         const int qs = (QSLOTS == 1) ? 0 : (int)(kk & 1);
         if (kk >= (uint32_t)QSLOTS) barWait(qEmpty + qs, ((kk / (uint32_t)QSLOTS) - 1u) & 1u);
         const uint32_t qg = su(smem) + L::O_QGS + qs * QGB;
-        barExpect(qFull + qs, (GATED || (!K8 && !p.noGate)) ? R * (L::Q_B + KV_B) : R * L::Q_B);
+        barExpect(qFull + qs, (GATED || (!K8 && !p.noGate)) ? R * (L::Q_B + L::G_B) : R * L::Q_B);
 #pragma unroll
         for (int r = 0; r < R; ++r) {
           if constexpr (Q8) tma3(qg + r * QSTR, &p.mq8, qFull + qs, h * D, q0 + (r / RR) * BQ, row0 + r % RR);
           else tma3(qg + r * QSTR, &p.mg, qFull + qs, h * D, q0 + (r / RR) * BQ, row0 + r % RR);
-          if constexpr (GATED) {
+          if constexpr (GATED && K8 && Q8) {
+            tma3(qg + r * QSTR + L::Q_B, &p.mq8, qFull + qs, 6 * Wd + h * D, q0 + (r / RR) * BQ, row0 + r % RR);
+          } else if constexpr (GATED) {
             tma3(qg + r * QSTR + L::Q_B, &p.mg, qFull + qs, 3 * Wd + h * D, q0 + (r / RR) * BQ, row0 + r % RR);
           } else if constexpr (!K8) {
             if (!p.noGate) tma3(qg + r * QSTR + KV_B, &p.mg, qFull + qs, 3 * Wd + h * D, q0 + (r / RR) * BQ, row0 + r % RR);
@@ -398,7 +401,15 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
       }
     }
     uint32_t ga[D / 8], gb[D / 8];
-    if constexpr (GATED || !K8) {
+    if constexpr (GATED && K8 && Q8) {
+      const uint8_t* G8s = reinterpret_cast<const uint8_t*>(Qs) + L::Q_B;
+#pragma unroll
+      for (int et = 0; et < D / 8; ++et) {
+        const int e = et * 8 + tig * 2;
+        ga[et] = (uint32_t)(*reinterpret_cast<const uint16_t*>(G8s + ql * D + e));
+        gb[et] = (uint32_t)(*reinterpret_cast<const uint16_t*>(G8s + (ql + 8) * D + e));
+      }
+    } else if constexpr (GATED || !K8) {
       if (GATED || !p.noGate) {
         const half* Gs = reinterpret_cast<const half*>(reinterpret_cast<const uint8_t*>(Qs) + L::Q_B);
 #pragma unroll
@@ -517,6 +528,16 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
       if constexpr (K8 && !GATED) {
         *reinterpret_cast<OT2*>(Ys + g * D + e) = cv(o[4 * et] * inv0, o[4 * et + 1] * inv0);
         *reinterpret_cast<OT2*>(Ys + (g + 8) * D + e) = cv(o[4 * et + 2] * inv1, o[4 * et + 3] * inv1);
+      } else if constexpr (GATED && K8 && Q8) {
+        auto e4toF2 = [](uint32_t u16) -> float2 {
+          uint32_t h2;
+          asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"((uint16_t)u16));
+          return __half22float2(asH2(h2));
+        };
+        auto sg16 = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.03125f * v)); return fmaf(0.5f, th, 0.5f); };
+        const float2 a = e4toF2(ga[et]), b = e4toF2(gb[et]);
+        *reinterpret_cast<OT2*>(Ys + g * D + e) = cv(o[4 * et] * inv0 * sg16(a.x), o[4 * et + 1] * inv0 * sg16(a.y));
+        *reinterpret_cast<OT2*>(Ys + (g + 8) * D + e) = cv(o[4 * et + 2] * inv1 * sg16(b.x), o[4 * et + 3] * inv1 * sg16(b.y));
       } else {
         // (the gate's sigmoid one special-function operation, (1 + tanh(g / 2)) / 2, where 1 / (1 + e^-g) is two: the softmax's
         // exponentials have that unit to themselves otherwise, and a 64-key tile's worth of them is what a block's gates cost)
@@ -610,8 +631,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             flash90K<4, 4, OT, 1, 32, true, true, true, false, false><<<(unsigned)std::min(p.items, sms), LS::THREADS, LS::BYTES, STREAM>>>(p);
             continue;
           }
-          // K8 with f16 queries (AF2, or AF3_Q8=0): RB 4-stage to 512 tokens (QSLOTS=2, bit-exact!), else 2 rows x 2 qt 4-stage
-          if (rb && n <= 512 && nc <= sms && rg2 >= 1) {
+          // K8 with f16 queries (AF2, or AF3_Q8=0): RB 4-stage to 512 tokens at even query-tile counts, else 2 rows x 2 qt 4-stage
+          if (rb && n <= 512 && nc <= sms && rg2 >= 1 && (qt1 & 1) == 0) {
             using LA = RBLay<4, 4, 32, true, true, false, true>;
             static LF_TLS bool attrRBA = false;
             if (!attrRBA) { CK(cudaFuncSetAttribute((flash90K<4, 4, OT, 1, 32, true, true, false, true, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LA::BYTES)); attrRBA = true; }
@@ -626,7 +647,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           continue;
         }
       }
-      // Gated Q8/K8 D=32 models (Protenix-2 / IntelliFold-2 / OpenDDE / Mol-1 from gin256K<8, true>, both half and bf16 out)
+      // Gated Q8/K8/G8 D=32 models (Protenix-2 / IntelliFold-2 / OpenDDE / Mol-1 from gin256K<8, true>, both half and bf16 out)
       if (!p.noGate && GATE_OUT.k8 && GATE_OUT.q8) {
         if (qBias || fabsf(scale * LOG2E - GATE_OUT.qs) > 1e-6f * GATE_OUT.qs) { fprintf(stderr, "flash90: gated e4m3 queries written for another scale or under a query bias\n"); lfExit(1); }
         GATE_OUT.att = true;
@@ -637,10 +658,10 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         if (rb && n <= 512) {
           const int g1 = std::min(heads * rg4, sms / qt1);
           if ((qt1 & 1) && qt1 >= 3 && g1 >= heads && heads * rg4 >= g1) {
-            using LG1 = RBLay<4, 3, 32, true, false, true, true, true>;
+            using LG1 = RBLay<4, 4, 32, true, false, true, true, true>;
             static LF_TLS bool attrG1 = false;
-            if (!attrG1) { CK(cudaFuncSetAttribute((flash90K<4, 3, OT, 1, 32, true, false, true, true, true, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LG1::BYTES)); attrG1 = true; }
-            flash90K<4, 3, OT, 1, 32, true, false, true, true, true, true><<<(unsigned)(g1 * qt1), LG1::THREADS, LG1::BYTES, STREAM>>>(p);
+            if (!attrG1) { CK(cudaFuncSetAttribute((flash90K<4, 4, OT, 1, 32, true, false, true, true, true, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LG1::BYTES)); attrG1 = true; }
+            flash90K<4, 4, OT, 1, 32, true, false, true, true, true, true><<<(unsigned)(g1 * qt1), LG1::THREADS, LG1::BYTES, STREAM>>>(p);
             continue;
           }
           if (nc <= sms && rg2 >= 1) {
@@ -658,8 +679,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         flash90K<4, 4, OT, 1, 32, true, true, true, false, false, true><<<(unsigned)std::min(p.items, sms), LGS::THREADS, LGS::BYTES, STREAM>>>(p);
         continue;
       }
-      // Gated f16 D=32 models (Protenix-2 / IntelliFold-2 / OpenDDE / Mol-1, both half and bf16 out): resident bias to 512 tokens (1-slot QG, bit-exact!)
-      if (rb && n <= 512 && nc <= sms && rg2 >= 1) {
+      // Gated f16 D=32 models (OpenDDE / Mol-1 / etc., both half and bf16 out): resident bias to 512 tokens at EVEN query-tile counts (GH200 f2d33b1)
+      if (rb && n <= 512 && nc <= sms && rg2 >= 1 && (qt1 & 1) == 0) {
         using LP = RBLay<4, 3, 32, false, true, false, true>;
         static LF_TLS bool attrRBP = false;
         if (!attrRBP) { CK(cudaFuncSetAttribute((flash90K<4, 3, OT, 1, 32, false, true, false, true, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LP::BYTES)); attrRBP = true; }
@@ -680,10 +701,10 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         if (rb && n <= 512) {
           const int g1 = std::min(heads * rg2, sms / qt1);
           if (g1 >= heads && heads * rg2 >= g1) {
-            using L64R = RBLay<2, 3, 64, true, false, true, true, true>;
+            using L64R = RBLay<2, 4, 64, true, false, true, true, true>;
             static LF_TLS bool attr64R = false;
-            if (!attr64R) { CK(cudaFuncSetAttribute((flash90K<2, 3, OT, 1, 64, true, false, true, true, true, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L64R::BYTES)); attr64R = true; }
-            flash90K<2, 3, OT, 1, 64, true, false, true, true, true, true><<<(unsigned)(g1 * qt1), L64R::THREADS, L64R::BYTES, STREAM>>>(p);
+            if (!attr64R) { CK(cudaFuncSetAttribute((flash90K<2, 4, OT, 1, 64, true, false, true, true, true, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L64R::BYTES)); attr64R = true; }
+            flash90K<2, 4, OT, 1, 64, true, false, true, true, true, true><<<(unsigned)(g1 * qt1), L64R::THREADS, L64R::BYTES, STREAM>>>(p);
             continue;
           }
         }
