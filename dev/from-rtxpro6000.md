@@ -527,3 +527,25 @@ on each side of a step):
   15 half-tiles, and splitting off the 256x256 corner costs two more launches than it saves.
 - Gates: ef2 18, af2 17, af3 52 and the served arms pass, nothing moved; both units compile for sm_80, sm_75, sm_90a.
   Measured on this card only.
+
+## 2026-12-12: ESMFold2's steps - `triIn8K256` launched in balance (and what the step is NOT)
+
+ESMFold2's warm trunk, every 4 residues: 34.3 ms at 180-188, 37.2 to 208, **45.6 at 212**, 50-53 from 220 to 256, **64.1
+at 260**, 70 from 272 to 288, 73-75 to 304, 81-87 to 320, 92-97 to 336, 104 at 340. By kernel: `f8t::triIn8K256` steps
++28 us a call at 208 -> 212, 256 -> 260, 304 -> 308, 336 -> 340 (with `triangleOutK<256>` +10 us at the same places);
+`tf8::transitionUpF8K` +33 us at 216 -> 220 and 268 -> 272; the contraction's tile at 216 -> 220, 256 -> 260, 320 -> 324.
+- `triIn8K256`'s steps fall at every 24,064 rows - 188 blocks of 128, ONE block an SM's worth - although three blocks
+  an SM are resident (`cudaOccupancyMaxActiveBlocksPerMultiprocessor` says 3, at 154 registers). Its time goes with the
+  most blocks any SM is given, not with the waves of residency.
+- **Kept: the launch in balance** - the SM count's whole multiple of blocks, each with evenly fewer rows (whole 16s, a
+  block's dead row tiles skipped; `EF2_TRI_BAL=0` off). Byte-identical. It returns PART of a step, because a block's time
+  is not proportional to its rows (the kernel 18.05 -> 16.66 ms a fold at 212 residues with 96 rows a block where 13.5
+  would be proportional). Trunk: 43.8 -> 42.1 ms at 212 residues, 49.0 -> 47.2 at 224, 64.2 -> 62.8 at 260, 70.5 -> 69.1
+  at 272, level at 256 / 384 / 512 / 1,024. Protenix-2 (the same kernel) 207.0 -> 203.5 at 212 tokens and 308.2 -> 306.9 at
+  260; Chai-1 150.6 -> 147.9 and 223.1 -> 222.0.
+- **Not taken: 256 rows a block** (8 warps of two row tiles, one block an SM, half the blocks): slower - 56.7 against
+  51.2 ms at 256 residues, 254.7 / 235.9 at 512, 1,030 / 971 at 1,024; level only at 260-288.
+- So neither fewer rows a block nor more rows a block removes the step: what an SM is short of when it holds a second
+  block of this kernel is not yet named. That is the open question for ESMFold2 off the round sizes here.
+- Gates: ef2 18, af2 17, af3 52 and the served arms pass, nothing moved; fp8tri.cu compiles for sm_80, sm_75, sm_90a.
+  Measured on this card only.

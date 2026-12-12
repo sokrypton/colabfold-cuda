@@ -13,6 +13,8 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cstdint>
+#include <cstdlib>
+#include <algorithm>
 #include <cstddef>
 #include <type_traits>
 #include "fp8tri.h"
@@ -76,13 +78,13 @@ __device__ __forceinline__ void ldA8(uint32_t* xa, const unsigned char* Xs, int 
 // R rows LayerNorm'd into Xs e4m3 at XN_SCALE, a warp a row, eight channels a lane (lane + 32 k)
 template <int R, int WARPS, class PT, class RowOf>
 __device__ __forceinline__ void ln8Rows(const float* __restrict__ x, RowOf rowOf, const float* __restrict__ scale,
-                                        const float* __restrict__ offset, unsigned char* Xs, int warp, int lane) {
+                                        const float* __restrict__ offset, unsigned char* Xs, int warp, int lane, int liveRows = R) {
   constexpr int K = C / 32, RPW = R / WARPS, B = RPW % 4 == 0 ? 4 : (RPW % 2 == 0 ? 2 : 1);
   static_assert(R % WARPS == 0, "whole rows a warp");
   float sc[K], of[K];
 #pragma unroll
   for (int k = 0; k < K; ++k) { sc[k] = scale[lane + 32 * k]; of[k] = offset[lane + 32 * k]; }
-  for (int base = 0; base < RPW; base += B) {
+  for (int base = 0; base < RPW && base * WARPS < liveRows; base += B) {      // (liveRows: whole 16s, so whole passes)
     PT w[B][K];
 #pragma unroll
     for (int b = 0; b < B; ++b) {
@@ -126,8 +128,10 @@ template <int WARPS, int MT, int XROUNDS> constexpr size_t smemOf() {
 template <int WARPS, int MT, int XROUNDS, int MINB, class PT>
 __global__ void __launch_bounds__(WARPS * 32, MINB) triIn8K256(const float* __restrict__ pair, const float* __restrict__ mask,
     const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const F8* __restrict__ Wt8, float alpha,
-    F8* __restrict__ a, F8* __restrict__ b, F8* __restrict__ t2, int n, int np, size_t cs, Rect rm) {
+    F8* __restrict__ a, F8* __restrict__ b, F8* __restrict__ t2, int n, int np, size_t cs, Rect rm, int rpb) {
 #if LF_T8_DEVICE
+  // rpb: the rows this block takes, a multiple of 16 up to R (launchTriIn8_256's balance) - the block's first rpb / 16 row
+  // tiles are live, the rest do nothing
   static_assert(MT == 1 || XROUNDS == 1, "row tiles a warp, or rounds");
   constexpr int R = 16 * WARPS * MT, NTH = 32 * WARPS, LDT = R + 8, XR = R / XROUNDS;
   static_assert(XR % 16 == 0 && XR % WARPS == 0 && (XROUNDS == 1 || XR % 16 == 0), "whole warps' rows a round");
@@ -151,7 +155,8 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) triIn8K256(const float* __re
   F8* Ta = (F8*)(smem + 2 * STAGE);
   F8* Tb = Ta + CH * LDT;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
-  const unsigned row0 = blockIdx.x * R;
+  const unsigned row0 = blockIdx.x * (unsigned)rpb;
+  auto rowAt = [&](int r) -> size_t { return r < rpb ? pairOf(row0 + r) : SIZE_MAX; };      // the block's row r
   const int abSteps = C / CH;
   const int ab0 = rm.ab0, nAb = (rm.ab1 < 0 ? abSteps : rm.ab1) - rm.ab0;
   const int steps = nAb + (t2 ? C / NC / 2 : 0);
@@ -171,7 +176,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) triIn8K256(const float* __re
   };
   uint32_t xa[MT][KS][4];
   if constexpr (XROUNDS == 1) {
-    ln8Rows<R, WARPS, PT>(pair, [&](int r) { return pairOf(row0 + r); }, lnScale, lnOffset, Xs, warp, lane);
+    ln8Rows<R, WARPS, PT>(pair, rowAt, lnScale, lnOffset, Xs, warp, lane, rpb);
     __syncthreads();
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt)
@@ -183,7 +188,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) triIn8K256(const float* __re
     issue(stepOf(0), 0);                // (the stages have memory of their own here)
 #pragma unroll 1
     for (int rd = 0; rd < XROUNDS; ++rd) {
-      ln8Rows<XR, WARPS, PT>(pair, [&](int r) { return pairOf(row0 + rd * XR + r); }, lnScale, lnOffset, Xs, warp, lane);
+      ln8Rows<XR, WARPS, PT>(pair, [&](int r) { return rowAt(rd * XR + r); }, lnScale, lnOffset, Xs, warp, lane);
       __syncthreads();
       if (warp * 16 / XR == rd) {
 #pragma unroll
@@ -194,10 +199,13 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) triIn8K256(const float* __re
   }
   const int lrBase = warp * (16 * MT) + g;
   float m0[MT], m1[MT];
+  bool liveT[MT];                                // this warp's row tiles inside rpb (in order: a dead one ends them)
+#pragma unroll
+  for (int mt = 0; mt < MT; ++mt) liveT[mt] = (warp * MT + mt) * 16 < rpb;
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt) {
     const int lr0 = lrBase + mt * 16, lr1 = lr0 + 8;
-    const size_t pr0 = pairOf(row0 + lr0), pr1 = pairOf(row0 + lr1);
+    const size_t pr0 = rowAt(lr0), pr1 = rowAt(lr1);
     m0[mt] = pr0 != SIZE_MAX ? (mask ? mask[pr0] : 1.f) : 0.f; m1[mt] = pr1 != SIZE_MAX ? (mask ? mask[pr1] : 1.f) : 0.f;
   }
   for (int it = 0; it < steps; ++it) {
@@ -208,14 +216,18 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) triIn8K256(const float* __re
     if (it + 1 < steps) issue(stepOf(it + 1), st ^ 1);
     const unsigned char *w0 = W0(st), *w1 = W1(st);
     float p[MT][NC / 8][4] = {}, q[MT][NC / 8][4] = {};
+    if (liveT[0]) {
 #pragma unroll
-    for (int ks = 0; ks < KS; ++ks) {
-      uint32_t f0[4], f1[4];
-      ldB8(f0, w0, ks, lane); ldB8(f1, w1, ks, lane);
+      for (int ks = 0; ks < KS; ++ks) {
+        uint32_t f0[4], f1[4];
+        ldB8(f0, w0, ks, lane); ldB8(f1, w1, ks, lane);
 #pragma unroll
-      for (int mt = 0; mt < MT; ++mt) {
-        mma8f(p[mt][0], xa[mt][ks], f0[0], f0[1]); mma8f(p[mt][1], xa[mt][ks], f0[2], f0[3]);
-        mma8f(q[mt][0], xa[mt][ks], f1[0], f1[1]); mma8f(q[mt][1], xa[mt][ks], f1[2], f1[3]);
+        for (int mt = 0; mt < MT; ++mt) {
+          if (liveT[mt]) {
+            mma8f(p[mt][0], xa[mt][ks], f0[0], f0[1]); mma8f(p[mt][1], xa[mt][ks], f0[2], f0[3]);
+            mma8f(q[mt][0], xa[mt][ks], f1[0], f1[1]); mma8f(q[mt][1], xa[mt][ks], f1[2], f1[3]);
+          }
+        }
       }
     }
 #pragma unroll
@@ -244,7 +256,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) triIn8K256(const float* __re
           for (int i = 0; i < 2; ++i) {
             const int r = i * 8 + g, c = tig * 8, csw = (tig ^ sw0) * 8;
             const unsigned qa = row0 + (warp * MT + mt) * 16 + r;
-            if (qa < pp) {
+            if (liveT[mt] && qa < pp) {
               const uint4 h = *reinterpret_cast<const uint4*>(Ys + r * 32 + csw);
               *reinterpret_cast<uint2*>(t2 + (size_t)qa * C + c0 + c) = make_uint2(h2e4(h.x) | h2e4(h.y) << 16, h2e4(h.z) | h2e4(h.w) << 16);
             }
@@ -260,10 +272,10 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) triIn8K256(const float* __re
             const int c = c0 + nt * 8 + tig * 2;
             const unsigned qa = row0 + lr0, qb = row0 + lr1;
             const size_t ra = t2Row(qa), rb = t2Row(qb);
-            if (qa < pp) t2St(t2 + ra * C + c, p[mt][nt][0], p[mt][nt][1]);
-            if (qb < pp) t2St(t2 + rb * C + c, p[mt][nt][2], p[mt][nt][3]);
-            if (qa < pp) t2St(t2 + ra * C + c + NC, q[mt][nt][0], q[mt][nt][1]);
-            if (qb < pp) t2St(t2 + rb * C + c + NC, q[mt][nt][2], q[mt][nt][3]);
+            if (liveT[mt] && qa < pp) t2St(t2 + ra * C + c, p[mt][nt][0], p[mt][nt][1]);
+            if (liveT[mt] && qb < pp) t2St(t2 + rb * C + c, p[mt][nt][2], p[mt][nt][3]);
+            if (liveT[mt] && qa < pp) t2St(t2 + ra * C + c + NC, q[mt][nt][0], q[mt][nt][1]);
+            if (liveT[mt] && qb < pp) t2St(t2 + rb * C + c + NC, q[mt][nt][2], q[mt][nt][3]);
           }
         }
       }
@@ -285,7 +297,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) triIn8K256(const float* __re
       for (int t = (int)threadIdx.x; t < CH * (R / 8); t += NTH) {
         const int ch = t / (R / 8), rr = (t % (R / 8)) * 8;
         const unsigned row = row0 + rr;
-        if (row < cs) {
+        if (rr < rpb && row < cs) {
           const size_t at = (size_t)(j * CH + ch) * cs + row;
           if (a) *reinterpret_cast<uint2*>(a + at) = *reinterpret_cast<const uint2*>(Ta + ch * LDT + rr);
           if (b) *reinterpret_cast<uint2*>(b + at) = *reinterpret_cast<const uint2*>(Tb + ch * LDT + rr);
@@ -328,8 +340,24 @@ void launchTriIn8_256(int form, bool pairBf16, const float* pair, const float* m
     const size_t smem = smemOf<WARPS, MT, XROUNDS>();
     static thread_local bool done = false;
     smemOnce(triIn8K256<WARPS, MT, XROUNDS, MINB, PT>, done, smem);
-    triIn8K256<WARPS, MT, XROUNDS, MINB, PT><<<(unsigned)((cs + R - 1) / R), 32 * WARPS, smem, stream>>>(
-      pair, mask, lnScale, lnOffset, Wt8, alpha, a, b, t2, n, np, cs, rm);
+    // BALANCE: the kernel's time steps with the most blocks any SM is given - a call is 61 us at 338 blocks, 89 from 392 to
+    // 512, 118 from 578 to 722 on an RTX PRO 6000's 188 SMs, though three blocks an SM are resident - so one block past a
+    // multiple of the SM count costs a whole step (ESMFold2's trunk 37.2 ms at 208 residues, 45.6 at 212; 51.8 at 256, 64.1
+    // at 260). So the SMs' whole multiple of blocks, each with evenly fewer rows (whole 16s; a block's dead row tiles are
+    // skipped). It gives back part of a step, not all of it - a block's time is not its rows': the kernel 18.05 -> 16.66 ms
+    // a fold at 212 residues (96 rows a block), the trunk 43.8 -> 42.1 ms at 212, 49.0 -> 47.2 at 224, 64.2 -> 62.8 at 260,
+    // level at the round sizes. Byte-identical. (256 rows a block - 8 warps of two tiles, one block an SM - was slower:
+    // 56.7 against 51.2 ms at 256, 254.7 / 235.9 at 512.) The forms that norm their rows in rounds keep R. EF2_TRI_BAL=0 off.
+    int rpb = R;
+    if (XROUNDS == 1) {
+      static const bool bal = !(getenv("EF2_TRI_BAL") && !atoi(getenv("EF2_TRI_BAL")));
+      static const size_t sms = [] { int dev = 0, v = 0; cudaGetDevice(&dev); cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev); return (size_t)(v > 0 ? v : 1); }();
+      const size_t rows = rm.J ? rm.size : cs, k = ((rows + R - 1) / R + sms - 1) / sms;
+      if (bal && rows) rpb = (int)std::min<size_t>(R, ((rows + sms * k - 1) / (sms * k) + 15) / 16 * 16);
+    }
+    const size_t rowsAll = rm.J ? rm.size : cs;
+    triIn8K256<WARPS, MT, XROUNDS, MINB, PT><<<(unsigned)((rowsAll + rpb - 1) / rpb), 32 * WARPS, smem, stream>>>(
+      pair, mask, lnScale, lnOffset, Wt8, alpha, a, b, t2, n, np, cs, rm, rpb);
   };
   struct BF { using type = __nv_bfloat16; }; struct FL { using type = float; };
   auto types = [&](auto f) {
