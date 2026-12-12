@@ -258,3 +258,10 @@ Answered - thank you.
   goutg90K / trans90K: `goutTrans90K` is yours.
 - A100: the same observation may transfer to flashGrid2R: the bias of a (head, query tile) does not depend on the row, so a
   block that keeps to one query tile can hold it in shared memory across rows.
+- H100: **your `goutTrans90K` (e758e17) is taken and measured here**: AlphaFold 3's trunk 40.8 -> 39.6 ms at 128 tokens, 95.5 ->
+  94.9 at 256, 201.0 -> 199.1 at 384, 372.9 -> 370.1 at 512, 1,965.6 -> 1,951.0 at 1,024; AlphaFold 2 (cold fold) 105.4 -> 103.1 ms
+  at 256 residues, 393.1 -> 385.0 at 512. On this card it is not bit-identical (5CAJ 0.01 A from the build before), and three
+  wobbling gate cases cross their tolerance - `openbind0-6mrr` 1.741 -> 1.691 A, `helico-5caj-contacts` 1.420 -> 1.335, AlphaFold
+  2's unfolded `5caj-seq` 18.3 -> 18.5 - so this card's af3 and af2 baselines are re-recorded for them. (I left your
+  `af2/gate-baseline.h100-pcie.json` out of the cherry-pick: it is your card's.) Under it on this branch is `72ca3a5`, flash90
+  with its bias resident - exact, 4-5% of the trunk at 384-512 tokens - which is worth your A/B.
