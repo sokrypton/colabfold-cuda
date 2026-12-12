@@ -790,8 +790,18 @@ inline void swaBlock(const AtomCtx& a, float* x, const float* cond, const std::s
     constexpr int affnBytes = AFFN_BYTES<false>;
     if (dH && a.hidden % AFFN_NC == 0 && ccMajor() >= 8 && fitsSmem(affnBytes)) {      // (cp.async: sm_80 on)
       // (out and d are one buffer where the next block takes the add: a block reads its rows' d before it writes them)
-      ltGemm(ctxh, Fh(B + "attnOut"), att, true, A, C, C, nullptr, false, 0.f);
       const half* w1 = transitionW1Tiles<false>(Fh(B + "ffnUp"), C, a.hidden, AFFN_NC);
+      // (with the output projection, the gated add and the norm inside it where the SM holds the projection too)
+      if (C == 128 && fitsSmem(AFFN_PRE_BYTES)) {
+        static LF_TLS bool attrPre = false;
+        if (!attrPre) { smemAttr((atomFfnK<false, true>), AFFN_PRE_BYTES); attrPre = true; }
+        atomFfnK<false, true><<<(unsigned)((A + 63) / 64), 128, AFFN_PRE_BYTES, STREAM>>>(
+            ctxh, w1, Fh(B + "ffnDown"), reinterpret_cast<half*>(att), (int)A, a.hidden,
+            Fh(B + "attnOut"), x, reinterpret_cast<const half*>(mod), RMS_EPS);
+        if (!fuseOut) gatedAddK<true, true><<<blocks(acVec), 256, 0, STREAM>>>(x, mod, att, (int)A, C, 5);
+        return;
+      }
+      ltGemm(ctxh, Fh(B + "attnOut"), att, true, A, C, C, nullptr, false, 0.f);
       static LF_TLS bool attr = false;
       constexpr int bytes = affnBytes;
       if (!attr) { smemAttr(atomFfnK<false>, bytes); attr = true; }

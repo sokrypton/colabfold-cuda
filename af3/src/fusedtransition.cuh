@@ -714,9 +714,21 @@ inline bool fusedTransition(float* x, size_t rows, int C, int I, const std::stri
 constexpr int AFFN_NC = 32;
 template <bool UP> constexpr int AFFN_NST = UP ? 3 : 4;
 template <bool UP> constexpr int AFFN_BYTES = 64 * (128 + 8) * 2 + AFFN_NST<UP> * (int)(ftStage<128, AFFN_NC, false>() + (UP ? 128 * AFFN_NC * 2 : 0));
-template <bool UP = false>
+// PRE (ESMFold2's atom block): what stands between the attention and this transition inside the kernel too - the
+// attention's output projection (xm is then the gated context, Wout [128][128] staged whole with the rows), the gated add
+// x += mod[2] d written back, and the RMS norm modulated by mod[4] and mod[3] - all in the MMA's own layout, the
+// projection's accumulators becoming the transition's A fragments without touching memory. (rmsModulateK inside the
+// kernel a warp a row was 35 us a call; this form holds every row at once.) mod is [row][6][128] f16.
+// The projection's weights, x and mod's three slices are staged with the rows (cp.async) in the room of stages 1 to 3 and
+// 44 KB more - read from global in the MMA's layout they were 160 scattered loads a thread and the prologue 10 us - so
+// only the first chunk of the stream is in flight under the prologue.
+constexpr int AFFN_PRE_LDF = 128 + 8, AFFN_PRE_LDM = 3 * 128 + 8;
+constexpr int AFFN_PRE_ROOM = 128 * 128 * 2 + 64 * AFFN_PRE_LDF * 4 + 64 * AFFN_PRE_LDM * 2;
+constexpr int AFFN_PRE_BYTES = AFFN_BYTES<false> + AFFN_PRE_ROOM - 3 * (int)ftStage<128, AFFN_NC, false>();
+template <bool UP = false, bool PRE = false>
 __global__ void __launch_bounds__(128, 1)
-atomFfnK(const half* __restrict__ xm, const half* __restrict__ W1t, const half* __restrict__ W2, half* __restrict__ out, int rows, int I) {
+atomFfnK(const half* __restrict__ xm, const half* __restrict__ W1t, const half* __restrict__ W2, half* __restrict__ out, int rows, int I,
+         const half* __restrict__ Wout = nullptr, float* __restrict__ x = nullptr, const half* __restrict__ mod = nullptr, float rmsEps = 0.f) {
   constexpr int C = 128, WARPS = 4, NC = AFFN_NC, FT_ROWS = 64, NTH = 128, LDX = C + 8, KS = C / 16, NT = C / 8, NST = AFFN_NST<UP>;
   constexpr size_t STAGE = ftStage<C, NC, false>() + (UP ? (size_t)C * NC * 2 : 0);
   extern __shared__ __align__(16) unsigned char smem[];
@@ -747,12 +759,33 @@ atomFfnK(const half* __restrict__ xm, const half* __restrict__ W1t, const half* 
     cpCommit();
   };
 #pragma unroll
-  for (int j = 0; j < NST - 1; ++j) { if (j < chunks) issue(j, j); else cpCommit(); }
+  for (int j = 0; j < (PRE ? 1 : NST - 1); ++j) { if (j < chunks) issue(j, j); else cpCommit(); }
   // the rows (rmsModulateK's f16 output) by cp.async, a group of their own: 64 x 16 pieces of 16 bytes, 8 a thread
 #pragma unroll
   for (int it = 0; it < 8; ++it) {
     const int piece = it * NTH + (int)threadIdx.x, r = piece >> 4, c = (piece & 15) * 8, row = row0 + r;
     cpAsync16(Xs + r * LDX + c, xm + (size_t)(row < rows ? row : 0) * C + c, row < rows);
+  }
+  constexpr int LDF = AFFN_PRE_LDF, LDM = AFFN_PRE_LDM;
+  half* const Wo = (half*)(stages + STAGE);
+  float* const Pf = reinterpret_cast<float*>(Wo + C * C);
+  half* const Pm = reinterpret_cast<half*>(Pf + FT_ROWS * LDF);
+  if constexpr (PRE) {
+#pragma unroll
+    for (int it = 0; it < C * (C / 8) / NTH; ++it) {
+      const int piece = it * NTH + (int)threadIdx.x, k = piece / (C / 8), c = (piece % (C / 8)) * 8;
+      cpAsync16(Wo + w2Sw<C>(k, c), Wout + (size_t)k * C + c, true);
+    }
+#pragma unroll
+    for (int it = 0; it < FT_ROWS * (C / 4) / NTH; ++it) {            // x: 32 pieces a row
+      const int piece = it * NTH + (int)threadIdx.x, r = piece / (C / 4), c = (piece % (C / 4)) * 4, row = row0 + r;
+      cpAsync16(Pf + r * LDF + c, x + (size_t)(row < rows ? row : 0) * C + c, row < rows);
+    }
+#pragma unroll
+    for (int it = 0; it < FT_ROWS * (3 * C / 8) / NTH; ++it) {        // mod's slices 2, 3, 4: 48 pieces a row
+      const int piece = it * NTH + (int)threadIdx.x, r = piece / (3 * C / 8), c = (piece % (3 * C / 8)) * 8, row = row0 + r;
+      cpAsync16(Pm + r * LDM + c, mod + (size_t)(row < rows ? row : 0) * 6 * C + 2 * C + c, row < rows);
+    }
   }
   cpCommit();
   cpWait<0>();
@@ -762,6 +795,54 @@ atomFfnK(const half* __restrict__ xm, const half* __restrict__ W1t, const half* 
   for (int ks = 0; ks < KS; ++ks) ldsm4(xa[ks], Xs + (warp * 16 + (lane & 15)) * LDX + ks * 16 + (lane >> 4) * 8);
   float acc[NT][4] = {};
   const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl8 = (lane >> 4) * 8;
+  if constexpr (PRE) {
+    float o[NT][4] = {};
+#pragma unroll
+    for (int ks = 0; ks < KS; ++ks) {
+      uint32_t vb[2][4];
+      ldsm4t(vb[0], Wo + w2Sw<C>(ks * 16 + kl, cl8));
+#pragma unroll
+      for (int et = 0; et < NT; et += 2) {
+        const int cur = (et >> 1) & 1;
+        if (et + 2 < NT) ldsm4t(vb[cur ^ 1], Wo + w2Sw<C>(ks * 16 + kl, (et + 2) * 8 + cl8));
+        mma16816(o[et], xa[ks], vb[cur][0], vb[cur][1]); mma16816(o[et + 1], xa[ks], vb[cur][2], vb[cur][3]);
+      }
+    }
+    // o[et]: rows ra (elements 0, 1) and rb (2, 3), columns et 8 + tig 2 and the next
+    const int ra = row0 + warp * 16 + g, rb = ra + 8;
+    const bool la = ra < rows, lb = rb < rows;
+    float* xra = x + (size_t)(la ? ra : 0) * C; float* xrb = x + (size_t)(lb ? rb : 0) * C;
+    const float* fra = Pf + (warp * 16 + g) * LDF; const float* frb = fra + 8 * LDF;
+    const half* mra = Pm + (warp * 16 + g) * LDM - 2 * C; const half* mrb = mra + 8 * LDM;
+    float sa = 0.f, sb = 0.f;
+#pragma unroll
+    for (int et = 0; et < NT; ++et) {
+      const int c = et * 8 + tig * 2;
+      const float2 va = *reinterpret_cast<const float2*>(fra + c), vb2 = *reinterpret_cast<const float2*>(frb + c);
+      const float2 ga = __half22float2(*reinterpret_cast<const __half2*>(mra + 2 * C + c));
+      const float2 gb = __half22float2(*reinterpret_cast<const __half2*>(mrb + 2 * C + c));
+      o[et][0] = la ? va.x + ga.x * o[et][0] : 0.f; o[et][1] = la ? va.y + ga.y * o[et][1] : 0.f;
+      o[et][2] = lb ? vb2.x + gb.x * o[et][2] : 0.f; o[et][3] = lb ? vb2.y + gb.y * o[et][3] : 0.f;
+      if (la) *reinterpret_cast<float2*>(xra + c) = make_float2(o[et][0], o[et][1]);     // (whole 16-byte stores through
+      if (lb) *reinterpret_cast<float2*>(xrb + c) = make_float2(o[et][2], o[et][3]);     //  shared memory were no faster)
+      sa += o[et][0] * o[et][0] + o[et][1] * o[et][1]; sb += o[et][2] * o[et][2] + o[et][3] * o[et][3];
+    }
+    sa += __shfl_xor_sync(~0u, sa, 1); sa += __shfl_xor_sync(~0u, sa, 2);
+    sb += __shfl_xor_sync(~0u, sb, 1); sb += __shfl_xor_sync(~0u, sb, 2);
+    const float ia = rsqrtf(sa * (1.f / C) + rmsEps), ib = rsqrtf(sb * (1.f / C) + rmsEps);
+#pragma unroll
+    for (int et = 0; et < NT; ++et) {
+      const int c = et * 8 + tig * 2;
+      const float2 ha_ = __half22float2(*reinterpret_cast<const __half2*>(mra + 3 * C + c)), ca = __half22float2(*reinterpret_cast<const __half2*>(mra + 4 * C + c));
+      const float2 hb_ = __half22float2(*reinterpret_cast<const __half2*>(mrb + 3 * C + c)), cb = __half22float2(*reinterpret_cast<const __half2*>(mrb + 4 * C + c));
+      const uint32_t pa_ = pack2(la ? o[et][0] * ia * (1.f + ca.x) + ha_.x : 0.f, la ? o[et][1] * ia * (1.f + ca.y) + ha_.y : 0.f);
+      const uint32_t pb_ = pack2(lb ? o[et][2] * ib * (1.f + cb.x) + hb_.x : 0.f, lb ? o[et][3] * ib * (1.f + cb.y) + hb_.y : 0.f);
+      xa[et >> 1][(et & 1) * 2] = pa_; xa[et >> 1][(et & 1) * 2 + 1] = pb_;
+    }
+    __syncthreads();                    // (the prologue's room is the stream's again)
+#pragma unroll
+    for (int j = 1; j < NST - 1; ++j) { if (j < chunks) issue(j, j); else cpCommit(); }
+  }
   for (int j = 0; j < chunks; ++j) {
     const int st = j % NST;
     // chunk j has landed (NST - 2 later groups may be in flight); past the barrier no warp reads chunk j - 1's stage

@@ -826,3 +826,23 @@ transition alone was 624 -> 599.
   AlphaFold 3 on 5CAJ with its alignment, 4 passes: trunk 294.7 -> 300.1 ms (`to8` 37.9 ms where `triangleOutK<128>` is
   30.4; `tri8` 38.5 where `triIn256K<128>` is 39.7), pLDDT 95.49 -> 95.48. At 128 channels the product is too small a
   share of a row for 8 bits to pay. Reverted.
+
+## 2026-12-12: ESMFold2's atom block - the output projection, gated add and norm inside the transition's kernel
+
+`atomFfnK<false, true>` (af3/src/fusedtransition.cuh, sm_80 on): three launches a block become one - the attention's
+output projection (cuBLAS, 128 -> 128), `rmsModulateK` with its gated add, and the fused transition. The projection's
+accumulators become the transition's A fragments in registers (the MMA's own layout: rows g and g + 8, columns
+et 8 + tig 2), the gated add and the RMS norm between them done there.
+- Warm sampler, before -> after: 134.7 -> 132.7 ms at 128 residues, 186.3 -> 182.7 at 261 (5CAJ), 262.7 -> 256.9 at 512,
+  469.6 -> 462.9 at 1,024. The three kernels were 19.6 ms a fold at 261 residues; the one is 15.5.
+- What it took: x and mod's three slices must be STAGED (cp.async with the rows and the projection's weights, in the room
+  of the weight stream's stages 1 to 3 and 44 KB more - 156 KB a block, one block an SM as before). Read from global in
+  the MMA's layout they are 160 scattered loads a thread: the kernel was 22.6 us a call and the fold level. Storing x back
+  in whole 16-byte pieces through shared memory was no faster than the scattered float2 stores (it costs a barrier).
+- Not byte-identical (the projection is no longer rounded to f16 before the add). Eight seeds each: 6MRR pLDDT 77.22 ->
+  77.22, CA RMSD 1.403 -> 1.403; 6MRR + GOL + SEP3 80.09 -> 80.09, 1.600 -> 1.600, ligand bond rms 0.0475 -> 0.0477 A,
+  side chains 0.0569 -> 0.0570.
+- H100: this is your `attnOut` fusion on mma.sync - if your form reads x or mod from global in fragment layout, stage
+  them. RTXPRO6000: 156 KB a block is past an sm_12x SM's room beside anything else; the stages could give up more of
+  theirs (the prologue is done before the second chunk is wanted).
+- Gates: ef2 and af3 pass on their standing baselines, served arms included (nothing re-recorded).
