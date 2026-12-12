@@ -3073,15 +3073,28 @@ inline void writeWhole(const std::string& path, const void* data, size_t bytes) 
 // a square matrix as the confidence files write it - rows "[a, b, ...]" joined by ",\n  ", two decimals - into j
 // (std::to_chars's fixed precision rounds as "%.2f" does; a fprintf a number was 27 ms of a 261 x 261 matrix)
 inline void appendMatrix2(std::string& j, const float* m, int L) {
+  // (...and the rows formatted on a few threads from 128 a side, each into its own string, joined in order: the same bytes.
+  // Two 261 x 261 matrices were 6.2 ms of an ESMFold2 job on one thread, the card idle behind them)
+  auto rows = [m, L](int i0, int i1, std::string& o) {
+    o.reserve((size_t)(i1 - i0) * L * 7 + 16);
+    for (int i = i0; i < i1; ++i) {
+      o += i ? ",\n  [" : "[";
+      for (int c = 0; c < L; ++c) {
+        if (c) o += ", ";
+        char b[64]; auto r = std::to_chars(b, b + sizeof b, m[(size_t)i * L + c], std::chars_format::fixed, 2); o.append(b, r.ptr);
+      }
+      o += "]";
+    }
+  };
   j.reserve(j.size() + (size_t)L * L * 7 + 16);
   j += "[";
-  for (int i = 0; i < L; ++i) {
-    j += i ? ",\n  [" : "[";
-    for (int c = 0; c < L; ++c) {
-      if (c) j += ", ";
-      char b[64]; auto r = std::to_chars(b, b + sizeof b, m[(size_t)i * L + c], std::chars_format::fixed, 2); j.append(b, r.ptr);
-    }
-    j += "]";
+  const int nt = L >= 128 ? (int)std::min<unsigned>(8, std::max<unsigned>(1, std::thread::hardware_concurrency())) : 1;
+  if (nt <= 1) rows(0, L, j);
+  else {
+    std::vector<std::string> parts(nt); std::vector<std::thread> th;
+    for (int t = 0; t < nt; ++t) th.emplace_back(rows, (int)((long long)L * t / nt), (int)((long long)L * (t + 1) / nt), std::ref(parts[t]));
+    for (auto& x : th) x.join();
+    for (auto& s : parts) j += s;
   }
   j += "]";
 }

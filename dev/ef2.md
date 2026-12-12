@@ -1160,3 +1160,12 @@ ESMFold2 job in a batch or behind a server) on every card: a change for colabfol
   device allocations and their frees are ~1.2 ms of that at this card's rate - 38 us a `cudaMalloc` + `cudaFree` pair at
   1 MB, 85 at 8 MB, 232 at 64 MB - and the rest is the twelve blocks' pair biases, which is the work. A pool for those
   buffers would be 0.7% of a job; not built.)
+
+**The 9 ms between jobs was ESMFold2's own output writing, not the batch driver (2026-12-12; a correction).** I had put it
+in cpp/featurise/standalone.cpp; the driver already featurises each line while the ones before it fold. Timers inside
+`foldInput` (167.3 ms a served job at 261 residues for 154 of printed stages): entry to the language model 0.5 ms,
+`writeStructure` 1.8, **`writeConfidences` 6.2**, the final frees 0.2; loading and unloading the job 0.1 each. The
+confidences file is two 261 x 261 matrices as text (the PAE and the contact probabilities), formatted on one thread
+with the card idle. `appendMatrix2` (af3/src/common.cuh, every port's) now formats its rows on up to eight threads from
+128 a side and joins them in order: the same bytes (PDB and both JSON files identical for ESMFold2 and AlphaFold 3). A
+53-job batch against a 13-job one: 168.1 -> 164.9 ms a job on the wall (-2%). The gate passes unmoved.
