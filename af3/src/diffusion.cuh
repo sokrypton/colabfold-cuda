@@ -1361,17 +1361,15 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       }
       static const int c8env = getenv("AF3_COND8") ? atoi(getenv("AF3_COND8")) : -1;
       static const bool blackwell8 = fp8Tensor() && ccMajor() == 12;
-      // (...and on a Hopper card, AlphaFold 3 itself, the same way: a GH200's diffusion 175.1 -> 173.1 ms at 128 tokens, 199.8 ->
-      // 196.7 at 256, 255.9 -> 252.0 at 512, 410.7 -> 402.3 at 1,024; 5CAJ with its alignment over six seeds 0.02-0.04 A from the
-      // exact fold with them and without, pLDDT -0.04)
+      // (...and on a Hopper card, AlphaFold 3 itself, the same way - and, since the RTX PRO 6000 agent's retraction below, the
+      // same HALF: the gates' product alone)
       const bool on = c8env >= 0 ? c8env != 0 && (fp8TriHopper() || blackwell8) : (blackwell8 || fp8TriHopper()) && af3Own == 1;
       // 🔴 ...and by default only the SECOND product (the gates' and biases', wRaw: bit 2), the scale-and-shift product (wNorm:
       // bit 1) staying f16. With wNorm e4m3, AlphaFold 3's kitchen-sink case kept its pLDDT and its CA trace and lost LIGAND
       // BOND GEOMETRY: mean deviation over eight seeds 0.0478 A in f16, 0.0532 with both products e4m3 (worse on 6 of 8),
       // 0.0539 with wNorm alone, 0.0476 with wRaw alone (the exact path: 0.0469). A pLDDT and a CA RMSD do not see it - bonds.py
-      // does. AF3_COND8=1 is both products, as it was; =2 this form; =0 neither. (A Hopper card's default is still BOTH, the GH200
-      // agent's 859b514, which this card cannot measure: the ligand finding above is in dev/from-rtxpro6000.md for that agent.)
-      const int part = c8env == 1 || (c8env < 0 && !blackwell8) ? 3 : 2;
+      // does. AF3_COND8=1 is both products, as it was (and all a Hopper card is offered); =2 this form; =0 neither.
+      const int part = c8env == 1 ? 3 : 2;
       if (on && !tok && held >= 64 && (Ca & 7) == 0) {
         const int Kp = (Ca + 31) / 32 * 32;
         static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)

@@ -907,8 +907,11 @@ inline void singleProjections(const Denoiser& d) {
     // 96.1 -> 94.6 ms at 128 residues, 141.2 -> 139.8 at 384, 280.7 -> 277.8 at 1,024. EF2_COND8=1 both (as it was), =2 wOut
     // alone, =0 neither.)
     static const int c8env = getenv("EF2_COND8") ? atoi(getenv("EF2_COND8")) : -1;
-    static const int c8part = c8env == 1 ? 3 : c8env == 2 ? 2 : c8env < 0 && fp8Tensor() && ccMajor() == 12 ? 2 : 0;
-    static const bool c8on = samplerGemm8() && c8part;
+    // (...and on a Hopper card by default too, the same half: on a GH200 6mrr-gol-sep3's ligand bonds over eight seeds 0.0506 A
+    // with both f16, 0.0494 with wOut e4m3, 0.0645 with both; the sampler 126.6 -> 125.7 ms at 512 residues, 187.3 -> 185.7 at
+    // 1,024, level below)
+    static const int c8part = c8env == 1 ? 3 : c8env == 2 ? 2 : c8env < 0 && ((fp8Tensor() && ccMajor() == 12) || fp8TriHopper()) ? 2 : 0;
+    static const bool c8on = (fp8TriHopper() || (fp8Tensor() && ccMajor() == 12)) && c8part;      // (samplerGemm8() on the RTX branch)
     if (c8on && gHalf(d) && T >= 64) {
       static std::map<const half*, std::pair<uint8_t*, float>> packed8;
       static std::map<const half*, float> rawScale;
@@ -1095,7 +1098,12 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
     if (EF2_QROWS) { FLASH_QLO = EF2_QLO; FLASH_QHI = EF2_QLO + EF2_QROWS; FLASH_BIAS_ROWS = EF2_QROWS; }
     // (a Hopper card's FP8 forms, the H100 agent's (neon-opt-h100 ca7232a): the attention's OUTPUT projection an e4m3 GEMM -
     // tok90 writes its output e4m3 at x4, as AlphaFold 3's denoiser has it. EF2_ATTOUT8=0 for f16)
-    static const bool attOut8 = fp8TriHopper() && !(getenv("EF2_ATTOUT8") && !atoi(getenv("EF2_ATTOUT8")));
+    // 🔴 OFF unless EF2_ATTOUT8=1 since the ligand audit (2026-12-12): it keeps pLDDT and the CA trace and costs LIGAND BOND
+    // GEOMETRY. The gate's 6mrr-gol-sep3 over eight seeds, mean ligand bond deviation (af3/bonds.py): 0.0474 A exact, 0.0581
+    // with the sampler's three FP8 products, 0.0506 with this one alone f16 (the other two on), 0.0575 with the down
+    // projection alone f16, 0.0506 with all three f16. So this product is the whole of the sampler's cost, and the down
+    // projection and the widening are free
+    static const bool attOut8 = fp8TriHopper() && getenv("EF2_ATTOUT8") && atoi(getenv("EF2_ATTOUT8"));
     if (attOut8 && oH && !EF2_QROWS && D == 48 && (d.stride & 7) == 0 && tk90::use(T, 1) && T >= 64) {
       static std::map<const half*, std::pair<uint8_t*, float>> packedAtt;     // (by the weight: forgotten with it)
       static const bool hookAtt = (FORGET_HOOKS.push_back([] { packedAtt.clear(); }), true);

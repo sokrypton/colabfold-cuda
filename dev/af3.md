@@ -3256,3 +3256,108 @@ byte-identical (AlphaFold 3, Chai-1, Boltz-2, Protenix-2 on 5CAJ with its alignm
 152.9 -> 129.7 ms at 256 tokens (-15%) and 200.7 -> 177.9 at 512 (-11%) - its no-residual blocks are the form that forks
 most; Boltz-2 and Protenix-2 -0.5%; AlphaFold 3 level (196.7 / 197.5, 252.6 / 253.5). `AF3_FORK=0..3` chooses the forms.
 af3 and af2 gates unmoved, served arms included.
+
+**The trunk's single track on the second stream (2026-12-12; the A100 agent's 1705f64, on by default on Hopper too).** A
+block's pair updates never read the single, so block b's single track runs beside block b + 1's pair updates. Folds
+byte-identical (AlphaFold 3, Boltz-2, Protenix-2, Chai-1 on 5CAJ with its alignment). The warm trunk on this card, ms:
+
+| | 128 tokens | 261 | 512 |
+|---|---|---|---|
+| AlphaFold 3 | 39.4 -> 33.9 (-14%) | 116.4 -> 111.1 (-4.6%) | 357.4 -> 356.9 |
+| Boltz-2 | 49.4 -> 41.7 (-16%) | 146.9 -> 139.3 (-5.2%) | 449.1 -> 444.0 |
+| Protenix-2 | 58.6 -> 52.7 (-10%) | 220.3 -> 212.6 (-3.5%) | 738.1 -> 730.5 |
+| Chai-1 | 43.2 -> 43.8 | 167.2 -> 167.1 | 553.3 -> 554.1 |
+
+AlphaFold 3 with 5CAJ's alignment 127.7 -> 123.2. `AF3_ST_FORK=0` for one stream. af3 and af2 gates unmoved, served arms
+included. The single track is a chain of small launches that left most of the card idle - the largest trunk win at
+small sizes since the kernels' size floors, and not a kernel.
+
+🔴 **Two corrections to the last two hours (2026-12-12).**
+- **The trunk's single track on the second stream is opt-in on Hopper again** (`AF3_ST_FORK=1`). I switched it on by
+  default on the trunk's time alone (-14% at 128 tokens, -5% at 261). With it the DIFFUSION is 17 ms longer at 256 tokens
+  (198.1 -> 214.9 ms, with or without the sampler's own fork), so the fold was 13 ms slower. Cause not yet found - the
+  suspect is the one the RTX PRO 6000 agent named: `cublasSetStream` dropping the handle's workspace, so the denoiser's
+  GEMMs choose other kernels after the trunk has used the side stream. Every "win" is now timed on the whole fold.
+- **AlphaFold 3's e4m3 conditioning is the gates' product alone** (the RTX PRO 6000 agent's retraction, c2201d8): with the
+  scale-and-shift product e4m3 the kitchen-sink job keeps its pLDDT and CA trace and loses ligand bond geometry (its
+  eight-seed table: 0.0478 A in f16, 0.0532 with both, 0.0476 with the gates' product alone; exact 0.0469). The Hopper
+  default I set an hour earlier was both. It is the harmless half now, and most of the speed went with the other:
+  this card's diffusion 215.6 / 214.9 / 213.7 ms at 256 tokens for f16 / the gates' product / both (measured with the
+  fork above still on), 410.4 / 408.1 / 404.2 at 1,024. `AF3_COND8=1` is both, `=0` neither.
+
+**The trunk fork's cost on Hopper, as far as it was traced (2026-12-12).** Whole folds at 261 tokens, fork off / on:
+
+| model | trunk | diffusion | fold |
+|---|---|---|---|
+| AlphaFold 3 | 115.5 / 111.3 | 210.1 / 226.5 | 338.3 / 350.0 |
+| OpenBind-0 | 116.8 / 111.8 | 210.1 / 226.5 | 339.0 / 350.3 |
+| Boltz-2 | 147.0 / 138.8 | 240.0 / 239.9 | 401.4 / 393.1 |
+| Protenix-2 | 221.2 / 213.2 | 226.7 / 227.9 | 462.2 / 455.2 |
+| Helico | 117.8 / 109.8 | 226.0 / 225.8 | 355.0 / 346.9 |
+| Chai-1, IntelliFold-2 | level | level | level |
+
+So it is a 2% win of the fold for Boltz-2, Protenix-2 and Helico and a 3.5% LOSS for the two models on AlphaFold 3's own
+bundle - and only their diffusion, at every size from 128 tokens. What is known: the extra time is per step (+4.1 ms at
+50 steps, +17 at 200, +33 at 400: 83 us a step); the step IS replayed from its captured graph in both arms; its kernels'
+own times are the same in both (411 / 410 ms of per-step kernels); `AF3_COND8=0`, `AF3_FORK=0`, `AF3_AFFN90=0` and the
+FP8 GEMMs off do not remove it. And these two models' diffusion is 16 ms FASTER than Helico's or Protenix-2's when the
+fork is off - the fork takes away whatever gives them that. Not found. Opt-in on Hopper (`AF3_ST_FORK=1`) until it is.
+
+## The ligand audit of the diffusion's FP8 forms (2026-12-12)
+
+The kitchen-sink job at seeds 10, 42, 1-6 (as the RTX PRO 6000 agent ran it), mean ligand / nucleic bond deviation
+(af3/bonds.py) and pLDDT, on this card at the commit of this note (the conditioning's gates' product e4m3 by default):
+
+| arm | ligand (A) | nucleic (A) | pLDDT |
+|---|---|---|---|
+| exact (`--no-fp8`) | 0.0490 | 0.0399 | 78.30 |
+| default | 0.0499 | 0.0393 | 77.31 |
+| the attention output projection f16 (`AF3_OUT8=0`) | 0.0479 | 0.0389 | 77.52 |
+| the transition's up / down f16 (`AF3_UP8=0 AF3_DOWN8=0`) | 0.0491 | 0.0379 | 77.63 |
+| all of them and the conditioning f16 | 0.0480 | 0.0387 | 77.36 |
+
+The default is 0.0009 A (2%) above the exact arm. The attention output projection is 0.002 A of it, on eight seeds of
+eight (0.048 / 0.047, 0.051 / 0.049, 0.052 / 0.050, 0.050 / 0.046, ...) - the same product that cost ESMFold2 0.0075 A and
+was switched off there (dev/ef2.md). Here it is a tenth of a seed's spread (0.042-0.054 in the exact arm) and the
+default sits at the exact arm's level, so it stays on; it is the first thing to turn off (`AF3_OUT8=0`) if a ligand
+case ever asks. The transition's products and the conditioning's gates do not show.
+
+**The trunk fork's cost isolated to one ingredient (2026-12-12), not yet explained.** Test modes in the fork's place, the
+diffusion at 256 tokens (198 ms without the fork, 214.5 with it): the single track split but on the main stream, with its
+own scratch names or the usual ones - 198.0 / 198.1; the second stream, its events and the handle swap with NO work on
+it - 198.1; one memset on the second stream - 198.0; **one 64 x 64 `cublasGemmEx` on the second stream's cuBLAS handle -
+214.4**. So it is not concurrency, not the events, not the scratch: a GEMM through a second cuBLAS handle in the trunk
+makes each later diffusion step of an AlphaFold-3-bundle model 83 us longer, with the same captured graph (242 nodes and
+242 edges in both arms), the same kernels and the same kernel times (every kernel listed: `LF_PROFILE_TOP=1000`), and
+the precomputed conditioning taken in both. Dialect models' steps do not move. The sampler's own fork uses that same
+handle inside the step without the cost. Left opt-in; whoever finds what cuBLAS shares between handles has 2% of a
+Boltz-2, Protenix-2 or Helico fold and 4 ms of an AlphaFold 3 trunk waiting.
+- (More ruled out for the trunk fork's cost: in a warm batch both arms run one eager step and 199 graph replays a fold
+  with the precomputed conditioning; none of `AF3_OUT8`, `AF3_UP8`, `AF3_DOWN8` removes the 17 ms - each adds its own on
+  top. Helico's diffusion at 256 tokens is 214.7 ms, AlphaFold 3's 197.9 without the fork and 214.8 with it: the fork
+  puts AlphaFold 3's step at a dialect's. With 242 nodes a step the difference is 0.34 us a node. On the A100 the fork
+  does not touch the diffusion (the A100 agent's whole-fold table: 423.2 / 423.3 ms at 261 tokens), so this is this
+  card's or this branch's.)
+
+**Chai-1: one ESM-2 run a distinct chain sequence (2026-12-12; the A100 agent's 251b526).** A chain identical to an
+earlier one copies its rows where the tower ran again. Not in the fold's printed clock (the tower runs in
+`buildTargetFeat`): six homotrimers of 100 residues as one batch, 3.215 -> 3.02 s on the wall here, 33 ms a job; the
+fold byte-identical; the af3 gate unmoved.
+
+## 🔴 The trunk fork's cost found, and the fork back on in the form that does not pay it (2026-12-12)
+
+One more test mode settled it: ONE plain kernel (not cuBLAS) launched EAGERLY on the second stream during the trunk is
+enough - the diffusion 198.3 -> 214.6 ms at 256 tokens - while a GEMM on the main handle on the main stream is free
+(197.8). So it was never the cuBLAS handle: on this card, once a second stream has run a kernel launched eagerly, every
+later graph-replayed step on the main stream is slower (0.34 us a node, 83 us a step), for the rest of the fold. The
+same launches RECORDED into a graph do not do it - which is why the sampler's own fork (made in an eager step, used only
+in captured ones) never showed the cost. The dialects' steps were never faster to begin with.
+
+So on Hopper the single track forks only inside a captured pass. The eager pass runs the same two halves on the main
+stream, the second under the second stream's scratch names (a capture can neither make the stream nor grow a buffer;
+without that the first capture died asking for `st.nrm@side`). Whole folds, three runs each, fork off / on: AlphaFold 3
+338.1 / 336.2 ms at 261 tokens (640.7 / 639.4 at 512, 349.7 / 346.8 with 5CAJ's alignment), Boltz-2 400.9 / 397.8,
+OpenBind-0 339.6 / 336.6, Chai-1 316.5 / 315.1; Helico and Protenix-2 level (Protenix-2's pass is never captured);
+nothing below 200 tokens, where the pass is not captured either - the 14% of the trunk at 128 tokens that the eager fork
+showed is not available here at any price so far. Byte-identical (four models, 5CAJ with its alignment); af3 and af2
+gates and served arms unmoved. `AF3_ST_FORK=0` off; `AF3_ST_EAGER=1` the eager form, to reproduce the cost.

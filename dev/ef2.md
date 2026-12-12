@@ -1175,3 +1175,46 @@ the parts of a step that do not read each other's output run on a second stream,
 the captured graph. Folds byte-identical. This card's sampler: 92.6 -> 87.2 ms at 128 residues (-5.8%), 108.3 -> 104.6 at
 261, 130.1 -> 124.8 at 512 (-4.1%), 192.6 -> 186.8 at 1,024. `EF2_FORK=0` for one stream. The gate passes unmoved, the
 resident-server arm included.
+
+## 🔴 The ligand audit (2026-12-12): the FP8 attention output projection cost bond geometry, and pLDDT did not show it
+
+After the RTX PRO 6000 agent's retraction for AlphaFold 3's conditioning, the same test here on ESMFold2's defaults: the
+gate's `6mrr-gol-sep3` (a glycerol and a phosphoserine) at seeds 0-7, mean ligand bond deviation from the CCD ideals
+(af3/bonds.py) and mean pLDDT:
+
+| arm | ligand (A) | pLDDT |
+|---|---|---|
+| exact (`--no-fp8`) | 0.0474 | 80.00 |
+| as shipped this morning (e4m3 triangle input; down, attention-output FP8) | 0.0581 | 79.54 |
+| ...the attention output projection f16 (`EF2_ATTOUT8=0`) | 0.0506 | 79.54 |
+| ...the down projection f16 (`EF2_DOWN8=0`) | 0.0575 | 79.52 |
+| ...the sampler's three f16 | 0.0505 | 79.53 |
+| ...the widening alone FP8 (forced from 64) | 0.0506 | 79.53 |
+| s8 triangle input, the sampler as shipped | 0.0555 | 80.01 |
+| s8 triangle input, the sampler f16 | 0.0484 | 80.01 |
+
+The attention's output projection is the whole of the sampler's cost (two seeds at 0.077-0.078 A); the down projection
+and the widening are free. It is OFF by default now (`EF2_ATTOUT8=1` to have it): the sampler gives back 1.5 ms at 128
+residues and 1.7 at 512, nothing at 261. What remains against exact is the e4m3 triangle input's 0.002 A and its 0.47 of
+pLDDT on this 68-residue design - the choice the user made on targets that fold. Every later 8-bit form is scored on a
+ligand case's bonds over several seeds before it ships: a pLDDT and a CA RMSD do not see this.
+
+**The step conditioning's gates' product e4m3 by default (2026-12-12; the RTX PRO 6000 agent's split, ed477f6, measured
+here).** Of the two per-step conditioning products the one that feeds the adaptive LayerNorm's scale and shift (wAda)
+is what cost structure and ligand bonds; the other (wOut, from the raw single) is clean. This card, 6mrr-gol-sep3's
+ligand bonds over eight seeds: 0.0506 A both f16, 0.0494 wOut e4m3, 0.0645 both e4m3 (pLDDT 79.54 / 79.54 / 79.53). 5CAJ at
+three seeds 0.02 A from f16 conditioning and as far from `--no-fp8` (0.12-0.15 A). The sampler 126.6 -> 125.7 ms at 512
+residues, 187.3 -> 185.7 at 1,024, level at 128 and 261 (the fork already runs the conditioning beside the atom
+encoder). `EF2_COND8=0` neither, `=1` both, `=2` this. The gate passes unmoved.
+
+**What a job costs on the wall beyond its printed stages (2026-12-12).** Thirteen different 261-residue jobs in a batch
+against three: AlphaFold 3 341 ms a job for 338.5 printed (nothing hidden), Boltz-2 414 for 401.5, ESMFold2 169 for
+155.3. ESMFold2's 14 ms, by temporary timers: 9.0 ms between one job's last line and the next job's language model -
+the batch driver's featurising, loading and writing, which is cpp/featurise/standalone.h (the shared submodule; not
+touched here) - 4.0 ms between the trunk and the sampler (the frees of z_init and its rows, the contacts' distogram,
+`makeDenoiser`), 0.8 before the trunk. Featurising job k + 1 while job k folds would take most of the 9 ms (5% of an
+ESMFold2 job in a batch or behind a server) on every card: a change for colabfold-cpp, noted for whoever owns it.
+- (Of the 4.0 ms between the trunk and the sampler: the frees 0.13 ms, the contacts 0.28, `makeDenoiser` 3.57. Its ~25
+  device allocations and their frees are ~1.2 ms of that at this card's rate - 38 us a `cudaMalloc` + `cudaFree` pair at
+  1 MB, 85 at 8 MB, 232 at 64 MB - and the rest is the twelve blocks' pair biases, which is the work. A pool for those
+  buffers would be 0.7% of a job; not built.)
