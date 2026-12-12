@@ -963,3 +963,9 @@ for it is "uncertain inputs", not "a real complex lost two points", and e4m3 is 
 on the trunk's own Hopper kernels (the fused output + transition 8.4 ms, the triangle input 7.5, the FP8 contraction 3.7,
 the outgoing triangle's output 3.0), then seventeen f32 GEMMs (1.7) and the head's own small kernels. Nothing in it that
 the trunk does not already have.
+
+**Not taken: a fixed scale for the s8 triangle input** (no pass for each row's maximum - that pass recomputes the LayerNorm).
+It is worth 2% of the trunk (142.6 -> 139.6 ms at 512 residues, 609 -> 597 at 1,024) and no fixed range is accurate. Same seed
+against `--no-fp8` on 5CAJ, and the two-barnase pair's pLDDT (exact 76.9, the per-row scale 76.05): a range of +-8 clips -
+0.26 A, pLDDT +0.72, the pair 83.2, a confidence the exact model does not have; +-24: 0.72 A, -1.09, 78.5; +-64: 1.38 A, -26.8,
+65.2. The rows' ranges differ by more than 7 bits can span at one scale. The per-row maximum stays.
