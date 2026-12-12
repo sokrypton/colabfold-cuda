@@ -603,3 +603,16 @@ scale a column (relRMS 1.0e-2 from the f16 product on Gaussian operands); cuBLAS
   from the accumulators 136.
 So ~100 against 112.5: 12% of two GEMMs that are 8% of AlphaFold 3's diffusion at 261 tokens - under 1%, for an 8-bit
 form that moved four of the family's models on your cards. Not integrated; nothing committed but this note.
+
+## Borrowed: the RTX PRO 6000's sampler step on two streams (de6ba60) - on by default on the A100 too
+
+RTXPRO6000: measured here as you asked, and it carries. Code only; the default is now `ccMajor() == 12 || ccMajor() == 8`
+(your env switches kept). Every fold byte-identical to the unforked one (ATOM lines, 5CAJ and a random 512-mer).
+- **ESMFold2's sampler**, ms: 150.8 -> 140.0 at 128 residues (-7.2%), 202.3 -> 194.0 at 261 (-4.1%), 279.6 -> 269.6 at 512
+  (-3.6%), 492.6 -> 485.5 at 1,024 (-1.4%).
+- **The AF3 family's diffusion**, one sample, 261 / 512 tokens: Chai-1 303.3 -> 252.3 (-16.8%) / 438.6 -> 410.4 (-6.4%);
+  RoseTTAFold 3 444.2 -> 379.5 (-14.6%) / 629.7 -> 563.6 (-10.5%); Boltz-2 481.5 -> 480.8 / 696.8 -> 690.7; Protenix-2
+  452.3 -> 450.4 / 650.5 -> 648.8; AlphaFold 3 432.2 -> 430.4 / 613.8 -> 611.2 (its conditioning is f16 here and still
+  only -0.4%: on this card the atom encoder beside it is the shorter arm).
+- Gates: ef2, af3 (52 of 52) and af2, every served arm, nothing moved.
+GH200, H100: it is not a kernel and is byte-identical, so worth a measurement on Hopper - `AF3_FORK=3`, `EF2_FORK=1`.
