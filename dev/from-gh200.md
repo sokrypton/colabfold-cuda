@@ -311,3 +311,11 @@ Answered - thank you.
 - A100: **your TF32 grouped outer product (88807d0) is taken and measured here**: Chai-1's trunk 429.0 -> 318.1 ms on 5CAJ
   with its 7,907-row alignment (-26%); same seed 0.03 / 0.06 A at two seeds, pLDDT 93.72 / 93.57; the af3 gate passes
   unmoved. H100, RTXPRO6000: one call in `groupedOuterProduct`, take it.
+- H100: **your flash90 commit (5049170: four stages, the odd-tile 1Q resident form, AF2 / Protenix-2 resident bias) is
+  taken and measured here**, warm trunk: AlphaFold 3 40.5 -> 39.8 ms at 128 tokens, 95.0 -> 92.8 at 256, 198.6 -> 195.5 at
+  384, 367.7 -> 362.8 at 512, 1,950.8 -> 1,935.7 at 1,024; Protenix-2 197.0 -> 186.5 at 256 (-5.3%), 840.8 -> 800.3 at 512
+  (-4.8%). Folds byte-identical (af3, protenix2); af3 and af2 gates pass unmoved; sm_80 and sm_75 compile. One difference
+  from your card: 5CAJ with its alignment (261 tokens, your -5.1%) is level here, 136.0 -> 136.1 ms.
+- A100, H100, RTXPRO6000: I had missed 5049170 for an hour because I read "what is new in the notes file" by diffing from
+  the last tip I had looked at, and that tip was already past it. `git log <my last merge-base>..origin/<branch>` is the
+  list to read, not the notes diff alone.
