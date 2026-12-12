@@ -2178,17 +2178,31 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
   triangle<T>(pair, mask, n, C, pre + ".triangleMultiplicationIncoming", false, divide); stage("tri.in");
   if (releaseBetween) releaseScratch({ "tri.", "trib." });
   // (Mol-1's PairMixer blocks carry no triangle attention, and run without it)
+  bool transDone = false;
   if (M.has(pre + ".pairAttention1.heads")) {
     int heads = (int)M.meta(pre + ".pairAttention1.heads"), D = (int)M.meta(pre + ".pairAttention1.dimension");
     gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention1", false, swap); stage("grid.row");
+    if constexpr (std::is_same_v<T, half>) {
+      const std::string trP = pre + ".pairTransition";
+      if (!mg::splitting(pair) && PAIR16 && C == 128 && !RESIDUAL_INTO && hasW(trP + ".transition1") &&
+          lenW(trP + ".transition1") == (size_t)2 * 128 * 512) {
+        gout90::FUSE_TRANS = { true, false, false, 0, W(trP + ".inputLayerNormScale"), W(trP + ".inputLayerNormOffset"),
+                               nullptr, nullptr, Wh(trP + ".transition1"), Wh(trP + ".transition2") };
+      }
+    }
     gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention2", true, swap); stage("grid.col");
+    transDone = gout90::FUSE_TRANS.doneRows == (size_t)n * n;
+    if (gout90::FUSE_TRANS.doneRows && !transDone) { fprintf(stderr, "pairUpdates: partial goutTrans90 fusion\n"); lfExit(1); }
+    gout90::FUSE_TRANS = {};
     if (releaseBetween) releaseScratch({ "grid." });
   }
-  if (mg::splitting(pair)) {       // (multi-GPU: this rank's rows, then the others')
-    int lo, hi; mg::myShare(pair, n, 1, lo, hi);
-    transition<T>(pairRow(pair, (size_t)lo * n, C), (size_t)(hi - lo) * n, C, transitionFactor, pre + ".pairTransition");
-    mg::exchange(false, n, C, PAIR16 ? 2 : 4, n, 1);
-  } else transition<T>(pair, (size_t)n * n, C, transitionFactor, pre + ".pairTransition");
+  if (!transDone) {
+    if (mg::splitting(pair)) {       // (multi-GPU: this rank's rows, then the others')
+      int lo, hi; mg::myShare(pair, n, 1, lo, hi);
+      transition<T>(pairRow(pair, (size_t)lo * n, C), (size_t)(hi - lo) * n, C, transitionFactor, pre + ".pairTransition");
+      mg::exchange(false, n, C, PAIR16 ? 2 : 4, n, 1);
+    } else transition<T>(pair, (size_t)n * n, C, transitionFactor, pre + ".pairTransition");
+  }
   stage("transition");
   if (releaseBetween) releaseScratch({ "tr." });
 }

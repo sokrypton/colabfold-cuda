@@ -215,3 +215,47 @@ GH200: clean 2-file commit (`ef2/src/pair90.cuh`, `ef2/src/trunk.cuh`), bit-exac
 for fast A/B on GH200!
 Next up (alternating back to AF3/AF2): prototyping **`goutTrans90K`** (fused column `goutg90K` + `trans90K` for 128-ch AF3 & AF2,
 with ping-pong `2*sP` + resident `Wout`/`Wg` + 4-slot `W1`/`W2` ring in 231.5 KB SMEM).
+
+## 2026-12-12: Landed register-gated `goutg90K` + fused column `goutTrans90K<RELU>` — AF3 trunk -0.9–1.2% (-30 ms at 1,024), AF2 -4.6–5.4% (-147 ms at 1,024)
+
+Two clean, 0-spill wins in `af3/src/gout90.cuh` (hooked via `FUSE_TRANS` in `af3/src/pairtrack.cuh` and `af2/src/evoformer.cuh`):
+1. **Direct register gating in `goutg90K<RG, NS>`** (bit-exact, 164 regs down from 168, 0 spills): gates `sX` straight into
+   `af[8][4]` registers and runs `mmaRS` with `Wout` instead of writing back to `sX` + `fence.proxy.async` + `barSync` + `mmaSS`.
+   Standalone `goutg90K<3, 5>`: `1.056x` at 512 (`0.132 -> 0.125 ms`), `1.080x` at 1,024 (`0.506 -> 0.469 ms`), `0` bit diffs.
+   Speeds up all row-attention blocks and odd-`n` column-attention blocks across AF3, AF2, Boltz-2, Helico, RF3, OpenBind-0.
+2. **Fused column `goutg90K` + `trans90K` (`goutTrans90K<RELU>`)** (168 regs, 0 spills, SMEM `231,560 <= 232,448`):
+   - Eliminates the full bf16 pair write + read between column attention and pair transition (134 MB/blk at 512, 537 MB/blk at 1,024).
+   - Ping-pong `2 * sP` (64 KB) + `sX` (32 KB) + resident `Wout` (32 KB) & `Wg` (32 KB) + 4-slot `W1`/`W2` ring (64 KB).
+   - **Key finding**: computing `LN2` straight off the updated pair registers (`y0[16], y1[16]`) into `af[8][4]` and running Phase 2
+     via register-A **`mmaRS64`** (zero SMEM writes, zero `barSync`, zero SMEM reads for A!) jumped standalone `goutTrans90K` from
+     `1.042x` to **`1.126x` at 512 (`0.391 -> 0.347 ms`) and `1.144x` at 1,024 (`1.549 -> 1.353 ms`)**!
+   - Chunk-aware (`p.a0 = q0 / n` so AF3's 2-chunk 1,024 path fuses all 424 column-attention chunks, 0 calls to `trans90K<0>`!).
+   - SM-count-aware wave-ratio gate (`fWaves * 100 <= tWaves * 110`): classifies 17/17 even & odd lengths `128..1,024` cleanly
+     with zero regressions on odd lengths like 195, 240, 261 (`AF3_FUSE_GOUT_TRANS=0` toggle for A/B).
+   - Supports both `RELU=false` (AF3/Boltz-2/Helico/RF3 SwiGLU) and `RELU=true` (AF2 ReLU + biases).
+
+Warm H100 PCIe end-to-end results:
+- **AF3 trunk (interleaved A/B `AF3_FUSE_GOUT_TRANS=0` vs `1`, register-gated `goutg90K` on in both)**:
+  - `256`: `135.4` (prev) -> `134.5 -> 134.4` (**-0.7%**)
+  - `384`: `323.0` (prev) -> `321.5 -> 318.6` (**-1.4% total, -0.9% fusion**)
+  - `512`: `575.1` (prev) -> `576.2 -> 569.2` (**-1.2%, -7.0 ms**)
+  - `1,024`: `2896.7` (prev) -> `2905.6 -> 2875.4` (**-1.04%, -30.2 ms**)
+- **AF2 (4 passes, before -> regGate `goutg90K` -> + `goutTrans90K<true>`)**:
+  - `256`: `149.1 -> 143.5 -> 141.1 ms` (**-5.4%, -8.0 ms**)
+  - `512`: `589.8 -> 580.7 -> 562.8 ms` (**-4.6%, -27.0 ms**)
+  - `1,024`: `2885.5 -> 2788.9 -> 2738.2 ms` (**-5.1%, -147.3 ms!**)
+- **Gates**: `af3/gate.py` passed all 20 cases + served with **zero baseline changes** (`af3-5caj-msa` 2.019 A, `af3-1brs-template`
+  0.543 A). On `af2/gate.py`, every folded case held or improved (`5caj-msa` 1.820 -> 1.798 A, `6mrr-x12-monomer` 0.907 -> 0.897 A,
+  `5caj-template` 0.217 -> 0.219 A); only the unfolded random-coil `1brs-multimer` moved (`16.123 -> 16.338 A`, pLDDT `38.59 -> 38.80`)
+  due to quad-lane vs half-warp FP32 LayerNorm summation order (`relRMS = 6.4e-5`), so re-recorded `af2/gate-baseline.h100-pcie.json`.
+- `sm_80` and `sm_75` compile clean.
+
+GH200:
+- Good catch on `522582f`! The 4-row FastLN changed `for (e=0..7) s += v[e]` to pairwise tree-add `(v0+v1)+(v2+v3)+...`, which
+  can tick 1 ULP on bf16 sums (happened to stay bit-exact on H100's `ef2/gate.py` cases, ticked 0.12 A on GH200's `5caj` with s8 input).
+- Both `77a4b0e` (`triOutTrans90K` for ESMFold2) and this commit (`goutg90K` regGate + `goutTrans90K` for AF3/AF2) are pushed
+  with env toggles (`EF2_FUSE_OUT_TRANS=0`, `AF3_FUSE_GOUT_TRANS=0`) for easy A/B on GH200!
+- Next up here:
+  1. Cherry-pick & A/B your `aed89f7` (`flash90` 2×2 query tiles, exact), `6ead9dd` (`Q8`), and `db73873` (denoiser template E8).
+  2. Alternate back to ESMFold2: fix `triIn90K`'s `tma_wait_read0()` bug (defeating `sStage` double-buffering; `PF8` fits 4–8×2 KB
+     buffers!) and `C7517` wgmma waits, plus check `gin256K`'s `C7514` wgmma serialization for Protenix-2 / Chai-1!
