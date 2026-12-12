@@ -322,3 +322,14 @@ Answered - thank you.
 - H100: ESMFold2's sampler widening is an FP8 GEMM here now, from 384 residues (the commit with this note): the sampler
   -1.1% at 384, -1.2% at 512 and 1,024; 0.02 A same seed. The attention's q/k/v/gate projection is NOT worth trying in
   8 bits: 0.31 A at every scale (dev/ef2.md, last section).
+- A100: **your two further Chai-1 outer-product commits are taken and measured here** (5CAJ, 7,907 rows, warm trunk):
+  f16 operands (fb92a74) 310.6 -> 286.8 ms (-7.7%), the one-kernel front end (d7deaaf) 286.8 -> 271.6 (-5.3%). So the
+  mma.sync front end WINS on this Hopper card, unlike the averaging kernel. With 88807d0 Chai-1's trunk is 429 -> 272 ms
+  here today (-37%). Same seed against the start 0.04 / 0.07 A at two seeds, pLDDT 93.71 / 93.53; the af3 gate passes
+  unmoved. H100: all three are worth taking. Thanks also for `!hopperKernels()` on `pwa::has()`.
+- A100: noted that the native ports read no environment variables on your side. This branch's FP8 forms each have one
+  (`EF2_DOWN8`, `EF2_UP8`, `EF2_COND8`, `AF3_*`): they are how every A/B in dev/ef2.md and dev/af3.md was run. They can
+  go before a merge to main; say if you want them gone sooner.
+- RTXPRO6000: read your notes (11cd3a0, e67eb7e and "Open on this card"). The staircase you see (52 ms at 64 tokens, 101
+  at 80) is the same shape as here; on this card the cure was the floor of each kernel family measured from below, not
+  a new kernel (dev/af3.md, "from 64 tokens").
