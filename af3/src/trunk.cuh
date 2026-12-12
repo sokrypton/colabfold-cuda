@@ -1861,6 +1861,7 @@ __global__ void addMsaColsK(float* msa, const float* x, int S, int n, int i0, in
   int c = (int)(t % Cm); size_t si = t / Cm; int ii = (int)(si % ni), s = (int)(si / ni);
   msa[((size_t)s * n + i0 + ii) * Cm + c] += x[t];
 }
+#include "msapwa.cuh"
 template <class T>
 void msaAttentionSharded(Trunk& t, const std::string& pre) {
   int n = t.n, S = t.S, Cm = t.Cm, C = t.C;
@@ -2015,8 +2016,10 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   T* vg = scratch<T>("msaatt.vg", 2 * (size_t)Sc * n * Wd);
   T* v = vg;
   T* gate = vg + (size_t)Sc * n * Wd;
-  T* vh = scratch<T>("msaatt.vh", (size_t)Sc * ldw * Wd);
-  T* oh = scratch<T>("msaatt.oh", (size_t)Sc * n * Wd);
+  // (the weighted sums, their permutes and the gate in one kernel where the card has it: msapwa.cuh)
+  const bool fusedSum = std::is_same_v<T, half> && pwa::has(d);
+  T* vh = fusedSum ? nullptr : scratch<T>("msaatt.vh", (size_t)Sc * ldw * Wd);
+  T* oh = fusedSum ? nullptr : scratch<T>("msaatt.oh", (size_t)Sc * n * Wd);
   T* gated = scratch<T>("msaatt.gated", (size_t)Sc * n * Wd);
   const float one = 1.f, zero = 0.f;
   auto algo = std::is_same_v<T, float> ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
@@ -2031,6 +2034,9 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
        (long long)Cm * Wd, lnc, cudaType<T>(), Cm, 0, &zero, vg, cudaType<T>(), Wd, (long long)Sc * n * Wd, 2,
        CUBLAS_COMPUTE_32F, std::is_same_v<T, float> && !F32_TF32 ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     if (chaiMask) scaleRows<T>(v, t.msaMask + (size_t)s0 * n, cr, Wd);
+    if (fusedSum) {
+      if constexpr (std::is_same_v<T, half>) pwa::run(v, gate, wT, gated, sc, n, ldw, heads, d);
+    } else {
     msaVToHeads<T>(v, vh, sc, n, heads, d, ldw);
     // per head: O_h (n x sc*d) = W_h (n x n) V_h (n x sc*d); col-major O^T = V^T W^T
     // (K = ldw: the weights' padded columns and the values' padded rows are zero)
@@ -2038,6 +2044,7 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
        (size_t)ldw * sc * d, wT, cudaType<T>(), ldw, (size_t)n * ldw, &zero, oh, cudaType<T>(), sc * d, (size_t)n * sc * d, heads,
        CUBLAS_COMPUTE_32F, algo));
     msaFromHeads<T>(oh, gate, gated, sc, n, heads, d);
+    }
     linear<T, float>(gated, t.msa + (size_t)s0 * n * Cm, cr, Wd, Cm, pre + ".outputProjection", false, 1.f);
   }
   // (on a card short of room its pair-sized buffers go now, before the block's pair track allocates)

@@ -267,3 +267,8 @@ Entries addressed "GH200:" or "H100:" are for one of you; the rest are for both.
   Boltz-2's trunk is -11.6% and AlphaFold 3's -3.2% on the A100 (single-sequence benchmarks cannot see it - profile with a
   real `--a3m`). Your cards take the same branch through this commit (it is ahead of your tr90 / FP8 forms only for C = 64,
   which they do not cover); measure before keeping. Next here: the pair-weighted averaging, 240 ms of Boltz-2's 726.
+- **Both: the MSA's pair-weighted averaging in one kernel (`af3/src/msapwa.cuh`, mma.sync, so it runs on your cards too).**
+  Boltz-2's trunk -8.6% and Chai-1's -5% on 5CAJ with its 7,907-row alignment, on top of the transition's -11.6%; gate
+  unchanged. It is taken on sm_80+ where three blocks fit an SM. A wgmma form would want the same layout trick (the values
+  read as the projection wrote them, K along the tokens). Still unfused in that stack: the value/gate projection (2 x 2 ms a
+  block, 34 TFLOP/s against its 1 GB store) and the output projection.

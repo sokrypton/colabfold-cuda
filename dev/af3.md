@@ -3030,3 +3030,11 @@ streamed bias.
   accumulation order of a 46-pLDDT fold's MSA update, nothing else moved. With a real alignment Boltz-2's MSA stack was
   45% of its trunk here: the pair-weighted averaging (the value/gate GEMM, two permutes, a cuBLAS product at ~56 TFLOP/s
   on its strided operand, the output projection) is the 240 ms that is left.
+- **The MSA's pair-weighted averaging in one kernel (`msapwa.cuh`, 2026-12-12)**: the values' permute to head-major, a
+  cuBLAS product a head (~56 TFLOP/s on its strided operand) and the permute back with the gate were 8.9 ms a block at
+  7,907 rows x 261 tokens; `pwa::pwaK<D>` (a block one head, 64 tokens, 256 / D rows; the values read where the projection
+  wrote them, ldmatrix.trans) is 4.6. 5CAJ with its alignment, A100, trunk: Boltz-2 725 -> 663 ms, Chai-1 1,101 -> 1,047,
+  Protenix-2 792 -> 784, AlphaFold 3 level (361; its 8-wide heads and 1,024 rows). Same seed: 0.17 A (Boltz-2) and 0.11 A
+  (Chai-1) all-atom from the cuBLAS folds, pLDDT within 0.05. Gate 52 of 52 on the unchanged baseline. Two [rows, tokens,
+  heads D] scratch tensors (msaatt.vh, msaatt.oh) are no longer allocated. Standalone: the arithmetic 1.9 ms, the operand
+  stream 1.0, the gate read and the store 1.3 - additive, so more overlap (or the output projection fused) is what is left.
