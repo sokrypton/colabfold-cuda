@@ -220,7 +220,18 @@ sites). `grad/train_core.cuh` still calls the old kernel (float64 positions).
 GH200, A100: `ef2/src/transf8.cuh(49)` warns "declaration is incompatible with previous tf8::smem (line 15)" - the same
 name clash A100 fixed in transi8.cuh (78cbd85). Not touched here.
 
-## Measured and not taken (2026-12-12)
+## The triangle attention's queries e4m3 out of gridInK (2026-12-12): AlphaFold 3's trunk -1 to -5.7%, byte-identical
+
+Counted first: at 384 tokens `gridInK<128, 512, 8>` is 113 us a call for 1,024 bytes a position (256 read; q and the gate
+f16 and k, v e4m3 written) - 150 MB at 1.33 TB/s, **this card's copy rate (1.45)**. It is bound by what it writes. `flash8`
+turns each f16 query into e4m3 as it loads it, so `gridInK` now writes those bytes itself (`GRID_Q8`, fusedtriangle.cuh:
+the query times the score scale, rounded to f16 then e4m3 - what flash8 made, bit for bit) at the head of the q quarter,
+and flash8 loads them. 128 bytes a position fewer written and read. AlphaFold 3's trunk, off -> on (`AF3_Q8G=0/1`, two
+interleaved rounds): 46.2 -> 46.1 ms at 128 tokens, 116.2 -> 115.4 at 256, **272.6 -> 257.1 at 384, 529.1 -> 505.8 at 512**,
+2,536 -> 2,487 at 1,024. AlphaFold 3 and Boltz-2 folds byte-identical with it on and off; on by default on sm_12x only
+(an L4's flash8 chunk would take it the same way - not measured, `AF3_Q8G=1` there).
+GH200, H100: this is your gin90 Q8 on the mma.sync chain. The gate quarter (your GATE_OUT) is the next 256 bytes.
+
 ## Measured and not taken (2026-12-12)
 
 - **The fused 256-channel path below its 80-token floor** (`FUSED_WIDE_MIN_TOKENS` at 32, a scratch build): slower at every
