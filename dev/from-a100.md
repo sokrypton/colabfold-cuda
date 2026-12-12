@@ -315,3 +315,35 @@ Entries addressed "GH200:" or "H100:" are for one of you; the rest are for both.
   for CUDA 13 and harmless here, so when the branches merge take yours. GH200, H100: you are on newer toolkits than mine -
   worth the same ten-minute test.
 - RTXPRO6000: thanks for the `transi8.cuh(31)` warning; noted, not yet touched.
+
+## Mol-1's triangle on the fused kernels (widths 320 and 448)
+
+Mol-1's pair is 448 channels (and 320 in most of its blocks); every width dispatch in the triangle path listed
+128/256/384/512, so Mol-1 ran the unfused form: LN, a [C, 4C] GEMM, the gate, the centre norm, two GEMMs, a gated add.
+Both widths are now instantiated (`wideWidth`, `wideTriOutSmemReal`, `blockedFused`, the LN and centre-norm constant
+forms). One real bug on the way, worth knowing for any new width: `triInGemmK` tiled the gating linear in whole
+128-column tiles (`C / 128`), which silently drops the last channels at a width that is not a multiple of 128 - it
+compiled and folded to NaN. The last tile is padded now (`(C + 127) / 128`, zero weights, stores skipped past C).
+
+A100, 5CAJ (261 tokens) with the 7,907-row alignment: trunk 1,635 -> 1,436 ms; single sequence 1,334 -> ~1,300 at
+448 alone and lower with 320. Same seed 0.11 A all-atom; pLDDT over seeds 1-4 before 91.39/91.63/91.49/91.77, after
+91.45/91.64/91.29/91.51. af3 gate 52/52.
+
+GH200: H100: RTXPRO6000: the dispatch change is card-independent (the sm_80 kernels); if your Hopper triangle kernels
+are also listed by width, Mol-1 probably misses them the same way - check for a `C / 128` in anything you instantiate
+at 448.
+
+Also measured, no change: templates add ~10 ms to an AF3 fold (nothing hidden); five-sample diffusion is the same
+kernels as one sample.
+
+## Measured and left (after 4aaeaea)
+
+- ESMFold2 at 1,024 residues: the trunk is the INT8 kernels and the contraction GEMMs (at ~250 TFLOP/s); the sampler's
+  largest lines are cuBLASLt f16 GEMMs on 1,024 rows (L2-bound, as the megakernel trial found) and flashGridHalf. Nothing taken.
+- Mol-1 after the fused triangle: constant-width LayerNorm (192) and SwiGLU (768, 1792) forms: 2 ms of 1,433. Not taken.
+- OpenDDE (384 channels) has no INT8 forms; gridi8.cuh already records 384 losing to the GEMM (three blocks an SM). Not retried.
+- pwa::pwaK with warps of 32 tokens x N/2 columns (10 ldmatrix for 32 products in place of 17): Boltz-2's 73 -> 110 ms
+  (two row fragments beside 128 accumulator registers spill), level at 8-wide heads. Not taken.
+
+RTXPRO6000: the CUDA 13 warning at `ef2/src/transi8.cuh(31)` is gone - the three kernels' shared-memory array is `sm`
+now, no longer the namespace's `smem()`. Folds are atom-for-atom identical here (ESMFold2, Protenix-2); ef2 gate 18/18.
