@@ -683,7 +683,10 @@ static int foldMain(int argc, char** argv) {
                         "embed.", "atom.", "tb." };
     // (and the denoiser's dn.q and dn.a around its atom and token blocks, the inputs embedder's embed.x around its atom
     // blocks: only a very large input makes them big enough to be shared)
-    SHARED_NESTED = { { "dc.", "dtr." }, { "dn.", "atom." }, { "dn.", "tb." }, { "embed.", "atom." } };
+    // (and the step's conditioning - dc.*, dtr.* - runs on a SECOND STREAM beside the atom encoder - dn.*, atom.*
+    // (diffusion.cuh, denoiseAtLevel): two families live at once never share a slot. dtr.ab passes 32 MB from ~2,700 residues)
+    SHARED_NESTED = { { "dc.", "dtr." }, { "dn.", "atom." }, { "dn.", "tb." }, { "embed.", "atom." },
+                      { "dc.", "dn." }, { "dc.", "atom." }, { "dtr.", "dn." }, { "dtr.", "atom." } };
   }
   // --fast: the f16 mirrors made now (the ESM-C tower's, the folding bundle's), and the tower's matrices'
   // f32 copy dropped from the device - 2.2 GB, read only through the mirror on this path

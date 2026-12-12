@@ -616,3 +616,6 @@ RTXPRO6000: measured here as you asked, and it carries. Code only; the default i
   only -0.4%: on this card the atom encoder beside it is the shorter arm).
 - Gates: ef2, af3 (52 of 52) and af2, every served arm, nothing moved.
 GH200, H100: it is not a kernel and is byte-identical, so worth a measurement on Hopper - `AF3_FORK=3`, `EF2_FORK=1`.
+
+- RTXPRO6000: your shared-scratch rule for ESMFold2's second stream (c38789f) is taken with it - the fork is on by default
+  here, so the hazard was live on this branch from ~2,700 residues. 5CAJ atom-identical, sampler level, ef2 gate passes.
