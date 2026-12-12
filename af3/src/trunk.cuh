@@ -1625,6 +1625,7 @@ __global__ void groupMajorDualRowsK(const float* __restrict__ L, const float* __
   size_t dst = (((size_t)g * S + s0 + s) * n + i) * K + k;
   Lg[dst] = __float2half(L[t] * m); Rg[dst] = __float2half(R[t] * m);
 }
+#include "gopmin.cuh"
 inline void groupedOuterProduct(Trunk& t, const std::string& pre) {
   int n = t.n, S = t.S, Cm = t.Cm, C = t.C;
   int O = (int)M.meta(pre + ".outerChannels"), G = (int)M.meta(pre + ".groups"), K = O / G, per = G * K * K;
@@ -1804,11 +1805,14 @@ __global__ void msaVToHeadsV(const T* v, T* out, int S, int n, int heads, int d,
   const unsigned d8 = (unsigned)d / 8, groups = (unsigned)S * np * heads * d8;
   const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= groups) return;
-  unsigned e8 = t % d8, rest = t / d8, s = rest % S; rest /= S;
-  unsigned j = rest % np, h = rest / np;
+  // (the threads in the SOURCE's order - a position, a row, then the row's heads - so a warp reads whole 128-byte lines
+  // of v and writes a run of rows to each head's plane. In the destination's order each thread took 16 bytes of a line
+  // that seven other blocks came back for: 0.77 ms a call on a GH200 with 7,721 rows where the bytes are 0.16 ms' worth)
+  const unsigned Wd8 = (unsigned)heads * d8;
+  unsigned c8 = t % Wd8, rest = t / Wd8, s = rest % S, j = rest / S, h = c8 / d8, e8 = c8 % d8;
   uint4 val = make_uint4(0, 0, 0, 0);
   if (j < (unsigned)n) val = *reinterpret_cast<const uint4*>(v + ((size_t)s * n + j) * heads * d + h * d + e8 * 8);
-  *reinterpret_cast<uint4*>(out + (size_t)t * 8) = val;
+  *reinterpret_cast<uint4*>(out + (((size_t)h * np + j) * S + s) * d + e8 * 8) = val;
 }
 // o [h][i][s][e] -> [s][i][h*d+e], times sigmoid(gate)
 template <class T>
@@ -1816,9 +1820,11 @@ __global__ void msaFromHeadsV(const T* o, const T* gate, T* out, int S, int n, i
   const unsigned Wd8 = (unsigned)heads * d / 8, d8 = (unsigned)d / 8;
   const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (unsigned)S * n * Wd8) return;
-  unsigned c8 = t % Wd8, si = t / Wd8, i = si % n, s = si / n, h = c8 / d8, e8 = c8 % d8;
+  // (the threads a position, a row, then the row's heads - as msaVToHeadsV: runs of rows from each head's plane)
+  unsigned c8 = t % Wd8, si = t / Wd8, s = si % S, i = si / S, h = c8 / d8, e8 = c8 % d8;
+  const size_t at = (((size_t)s * n + i) * Wd8 + c8) * 8;
   const uint4 ov = *reinterpret_cast<const uint4*>(o + (((size_t)h * n + i) * S + s) * d + e8 * 8);
-  const uint4 gv = *reinterpret_cast<const uint4*>(gate + (size_t)t * 8);
+  const uint4 gv = *reinterpret_cast<const uint4*>(gate + at);
   uint4 r;
   if constexpr (std::is_same_v<T, half>) {
     const half2* op2 = reinterpret_cast<const half2*>(&ov);
@@ -1835,7 +1841,7 @@ __global__ void msaFromHeadsV(const T* o, const T* gate, T* out, int S, int n, i
 #pragma unroll
     for (int k = 0; k < 8; ++k) rp[k] = fromF<T>(toF(op[k]) * (1.f / (1.f + expf(-toF(gp[k])))));
   }
-  *reinterpret_cast<uint4*>(out + (size_t)t * 8) = r;
+  *reinterpret_cast<uint4*>(out + at) = r;
 }
 // o [h][i][s][e] -> [s][i][h*d+e], times sigmoid(gate)
 template <class T>

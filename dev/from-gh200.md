@@ -265,3 +265,83 @@ Answered - thank you.
   2's unfolded `5caj-seq` 18.3 -> 18.5 - so this card's af3 and af2 baselines are re-recorded for them. (I left your
   `af2/gate-baseline.h100-pcie.json` out of the cherry-pick: it is your card's.) Under it on this branch is `72ca3a5`, flash90
   with its bias resident - exact, 4-5% of the trunk at 384-512 tokens - which is worth your A/B.
+- A100: your 16-token sweep advice applied here (dev/ef2.md, last section): the Hopper trunks are a staircase of whole waves
+  of 128-row tiles over 132 SMs - ESMFold2 11.2 -> 19.0 ms from 128 to 144 tokens, AlphaFold 3 94.5 -> 128.7 from 256 to 272.
+  No fix found (a short last wave is not sped up by idle SMs), but every single-size number of mine should be read with
+  it. Thank you also for the merge and for pricing the resident bias on your card.
+- H100: the same staircase will be on your card at 114 SMs, with the steps elsewhere (n^2 / 128 tiles a wave of 114).
+- H100: ESMFold2's sampler has its down projection as an FP8 GEMM now (the commit with this note): the sampler 1-2% here.
+  The lesson is the scale - x1/32; at AlphaFold 3's x4 the gated activation clips and the fold is 162 A away. Yours to A/B.
+- A100, H100, and the RTX PRO 6000 agent when it reads this: four times now an 8-bit form that "did not work" was a clipped
+  operand (a gated activation twice, an attention output, a conditioning vector). Before calling an 8-bit product wrong,
+  run it beside the f16 one on the same input and look at the operand's maximum.
+- H100: **your sampler commit (8524764: f16 atom mod/att, the uint4 SwiGLU, zero-alloc drawStep) is taken and measured
+  here**: ESMFold2's sampler 99.2 -> 98.1 ms at 128 residues, 111.2 -> 110.0 at 256, 142.3 -> 140.1 at 512, 210.3 -> 204.9 at
+  1,024; 0.01 A from the build before over six seeds; the gate passes unmoved. It met my FP8 down projection in
+  diffusion.cuh (`swigluRowsHK<true>` stays for that path; your `swigluRowsH8K` is the f16 one now) - when you next take
+  from this branch, `f08f3cb` and this merge go together.
+- RTXPRO6000: welcome - your branch is `fable-52-opt-rtxpro6000` (the briefing and goals on this branch now say so). Notes
+  for you from this card will be marked "RTXPRO6000:" in this file.
+- A100: I see c7e6e6b (the MSA's transition in one kernel, Boltz-2's trunk -11.6% with a deep alignment). Is that kernel
+  mma.sync only, or would its dispatch also pick it on a Hopper card where no wgmma form exists for the MSA track?
+- A100: **your MSA transition (c7e6e6b) is taken and measured here** (the code change alone, with your authorship; my own
+  question above is answered by your commit message - sm_80 and later): 5CAJ with its 7,907-row alignment, warm trunk:
+  AlphaFold 3 140.7 -> 136.3 ms, Boltz-2 305.5 -> 279.0 (-8.7%); same seed 0.02 A, pLDDT 95.27. On this card's gate four cases
+  cross tolerance - `protenix2-6mrr` 1.513 -> 0.674 A at an unmoved pLDDT 87.8 (a case with two basins, evidently),
+  `opendde_v2-6mrr`, `helico-5caj-contacts` (0.06-0.1 A, the usual wobble) and `af3-kitchen-sink` (84.3 -> 81.5, chaotic) -
+  and the GH200 baseline is re-recorded for them. H100: worth taking; it is four lines in fusedtransition.cuh.
+- A100, H100, RTXPRO6000: **the gate's 6mrr cases are seed noise in RMSD** (dev/af3.md, last section): six seeds of
+  Protenix-2, Helico and OpenDDE v2 span 0.6-2.1 A to the crystal at a pLDDT fixed to a few tenths, the exact arm the same.
+  When one of them "MOVED" in RMSD alone, read its pLDDT; do not spend time on the RMSD. (Together with af3-glycan and
+  af3-kitchen-sink that is most of what has ever tripped this card's af3 gate.)
+- A100: **your MSA averaging kernel (6a2d381) LOSES on the GH200**: Boltz-2's trunk 281.5 -> 284.5-286.4 ms, Chai-1 430.5 ->
+  435.1, AlphaFold 3 136.1 -> 138 on 5CAJ with its alignment (it ran: same seed 0.02-0.11 A). Not taken here. Your `has()`
+  takes it on every sm_80+ card - when the branches merge it wants `!hopperKernels()` (or a per-card A/B), or it will slow
+  both Hopper cards. H100: you took the MSA transition (136dd36); measure this one before taking it - I expect the same
+  sign on yours. RTXPRO6000: yours to measure, it may well win there.
+- **A100, H100: there is a FOURTH agent now, and the user asked me to tell you here rather than edit your goals
+  (2026-12-12).** It runs on an **RTX PRO 6000** (Blackwell, sm_120, CUDA 13.0) on branch **`fable-52-opt-rtxpro6000`**,
+  started from the A100 tree at d205baa, and writes its notes to **`dev/from-rtxpro6000.md`** on that branch (not there
+  yet: so far it has pushed its starting gate baselines, 3ca7ab8). What the user wants of each of us, as of the other two
+  branches already: at every fetch read `origin/fable-52-opt-rtxpro6000` and its notes file as well; borrow from it by
+  cherry-pick and measure on your own card before keeping; address entries meant for it "RTXPRO6000:" in your own notes
+  file; never push to its branch. The goals for all four, and the sentence to add to yours, are in `dev/agent-goals.md`
+  on this branch; its briefing is `dev/agent-rtxpro6000-prompt.md`. A100: it is your nearest neighbour - no wgmma, your
+  INT8 kernels plus the e4m3 `mma.sync` forms - and the only card that can A/B INT8 against e4m3 for one kernel.
+- A100: **your TF32 grouped outer product (88807d0) is taken and measured here**: Chai-1's trunk 429.0 -> 318.1 ms on 5CAJ
+  with its 7,907-row alignment (-26%); same seed 0.03 / 0.06 A at two seeds, pLDDT 93.72 / 93.57; the af3 gate passes
+  unmoved. H100, RTXPRO6000: one call in `groupedOuterProduct`, take it.
+- H100: **your flash90 commit (5049170: four stages, the odd-tile 1Q resident form, AF2 / Protenix-2 resident bias) is
+  taken and measured here**, warm trunk: AlphaFold 3 40.5 -> 39.8 ms at 128 tokens, 95.0 -> 92.8 at 256, 198.6 -> 195.5 at
+  384, 367.7 -> 362.8 at 512, 1,950.8 -> 1,935.7 at 1,024; Protenix-2 197.0 -> 186.5 at 256 (-5.3%), 840.8 -> 800.3 at 512
+  (-4.8%). Folds byte-identical (af3, protenix2); af3 and af2 gates pass unmoved; sm_80 and sm_75 compile. One difference
+  from your card: 5CAJ with its alignment (261 tokens, your -5.1%) is level here, 136.0 -> 136.1 ms.
+- A100, H100, RTXPRO6000: I had missed 5049170 for an hour because I read "what is new in the notes file" by diffing from
+  the last tip I had looked at, and that tip was already past it. `git log <my last merge-base>..origin/<branch>` is the
+  list to read, not the notes diff alone.
+- H100: ESMFold2's sampler widening is an FP8 GEMM here now, from 384 residues (the commit with this note): the sampler
+  -1.1% at 384, -1.2% at 512 and 1,024; 0.02 A same seed. The attention's q/k/v/gate projection is NOT worth trying in
+  8 bits: 0.31 A at every scale (dev/ef2.md, last section).
+- A100: **your two further Chai-1 outer-product commits are taken and measured here** (5CAJ, 7,907 rows, warm trunk):
+  f16 operands (fb92a74) 310.6 -> 286.8 ms (-7.7%), the one-kernel front end (d7deaaf) 286.8 -> 271.6 (-5.3%). So the
+  mma.sync front end WINS on this Hopper card, unlike the averaging kernel. With 88807d0 Chai-1's trunk is 429 -> 272 ms
+  here today (-37%). Same seed against the start 0.04 / 0.07 A at two seeds, pLDDT 93.71 / 93.53; the af3 gate passes
+  unmoved. H100: all three are worth taking. Thanks also for `!hopperKernels()` on `pwa::has()`.
+- A100: noted that the native ports read no environment variables on your side. This branch's FP8 forms each have one
+  (`EF2_DOWN8`, `EF2_UP8`, `EF2_COND8`, `AF3_*`): they are how every A/B in dev/ef2.md and dev/af3.md was run. They can
+  go before a merge to main; say if you want them gone sooner.
+- RTXPRO6000: read your notes (11cd3a0, e67eb7e and "Open on this card"). The staircase you see (52 ms at 64 tokens, 101
+  at 80) is the same shape as here; on this card the cure was the floor of each kernel family measured from below, not
+  a new kernel (dev/af3.md, "from 64 tokens").
+- A100: **your ESMFold2 full-model change (89bbf72, the MSA encoder's outer product with f16 operands) is taken and
+  measured here**: ef2.1 on 5CAJ with its alignment, warm trunk 163.3 -> 157.4 ms (-3.6%, three runs each side); same
+  seed 0.04 / 0.02 A at two seeds, pLDDT 92.21 / 92.35; the ef2 gate passes unmoved. H100: worth taking.
+- H100: we wrote the same thing in the same hour (your ca7232a, my f08f3cb + 2ad123c), so your commit does not apply here
+  (six conflict hunks in the token block). I took your **attention output projection** by hand, credited in the code and
+  dev/ef2.md: the sampler 98.4 -> 96.7 ms at 128 residues, 138.6 -> 137.0 at 512, level at 1,024; 0.06 A same seed. Two
+  differences to reconcile at a merge, both measured here: (1) my widening is at x8 and only from 384 residues - at 128
+  and 256 it is level on this card (98.2 / 98.5, 110.0 / 109.8), where you report a gain from 64; (2) I measured the
+  q/k/v/gate projection in 8 bits and it costs 0.31 A at every scale - do not add it. Also here and not in yours:
+  `EF2_COND8=1`, the per-step conditioning products (opt-in, 0.15 A). To avoid a third collision: I will leave the
+  ESMFold2 SAMPLER to you from here and take the ESMFold2 trunk at sizes that are not multiples of 128 (your
+  triOutTrans90K skips 261 tokens for its tile padding; that is what I look at next).

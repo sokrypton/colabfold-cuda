@@ -1021,3 +1021,68 @@ for it is "uncertain inputs", not "a real complex lost two points", and e4m3 is 
 on the trunk's own Hopper kernels (the fused output + transition 8.4 ms, the triangle input 7.5, the FP8 contraction 3.7,
 the outgoing triangle's output 3.0), then seventeen f32 GEMMs (1.7) and the head's own small kernels. Nothing in it that
 the trunk does not already have.
+
+**Not taken: a fixed scale for the s8 triangle input** (no pass for each row's maximum - that pass recomputes the LayerNorm).
+It is worth 2% of the trunk (142.6 -> 139.6 ms at 512 residues, 609 -> 597 at 1,024) and no fixed range is accurate. Same seed
+against `--no-fp8` on 5CAJ, and the two-barnase pair's pLDDT (exact 76.9, the per-row scale 76.05): a range of +-8 clips -
+0.26 A, pLDDT +0.72, the pair 83.2, a confidence the exact model does not have; +-24: 0.72 A, -1.09, 78.5; +-64: 1.38 A, -26.8,
+65.2. The rows' ranges differ by more than 7 bits can span at one scale. The per-row maximum stays.
+
+## The trunk in 16-token steps (2026-12-12): a staircase of whole waves of blocks
+
+The A100 agent's advice - sweep in 16-token steps, not powers of two - on this card (warm trunk, ms):
+
+| tokens | 64 | 80 | 96 | 112 | 128 | 144 | 160 | 176 | 192 | 208 | 224 | 240 | 256 | 272 | 288 | 304 | 320 | 336 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| ESMFold2 | 11.3 | 10.5 | 10.6 | 10.9 | 11.2 | 19.0 | 19.5 | 20.4 | 27.5 | 30.3 | 30.0 | 36.2 | 37.1 | 48.2 | 48.0 | 56.3 | 62.6 | 65.9 |
+| AlphaFold 3 | 36.4 | 37.9 | 39.0 | 39.8 | 40.8 | 60.1 | 61.2 | 63.3 | 74.3 | 81.9 | 83.2 | 93.1 | 94.5 | 128.7 | 130.6 | 141.8 | 152.1 | 172.7 |
+
+The pair kernels are persistent blocks, one an SM, a 128-row tile at a time: n^2 / 128 tiles over 132 SMs is 0.97 waves at
+128 tokens and 1.23 at 144, and the kernel takes a whole second round for the 23% - ESMFold2's trunk 11.2 -> 19.0 ms for 27%
+more pairs, AlphaFold 3's 40.8 -> 60.1; again at 256 -> 272 (3.9 waves -> 4.4: 37.1 -> 48.2, 94.5 -> 128.7). Between steps the
+trunk is nearly flat. A tile is a warpgroup's 64 rows and takes its time whatever else the SM is doing, so a short last
+wave is not made faster by the idle SMs; no change found for it. Worth knowing when reading any single-size number.
+
+## The sampler's down projection as an FP8 GEMM after all (2026-12-12): it was the scale
+
+The first attempt (above, "Not taken") gave a fold 167 A away and was written off as a layout bug. It was not: run beside the
+f16 GEMM on the same input the e4m3 one is right (relRMS 1.2-3.3e-2). The gated activation was CLIPPED - AlphaFold 3's x4
+saturates at 112 and this sampler's activations run to the thousands. Same seed against the f16 down projection on 5CAJ:
+x4 162 A, x1 82 A, x1/4 3.8 A (pLDDT 89.8 for 90.9), x1/16 0.05 A, x1/64 0.07 A. Shipped at x1/32 where the card's FP8
+forms are on (`swigluRowsHK<true>`, cuBLASLt; `EF2_DOWN8=0` for f16): six seeds 0.05 A from the f16 projection, pLDDT +0.01,
+against `--no-fp8` 0.10 A / -0.04; the two-barnase pair 75.93 / 76.20 for 75.95 / 76.17 and the real pair 94.56 unchanged;
+the gate passes unmoved. The sampler 101.1 -> 99.2 ms at 128 residues, 112.4 -> 111.2 at 256, 145.2 -> 142.3 at 512, 211.6 ->
+210.3 at 1,024. Small - and the fourth time a clipped 8-bit operand passed for something else.
+
+**Built, opt-in (`EF2_COND8=1`): the sampler's two per-step conditioning products as FP8 GEMMs** (768 -> 36,864 and 18,432
+columns: every token block's adaLN parameters; `singlePrep3HK<true>` writes both operands e4m3 beside its f16 copies, the
+raw single at a scale taken from its range at the fold's first step). The sampler 99.2 -> 97.6 ms at 128 residues, 111.3 ->
+108.7 at 256, 142.9 -> 140.2 at 512, 210.0 -> 204.7 at 1,024. pLDDT does not move (5CAJ +0.03 over six seeds; the two-barnase
+pair 75.85 / 76.08 for 75.93 / 76.20; the real pair 94.59), but the same seed's structure moves 0.15 A where every other
+8-bit form here moves 0.05, and the gate's 6mrr goes 1.578 -> 1.671 A with two more cases past tolerance. The conditioning
+feeds every block's normalisation, and the sampler amplifies it. Off by default.
+
+## The sampler's widening as an FP8 GEMM; its attention projection not (2026-12-12)
+
+The token block's two 768 -> 3,072 products, tried e4m3 through a conversion kernel first (operands to ~7 and ~13 at a
+block's first step, so x8 holds them). Same seed on 5CAJ over six seeds against the f16 products:
+
+| e4m3 | CA RMSD | pLDDT | two-barnase pair |
+|---|---|---|---|
+| the transition's widening | 0.02 A | -0.00 | 75.94 / 76.20 (75.93 / 76.20) |
+| the attention's q/k/v/gate projection | 0.31 A | -0.04 | 75.85 / 76.63 |
+| both, at x4, x8, x16 | 0.28-0.31 A | -0.04 | 75.87-75.93 / 76.21-76.29 |
+
+The projection's 0.3 A does not move with the scale: it is the 8 bits, not a clip, and it is six times any other form
+here. Left f16. The widening shipped with `adaLNHalf768K<..., E8>` writing its operand e4m3 itself (no extra launch):
+cuBLASLt's product 16.2 -> 13.5 ms a fold at 1,024 residues, 11.0 -> 9.1 at 512, 7.7 -> 7.0 at 128; the sampler level at
+128 and 256 (so it is taken from 384), 128.2 -> 126.8 ms at 384, 140.3 -> 138.6 at 512, 204.9 -> 202.5 at 1,024. The gate
+passes unmoved. `EF2_UP8=0` for f16.
+
+**The sampler's attention OUTPUT projection as an FP8 GEMM (the H100 agent's form, neon-opt-h100 ca7232a, written into
+this branch's code by hand because the two branches had both rewritten the block).** tok90 writes its output e4m3 at x4 and
+cuBLASLt projects it. Here: the sampler 98.4 -> 96.7 ms at 128 residues, 109.3 -> 108.3 at 256, 138.6 -> 137.0 at 512,
+level at 1,024 (201.8). 5CAJ over six seeds 0.06 A from the f16 projection (one seed 0.13), pLDDT +0.00; the two-barnase
+pair 75.88 / 76.12 for 75.93 / 76.19, the real pair 94.56; the gate passes unmoved. `EF2_ATTOUT8=0` for f16. The sampler's
+8-bit products now stand at: attention output, widening (from 384), down projection; the q/k/v/gate projection and the
+per-step conditioning stay f16.

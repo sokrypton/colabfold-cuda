@@ -3018,7 +3018,10 @@ Byte-identical folds (5CAJ at 261 tokens, an odd tile count). Warm trunk: 41.5 -
 212.2 -> 200.8 at 384, 391.3 -> 375.9 at 512. To 512 tokens (eight key tiles: the two query tiles' bias is 128 KB); above that
 the streamed form runs as before. One query tile's bias at 1,024 tokens is 128 KB too, and that form was built as well
 (four rows, a ring of two stages, the shared memory within 512 bytes of the limit): the same folds, and the trunk 969.8 ->
-1,067.5 ms at 768 tokens, 1,968.4 -> 1,968.6 at 1,024 - the ring of two costs what the bias saves. Not kept. `AF3_FL_RB=0` for the
+1,067.5 ms at 768 tokens, 1,968.4 -> 1,968.6 at 1,024 - the ring of two costs what the bias saves. Not kept. (Nor is it the ring: the same
+with the rows packed 6 KB each so that a ring of THREE fits, to 896 tokens - 630.2 -> 628.1 ms at 640 tokens, 965.9 -> 1,028.2
+at 768, 1,424.7 -> 1,447.6 at 896. With four rows a block the bias is a quarter of a stage, and a block tied to one of 40-56
+(head, query tile) pairs gives up the sharing of keys and values between blocks in flight that the streamed order has.) `AF3_FL_RB=0` for the
 streamed bias.
 - **The MSA's transition in one kernel (2026-12-12)**: the 64-channel MSA transition took the general path - LayerNorm, the
   widening GEMM, SwiGLU, the second GEMM, four passes over [rows, 64..512] in chunks - where fusedtransition.cuh already held
@@ -3063,3 +3066,35 @@ streamed bias.
   the stacked 32 + 32, masked, L and R row-major - replaces Boltz-2's LayerNorm, stacked projection GEMM and mask pass
   (25 ms a fold). Trunk 658 -> 648 ms (-1.5%), same seed 0.04 A, pLDDT 95.18 / 95.24. Not reached by AlphaFold 3 or
   OpenBind-0 (their LayerNorm is shared with the averaging: byte-identical folds), nor by biased projections. Gate 52/52.
+
+## The gate's 6mrr cases at six seeds (2026-12-12): their RMSD is the seed's, their pLDDT is not
+
+Several baselines were re-recorded today for 6mrr-type cases that "moved" 0.05-0.8 A at an unmoved pLDDT. Folded at seeds 0-5
+(`--sequence=` 6MRR, CA RMSD to the crystal / pLDDT):
+
+| model | seed 0 | 1 | 2 | 3 | 4 | 5 |
+|---|---|---|---|---|---|---|
+| Protenix-2 | 0.910 / 87.82 | 1.824 / 87.80 | 1.348 / 88.25 | 1.510 / 87.68 | 1.799 / 87.76 | 0.689 / 87.88 |
+| Protenix-2, `--no-fp8` | 0.878 | 1.097 | 1.334 | 1.549 | 1.790 | 0.705 |
+| Helico | 1.711 / 83.66 | 2.131 / 83.59 | 1.863 / 83.71 | 1.426 / 83.71 | 1.880 / 83.74 | 1.236 / 83.68 |
+| OpenDDE v2 | 0.971 / 87.33 | 1.476 / 87.68 | 0.964 / 87.29 | 0.582 / 87.55 | 1.107 / 87.31 | 2.071 / 87.00 |
+
+A 68-residue design whose sampled structure lands 0.6 to 2.1 A from the crystal depending on the seed, in the exact arm as
+much as any other, with a pLDDT that holds to a few tenths. So for these cases the gate's RMSD at its one seed says only
+"something in the arithmetic changed"; the pLDDT column is the one that carries information, and it has not moved under
+any change taken today. (`protenix2-6mrr` 1.513 -> 0.674 A under the A100's MSA transition was this.)
+
+**Not taken on the GH200: the A100's one-kernel MSA pair-weighted averaging (6a2d381, `msapwa.cuh`).** Cherry-picked with
+its `smHolds` helper and run (the same seed moves 0.02-0.11 A, so it is on): 5CAJ with its 7,907-row alignment, warm trunk,
+AlphaFold 3 136.1 -> 137.7-138.3 ms, Boltz-2 281.5 -> 284.5-286.4, Chai-1 430.5 -> 435.1. The A100 has it at -8.6% / -5%.
+Here cuBLAS's batched product it replaces is already at this card's rate, and an mma.sync kernel with three blocks an SM
+is not. A wgmma form is the open item for Hopper, not this one.
+
+**The MSA averaging's two layout kernels in the source's order (2026-12-12).** `msaVToHeadsV` and `msaFromHeadsV` walked
+their threads in the head-major order, so each thread took 16 bytes of a 128-byte line of the row-major side that seven
+other blocks came back for. With the threads a position, a row, then the row's heads, a warp reads whole lines: Boltz-2 with
+7,721 rows, `msaVToHeadsV` 12.3 -> 9.6 ms a fold (16 calls); `msaFromHeadsV` level (14.2 -> 14.05: its row-major side is
+two streams, the gate and the output). Folds byte-identical (AlphaFold 3, Boltz-2, Chai-1); the trunk within its noise
+(Boltz-2 279.7-281.8 ms for 279.9). Both are still 3-4x off the card's bandwidth for their bytes: the real fix is the
+averaging reading the values where the projection wrote them, which the A100's `msapwa.cuh` does with mma.sync and loses
+here - a wgmma form of that is the open item.
