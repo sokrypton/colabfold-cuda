@@ -2905,7 +2905,9 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
     onSeam("single", t.single, (size_t)t.n * t.Cs);
     return;
   }
-  ST_FORK = !sharded(t) && (ccMajor() == 8 || ccMajor() == 12);
+  // (...and a Hopper card, measured on a GH200 - AF3_ST_FORK=0/1 on any card)
+  static const int stForkEnv = getenv("AF3_ST_FORK") ? atoi(getenv("AF3_ST_FORK")) : -1;
+  ST_FORK = !sharded(t) && (stForkEnv >= 0 ? stForkEnv != 0 : (ccMajor() == 8 || ccMajor() == 12 || hopperKernels()));
   for (int k = 0; k < blocks_; ++k) pairformerBlock<T>(t, k);
   ST_FORK = false; singleTrackJoin();
   PAIR16 = false;

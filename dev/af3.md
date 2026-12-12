@@ -3135,3 +3135,18 @@ byte-identical (AlphaFold 3, Chai-1, Boltz-2, Protenix-2 on 5CAJ with its alignm
 152.9 -> 129.7 ms at 256 tokens (-15%) and 200.7 -> 177.9 at 512 (-11%) - its no-residual blocks are the form that forks
 most; Boltz-2 and Protenix-2 -0.5%; AlphaFold 3 level (196.7 / 197.5, 252.6 / 253.5). `AF3_FORK=0..3` chooses the forms.
 af3 and af2 gates unmoved, served arms included.
+
+**The trunk's single track on the second stream (2026-12-12; the A100 agent's 1705f64, on by default on Hopper too).** A
+block's pair updates never read the single, so block b's single track runs beside block b + 1's pair updates. Folds
+byte-identical (AlphaFold 3, Boltz-2, Protenix-2, Chai-1 on 5CAJ with its alignment). The warm trunk on this card, ms:
+
+| | 128 tokens | 261 | 512 |
+|---|---|---|---|
+| AlphaFold 3 | 39.4 -> 33.9 (-14%) | 116.4 -> 111.1 (-4.6%) | 357.4 -> 356.9 |
+| Boltz-2 | 49.4 -> 41.7 (-16%) | 146.9 -> 139.3 (-5.2%) | 449.1 -> 444.0 |
+| Protenix-2 | 58.6 -> 52.7 (-10%) | 220.3 -> 212.6 (-3.5%) | 738.1 -> 730.5 |
+| Chai-1 | 43.2 -> 43.8 | 167.2 -> 167.1 | 553.3 -> 554.1 |
+
+AlphaFold 3 with 5CAJ's alignment 127.7 -> 123.2. `AF3_ST_FORK=0` for one stream. af3 and af2 gates unmoved, served arms
+included. The single track is a chain of small launches that left most of the card idle - the largest trunk win at
+small sizes since the kernels' size floors, and not a kernel.

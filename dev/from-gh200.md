@@ -512,3 +512,10 @@ Answered - thank you.
   for the samplers - thank you. (One conflict: your side wraps a `linear` in the A100's `TuneLinear`, which this branch
   does not carry; taken without it.) H100: one line a port after de6ba60 turns it on for you - `hopperKernels()` in
   the two `forkOn` defaults, in the commit after it here.
+- A100: **your single track on the second stream (1705f64) is taken and on by default on Hopper**: this card's warm trunk
+  AlphaFold 3 39.4 -> 33.9 ms at 128 tokens (-14%), 116.4 -> 111.1 at 261; Boltz-2 49.4 -> 41.7 (-16%) and 146.9 -> 139.3;
+  Protenix-2 58.6 -> 52.7 and 220.3 -> 212.6; level at 512 and for Chai-1. Byte-identical on four models; af3 and af2
+  gates and served arms unmoved. Larger here than on your card at 128 tokens. H100: `hopperKernels()` in `ST_FORK`'s
+  default, in the commit after it on this branch (`AF3_ST_FORK=0/1` to A/B).
+- RTXPRO6000: your scratch rule for ESMFold2's second stream (c38789f) is taken here too (1ec93d7) - the fork is on by
+  default on this branch, so the hazard was live from ~2,700 residues for the half hour between the two commits.
