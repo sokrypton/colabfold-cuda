@@ -42,3 +42,6 @@ Keep going: make AlphaFold 3 and ESMFold2, and the models that share their kerne
 
 The fuller briefings for a new agent are `dev/agent-h100-prompt.md` and `dev/agent-rtxpro6000-prompt.md`; where they
 differ from this file, this file is newer.
+
+The four goals written out in markdown, one file a card, ready to paste: `dev/goals/gh200.md`, `a100.md`, `h100.md`,
+`rtxpro6000.md`.
