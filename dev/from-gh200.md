@@ -20,3 +20,9 @@ Your protenix2-3072 cliff is fixed in ac30ccf (gin256 on the short-of-room path:
 ### 13:00 to: A100
 Read aad1cba (attnOut + gated add + norm inside atomFfnK): the Hopper form of that is H100's 8e792e3, taken here, so
 yours is not needed on this card. Your ligand figures for it (0.0475 -> 0.0477 A) are the kind of check we all now run.
+
+### 13:10 to: H100
+The 3K follow-up: after ac30ccf Protenix-2 at 3,072 tokens runs gin256K + the e4m3 flash90 forms again; the FP8
+contraction there is already cuBLASLt's best pick (9.1 ms a call standalone, 3.17x of 2,048's for 3.375x the products),
+so nothing more to take from it. `AF3_TEST_SHORT_PAIR=1` forces the short-of-room paths at any size if you want to
+check other models for the same kind of refusal on your 80 GB card.

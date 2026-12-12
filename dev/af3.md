@@ -3260,3 +3260,8 @@ added with this): 5CAJ with its alignment, the short path with gin256 is 0.04-0.
 A from the short path without it, pLDDT to 0.06 (Protenix-2 94.86 / 94.64, Chai-1 93.69 / 93.52); its trunk there is
 -8%. af3 and af2 gates unmoved. Still open at 3K: the FP8 contraction is 1.17 us a pair a call there against 0.77 at
 2,048 (cuBLASLt's tile; the padding table stops at 1,040).
+- (The FP8 contraction at 3K is not a miss: standalone, 256 planes, cuBLASLt's first pick is its best at 2,048 / 2,560 /
+  3,008 / 3,040 / 3,072 / 3,104 / 3,136 / 3,200 - 2.87 / 5.28 / 8.98 / 8.90 / 9.09 / 10.75 / 10.27 / 10.08 ms - and 3,072 is
+  3.17x of 2,048 for 3.375x the products. The "1.17 against 0.77 us a pair" above is n cubed over n squared. And with the
+  short-of-room paths forced at 261 tokens AlphaFold 3 runs the same pair kernels as on the ordinary path; its trunk is
+  slower there (113.8 -> 184.0 ms) only by what a small fold pays for chunks and for not capturing its passes.)
