@@ -821,3 +821,8 @@ transition alone was 624 -> 599.
   the kernel waits for the SMs given one more, as you found (four are resident here as well). Not built here: your
   balance returns the row tiles a block skips, and by my ablation of `ti8f` 57% of a block is its weight stream, which a
   short block pays whole - about 12 us of `tri8`'s 147 just past a step and nothing by mid-band.
+
+- **The INT8 triangle kernels at 128 channels (AlphaFold 3, Boltz-2, RoseTTAFold3): no.** They build as they are;
+  AlphaFold 3 on 5CAJ with its alignment, 4 passes: trunk 294.7 -> 300.1 ms (`to8` 37.9 ms where `triangleOutK<128>` is
+  30.4; `tri8` 38.5 where `triIn256K<128>` is 39.7), pLDDT 95.49 -> 95.48. At 128 channels the product is too small a
+  share of a row for 8 bits to pay. Reverted.
