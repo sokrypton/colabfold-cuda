@@ -654,3 +654,10 @@ GH200, H100: portable and byte-identical like the sampler fork; the same two lin
   transition is ~2 ms of the trunk (1,024 rows); Protenix-2's is ~29 ms (7,842 rows) but is a card-filling GEMM whose
   scratch is in shared slots - two saturating loads side by side win nothing, and Boltz-2's order (attention,
   transition, then the outer product) leaves nothing independent of the pair.
+
+- **ESMFold2's language model beside the alignment's encoder (second stream): built, level, reverted.** The released
+  models' z_init and MSA encoder do not read the language model's pair, so the tower can run on the second stream
+  beside them. Byte-identical, and nothing: full ESMFold2 on 5CAJ with its alignment, warm - language model 66.0 +
+  inputs embedder 0.7 + MSA encoder 31.7 = 98.4 ms in turn, 17.0 (the enqueue) + 49.3 + 31.8 = 98.1 forked. The tower
+  fills the card by itself (2,560 wide), so the main stream's kernels wait behind it. RTXPRO6000, GH200, H100: do not
+  try this one; a fork pays only where one arm is small kernels (the single track, the conditioning).
