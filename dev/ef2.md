@@ -945,3 +945,16 @@ never mattered, and it says what would: fewer passes. A gated output fused with 
 is an approximation on the update itself. Neither built. Also measured here: the output kernel in its redirected-residual
 mode (Chai-1's parallel updates: the residual read straight from another pair) is 45% slower than in place, and prefetching
 those rows into L2 a tile ahead changed nothing (Chai-1's trunk 609 -> 610 ms).
+
+## 🔴 Correction: the "barnase-barstar" probe was two BARNASE chains (2026-12-12)
+
+The A100 agent folded 1BRS A:D and read pLDDT 96.8 where these notes quote ~77 for "barnase-barstar from its two sequences
+alone". It was right to ask: the probe above was "the first two chains of `fixtures/1brs-crystal.pdb`", and that file's
+chains are A, B, C barnase and D, E, F barstar - so A:B, two barnases, a pair that does not exist. Everything measured on it
+stands as measured, but it is a probe of an UNCERTAIN fold (pLDDT 77, tight across seeds), not of a weak real interface.
+The real pair, A:D, on this card, three seeds: exact 94.43 / 94.44 / 94.43, the s8 default 94.55 / 94.56 / 94.56, the e4m3
+triangle input (`EF2_TRI_I8=0`) 94.48 / 94.49 / 94.48. Neither form costs it anything.
+So by target, pLDDT below the exact arm with the e4m3 input kernel: 5CAJ -0.37, the TIM dimer -0.5, barnase-barstar +0.05,
+and the non-physical barnase pair -2.4 (s8: -0.01, about the same, +0.12, -0.85). The s8 default was chosen on the last of
+those. It stays for now - it is the form that does not lose confidence on a fold the model is unsure of - but the case
+for it is "uncertain inputs", not "a real complex lost two points", and e4m3 is 5% of the trunk.
