@@ -2146,6 +2146,10 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         // (the attention's score scale, for gin90 to write the queries e4m3 at: AF3_Q8=0 leaves them f16)
         static const bool q8on = !(getenv("AF3_Q8") && !atoi(getenv("AF3_Q8")));
         if (fl90::GATE_OUT.want && q8on) fl90::GATE_OUT.qs = 1.f / sqrtf((float)D) * LOG2E;
+        // (an RTX Blackwell card's FP8 chunk: the queries e4m3 out of gridInK - GRID_Q8, fusedtriangle.cuh. AF3_Q8G=0/1)
+        static const bool q8g = getenv("AF3_Q8G") ? atoi(getenv("AF3_Q8G")) != 0 : ccMajor() == 12;
+        GRID_Q8 = GridQ8{};
+        if (f8 && q8g && !tc5a::ready() && C == 128 && Wd == 128) GRID_Q8.qs = scale * LOG2E;
         const bool whole = !lean && r0 == 0 && prs == pairs && C == 128 && Wd == 128;
         if (whole &&     // (a small pair, every row in this chunk: the projection in warp sets)
             gridInSets(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg), gateBias ? gateBias - 3 * C : nullptr,
@@ -2155,7 +2159,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                     false, nullptr, r0 * n, r0 * n + prs);
         else gridIn128(pair, pre, qkvg, qkvgOut, n, r0 * n, prs, tr, nullptr, nullptr, 0, 0, false, kv8, gateBias);
         half* gathered = scratch<half>("grid.gathered", std::min(R, (size_t)n) * n * Wd);
-        if (f8) flash8Run(qkvgOut, kv8, kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr);
+        const bool q8 = GRID_Q8.done;
+        GRID_Q8 = GridQ8{};
+        if (f8) flash8Run(qkvgOut, kv8, kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr, -1, false, true, q8);
         else flashGrid<half>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D, r0, rows, tr, scale);
         if (!tr && !PAIR16 && !outBias) linear<half, float>(gathered, into(pair) + r0 * n * C, prs, Wd, C, pre + ".outputProjection", false, 1.f);
         else if (r0 == 0 && prs == pairs && C == 128 && Wd == 128 &&

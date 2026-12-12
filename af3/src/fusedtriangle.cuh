@@ -1026,8 +1026,9 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
     uint8_t* __restrict__ kv8 = nullptr,         // kv8: k and v written e4m3 here instead (flash8's K8, then V8, rows x NQ/4 each)
     uint8_t* __restrict__ vt8 = nullptr,         // vt8 (with kv8): v instead straight into flash8's transposed form - fp8VtK's,
                                                  // [grid row][dim][NK], each 64-key group in vtPerm64's order, its padding zero
-    size_t wlo = 0, size_t whi = SIZE_MAX) {     // q, k, v and gate for rows [wlo, whi) only (out, kv8 and vt8 from wlo, whole
+    size_t wlo = 0, size_t whi = SIZE_MAX,       // q, k, v and gate for rows [wlo, whi) only (out, kv8 and vt8 from wlo, whole
                                                  // grid rows); every row's LN, and its bias where `bias` - see gridInRaw
+    float q8s = 0.f) {                           // q8s (with kv8): q written e4m3 too - GRID_Q8 below
   constexpr int R = 16 * WARPS * MT, XR = 16 * WARPS, NTH = 32 * WARPS, LDX = C + 8, NC = NCI, LDW = NC + 8, KS = C / 16;   // NC: weight columns a stage
   extern __shared__ __align__(16) unsigned char smem[];
   // stage 0 of Wst sits at smem[0 .. C*LDW); Xs sits right after stage 0 during the prologue (aliasing stage 1 of Wst + YsBase,
@@ -1208,6 +1209,23 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
 #pragma unroll
                   for (int e = 0; e < 8; ++e) col[(size_t)e * nk + vtPerm64(lk)] = 0;
             } else *reinterpret_cast<uint2*>(dst + row * WQ + c) = v8;
+          }
+        }
+      } else if (kv8 && q8s != 0.f && j * NC < WQ) {       // q: e4m3 at the attention's scale, bytes at the head of its quarter
+        auto q2 = [q8s](uint32_t h) -> uint32_t {            // (flash8's own conversion of the f16 query it would have read)
+          const float2 a = __half22float2(*reinterpret_cast<const half2*>(&h));
+          const half2 b = __floats2half2_rn(a.x * q8s, a.y * q8s);
+          __half2_raw r = *reinterpret_cast<const __half2_raw*>(&b);
+          return __nv_cvt_halfraw2_to_fp8x2(r, __NV_SATFINITE, __NV_E4M3);
+        };
+#pragma unroll
+        for (int i = 0; i < 16 * (NC / 8) / 32; ++i) {
+          int r = i * (32 / (NC / 8)) + lane / (NC / 8), c = (lane % (NC / 8)) * 8;
+          size_t row = tileRow0 + r;
+          if (row < rows && row >= wlo && row - wlo < wRows) {
+            uint4 h = *reinterpret_cast<const uint4*>(Ys + r * LDW + c);
+            *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(out + (row - wlo) * NQ) + j * NC + c) =
+              make_uint2(q2(h.x) | q2(h.y) << 16, q2(h.z) | q2(h.w) << 16);
           }
         }
       } else {
@@ -1860,6 +1878,14 @@ gridOutSK(const half* __restrict__ gathered, const half* __restrict__ Wout, floa
 #define GO_QUARTERS 1
 #endif
 constexpr int GI_WARPS = 8, GO_WARPS = 8;
+// The queries e4m3 out of the projection (with kv8, flash8's chunk): gridInK is at the card's copy rate - 1,024 bytes a
+// position, 256 read and 768 written - and flash8 turns each f16 query into e4m3 as it loads it, so the projection writes
+// the same bytes itself (the query times qs, rounded to f16 and then e4m3: bit for bit what flash8 made) at the head of
+// qkvg's q quarter, 128 bytes a position where it wrote 256, and flash8 loads them as they are. The caller arms qs;
+// gridInAt - gridInK's launcher, the only kernel that knows - passes it on and says so (`done`), and the caller tells
+// flash8Run. Any other projection (the warp sets, a B200's, Hopper's) leaves `done` down and the queries f16.
+struct GridQ8 { float qs = 0.f; bool done = false; };
+inline LF_TLS GridQ8 GRID_Q8;
 // the launchers on raw pointers (AF2 calls these with its own weights and biases), then AF3's by name
 template <int WARPS, int NCI = 64, int C = 128, int MT = 1>
 void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, const float* qb, half* out,
@@ -1871,7 +1897,8 @@ void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, co
     static LF_TLS bool attr = false;
     if (!attr) { smemAttr((gridInK<C, NQ, WARPS, PT, NCI, MT>), (int)smem); attr = true; }
     gridInK<C, NQ, WARPS, PT, NCI, MT><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
-      pair, lnScale, lnOffset, Wq, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, qb, kv8, vt8, wlo, whi));
+      pair, lnScale, lnOffset, Wq, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, qb, kv8, vt8, wlo, whi, kv8 ? GRID_Q8.qs : 0.f));
+  if (kv8 && GRID_Q8.qs != 0.f) GRID_Q8.done = true;
 }
 inline size_t gridOutSmem(int warps, int C = 128) { return (size_t)C * (C + 8) * 2 + (size_t)16 * warps * (C + 8) * 2; }
 inline bool gridFusedFits(int C = 128) { return fitsSmem(gridInSmem(2, 64, C)) && fitsSmem(gridOutSmem(2, C)); }
