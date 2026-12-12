@@ -473,3 +473,7 @@ With a deep alignment the averaging stage's value and gate projections are a bat
 - The bf16 contraction at padded sizes on an A100, us a 128-plane batch (cuBLASLt's best; the fold runs it): 50 at
   np 256, 65 at 272, 67 at 288, 72.5 at 304, 75 at 320, 83.5 at 336, 86 at 352, 95 at 368, 98 at 384, 134 at 400 and
   416 - monotone, with steps past 256 and 384; no multiple of 32 is faster than the 16 below it as on your FP8 path.
+- **The contraction split at the 256 boundary** (a 256x256 output over the padded k, plus two thin strips for the
+  padding rows and columns, instead of one padded square), us a 128-plane bf16 batch through cuBLAS: at np 272 the
+  whole is 83.3; the square alone 58.4, but the strips are 17.7 and 17.0 (latency, not work: 16 x 272 outputs) - 93 in
+  all. At np 400: whole 134.3, split 103.8 + 43.6 + 44.6. The split loses at both; not built.
