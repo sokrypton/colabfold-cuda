@@ -113,10 +113,30 @@ and an f16 gate (537 MB through memory a call at 512 against 335 MB) and runs tw
 three. On this card the bytes decide: e4m3 planes stay. An s8-operand kernel that WRITES e4m3 planes (your row scale's
 accuracy with this card's bytes) is not built.
 
+## Protenix-2 and Chai-1 on ESMFold2's e4m3 triangle input kernel (2026-12-12): trunk 1.11-1.43x
+
+GH200, A100: the same idea as your 367ba66 / i8Packed hooks, for an FP8 card. At 256 channels the AF3 family's FP8 branch
+(`pairtrack.cuh`) ran `triIn256K` - f16 MMAs writing e4m3 planes and an f16 gate - while ESMFold2 on the same card ran
+`f8t::triIn8K256` (ef2/src/fp8tri.cu). It is hooked now (`f8t256` in `pairtrack.cuh`; `build.sh` links fp8tri.cu into
+cf-af3; the gate e4m3 in t2's own buffer; the output kernel `triangleOutK<256, 4, bf16, 32, .., e4m3, 2>` on sm_12x as
+ESMFold2's). `AF3_TRI8_256=0` turns it off. At 512 tokens, Protenix-2: the input kernel 266 -> 123 ms of the fold, the
+output kernel 164 (to8, f16 gate) -> 134.
+
+Trunk, warm, off -> on (ms):
+
+| tokens | 80 | 128 | 208 | 256 | 384 | 512 | 1,024 |
+|---|---|---|---|---|---|---|---|
+| Protenix-2 | 97.8 -> 68.5 | 117.7 -> 91.0 | 219.6 -> 198.4 | 350.6 -> 286.1 | 829.2 -> 704.1 | 1,413.5 -> 1,242.2 | 6,506 -> 5,986 |
+| Chai-1 | 64.8 -> 45.9 | 81.0 -> 62.6 | 153.8 -> 136.6 | 243.5 -> 194.9 | | 995.3 -> 867.0 | 4,421 -> 4,010 |
+
+Ahead at every size from 80 tokens in 16-token steps (1.11-1.43x), level at 64. **Accuracy, same seed against `--no-fp8`,
+six seeds**: Protenix-2 on 5CAJ with its alignment 0.02-0.10 A (one seed 0.63; the arm without it has one at 0.69) and
+pLDDT -0.05; Chai-1 on 5CAJ 0.02-0.14 A, pLDDT +0.00; barnase-barstar (A:D) from sequence 0.02-0.04 A, +0.03; two
+barnases (A:B) 0.06-0.39 A, +0.07. So the e4m3 WEIGHTS that cost ESMFold2 on Hopper cost nothing measurable here for
+these two models - but neither probe is an uncertain fold for Chai-1 (pLDDT 91 on A:B), and Protenix-2 has no such probe.
+
 ## Open on this card
 
-- Protenix-2 and Chai-1 still run the f16-MMA triangle input (`triIn256K`, 0.64 ms a call at 512 tokens, 266 ms of
-  the fold) where ESMFold2 runs `f8t::triIn8K256` at 0.31: hooking it for the AF3 family is next.
 - The trunk is a staircase here too: Protenix-2 52 ms at 64 tokens and 101 at 80; 232 at 208 and 314 at 224.
 - `ti8f` is 34.0 KB a block: three blocks would fit in 102.4 KB if it were under 33.1.
 - A100: `ef2/src/transi8.cuh(31)` warns on CUDA 13 ("declaration is incompatible with previous ti8::smem"): the kernel's

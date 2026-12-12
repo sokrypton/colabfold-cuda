@@ -828,6 +828,40 @@ inline uint8_t* tri90_wpool8(size_t n) { return wpool<uint8_t>(n); }
 #include "../../ef2/src/trii8.cuh"
 #include "../../ef2/src/transi8.cuh"
 #include "gridi8.cuh"          // (the pair attention's input projection in the same form)
+// ...and on an FP8 card (fp8Tensor: an RTX PRO 6000) ESMFold2's e4m3 triangle input kernel (ef2/src/fp8tri.cu, a unit of its own
+// that build.sh links into cf-af3): f8t::triIn8K256, the rows and the weight tiles e4m3, a, b and the gate written e4m3
+#include "../../ef2/src/fp8tri.h"
+namespace f8t256 {
+struct W { const __nv_fp8_e4m3* wt = nullptr; float inv = 1.f; };
+// the e4m3 tiles of a triangle's f16 tiles (triInTiles' at 16 columns), at a power-of-two scale that fills e4m3's range - once a
+// weight by name, forgotten with the derived weights (as ef2/src/fp8tri.cuh's tiles8)
+inline const W& tiles(const std::string& key, const half* wt16, int C) {
+  static LF_TLS std::map<std::string, W> made;
+  static LF_TLS bool hooked = false;
+  if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& [k, v] : made) CK(cudaFreeAsync((void*)v.wt, STREAM)); made.clear(); }); hooked = true; }
+  auto it = made.find(key);
+  if (it != made.end()) return it->second;
+  const size_t n = (size_t)5 * C * C;
+  unsigned* dm = scratch<unsigned>("f8t256.absmax", 1);
+  CK(cudaMemsetAsync(dm, 0, 4, STREAM));
+  f8t::launchAbsMaxHalf(wt16, n, dm, STREAM);
+  unsigned hm = 0;
+  CK(cudaMemcpyAsync(&hm, dm, 4, cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaStreamSynchronize(STREAM));
+  float mx; memcpy(&mx, &hm, 4);
+  int k = 0;
+  if (mx > 0.f) { while (mx * ldexpf(1.f, k + 1) <= 448.f) ++k; while (mx * ldexpf(1.f, k) > 448.f) --k; }
+  W r; r.inv = ldexpf(1.f, -k);
+  __nv_fp8_e4m3* o; CK(cudaMalloc(&o, n));
+  f8t::launchTriTiles8(wt16, o, C, ldexpf(1.f, k), STREAM);
+  r.wt = o;
+  return made.emplace(key, r).first->second;
+}
+inline bool applies(int C) {
+  static const bool on = fp8Tensor() && !(getenv("AF3_TRI8_256") && !atoi(getenv("AF3_TRI8_256"))) && fitsSmem(f8t::triIn8Smem256((int)f8t::TILES4));
+  return on && C == 256;
+}
+}  // namespace f8t256
 // a weight packed s8 once, by name (forgotten with the derived weights)
 template <class Pack> inline const unsigned char* i8Packed(const std::string& key, size_t bytes, Pack&& pack) {
   static LF_TLS std::map<std::string, unsigned char*> made;
@@ -1274,9 +1308,22 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           // f16 path finds it at its own size)
           const bool t28 = !tcIn && CC == 128 && f8a::triIn8Applies(C);
           __nv_fp8_e4m3* t2q = t28 ? reinterpret_cast<__nv_fp8_e4m3*>(t2) : nullptr;
-          const bool in8 = t28 &&
+          bool in8 = t28 &&
             f8a::triIn8(pre, triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16), pair, mask,
                         (__nv_fp8_e4m3*)a8, (__nv_fp8_e4m3*)b8, t2q, true, n, np8, cs8, rm, C);
+          // (256 channels - Protenix-2, Chai-1 - on an FP8 card: ESMFold2's e4m3 kernel, f8t::triIn8K256 at 4 warps of two row
+          // tiles, the gate e4m3 in t2's own buffer and the output kernel at 32-column stages on sm_12x, as ef2/src/trunk.cuh)
+          bool in256 = false;
+          if constexpr (CC == 256) {
+            if (!tcIn && !in8 && f8t256::applies(C)) {
+              const f8t256::W& w8 = f8t256::tiles(pre + ".f8t", triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16), C);
+              f8t::Rect r8; r8.T = rm.T;
+              t2q = reinterpret_cast<__nv_fp8_e4m3*>(t2);
+              f8t::launchTriIn8_256((int)f8t::TILES4, PAIR16, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), w8.wt,
+                                    w8.inv / 16.f, (__nv_fp8_e4m3*)a8, (__nv_fp8_e4m3*)b8, t2q, n, np8, cs8, r8, STREAM);
+              in256 = in8 = true;
+            }
+          }
           // (a Hopper card: tin90.cuh - the planes e4m3, the gate f16)
           const bool in90 = !tcIn && !in8 && CC == 128 &&
             tin90::run(PAIR16, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), Wh(pre + ".projection"),
@@ -1297,7 +1344,9 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           // (incoming P[i][j] = sum_k a[k][j] b[k][i]: with the transposed operands, sum_k b'[i][k] a'[j][k])
           if (outgoing) triContractTN(np8, cs8, C, alpha, a8, b8, pb, f8);
           else triContractTN(np8, cs8, C, alpha, b8, a8, pb, f8);
-          if (in8) triangleOutRun<CC, WO, __nv_bfloat16, __nv_fp8_e4m3>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+          if (in256 && ccMajor() == 12) triangleOutRun<CC, WO, __nv_bfloat16, __nv_fp8_e4m3, 32>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+                                                                        Wh(pre + ".outputProjection"), t2q, into(pair), n, np8);
+          else if (in8) triangleOutRun<CC, WO, __nv_bfloat16, __nv_fp8_e4m3>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                                                                         Wh(pre + ".outputProjection"), t2q, into(pair), n, np8);
           else triangleOutRun<CC, WO, __nv_bfloat16>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                                                      Wh(pre + ".outputProjection"), t2, into(pair), n, np8);

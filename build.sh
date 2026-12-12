@@ -149,7 +149,8 @@ for port in "${ports[@]}"; do
   [ "$port" != mfold ] || { extra=("$here"/ef2/src/*.cuh); link=(); }
   [ "$port" != bioemu2 ] || extra=("$here"/ef2/src/*.cuh "$here"/ef2/src/fp8tri.cu)
   # (af3's 256-channel models run ESMFold2's INT8 kernels on an Ampere card - pairtrack.cuh includes these)
-  [ "$port" != af3 ] || extra=("$here"/ef2/src/trii8.cuh "$here"/ef2/src/transi8.cuh "$here"/ef2/src/i8mma.cuh)
+  # (...and ESMFold2's e4m3 triangle input kernel on an FP8 card, a unit of ef2's own linked in below)
+  [ "$port" != af3 ] || extra=("$here"/ef2/src/trii8.cuh "$here"/ef2/src/transi8.cuh "$here"/ef2/src/i8mma.cuh "$here"/ef2/src/fp8tri.cu "$here"/ef2/src/fp8tri.h)
   [ "$port" != af2 ] || extra=("$here"/omm/relax/*.h "$here"/omm/relax/*.cuh "$here"/omm/relax/*.inc "$here"/omm/relax/relax_lib.cu "$here"/omm/relax/lbfgs/*)
   # (rfd4p is built on ef2's ops and af3's flash, and links its OWN featuriser object -
   # cpp/rfd4p/featurise, whose pipeline shares nothing with AF3's - so `--job=<spec>` featurises
@@ -176,7 +177,7 @@ for port in "${ports[@]}"; do
   # size of the unit it is compiled in, af2/src/fp8pair.cuh)
   others=(); for x in "$here/$port"/src/*.cu; do [ "$(basename "$x")" = "$port.cu" ] || others+=("$x"); done
   # (msap and bioemu2 run ef2's trunk, whose e4m3 triangle kernels are a unit of ef2's own - fp8tri.cu - linked in too)
-  case "$port" in msap|bioemu2) others+=("$here/ef2/src/fp8tri.cu") ;; esac
+  case "$port" in msap|bioemu2|af3) others+=("$here/ef2/src/fp8tri.cu") ;; esac
   # (af2 links omm's relax - AlphaFold2's amber relax, cf-af2 --relax - as a unit of its own)
   [ "$port" != af2 ] || others+=("$here/omm/relax/relax_lib.cu")
   ( cd "$here/$port" && $prio nvcc -O1 -std=c++17 $archflags --split-compile 1 --default-stream per-thread $fast "${cupti[@]}" ${defines[@]+"${defines[@]}"} -c src/$port.cu \
