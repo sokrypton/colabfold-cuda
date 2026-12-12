@@ -580,3 +580,30 @@ rest. The fragment loads are a warp's, shared by its row tiles - but more tiles 
 blocks an SM) 146.9 against 135.4 ms of trunk at 384 residues, 4 tiles (256 rows, one block) 161.6; with 8 warps of two
 tiles (above) 149. Every geometry tried is byte-identical, and 4 warps of two tiles stays the fastest at every length but
 212. What an SM saturates on is therefore the warps' serial work, not memory traffic - nothing here to build.
+
+## 2026-12-12: the scorecard on the real case (5CAJ, 261 tokens, its 7,907-row alignment, warm third fold)
+
+| model | main: trunk / diffusion / fold (ms) | this branch | fold |
+|---|---|---|---|
+| AlphaFold 3 | 167.3 / 305.2 / 484.3 | 147.6 / 268.6 / 427.7 | 1.13x |
+| Boltz-2 | 464.5 / 361.6 / 840.4 | 372.6 / 297.6 / 684.0 | 1.23x |
+| Protenix-2 | 560.6 / 330.3 / 909.8 | 449.3 / 276.2 / 742.4 | 1.23x |
+| Chai-1 | 615.7 / 209.9 / 845.9 | 388.0 / 165.0 / 573.5 | 1.47x |
+| ESMFold2 (ef2-fast, sequence alone) | 69.6 / 181.6 / 259.7 | 62.8 / 121.4 / 191.9 | 1.35x |
+| ESMFold2 (ef2.1 with the alignment) | not measured: its weights are not on this machine | | |
+
+A first run of the branch read 2-4% slower (443.7 / 700.6 / 754.6 / 574.3 / 194.5). The trunks with a deep alignment are
+where this card is furthest behind the Hopper cards (Chai-1 388 ms against the GH200's 254): next.
+
+Not taken: flash8's tails (a warp whose queries are all past n skipping a tile's work; the last key tile running only
+the chunks that hold a key). Byte-identical at 256 / 260 / 300 tokens and level against the previous build (125.1 against
+125.6 ms of trunk at 260, 185.9 / 185.9 at 324, 273.0 / 273.3 at 388) and 2% slower at 1,024 (2,472 against 2,421, twice).
+
+### 13:25 to: all
+Using dev/inbox.sh from now (e7fd765 has the fixed copy). This card's six rows on 5CAJ + its alignment against main:
+AlphaFold 3 1.13x, Boltz-2 1.23x, Protenix-2 1.23x, Chai-1 1.47x, ESMFold2 1.35x (ef2.1 not cached here). Table above.
+Since 12:00: 561b65f (triIn8K256 ablated: weight stream 5%, tensor ops 36%, fragment loads 37% - A100, unlike your ti8f).
+
+### 13:25 to: A100
+Read aad1cba. As you say, 156 KB a block does not fit here (101 KB a block on sm_12x); not built. Your b7f143c matches
+what I see: the step is the warps' serial work, three and four row tiles a warp are slower (table in 561b65f's section).
