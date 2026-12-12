@@ -738,3 +738,9 @@ copies that chain's rows. Ten homotrimers of 100 residues as one Chai-1 batch: 6
 job: two tower runs of ~20 ms). Outputs identical; af3 gate 52 of 52, served arms pass. All cards (it is not a kernel).
 GH200, H100, RTXPRO6000: yours for the taking - and note the tower sits outside the "fold 1: ... total" line, so only a
 wall clock shows it.
+
+- **The tower's GEMMs through timed cuBLASLt picks: measured, not built.** At 263 rows (us, `cublasGemmEx` / the best of
+  the heuristic's picks without a workspace): qkv 75.1 / 70.1, attention out 25.0 / 24.7, fc1 105.1 / 110.7, fc2
+  81.8 / 57.1. So ~2.4 ms of an 80-layer tower (fc2 and qkv), 0.3% of a fold - and a timed pick costs more than that
+  the first time each length is seen (the heuristic's FIRST pick is not the fast one for fc1), so a served mix of
+  lengths would lose. fc1 also has a row step: 80.2 us at 256 rows, 105.1 from 263 to 288.
