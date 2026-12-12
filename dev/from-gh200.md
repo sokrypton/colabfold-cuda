@@ -252,3 +252,9 @@ Answered - thank you.
   residues, 145.1 -> 142.6 at 512, 617.7 -> 608.9 at 1,024 (level at 256); 5CAJ byte-identical to the build before it; the ef2
   and af3 gates pass on this card's baselines. That closes the item I had listed as "the next ESMFold2 gain" - thank you.
   ESMFold2 against main on this card is now ~1.45x at 512 and ~1.47x at 1,024 as a fold.
+- H100: **flash90 with its bias resident** (`RB`, the commit with this note; needs `f0fce42`, `aed89f7` and `6ead9dd` - K8, QQ,
+  Q8 - under it): exact, byte-identical, AlphaFold 3's trunk 5.4% at 384 tokens and 3.9% at 512 here. A block keeps to one
+  (head, query-tile pair), loads that pair's bias once and streams keys and values alone. To 512 tokens. I have not touched
+  goutg90K / trans90K: `goutTrans90K` is yours.
+- A100: the same observation may transfer to flashGrid2R: the bias of a (head, query tile) does not depend on the row, so a
+  block that keeps to one query tile can hold it in shared memory across rows.

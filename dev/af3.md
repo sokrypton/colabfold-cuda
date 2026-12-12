@@ -2928,3 +2928,15 @@ change tried on it; the baseline is re-recorded for those two. AlphaFold 2 (whic
 Chai-1's 64-wide, two warpgroups as one row x two query tiles): a stage 32 KB where it was 40. Byte-identical folds (5CAJ,
 both models); trunk 838.7 -> 836.8 ms (Protenix-2) and 607.3 -> 604.7 (Chai-1) at 512 tokens, level at 256. Small - these
 models' attention is fed by f16 keys and gated in the kernel - but exact.
+
+## `flash90K` with its bias RESIDENT (2026-12-12, `RB`): exact, trunk 4-5% at 384-512 tokens
+
+After the keys and queries went e4m3 and the blocks to two rows x two query tiles, 16 of a stage's 28 KB were the two bias
+tiles - and the bias of a (head, query-tile pair) is the same for every row group. So a block now keeps to ONE such pair:
+block c takes pair c % NC (NC = heads x pairs: 16 at 512 tokens) and every J-th row group from c / NC, loads the pair's
+2 x tiles bias tiles once (128 KB at 512 tokens) and then streams keys and values alone, 12 KB a stage. The room comes from
+a tighter layout (stages of keys and values only, 2 KB query slots): 211 KB in all.
+Byte-identical folds (5CAJ at 261 tokens, an odd tile count). Warm trunk: 41.5 -> 41.1 ms at 128 tokens, 96.8 -> 95.9 at 256,
+212.2 -> 200.8 at 384, 391.3 -> 375.9 at 512. To 512 tokens (eight key tiles: the two query tiles' bias is 128 KB); above that
+the streamed form runs as before - one query tile's bias at 1,024 tokens is 128 KB too, but four rows' stages beside it need
+a ring of two, which lost before. `AF3_FL_RB=0` for the streamed bias.
