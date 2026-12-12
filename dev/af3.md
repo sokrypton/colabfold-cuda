@@ -3117,3 +3117,7 @@ The trunk, table / 16: AlphaFold 3 261 tokens 115.9 / 117.5 ms, 300 130.1 / 132.
 1,110.6 / 1,124.7 (-1.1 to -2.0%); Protenix-2 219.5 / 221.7, 264.1 / 261.9, 533.1 / 534.1, 912.6 / 921.8, 2,276.9 / 2,277.6;
 Chai-1 166.7 / 167.5, 197.2 / 195.3, 389.5 / 392.8, 629.9 / 630.9, 1,516.0 / 1,530.2 (level to -1%, 300 tokens +1% on
 both - in their noise). `AF3_LP32=0` for 16. af3 and af2 gates unmoved.
+- (gin90K's step at an odd length is a WAVE, not padding: its tiles are 128 consecutive pair entries - 512 at 256 tokens,
+  533 at 261 - so four waves over 132 SMs become five for 4% more pair: 28.9 -> 34.1 us a call. Three row tiles a block
+  would make both three waves, but the e4m3 form's staging is 32 KB a warpgroup since the H100's three-buffer change and
+  `Lay<3, 3, true, true>` is 243 KB of the 227: the launch is refused. Not pursued - it would undo that change's gain.)
