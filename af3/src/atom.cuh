@@ -861,15 +861,23 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
   bool up; std::string w1 = upGatedTransition1(B, C, I, up);
   T* wide = scratch<T>("ab.wide", qRows * (up ? 3 : 2) * I) + r0 * (up ? 3 : 2) * I;
   T* gated = scratch<T>("ab.gated", qRows * I) + r0 * I;
-  // (the two GEMMs and SwiGLU in one kernel where it fits: ESMFold2's atomFfnK, fusedtransition.cuh)
+  // (the two GEMMs and SwiGLU in one kernel where it fits: ESMFold2's atomFfnK, fusedtransition.cuh; boltz2's up-gated
+  // form through its three-tile variant)
   bool fused = false;
   if constexpr (std::is_same_v<T, half>) {
-    constexpr int bytes = 64 * (128 + 8) * 2 + AFFN_NST * (int)ftStage<128, AFFN_NC, false>();
-    if (!up && C == 128 && I % AFFN_NC == 0 && ccMajor() >= 8 && fitsSmem(bytes)) {
-      const half* w1t = transitionW1Tiles<false>(Wh(w1), C, I, AFFN_NC);
-      static LF_TLS bool attr = false;
-      if (!attr) { smemAttr(atomFfnK, bytes); attr = true; }
-      atomFfnK<<<(unsigned)((R + 63) / 64), 128, bytes, STREAM>>>(tn, w1t, Wh(B + ".ffwTransition2"), projected, (int)R, I);
+    if (C == 128 && I % AFFN_NC == 0 && ccMajor() >= 8 && fitsSmem(AFFN_BYTES<true>)) {
+      const unsigned nb = (unsigned)((R + 63) / 64);
+      if (up) {
+        const half* w1t = upW1Tiles(Wh(w1), C, I, AFFN_NC);
+        static LF_TLS bool attr = false;
+        if (!attr) { smemAttr(atomFfnK<true>, AFFN_BYTES<true>); attr = true; }
+        atomFfnK<true><<<nb, 128, AFFN_BYTES<true>, STREAM>>>(tn, w1t, Wh(B + ".ffwTransition2"), projected, (int)R, I);
+      } else {
+        const half* w1t = transitionW1Tiles<false>(Wh(w1), C, I, AFFN_NC);
+        static LF_TLS bool attr = false;
+        if (!attr) { smemAttr(atomFfnK<false>, AFFN_BYTES<false>); attr = true; }
+        atomFfnK<false><<<nb, 128, AFFN_BYTES<false>, STREAM>>>(tn, w1t, Wh(B + ".ffwTransition2"), projected, (int)R, I);
+      }
       fused = true;
     }
   }

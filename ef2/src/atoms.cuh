@@ -787,16 +787,16 @@ inline void swaBlock(const AtomCtx& a, float* x, const float* cond, const std::s
             qkvg, a.valid, a.nValid, ctx, C, hw, 1.f / sqrtf(32.f), 4 * C);
       gateLiveK<half><<<blocks(acVec), 256, 0, STREAM>>>(ctx, qkvg + 3 * C, a.mask, ctxh, A, C, 4 * C);
     }
-    constexpr int affnBytes = 64 * (128 + 8) * 2 + AFFN_NST * (int)ftStage<128, AFFN_NC, false>();
+    constexpr int affnBytes = AFFN_BYTES<false>;
     if (dH && a.hidden % AFFN_NC == 0 && ccMajor() >= 8 && fitsSmem(affnBytes)) {      // (cp.async: sm_80 on)
       // (out and d are one buffer where the next block takes the add: a block reads its rows' d before it writes them)
       ltGemm(ctxh, Fh(B + "attnOut"), att, true, A, C, C, nullptr, false, 0.f);
       const half* w1 = transitionW1Tiles<false>(Fh(B + "ffnUp"), C, a.hidden, AFFN_NC);
       static LF_TLS bool attr = false;
       constexpr int bytes = affnBytes;
-      if (!attr) { smemAttr(atomFfnK, bytes); attr = true; }
+      if (!attr) { smemAttr(atomFfnK<false>, bytes); attr = true; }
       rmsModulateK<half, true, true><<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(x, mod, xmh, (int)A, C, 3, 4, att, 2);
-      atomFfnK<<<(unsigned)((A + 63) / 64), 128, bytes, STREAM>>>(xmh, w1, Fh(B + "ffnDown"), reinterpret_cast<half*>(att), (int)A, a.hidden);
+      atomFfnK<false><<<(unsigned)((A + 63) / 64), 128, bytes, STREAM>>>(xmh, w1, Fh(B + "ffnDown"), reinterpret_cast<half*>(att), (int)A, a.hidden);
       if (!fuseOut) gatedAddK<true, true><<<blocks(acVec), 256, 0, STREAM>>>(x, mod, att, (int)A, C, 5);
       return;
     }

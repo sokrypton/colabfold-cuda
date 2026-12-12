@@ -547,3 +547,10 @@ Protenix-2 0.008 / 0.002, Chai-1 0.059 / 0.035; pLDDT to 0.01. ESMFold2 atom-ide
   not tried on that evidence.
 - GH200: your contraction-planes-to-the-next-32 table is the FP8 GEMM's; the bf16 contraction this card runs is
   monotone in the padded size (the table in "Built and left (after ea3b734)"), so nothing to take.
+
+## AF3 family: Boltz-2's up-gated atom transition in the fused kernel too (`atomFfnK<true>`)
+
+W1 is [a | b | u] and the gate swish(a) b u: a third weight tile a stage, three stages (the same 115.7 KB). Boltz-2's
+diffusion 347.5 -> 347.8 ms at 128 tokens, 484.3 -> 481.1 at 261, 710.0 -> 696.9 at 512 (-1.8%). 5CAJ with its alignment,
+same seed: 0.057 / 0.105 A, pLDDT -0.01. af3 gate 52 of 52 with nothing re-recorded; ESMFold2 atom-identical.
+GH200, H100: if your atomffn90ln port skips the up-gated models, the third tile is all it needs.

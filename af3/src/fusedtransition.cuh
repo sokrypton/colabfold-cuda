@@ -709,17 +709,23 @@ inline bool fusedTransition(float* x, size_t rows, int C, int I, const std::stri
 // (four stages of 32 columns: 115.7 KB a block, which an A100's SM holds; a card that allows less - an RTX PRO 6000, an
 // L4, an A10 - keeps the three GEMMs, as does a T4, which has no cp.async. Two stages of 16 columns, 42 KB, fit every
 // card and gave the win back on an A100: 5CAJ's sampler 201.7 -> 203.9 ms. The RTX PRO 6000 agent found the missing check.)
-constexpr int AFFN_NC = 32, AFFN_NST = 4;
+// UP: boltz2's up-gate - W1 is [a | b | u] and the gate swish(a) b u; its stage holds a third tile, so three stages
+// (the same 115.7 KB)
+constexpr int AFFN_NC = 32;
+template <bool UP> constexpr int AFFN_NST = UP ? 3 : 4;
+template <bool UP> constexpr int AFFN_BYTES = 64 * (128 + 8) * 2 + AFFN_NST<UP> * (int)(ftStage<128, AFFN_NC, false>() + (UP ? 128 * AFFN_NC * 2 : 0));
+template <bool UP = false>
 __global__ void __launch_bounds__(128, 1)
 atomFfnK(const half* __restrict__ xm, const half* __restrict__ W1t, const half* __restrict__ W2, half* __restrict__ out, int rows, int I) {
-  constexpr int C = 128, WARPS = 4, NC = AFFN_NC, FT_ROWS = 64, NTH = 128, LDX = C + 8, KS = C / 16, NT = C / 8, NST = AFFN_NST;
-  constexpr size_t STAGE = ftStage<C, NC, false>();
+  constexpr int C = 128, WARPS = 4, NC = AFFN_NC, FT_ROWS = 64, NTH = 128, LDX = C + 8, KS = C / 16, NT = C / 8, NST = AFFN_NST<UP>;
+  constexpr size_t STAGE = ftStage<C, NC, false>() + (UP ? (size_t)C * NC * 2 : 0);
   extern __shared__ __align__(16) unsigned char smem[];
   half* Xs = (half*)smem;
   unsigned char* stages = smem + (size_t)FT_ROWS * LDX * 2;
   auto W1a = [&](int s) { return (half*)(stages + s * STAGE); };
   auto W1b = [&](int s) { return W1a(s) + C * NC; };
-  auto W2s = [&](int s) { return W1b(s) + C * NC; };
+  auto W1u = [&](int s) { return W1b(s) + C * NC; };
+  auto W2s = [&](int s) { return W1b(s) + (UP ? 2 : 1) * C * NC; };
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
   const int row0 = blockIdx.x * FT_ROWS, chunks = I / NC;
   constexpr int IT1 = (C * (NC / 8) + NTH - 1) / NTH, IT2 = (NC * (C / 8) + NTH - 1) / NTH;
@@ -727,13 +733,14 @@ atomFfnK(const half* __restrict__ xm, const half* __restrict__ W1t, const half* 
   const int k0_1 = (int)threadIdx.x / (NC / 8), c0_1 = ((int)threadIdx.x % (NC / 8)) * 8, sw1 = stageSw<NC>(k0_1, c0_1);
   const int k0_2 = (int)threadIdx.x / (C / 8), c0_2 = ((int)threadIdx.x % (C / 8)) * 8, sw2 = w2Sw<C>(k0_2, c0_2);
   auto issue = [&](int j, int st) {
-    half *a = W1a(st) + sw1, *b = W1b(st) + sw1, *w2 = W2s(st) + sw2;
+    half *a = W1a(st) + sw1, *b = W1b(st) + sw1, *u = W1u(st) + sw1, *w2 = W2s(st) + sw2;
     const half* src1 = W1t + ((size_t)j * C + k0_1) * NC + c0_1;
     const half* src2 = W2 + (size_t)(j * NC + k0_2) * C + c0_2;
 #pragma unroll
     for (int it = 0; it < IT1; ++it) {
       const int off = it * (NTH / (NC / 8)) * NC;
       cpAsync16(a + off, src1 + off, true); cpAsync16(b + off, src1 + off + (size_t)C * I, true);
+      if constexpr (UP) cpAsync16(u + off, src1 + off + (size_t)2 * C * I, true);
     }
 #pragma unroll
     for (int it = 0; it < IT2; ++it) { const int off = it * (NTH / (C / 8)) * C; cpAsync16(w2 + off, src2 + off, true); }
@@ -761,22 +768,25 @@ atomFfnK(const half* __restrict__ xm, const half* __restrict__ W1t, const half* 
     cpWait<NST - 2>();
     __syncthreads();
     if (j + NST - 1 < chunks) issue(j + NST - 1, (j + NST - 1) % NST); else cpCommit();
-    const half *a = W1a(st), *b = W1b(st), *w2 = W2s(st);
-    float ha[NC / 8][4] = {}, hb[NC / 8][4] = {};
+    const half *a = W1a(st), *b = W1b(st), *u = W1u(st), *w2 = W2s(st);
+    float ha[NC / 8][4] = {}, hb[NC / 8][4] = {}, hu[UP ? NC / 8 : 1][4] = {};
     constexpr int N2 = NC / 16, STEPS1 = KS * N2;
-    uint32_t fa[2][4], fb[2][4];
+    uint32_t fa[2][4], fb[2][4], fu[2][4];
     ldsm4t(fa[0], a + stageSw<NC>(kl, cl8)); ldsm4t(fb[0], b + stageSw<NC>(kl, cl8));
+    if constexpr (UP) ldsm4t(fu[0], u + stageSw<NC>(kl, cl8));
 #pragma unroll
     for (int s1 = 0; s1 < STEPS1; ++s1) {
       const int cur = s1 & 1, ks = s1 / N2, n2 = s1 % N2;
       if (s1 + 1 < STEPS1) {
         const int nks = (s1 + 1) / N2, nn2 = (s1 + 1) % N2;
         ldsm4t(fa[cur ^ 1], a + stageSw<NC>(nks * 16 + kl, nn2 * 16 + cl8)); ldsm4t(fb[cur ^ 1], b + stageSw<NC>(nks * 16 + kl, nn2 * 16 + cl8));
+        if constexpr (UP) ldsm4t(fu[cur ^ 1], u + stageSw<NC>(nks * 16 + kl, nn2 * 16 + cl8));
       }
       mma16816(ha[2 * n2], xa[ks], fa[cur][0], fa[cur][1]); mma16816(ha[2 * n2 + 1], xa[ks], fa[cur][2], fa[cur][3]);
       mma16816(hb[2 * n2], xa[ks], fb[cur][0], fb[cur][1]); mma16816(hb[2 * n2 + 1], xa[ks], fb[cur][2], fb[cur][3]);
+      if constexpr (UP) { mma16816(hu[2 * n2], xa[ks], fu[cur][0], fu[cur][1]); mma16816(hu[2 * n2 + 1], xa[ks], fu[cur][2], fu[cur][3]); }
     }
-    auto gate = [&](int nt, int e) { const float v = ha[nt][e]; return v * sigmH(v) * hb[nt][e]; };
+    auto gate = [&](int nt, int e) { const float v = ha[nt][e], w = v * sigmH(v) * hb[nt][e]; if constexpr (UP) return w * hu[nt][e]; else return w; };
 #pragma unroll
     for (int t = 0; t < NC / 16; ++t) {
       uint32_t pa[4] = {pack2(gate(2 * t, 0), gate(2 * t, 1)), pack2(gate(2 * t, 2), gate(2 * t, 3)),
@@ -815,4 +825,15 @@ atomFfnK(const half* __restrict__ xm, const half* __restrict__ W1t, const half* 
     }
     if (hh == 0) __syncwarp();
   }
+}
+// [a | b | u] W1 (boltz2's up-gated transition) as atomFfnK<true> streams it: three runs of NC-column tiles; kept a weight
+inline const half* upW1Tiles(const half* W1, int C, int I, int NC) {
+  static LF_TLS std::map<std::pair<const half*, int>, half*> tiles;
+  static LF_TLS bool hooked = false;
+  if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& kv : tiles) CK(cudaFreeAsync(kv.second, STREAM)); tiles.clear(); }); hooked = true; }
+  auto it = tiles.find({W1, NC});
+  if (it != tiles.end()) return it->second;
+  half* out = poolAllocT<half>((size_t)3 * C * I);
+  for (int h = 0; h < 3; ++h) tileColumns(W1, C, 3 * I, h * I, I, NC, out + (size_t)h * C * I);
+  return tiles[{W1, NC}] = out;
 }
