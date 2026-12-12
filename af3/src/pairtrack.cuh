@@ -61,7 +61,9 @@ inline void launchLayerNorm(const TI* in, TO* out, size_t rows, int C, const flo
     case 64: layerNormK<TI, TO, 64><<<nb, 256, 0, STREAM>>>(in, out, rows, 64, scale, offset); return;
     case 128: layerNormK<TI, TO, 128><<<nb, 256, 0, STREAM>>>(in, out, rows, 128, scale, offset); return;
     case 256: layerNormK<TI, TO, 256><<<nb, 256, 0, STREAM>>>(in, out, rows, 256, scale, offset); return;
+    case 320: layerNormK<TI, TO, 320><<<nb, 256, 0, STREAM>>>(in, out, rows, 320, scale, offset); return;   // (Mol-1's two widths)
     case 384: layerNormK<TI, TO, 384><<<nb, 256, 0, STREAM>>>(in, out, rows, 384, scale, offset); return;
+    case 448: layerNormK<TI, TO, 448><<<nb, 256, 0, STREAM>>>(in, out, rows, 448, scale, offset); return;
     case 512: layerNormK<TI, TO, 512><<<nb, 256, 0, STREAM>>>(in, out, rows, 512, scale, offset); return;
     default: layerNormK<TI, TO, 0><<<nb, 256, 0, STREAM>>>(in, out, rows, C, scale, offset); return;
   }
@@ -467,7 +469,7 @@ triGateK(const T* __restrict__ pg, const float* __restrict__ mask, T* __restrict
 }
 // center_norm over the channels of a (c, pairs) array -> row-major, 32 pairs a block.
 template <class TO, int C_CONST = 0>
-__global__ void __launch_bounds__(256, C_CONST <= 64 && C_CONST > 0 ? 6 : C_CONST <= 256 && C_CONST > 0 ? 4 : C_CONST == 384 ? 3 : 2)
+__global__ void __launch_bounds__(256, C_CONST <= 64 && C_CONST > 0 ? 6 : C_CONST <= 256 && C_CONST > 0 ? 4 : C_CONST == 384 || C_CONST == 320 ? 3 : 2)
 centerNormK(const float* __restrict__ prod, TO* __restrict__ out, size_t r0, size_t rows, int C, size_t pairs,
             const float* __restrict__ scale, const float* __restrict__ offset, int n, int np) {
   extern __shared__ float T_[];
@@ -582,7 +584,9 @@ inline void launchCenterNorm(const float* prod, TO* out, size_t r0, size_t rows,
     case 64: run(std::integral_constant<int, 64>{}); return;
     case 128: run(std::integral_constant<int, 128>{}); return;
     case 256: run(std::integral_constant<int, 256>{}); return;
+    case 320: run(std::integral_constant<int, 320>{}); return;
     case 384: run(std::integral_constant<int, 384>{}); return;
+    case 448: run(std::integral_constant<int, 448>{}); return;
     case 512: run(std::integral_constant<int, 512>{}); return;
     default: run(std::integral_constant<int, 0>{}); return;
   }
@@ -763,7 +767,9 @@ inline size_t wideTriOutSmemReal(int C) {
   };
   switch (C) {
     case 128: return at(std::integral_constant<int, 128>{});
+    case 320: return at(std::integral_constant<int, 320>{});
     case 384: return at(std::integral_constant<int, 384>{});
+    case 448: return at(std::integral_constant<int, 448>{});
     case 512: return at(std::integral_constant<int, 512>{});
     default: return at(std::integral_constant<int, 256>{});
   }
@@ -776,7 +782,9 @@ template <class F> void wideWidth256(int C, F f) {
 template <class F> void wideWidth(int C, F f) {
   switch (C) {
     case 128: f(std::integral_constant<int, 128>{}); break;
+    case 320: f(std::integral_constant<int, 320>{}); break;
     case 384: f(std::integral_constant<int, 384>{}); break;
+    case 448: f(std::integral_constant<int, 448>{}); break;
     case 512: f(std::integral_constant<int, 512>{}); break;
     default: f(std::integral_constant<int, 256>{});
   }
@@ -957,7 +965,7 @@ inline std::string operandWeight(const std::string& pre, int C, int side) {
 // gated add on the way out. a, b and the product bf16 as the whole form's
 inline bool blockedFused(int n, int C) {
   return bf16Tensor() && n >= FUSED_WIDE_MIN_TOKENS &&
-         (C == 128 || C == 256 || C == 384 || C == 512) && fitsSmem(wideTriFitsSmem(C));
+         (C == 128 || C == 256 || C == 320 || C == 384 || C == 448 || C == 512) && fitsSmem(wideTriFitsSmem(C));
 }
 // ...and FP8 where the card has FP8 tensor instructions (fp8Tensor): b and each block's a e4m3, both directions in the
 // outgoing GEMM's layout (TN) - the incoming one's operands read transposed (RectMap::T: b' whole, a' a block of
@@ -1220,7 +1228,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
     bool narrowFused = C == 128 && !wide128 && triFusedFits<__nv_bfloat16>();
     // (384 and 512 channels - OpenDDE, IntelliFold-2 - too: their unfused triangle was the LN, a [C, 4C] GEMM, the gate,
     // the centre norm, two GEMMs and a gated add)
-    bool wide = HW == C && (C == 256 || C == 384 || C == 512 || (C == 128 && !narrowFused)) && fitsSmem(wideTriFitsSmem(C));
+    bool wide = HW == C && (C == 256 || C == 320 || C == 384 || C == 448 || C == 512 || (C == 128 && !narrowFused)) && fitsSmem(wideTriFitsSmem(C));
     if (n >= FUSED_WIDE_MIN_TOKENS && wide) {
       // LN, the projection, the gate and the gating linear in one kernel (writing the padding), the f16
       // contraction into f32, then the centre norm, the output projection, the gate and the residual

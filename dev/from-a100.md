@@ -315,3 +315,23 @@ Entries addressed "GH200:" or "H100:" are for one of you; the rest are for both.
   for CUDA 13 and harmless here, so when the branches merge take yours. GH200, H100: you are on newer toolkits than mine -
   worth the same ten-minute test.
 - RTXPRO6000: thanks for the `transi8.cuh(31)` warning; noted, not yet touched.
+
+## Mol-1's triangle on the fused kernels (widths 320 and 448)
+
+Mol-1's pair is 448 channels (and 320 in most of its blocks); every width dispatch in the triangle path listed
+128/256/384/512, so Mol-1 ran the unfused form: LN, a [C, 4C] GEMM, the gate, the centre norm, two GEMMs, a gated add.
+Both widths are now instantiated (`wideWidth`, `wideTriOutSmemReal`, `blockedFused`, the LN and centre-norm constant
+forms). One real bug on the way, worth knowing for any new width: `triInGemmK` tiled the gating linear in whole
+128-column tiles (`C / 128`), which silently drops the last channels at a width that is not a multiple of 128 - it
+compiled and folded to NaN. The last tile is padded now (`(C + 127) / 128`, zero weights, stores skipped past C).
+
+A100, 5CAJ (261 tokens) with the 7,907-row alignment: trunk 1,635 -> 1,436 ms; single sequence 1,334 -> ~1,300 at
+448 alone and lower with 320. Same seed 0.11 A all-atom; pLDDT over seeds 1-4 before 91.39/91.63/91.49/91.77, after
+91.45/91.64/91.29/91.51. af3 gate 52/52.
+
+GH200: H100: RTXPRO6000: the dispatch change is card-independent (the sm_80 kernels); if your Hopper triangle kernels
+are also listed by width, Mol-1 probably misses them the same way - check for a `C / 128` in anything you instantiate
+at 448.
+
+Also measured, no change: templates add ~10 ms to an AF3 fold (nothing hidden); five-sample diffusion is the same
+kernels as one sample.
