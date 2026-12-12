@@ -3038,3 +3038,9 @@ streamed bias.
   (Chai-1) all-atom from the cuBLAS folds, pLDDT within 0.05. Gate 52 of 52 on the unchanged baseline. Two [rows, tokens,
   heads D] scratch tensors (msaatt.vh, msaatt.oh) are no longer allocated. Standalone: the arithmetic 1.9 ms, the operand
   stream 1.0, the gate read and the store 1.3 - additive, so more overlap (or the output projection fused) is what is left.
+- **Chai-1's grouped outer product on the tensor cores (2026-12-12)**: its product over the alignment's rows was
+  `cublasSgemmStridedBatched` - the plain FP32 kernel, ~17 TFLOP/s, 16.5 ms a call and 38% of chai-1's trunk at 7,907 rows x
+  261 tokens. As TF32 (`cublasGemmStridedBatchedEx`, CUBLAS_COMPUTE_32F_FAST_TF32: the operands' mantissas rounded to 10
+  bits inside the product, the sum and P f32) it is 2.9 ms: trunk 1,047 -> 723 ms on an A100 (-31%). Same seed 0.12 A
+  all-atom from the FP32 fold, pLDDT 93.69 / 93.70; three more seeds' pLDDT within 0.03. Chai-1 is not in gate.py (52 of 52
+  unchanged there, none of them reach this). An f16 form (half the operands' bytes, the f16 kernels' rate) is the next step.

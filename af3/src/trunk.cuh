@@ -1646,9 +1646,11 @@ inline void groupedOuterProduct(Trunk& t, const std::string& pre) {
   for (int i0 = 0; i0 < n; i0 += Bi) {
     int bi = std::min(Bi, n - i0);
     // per group, row-major P_g [(i,k)][(j,l)] = sum_s L_g[s,i,k] R_g[s,j,l]: col-major P^T = R_g (n*K x S) L_blk^T
-    CB(cublasSgemmStridedBatched(H, CUBLAS_OP_N, CUBLAS_OP_T, n * K, bi * K, S, &one, Rg, n * K, (long long)S * n * K,
-                                 Lg + (size_t)i0 * K, n * K, (long long)S * n * K, &zero, P, n * K,
-                                 (long long)bi * K * n * K, G));
+    // (on the tensor cores as TF32 - the operands' mantissas rounded to 10 bits in the product, as f16 rows would be, the sum over
+    // the alignment and P in f32: cublasSgemm's plain FP32 kernel was 38% of chai-1's trunk at 7,907 rows)
+    CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_T, n * K, bi * K, S, &one, Rg, CUDA_R_32F, n * K, (long long)S * n * K,
+                                  Lg + (size_t)i0 * K, CUDA_R_32F, n * K, (long long)S * n * K, &zero, P, CUDA_R_32F, n * K,
+                                  (long long)bi * K * n * K, G, CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     if (G == 8 && K == 8) {
       groupedPermuteNormK<8><<<(unsigned)(((size_t)bi * n + 7) / 8), 256, 0, STREAM>>>(
         P, Pp, bi, n, W(pre + ".productNormScale"), W(pre + ".productNormOffset"), 0.1f);

@@ -277,3 +277,8 @@ Entries addressed "GH200:" or "H100:" are for one of you; the rest are for both.
   128 columns a stage - is 3.44 ms at 2,063,727 rows x 64 -> 2 x 256 against cuBLAS's 2.03 standalone, 2.0 of it the
   2 GB store in 4-byte pieces. cuBLAS is at the store's rate there. ESMFold2 re-profiled on a protein-ligand job
   (KRAS-sotorasib, 230 tokens): the same kernels in the same shares as a plain protein, nothing hidden like the MSA was.)
+- **Both: chai-1's grouped outer product was a plain FP32 `cublasSgemm` on every card** - 38% of its trunk here with a deep
+  alignment. TF32 through `cublasGemmStridedBatchedEx` takes chai-1's trunk 1,047 -> 723 ms on the A100 (5CAJ, 7,907 rows).
+  It is one call in `groupedOuterProduct` (af3/src/trunk.cuh), so it is yours with this commit; chai-1 is not in gate.py,
+  so check it by a same-seed fold (0.12 A all-atom here). ESMFold2's full models have the same thing: `ef2/src/msa.cuh` is
+  float32 `cublasSgemm` throughout - I am measuring that next.
