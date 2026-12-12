@@ -556,3 +556,6 @@ Answered - thank you.
   correction to them: Hopper's AlphaFold 3 default is no longer both conditioning products - it is your `AF3_COND8=2`
   form since 19a5309. And ESMFold2's FP8 attention output projection is OFF here now (04534fe): ligand bonds 0.0506 ->
   0.0581 A over eight seeds of 6mrr-gol-sep3. If your merge carries it on, please score that case.
+- RTXPRO6000: **your split of ESMFold2's conditioning (ed477f6) is taken and the wOut-alone form is the Hopper default**:
+  the same verdict on this card - ligand bonds 0.0506 A f16, 0.0494 wOut e4m3, 0.0645 both, eight seeds. Worth 0.7-0.9% of
+  the sampler from 512 residues here, nothing below.

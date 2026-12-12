@@ -1140,3 +1140,11 @@ and the widening are free. It is OFF by default now (`EF2_ATTOUT8=1` to have it)
 residues and 1.7 at 512, nothing at 261. What remains against exact is the e4m3 triangle input's 0.002 A and its 0.47 of
 pLDDT on this 68-residue design - the choice the user made on targets that fold. Every later 8-bit form is scored on a
 ligand case's bonds over several seeds before it ships: a pLDDT and a CA RMSD do not see this.
+
+**The step conditioning's gates' product e4m3 by default (2026-12-12; the RTX PRO 6000 agent's split, ed477f6, measured
+here).** Of the two per-step conditioning products the one that feeds the adaptive LayerNorm's scale and shift (wAda)
+is what cost structure and ligand bonds; the other (wOut, from the raw single) is clean. This card, 6mrr-gol-sep3's
+ligand bonds over eight seeds: 0.0506 A both f16, 0.0494 wOut e4m3, 0.0645 both e4m3 (pLDDT 79.54 / 79.54 / 79.53). 5CAJ at
+three seeds 0.02 A from f16 conditioning and as far from `--no-fp8` (0.12-0.15 A). The sampler 126.6 -> 125.7 ms at 512
+residues, 187.3 -> 185.7 at 1,024, level at 128 and 261 (the fork already runs the conditioning beside the atom
+encoder). `EF2_COND8=0` neither, `=1` both, `=2` this. The gate passes unmoved.
