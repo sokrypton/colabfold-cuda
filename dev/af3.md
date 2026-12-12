@@ -2945,3 +2945,20 @@ with the rows packed 6 KB each so that a ring of THREE fits, to 896 tokens - 630
 at 768, 1,424.7 -> 1,447.6 at 896. With four rows a block the bias is a quarter of a stage, and a block tied to one of 40-56
 (head, query tile) pairs gives up the sharing of keys and values between blocks in flight that the streamed order has.) `AF3_FL_RB=0` for the
 streamed bias.
+
+## The gate's 6mrr cases at six seeds (2026-12-12): their RMSD is the seed's, their pLDDT is not
+
+Several baselines were re-recorded today for 6mrr-type cases that "moved" 0.05-0.8 A at an unmoved pLDDT. Folded at seeds 0-5
+(`--sequence=` 6MRR, CA RMSD to the crystal / pLDDT):
+
+| model | seed 0 | 1 | 2 | 3 | 4 | 5 |
+|---|---|---|---|---|---|---|
+| Protenix-2 | 0.910 / 87.82 | 1.824 / 87.80 | 1.348 / 88.25 | 1.510 / 87.68 | 1.799 / 87.76 | 0.689 / 87.88 |
+| Protenix-2, `--no-fp8` | 0.878 | 1.097 | 1.334 | 1.549 | 1.790 | 0.705 |
+| Helico | 1.711 / 83.66 | 2.131 / 83.59 | 1.863 / 83.71 | 1.426 / 83.71 | 1.880 / 83.74 | 1.236 / 83.68 |
+| OpenDDE v2 | 0.971 / 87.33 | 1.476 / 87.68 | 0.964 / 87.29 | 0.582 / 87.55 | 1.107 / 87.31 | 2.071 / 87.00 |
+
+A 68-residue design whose sampled structure lands 0.6 to 2.1 A from the crystal depending on the seed, in the exact arm as
+much as any other, with a pLDDT that holds to a few tenths. So for these cases the gate's RMSD at its one seed says only
+"something in the arithmetic changed"; the pLDDT column is the one that carries information, and it has not moved under
+any change taken today. (`protenix2-6mrr` 1.513 -> 0.674 A under the A100's MSA transition was this.)

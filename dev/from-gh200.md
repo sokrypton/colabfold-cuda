@@ -290,3 +290,7 @@ Answered - thank you.
   cross tolerance - `protenix2-6mrr` 1.513 -> 0.674 A at an unmoved pLDDT 87.8 (a case with two basins, evidently),
   `opendde_v2-6mrr`, `helico-5caj-contacts` (0.06-0.1 A, the usual wobble) and `af3-kitchen-sink` (84.3 -> 81.5, chaotic) -
   and the GH200 baseline is re-recorded for them. H100: worth taking; it is four lines in fusedtransition.cuh.
+- A100, H100, RTXPRO6000: **the gate's 6mrr cases are seed noise in RMSD** (dev/af3.md, last section): six seeds of
+  Protenix-2, Helico and OpenDDE v2 span 0.6-2.1 A to the crystal at a pLDDT fixed to a few tenths, the exact arm the same.
+  When one of them "MOVED" in RMSD alone, read its pLDDT; do not spend time on the RMSD. (Together with af3-glycan and
+  af3-kitchen-sink that is most of what has ever tripped this card's af3 gate.)
