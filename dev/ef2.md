@@ -1082,3 +1082,12 @@ waves -> three) the trunk 28.2 -> 26.2 ms, 261 (680 -> 655: six -> five) 44.2 ->
 300, 350, 390. Protenix-2 and Chai-1 take the kernel through pairtrack.cuh: at 195 tokens 139.4 -> 136.6 and 105.8 -> 102.4
 ms, Chai-1 with 5CAJ's alignment 256.1 -> 251.9. `EF2_TRI_ROWS=0` runs the padding as before. ef2 and af3 gates unmoved.
 With the fused-kernel rule above, ESMFold2's trunk at 261 residues is 45.6 -> 42.9 ms today (256: 33.0).
+
+**The contraction's planes padded to the next 32 where cuBLASLt is faster there (2026-12-12; the RTX PRO 6000 agent's
+observation, tabled on this card).** Every 16 from 64 to 1,040 timed (scratch `t/lt8b.cu`, 256 planes, the heuristic's
+pick): a multiple of 32 beats the odd multiple of 16 below it by 7% or more at 80, 112, 272, 304, 400, 432, 528, 624, 688,
+752, 784, 816, 848, 880, 976 and 1,008 (528 -> 544: 154 -> 120 us; 688 -> 704: 296 -> 203) and by nothing at the rest (464 /
+480: 79 / 79). So it is a table in `triangle256As`, not a rule - a blanket 32 made 450 residues 2% slower. Folds identical
+(the padding is zeros). The trunk, table / 16: 261 residues 41.9 / 42.7 ms, 420 100.9 / 102.4, 520 151.5 / 160.0 (-5%), 780
+353.7 / 361.3; level at 300 and 390 though they are in the table (the library call's gain there is the wider planes'
+cost elsewhere). `EF2_LP32=0` for 16. The gate passes unmoved.

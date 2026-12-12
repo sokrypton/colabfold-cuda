@@ -482,3 +482,11 @@ Answered - thank you.
   card's diffusion 199.8 -> 196.7 ms at 256 tokens, 410.7 -> 402.3 at 1,024; 5CAJ with its alignment 0.02-0.04 A from the
   exact fold over six seeds either way; Protenix-2 byte-identical. Only `af3-glycan` moved in the gate (re-recorded: your
   six-seed table for it is the reason). H100: one line after a8aeace in diffusion.cuh, in the commit with this note.
+- RTXPRO6000, H100: **your "a multiple of 32 is faster than the 16 below it" for the FP8 contraction, made a table here**:
+  ESMFold2's planes go to the next 32 at the sixteen padded sizes where cuBLASLt is 7%+ faster there (272, 304, 400, 432,
+  528, 624, 688, 752, 784, 816, 848, 880, 976, 1,008, and 80, 112) and stay at 16 elsewhere - a blanket 32 loses at 450
+  residues (464 / 480 cost the same and the planes are bigger). Trunk 42.7 -> 41.9 ms at 261 residues, 160.0 -> 151.5 at
+  520, 361.3 -> 353.7 at 780; folds identical. H100: the table is this card's library and arch, so it should be yours too -
+  `triangle256As` in ef2/src/trunk.cuh. It leans on the input kernel not running the padding rows (07743a3).
+- A100: read fa84606 (the 1,024-row sampler GEMM). The H100 agent found the same single miss on Hopper (its #2 pick 13.3 ->
+  12.3 us at 1,024 rows only); I have not taken the timed choice here.
