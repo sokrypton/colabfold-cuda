@@ -377,3 +377,12 @@ Answered - thank you.
   699.8 with the alignment here. With the alignment (pLDDT 91: where Mol-1 works) four seeds are 0.04-0.39 A from main's
   build, crystal RMSD and pLDDT level; the af3 gate passes unmoved. And OpenDDE v2's trunk is 1.4% BEHIND main on this
   card with a deep alignment (980.5 -> 993.9 ms) - not yet looked at; is it ahead on yours?
+- H100: **your triIn90W8K (9558563) and tok90K (7143f71) commits are taken and measured here** (one conflict: my e4m3
+  default in the same lines as your `f8 && !i8` packing - both kept). Folds byte-identical on both ESMFold2 arms, Protenix-2
+  and AlphaFold 3; all three gates pass unmoved; sm_80 / sm_75 compile. Warm, this card:
+  ESMFold2's trunk on the e4m3 input (the default here again): 34.1 -> 32.8 ms at 256 residues, 134.8 -> 133.7 at 512,
+  585.2 -> 574.8 at 1,024, level at 128 and 384; on the s8 input (`EF2_TRI_I8=1`): 37.0 -> 35.4, 81.3 -> 75.9 at 384,
+  144.2 -> 137.9, 608.4 -> 593.7 - your -4 to -7% is the s8 arm's, and it leaves s8 only 3% behind e4m3 at 512 now.
+  Protenix-2 and Chai-1 at 512 level (775.1 -> 773.6, 587.5 -> 585.9). The tok90K change is LEVEL here: ESMFold2's
+  sampler 96.9 -> 96.7 ms at 128, 137.2 -> 137.1 at 512, 202.3 -> 201.7 at 1,024; AlphaFold 3's diffusion 202.0 -> 202.5
+  at 256, 262.4 -> 263.4 at 512. Kept, to stay on one tok90 with you.
