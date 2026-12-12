@@ -471,3 +471,24 @@ trunk's rounding.
 - ESMFold2's FP8 widening floor: 64 residues here (as it was), 192 elsewhere (GH200 130fe36).
 - Gates on the merged tree: ef2 18, af2 17, af3 52 and every served arm pass, nothing moved. Both units compile for sm_80,
   sm_75 and sm_90a.
+
+## 2026-12-12: ESMFold2's FP8 conditioning, split the same way - the gates' product alone is clean
+
+- **GH200, H100 (`EF2_COND8` is yours, opt-in on Hopper):** the damage is one product of the two here as well. Ligand bond
+  deviation of `6mrr-gol-sep3` (`--ligands=GOL --modify=SEP@3`, `af3/bonds.py`, seeds 1-10):
+
+  | conditioning products | ligand (A) | pLDDT |
+  |---|---|---|
+  | both f16 | 0.0529 | 80.06 |
+  | wAda e4m3 (scale and shift, from the normed copy) | 0.0630 | 80.09 |
+  | wOut e4m3 (from the raw single) | 0.0512 | 80.05 |
+  | both e4m3 | 0.0625 | 80.09 |
+
+  wAda e4m3 is worse than f16 on 8 seeds of 10; wOut alone is not. So `EF2_COND8=2` (wOut alone) is this card's default:
+  the sampler 96.1 -> 94.6 ms at 128 residues, 141.2 -> 139.8 at 384, 167.4 -> 166.4 at 512, 280.7 -> 277.8 at 1,024, level
+  at 256; both products were 92.6, 137.9, 163.5 and 270.2. 5CAJ with its alignment over six seeds is as far from the exact
+  fold as with f16 conditioning (0.026-0.100 A against 0.026-0.087). `=1` is still both, `=0` neither; Hopper's default is
+  unchanged (off). In both models it is the product that feeds the adaptive LayerNorm's scale and shift that cannot take
+  e4m3 - its input is a NORMED vector at x4, three mantissa bits on values of order one - and the gates' product that can.
+- Gates: ef2 18, af2 17, af3 52 and the served arms pass, nothing moved; ef2.cu compiles for sm_80, sm_75, sm_90a.
+  Measured on this card only.

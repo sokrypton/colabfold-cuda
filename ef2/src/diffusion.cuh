@@ -900,7 +900,15 @@ inline void singleProjections(const Denoiser& d) {
     // own range, measured at the fold's first (eager) step with a factor of eight to spare. OFF unless EF2_COND8=1: the sampler
     // is 1.6-2.5% faster with it and pLDDT does not move, but the same seed's structure does - 0.15 A on 5CAJ where the other
     // 8-bit forms are 0.05 - and three gate cases cross their tolerance (6mrr 1.578 -> 1.671 A))
-    static const bool c8on = fp8TriHopper() && getenv("EF2_COND8") && atoi(getenv("EF2_COND8"));
+    // 🔴 (an RTX Blackwell card: the SECOND product alone - wOut, from the raw single - by default, and never the first by
+    // default anywhere. What moved the structure above is wAda, the scale-and-shift product from the normed copy, and what it
+    // costs is LIGAND BOND GEOMETRY, which pLDDT and CA RMSD do not show: 6mrr-gol-sep3's ligand bond deviation over ten seeds
+    // 0.0529 A with both products f16, 0.0630 with wAda e4m3, 0.0625 with both, 0.0512 with wOut alone. wOut alone: the sampler
+    // 96.1 -> 94.6 ms at 128 residues, 141.2 -> 139.8 at 384, 280.7 -> 277.8 at 1,024. EF2_COND8=1 both (as it was), =2 wOut
+    // alone, =0 neither.)
+    static const int c8env = getenv("EF2_COND8") ? atoi(getenv("EF2_COND8")) : -1;
+    static const int c8part = c8env == 1 ? 3 : c8env == 2 ? 2 : c8env < 0 && fp8Tensor() && ccMajor() == 12 ? 2 : 0;
+    static const bool c8on = samplerGemm8() && c8part;
     if (c8on && gHalf(d) && T >= 64) {
       static std::map<const half*, std::pair<uint8_t*, float>> packed8;
       static std::map<const half*, float> rawScale;
@@ -934,8 +942,10 @@ inline void singleProjections(const Denoiser& d) {
         singlePrep3HK<true><<<(unsigned)((T + 7) / 8), 256, 0, STREAM>>>(
             d.single, F("diffusion/stepNorm/scale"), F("diffusion/stepNorm/offset"), d.snScaledH, T, c8, 4.f, s2);
         half* gh = reinterpret_cast<half*>(d.G);
-        fp8GemmTN(2 * n * C, T, C, 1.f / (4.f * wa.second), wa.first, C, 0, c8, C, 0, gh, d.entries * C, 0, 1, CUDA_R_16F);
-        fp8GemmTN(n * C, T, C, 1.f / (s2 * wo.second), wo.first, C, 0, c8 + (size_t)T * C, C, 0, gh + (size_t)2 * n * C, d.entries * C, 0, 1, CUDA_R_16F);
+        if (c8part & 1) fp8GemmTN(2 * n * C, T, C, 1.f / (4.f * wa.second), wa.first, C, 0, c8, C, 0, gh, d.entries * C, 0, 1, CUDA_R_16F);
+        else ltGemm(d.snScaledH, d.wAda, gh, true, T, C, 2 * n * C, nullptr, false, 0.f, C, d.entries * C);
+        if (c8part & 2) fp8GemmTN(n * C, T, C, 1.f / (s2 * wo.second), wo.first, C, 0, c8 + (size_t)T * C, C, 0, gh + (size_t)2 * n * C, d.entries * C, 0, 1, CUDA_R_16F);
+        else ltGemm(d.snScaledH + (size_t)2 * T * C, d.wOut, gh + (size_t)2 * n * C, true, T, C, n * C, nullptr, false, 0.f, C, d.entries * C);
         return;
       }
     }
