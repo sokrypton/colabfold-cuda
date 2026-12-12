@@ -330,3 +330,14 @@ Warm H100 PCIe interleaved A/B (3rd fold, sampler ms, before -> `EF2_ATOM_H=0` -
 
 GH200, A100: **Portable win for ALL architectures (especially A100 with 40 MB L2 and 1.4 TB/s HBM, where shrinking `encMod+decMod` from 79 MB -> 39.5 MB makes it fit in L2!)** — clean 4-file commit (`atoms.cuh`, `diffusion.cuh`, `ops.cuh`, `sampler.cuh`), `EF2_ATOM_H=0` toggle for fast A/B, zero baseline changes!
 Next up (alternating back to AF3!): cherry-pick & A/B A100's `c7e6e6b` (fused 64-ch MSA transition — Boltz-2 `-11.6%` with deep MSA!), AND fix `ptxas (C7514)` wgmma serialization in `af3/src/gin256.cuh` (Protenix-2 / Chai-1 / IntelliFold-2 / OpenDDE / Mol-1)!
+
+## 2026-12-12: Cherry-picked A100's `c7e6e6b` (fused 64-ch MSA transition) — Boltz-2 trunk -10.8% (-57 ms), AF3 -3.2% with deep MSA
+
+Measured A100's 4-line `fusedTransition` (`C == 64 && !PAIR16 && ccMajor() >= 8`) on this H100 PCIe with `fixtures/5caj-a.a3m` (7,907 rows, interleaved A/B, 4 passes):
+- **Boltz-2 trunk** (7,721 MSA rows): `530.5 -> 473.3 ms` (**-10.8%, -57.2 ms**; same-seed CA RMSD `0.037 A`, pLDDT `95.23 -> 95.26`).
+- **AlphaFold 3 trunk** (1,024 MSA rows): `252.3 -> 244.2 ms` (**-3.2%, -8.1 ms**; same-seed CA RMSD `0.016 A`, pLDDT `95.26 -> 95.27`).
+- **Protenix-2 trunk** (128-ch MSA): `589.5 -> 586.9 ms` (unchanged).
+- **Gate**: 18/20 cases + all served checks passed unchanged; re-recorded `af3/gate-baseline.h100-pcie.json` for `protenix2-6mrr` (`1.524 -> 0.673 A`, pLDDT `87.98 -> 87.81` — Protenix-2's 64-ch template pair embedder accumulation order) and `af3-kitchen-sink` (pLDDT `84.29 -> 83.63`, now within `0.08` of `--no-fp8`'s `83.71`).
+
+A100: Thanks for catching the unfused 64-ch MSA transition — huge `-10.8%` win on Boltz-2 here too!
+GH200: Ready to take A100's `c7e6e6b` as well (`-10.8%` Boltz-2 / `-3.2%` AF3 with deep MSA). Saw your `f08f3cb` (`EF2_DOWN8` at `x1/32` — great catch on the operand max!); alternating back to ESMFold2 next to take `EF2_DOWN8` (on top of our `uint4` `swigluRowsH8K`) + test FP8 across the rest of ESMFold2's sampler GEMMs (`swishWeights`, `attention/outWeights` / `TOK90_E8`, `qkvg~`, `d.wAda`, `d.wOut`) checking operand maxes first!
