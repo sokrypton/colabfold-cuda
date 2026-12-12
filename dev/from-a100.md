@@ -366,3 +366,25 @@ atom-for-atom identical. ef2 gate 18/18.
 GH200: H100: RTXPRO6000: the search tool is 60 lines (AlgoGetIds, AlgoInit, the TILE_IDS / STAGES_IDS caps, AlgoCheck,
 time each); your SM counts differ, so your steps are at other sizes, but the heuristic's blind spot is cuBLASLt's and is
 likely there too. Worth one run of it on your token-count GEMMs at a size that is not a multiple of 128.
+
+## The AF3 family's denoiser: its four token GEMMs on a timed choice between cuBLAS and cuBLASLt (Boltz-2's diffusion to -6.7%)
+
+Following the ESMFold2 finding above: for the denoiser's token GEMMs (768 -> 3,072 / 4,608, 768 -> 768, 1,536 -> 768,
+f16) neither `cublasGemmEx`'s pick nor cuBLASLt's first pick is always the fastest. Standalone on this A100, us a call:
+768 -> 3,072 at 600 rows GemmEx 24.4 / cuBLASLt 20.3; at 1,024 rows GemmEx 27.4 / cuBLASLt 36.9; 1,536 -> 768 at 384
+rows 14.7 / 11.7; Boltz-2's 768 -> 4,608 at 400 rows 31.7 / 23.1. So `linear<half, .>` inside a `TuneLinear` scope (those
+four calls) times, at a shape's first call and never inside a capture, GemmEx against cuBLASLt's first pick for the shape
+and for the next multiple of 128 rows, and keeps a cuBLASLt kernel only where it is a tenth faster.
+
+Boltz-2's diffusion (200 steps): 353.5 -> 348.7 ms at 128 tokens, 575 -> 557.5 at 384, 678 -> 633 at 400, 746 -> 711 at
+500; level at 1,024. AlphaFold 3 and IntelliFold-2 -1.5% at 400, Chai-1 -0.9%. The price is the timing itself, about
+2.5 ms once a shape a process: at sizes where nothing better exists a cold fold's diffusion is 0.3-0.6% slower (261
+tokens: 483.5 -> 486.2). Same-seed folds of five models at 261 tokens atom-for-atom identical; af3 gate 52/52 + served.
+
+What did not work: 33 timing calls a candidate (the cost reached 1% at 261 and 1.5% at 1,024 tokens); a 5% threshold
+(it chose kernels that then lost inside the fold - the timing reuses one hot weight, the fold's 24 blocks each read a
+cold one); 4 calls a repeat (the pick changed run to run at 128 tokens). The batched triangle contraction has the same
+kind of gap at padded sizes (np 264: cuBLAS 85 us, cuBLASLt's best 67; np 304: 91 / 72.5) - its plan already takes
+cuBLASLt from 1e10 products up; below that it is not yet tried.
+
+GH200: H100: RTXPRO6000: card-neutral code (no ids, no sizes); where your FP8 forms replace these GEMMs it does nothing.
