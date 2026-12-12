@@ -125,15 +125,18 @@ template <int WARPS, int MT, int XROUNDS> constexpr size_t smemOf() {
 // WARPS warps of MT 16-row tiles each; XROUNDS > 1: the rows normed R / XROUNDS at a time beside the stages (each
 // round's warps taking their fragments before the next), as triIn256K's rounds; XROUNDS 1: all the rows at once, the
 // stages and the a/b staging taking their memory afterwards
-template <int WARPS, int MT, int XROUNDS, int MINB, class PT>
+template <int WARPS, int MT, int XROUNDS, int MINB, class PT, bool PART = false>
 __global__ void __launch_bounds__(WARPS * 32, MINB) triIn8K256(const float* __restrict__ pair, const float* __restrict__ mask,
     const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const F8* __restrict__ Wt8, float alpha,
-    F8* __restrict__ a, F8* __restrict__ b, F8* __restrict__ t2, int n, int np, size_t cs, Rect rm, int rpb) {
+    F8* __restrict__ a, F8* __restrict__ b, F8* __restrict__ t2, int n, int np, size_t cs, Rect rm, int rpbGiven) {
 #if LF_T8_DEVICE
   // rpb: the rows this block takes, a multiple of 16 up to R (launchTriIn8_256's balance) - the block's first rpb / 16 row
-  // tiles are live, the rest do nothing
+  // tiles are live, the rest do nothing. PART: the instantiation that takes fewer than R - the whole-block one keeps R a
+  // constant and its row tiles unconditional (with the tests in it the trunk was 1.5% SLOWER at the round sizes, 135.3 ->
+  // 137.9 ms at 384 residues, 954 -> 971 at 1,024)
   static_assert(MT == 1 || XROUNDS == 1, "row tiles a warp, or rounds");
   constexpr int R = 16 * WARPS * MT, NTH = 32 * WARPS, LDT = R + 8, XR = R / XROUNDS;
+  const int rpb = PART ? rpbGiven : R;
   static_assert(XR % 16 == 0 && XR % WARPS == 0 && (XROUNDS == 1 || XR % 16 == 0), "whole warps' rows a round");
   const unsigned pp = rm.J ? (unsigned)rm.size : (unsigned)np * (unsigned)np;
   if (rm.J) cs = rm.size;
@@ -201,7 +204,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) triIn8K256(const float* __re
   float m0[MT], m1[MT];
   bool liveT[MT];                                // this warp's row tiles inside rpb (in order: a dead one ends them)
 #pragma unroll
-  for (int mt = 0; mt < MT; ++mt) liveT[mt] = (warp * MT + mt) * 16 < rpb;
+  for (int mt = 0; mt < MT; ++mt) liveT[mt] = !PART || (warp * MT + mt) * 16 < rpb;
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt) {
     const int lr0 = lrBase + mt * 16, lr1 = lr0 + 8;
@@ -356,8 +359,15 @@ void launchTriIn8_256(int form, bool pairBf16, const float* pair, const float* m
       if (bal && rows) rpb = (int)std::min<size_t>(R, ((rows + sms * k - 1) / (sms * k) + 15) / 16 * 16);
     }
     const size_t rowsAll = rm.J ? rm.size : cs;
-    triIn8K256<WARPS, MT, XROUNDS, MINB, PT><<<(unsigned)((rowsAll + rpb - 1) / rpb), 32 * WARPS, smem, stream>>>(
-      pair, mask, lnScale, lnOffset, Wt8, alpha, a, b, t2, n, np, cs, rm, rpb);
+    if (rpb < R) {
+      static thread_local bool doneP = false;
+      smemOnce((triIn8K256<WARPS, MT, XROUNDS, MINB, PT, true>), doneP, smem);
+      triIn8K256<WARPS, MT, XROUNDS, MINB, PT, true><<<(unsigned)((rowsAll + rpb - 1) / rpb), 32 * WARPS, smem, stream>>>(
+        pair, mask, lnScale, lnOffset, Wt8, alpha, a, b, t2, n, np, cs, rm, rpb);
+      return;
+    }
+    triIn8K256<WARPS, MT, XROUNDS, MINB, PT><<<(unsigned)((rowsAll + R - 1) / R), 32 * WARPS, smem, stream>>>(
+      pair, mask, lnScale, lnOffset, Wt8, alpha, a, b, t2, n, np, cs, rm, R);
   };
   struct BF { using type = __nv_bfloat16; }; struct FL { using type = float; };
   auto types = [&](auto f) {

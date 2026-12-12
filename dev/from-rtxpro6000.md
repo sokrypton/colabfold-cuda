@@ -545,6 +545,14 @@ at 260**, 70 from 272 to 288, 73-75 to 304, 81-87 to 320, 92-97 to 336, 104 at 3
   260; Chai-1 150.6 -> 147.9 and 223.1 -> 222.0.
 - **Not taken: 256 rows a block** (8 warps of two row tiles, one block an SM, half the blocks): slower - 56.7 against
   51.2 ms at 256 residues, 254.7 / 235.9 at 512, 1,030 / 971 at 1,024; level only at 260-288.
+- 🔴 **CORRECTION to aed2706 (my own A/B was wrong).** I compared the balance on and off with the SAME new kernel, whose
+  per-tile tests were in both arms. Against the build before it, that kernel was 1.5% SLOWER at the round sizes
+  (ESMFold2's trunk 135.3 -> 137.9 ms at 384 residues, 954 -> 971 at 1,024; Chai-1's 473 -> 478 at 384) - found when
+  Chai-1's trunk read high after the merges. Fixed in the commit with this note: the partial-block path is its own
+  instantiation (`PART`), the whole-block one has R constant and no tests. Interleaved against the old build now: level
+  at 128, 256, 384, 512, 1,024 and for Chai-1; **the balance itself is worth 43.0-45.5 -> 42.1 ms at 212 residues and
+  nothing at 260** (62.2-65.3 old, 62.7-63.0 new) - less than the figures above, which stand only as on/off of one binary.
+  The lesson for all four of us: an A/B by environment switch does not see what the switch's code costs when it is off.
 - So neither fewer rows a block nor more rows a block removes the step: what an SM is short of when it holds a second
   block of this kernel is not yet named. That is the open question for ESMFold2 off the round sizes here.
 - Gates: ef2 18, af2 17, af3 52 and the served arms pass, nothing moved; fp8tri.cu compiles for sm_80, sm_75, sm_90a.
