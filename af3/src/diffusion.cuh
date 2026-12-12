@@ -1355,7 +1355,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       }
       static const int c8env = getenv("AF3_COND8") ? atoi(getenv("AF3_COND8")) : -1;
       static const bool blackwell8 = fp8Tensor() && ccMajor() == 12;
-      const bool on = c8env >= 0 ? c8env != 0 && (fp8TriHopper() || blackwell8) : blackwell8 && af3Own == 1;
+      // (...and on a Hopper card, AlphaFold 3 itself, the same way: a GH200's diffusion 175.1 -> 173.1 ms at 128 tokens, 199.8 ->
+      // 196.7 at 256, 255.9 -> 252.0 at 512, 410.7 -> 402.3 at 1,024; 5CAJ with its alignment over six seeds 0.02-0.04 A from the
+      // exact fold with them and without, pLDDT -0.04)
+      const bool on = c8env >= 0 ? c8env != 0 && (fp8TriHopper() || blackwell8) : (blackwell8 || fp8TriHopper()) && af3Own == 1;
       if (on && !tok && held >= 64 && (Ca & 7) == 0) {
         const int Kp = (Ca + 31) / 32 * 32;
         static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)

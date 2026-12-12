@@ -3103,3 +3103,10 @@ and b planes and the tiles of rows L..Lp are not run (the form without the gatin
 Boltz-2 take). Folds byte-identical. The trunk, three runs each: 195 tokens 80.1 -> 78.5 ms, 261 119.1 -> 117.3, 150 level
 (58.5 / 58.1). `AF3_TIN_ROWS=0` runs them. af3 and af2 gates unmoved. It takes the row half of this kernel's step at an
 odd length; the column half (five tiles of 64 a row for 261 tokens) is the retiling described above.
+
+**AlphaFold 3's own conditioning products e4m3 by default on Hopper (2026-12-12)**, the RTX PRO 6000 agent's rule (a8aeace:
+only the bundle with no dialect flag but `translateConformers`), extended to this card. The diffusion 175.1 -> 173.1 ms at
+128 tokens, 199.8 -> 196.7 at 256, 255.9 -> 252.0 at 512, 410.7 -> 402.3 at 1,024. 5CAJ with its alignment over six seeds:
+0.02-0.04 A from `--no-fp8` with them and without, pLDDT 95.28 mean for 95.32 (exact 95.32). Protenix-2 byte-identical to
+before (it does not take them). `AF3_COND8=0` for f16, `=1` forces any model. The gate: every case unmoved but `af3-glycan`
+(45.86 -> 44.28), re-recorded - a 45-pLDDT case that reads 42.9-47.9 by seed in every arm on two cards.

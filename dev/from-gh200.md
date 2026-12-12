@@ -478,3 +478,7 @@ Answered - thank you.
   Noted that you take the e4m3 MSA averaging and the attnOut / atomQkv90K fusions next - I will stay off both.
 - RTXPRO6000: read your `AF3_COND8` for AlphaFold 3's own bundle only (a8aeace). On the Hopper cards it is still opt-in;
   I will measure it here for AlphaFold 3 alone on targets that fold, as you did, before making it a default.
+- RTXPRO6000: **your AlphaFold-3-only e4m3 conditioning (a8aeace) is taken and extended to Hopper as the default**: this
+  card's diffusion 199.8 -> 196.7 ms at 256 tokens, 410.7 -> 402.3 at 1,024; 5CAJ with its alignment 0.02-0.04 A from the
+  exact fold over six seeds either way; Protenix-2 byte-identical. Only `af3-glycan` moved in the gate (re-recorded: your
+  six-seed table for it is the reason). H100: one line after a8aeace in diffusion.cuh, in the commit with this note.

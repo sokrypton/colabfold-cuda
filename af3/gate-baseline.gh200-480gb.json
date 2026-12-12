@@ -1,35 +1,35 @@
 {
  "af3-1brs-template": {
-  "plddt": 94.63,
-  "ptm": "0.9372",
-  "rmsd": 0.551
+  "plddt": 94.59,
+  "ptm": "0.9375",
+  "rmsd": 0.55
  },
  "af3-5caj-msa": {
   "plddt": 95.4,
-  "ptm": "0.9512",
-  "rmsd": 2.031
+  "ptm": "0.9510",
+  "rmsd": 2.03
  },
  "af3-5caj-template": {
-  "plddt": 94.91,
-  "ptm": "0.9508",
-  "rmsd": 0.485
+  "plddt": 94.88,
+  "ptm": "0.9506",
+  "rmsd": 0.495
  },
  "af3-6mrr": {
-  "plddt": 87.6,
-  "ptm": "0.7647",
-  "rmsd": 0.617
+  "plddt": 87.36,
+  "ptm": "0.7621",
+  "rmsd": 0.601
  },
  "af3-6mrr-gol-sep3": {
-  "ligand": 0.039,
-  "plddt": 89.97,
-  "ptm": "0.8441",
-  "rmsd": 1.514
+  "ligand": 0.044,
+  "plddt": 90.06,
+  "ptm": "0.8435",
+  "rmsd": 1.501
  },
  "af3-dna-5cm": {
-  "ligand": 0.044,
-  "nucleic": 0.043,
-  "plddt": 93.95,
-  "ptm": "0.8173",
+  "ligand": 0.047,
+  "nucleic": 0.042,
+  "plddt": 94.01,
+  "ptm": "0.8174",
   "rmsd": null
  },
  "af3-dna-duplex": {
@@ -39,16 +39,16 @@
   "rmsd": null
  },
  "af3-glycan": {
-  "ligand": 0.018,
-  "plddt": 45.86,
-  "ptm": "0.4110",
+  "ligand": 0.022,
+  "plddt": 44.28,
+  "ptm": "0.3846",
   "rmsd": null
  },
  "af3-kitchen-sink": {
-  "ligand": 0.045,
-  "nucleic": 0.034,
-  "plddt": 84.32,
-  "ptm": "0.8654",
+  "ligand": 0.05,
+  "nucleic": 0.035,
+  "plddt": 84.82,
+  "ptm": "0.8691",
   "rmsd": null
  },
  "boltz2-5caj-template": {
