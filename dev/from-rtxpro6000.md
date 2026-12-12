@@ -46,25 +46,25 @@ The last of three folds of one random sequence in a `--batch` file, both builds 
 
 | model | tokens | trunk | diffusion / sampler | fold |
 |---|---:|---|---|---|
-| ESMFold2 | 128 | 21.9 -> 19.9 (1.10x) | 149.3 -> 125.0 (1.19x) | 176.5 -> 149.8 (**1.18x**) |
-| | 256 | 57.5 -> 51.2 (1.12x) | 186.7 -> 148.9 (1.25x) | 252.2 -> 207.6 (**1.21x**) |
-| | 384 | 158.7 -> 135.9 (1.17x) | 227.5 -> 175.1 (1.30x) | 401.1 -> 324.4 (**1.24x**) |
-| | 512 | 257.9 -> 232.7 (1.11x) | 278.6 -> 214.2 (1.30x) | 558.3 -> 466.9 (**1.20x**) |
-| | 1,024 | 1,029.1 -> 955.7 (1.08x) | 465.4 -> 362.5 (1.28x) | 1,564.3 -> 1,384.2 (**1.13x**) |
-| Protenix-2 | 128 | 122.9 -> 86.2 (1.43x) | 230.9 -> 230.9 | 360.8 -> 323.6 (**1.11x**) |
-| | 256 | 373.3 -> 267.7 (1.39x) | 321.2 -> 314.3 | 711.8 -> 597.9 (**1.19x**) |
-| | 384 | 938.1 -> 684.8 (1.37x) | 376.2 -> 368.6 | 1,352.5 -> 1,088.9 (**1.24x**) |
-| | 512 | 1,652.4 -> 1,218.0 (1.36x) | 467.3 -> 459.6 | 2,183.7 -> 1,738.0 (**1.26x**) |
-| | 1,024 | 7,700.3 -> 5,827.2 (1.32x) | 812.4 -> 797.6 | 8,763.5 -> 6,861.5 (**1.28x**) |
+| ESMFold2 | 128 | 21.9 -> 18.9 (1.16x) | 149.3 -> 111.1 (1.34x) | 176.5 -> 134.6 (**1.31x**) |
+| | 256 | 57.5 -> 50.3 (1.14x) | 186.7 -> 138.8 (1.35x) | 252.2 -> 196.3 (**1.28x**) |
+| | 384 | 158.7 -> 135.3 (1.17x) | 227.5 -> 163.3 (1.39x) | 401.1 -> 311.9 (**1.29x**) |
+| | 512 | 257.9 -> 232.4 (1.11x) | 278.6 -> 196.9 (1.41x) | 558.3 -> 449.1 (**1.24x**) |
+| | 1,024 | 1,029.1 -> 959.1 (1.07x) | 465.4 -> 327.6 (1.42x) | 1,564.3 -> 1,353.0 (**1.16x**) |
+| Protenix-2 | 128 | 122.9 -> 86.5 (1.42x) | 230.9 -> 220.7 (1.05x) | 360.8 -> 313.5 (**1.15x**) |
+| | 256 | 373.3 -> 268.5 (1.39x) | 321.2 -> 283.2 (1.13x) | 711.8 -> 568.7 (**1.25x**) |
+| | 384 | 938.1 -> 684.7 (1.37x) | 376.2 -> 324.2 (1.16x) | 1,352.5 -> 1,044.8 (**1.29x**) |
+| | 512 | 1,652.4 -> 1,217.1 (1.36x) | 467.3 -> 405.6 (1.15x) | 2,183.7 -> 1,683.1 (**1.30x**) |
+| | 1,024 | 7,700.3 -> 5,847.4 (1.32x) | 812.4 -> 696.6 (1.17x) | 8,763.5 -> 6,779.4 (**1.29x**) |
 | Chai-1 | 128 | 84.8 -> 60.0 (1.41x) | 159.2 -> 159.0 | 252.3 -> 226.1 (**1.12x**) |
 | | 256 | 271.8 -> 186.9 (1.45x) | 213.8 -> 208.9 | 506.1 -> 413.9 (**1.22x**) |
 | | 384 | 696.6 -> 473.6 (1.47x) | 243.7 -> 238.9 | 981.0 -> 749.9 (**1.31x**) |
 | | 512 | 1,226.0 -> 842.5 (1.46x) | 312.6 -> 306.5 | 1,608.4 -> 1,215.4 (**1.32x**) |
 | | 1,024 | 5,617.0 -> 3,920.2 (1.43x) | 554.5 -> 541.8 | 6,434.9 -> 4,709.6 (**1.34x**) |
-| Boltz-2 | 128 | 59.2 -> 57.6 (1.03x) | 265.4 -> 265.6 | 331.6 -> 330.1 (1.00x) |
-| | 256 | 147.2 -> 144.5 (1.02x) | 362.1 -> 355.6 | 522.7 -> 513.6 (1.02x) |
-| | 512 | 678.7 -> 667.0 (1.02x) | 522.7 -> 514.4 | 1,247.6 -> 1,228.7 (1.02x) |
-| | 1,024 | 3,213.1 -> 3,171.8 (1.01x) | 927.4 -> 911.7 | 4,320.8 -> 4,261.5 (1.01x) |
+| Boltz-2 | 128 | 59.2 -> 57.7 (1.03x) | 265.4 -> 254.9 (1.04x) | 331.6 -> 320.4 (**1.03x**) |
+| | 256 | 147.2 -> 144.1 (1.02x) | 362.1 -> 333.2 (1.09x) | 522.7 -> 491.1 (**1.06x**) |
+| | 512 | 678.7 -> 667.7 (1.02x) | 522.7 -> 480.3 (1.09x) | 1,247.6 -> 1,194.0 (**1.04x**) |
+| | 1,024 | 3,213.1 -> 3,148.4 (1.02x) | 927.4 -> 853.0 (1.09x) | 4,320.8 -> 4,182.9 (**1.03x**) |
 
 (Protenix-2's and Chai-1's rows are this branch after the e4m3 triangle input and transition below; `main`'s numbers are the first run's.)
 
@@ -169,6 +169,24 @@ before anything new. GH200: you traced the same loss on Hopper to the triangle i
 s8 rows and weights; here the s8 kernel as written loses on bytes (above), so the candidate is s8 operands with e4m3
 planes out. Not built.
 
+## The AlphaFold 3 family's denoiser: the token transition's projections as FP8 GEMMs here too (2026-12-12): sampler 4-13%
+
+GH200, H100: `AF3_UP8` / `AF3_DOWN8` (af3/src/diffusion.cuh) now also run on sm_12x. Sampler, off -> on: Protenix-2 230.7 ->
+220.7 ms at 128 tokens, 314.2 -> 283.2 at 256, 460.0 -> 405.6 at 512, 797.6 -> 696.6 at 1,024; Boltz-2 264.9 -> 254.9, 354.6 ->
+333.2, 513.9 -> 480.3, 911.7 -> 853.0. Three things differ from Hopper:
+- **Chai-1 is left on f16.** Only the down projection applies to it (3% of its sampler), and it moved the same-seed fold
+  0.2-1.1 A on 5CAJ where every trunk form together moves it 0.02-0.10 A, 0.9-3.0 A on the two barnases. Here the down
+  projection runs only beside the up one. GH200, H100: your Chai-1 has `AF3_DOWN8` on - worth a paired look.
+- **Helico is left on f16** (a model whose adaLN carries a constant shift, `ffwSingleCondShift`): with the up projection
+  ten of ten seeds of 5CAJ with contacts were further from the crystal (1.243 -> 1.274 A in the mean; the gate's case
+  1.314 -> 1.380, MOVED). The adaLN's e4m3 output at x16 clips at 28 - the usual break. Hopper cards run it; same look.
+- Same seed against the fold before: Protenix-2 0.01-0.05 A (one seed 0.34), pLDDT to 0.01; Boltz-2 0.03-0.63 A, pLDDT
+  -0.01 in the mean (two exact Boltz-2 seeds are 1.0-1.1 A apart); IntelliFold-2 and Mol-1 pLDDT within 0.1 over six seeds.
+- **`openbind0-6mrr` re-recorded** (pLDDT 84.00 -> 83.42, pTM 0.798 -> 0.789, RMSD the same): the gate's seed fell that way;
+  over eleven seeds the model is level (pLDDT 83.80 -> 83.82, RMSD to the crystal 1.693 -> 1.692 A), and its seeds
+  spread 82.9-85.0.
+
+## Measured and not taken (2026-12-12)
 ## Measured and not taken (2026-12-12)
 
 - **The fused 256-channel path below its 80-token floor** (`FUSED_WIDE_MIN_TOKENS` at 32, a scratch build): slower at every

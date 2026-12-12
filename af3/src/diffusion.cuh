@@ -1546,8 +1546,14 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     // bytes of its own, the weight e4m3. Emulated: 5CAJ 0.01 A from the exact fold at the same seed, dev/af3.md)
     bool up8 = false;
     if constexpr (std::is_same_v<T, half>) {
-      static const bool on = fp8TriHopper() && !(getenv("AF3_UP8") && !atoi(getenv("AF3_UP8")));
-      if (on && !tok && !noResidual && C == 768 && krows >= 64 && (ldr % 4) == 0 && (ldn % 4) == 0) {
+      // (and a Blackwell RTX card's, where cuBLASLt's FP8 GEMM is the sm_89 kernel against f16's sm_80 one: on an RTX PRO 6000
+      // the sampler 514 -> 480 ms for Boltz-2 at 512 tokens and 460 -> 406 for Protenix-2 with the down projection below)
+      static const bool blackwell = fp8Tensor() && ccMajor() == 12;
+      static const bool on = (fp8TriHopper() || blackwell) && !(getenv("AF3_UP8") && !atoi(getenv("AF3_UP8")));
+      // (not there for a model whose adaLN has a constant shift - Helico: with it ten of ten seeds of 5CAJ with contacts were
+      // further from the crystal, 1.243 -> 1.274 A in the mean; Hopper cards keep what their gates were recorded with)
+      const bool shifted = blackwell && hasW(B + ".ffwSingleCondShift");
+      if (on && !shifted && !tok && !noResidual && C == 768 && krows >= 64 && (ldr % 4) == 0 && (ldn % 4) == 0) {
         const int N = up ? 3 * I : 2 * I;
         static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
         static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
@@ -1581,8 +1587,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       // cuBLASLt's FP8 GEMM is ~1 us a call ahead of the f16 one at these shapes)
       bool down8 = false;
       if constexpr (std::is_same_v<T, half>) {
-        static const bool on = fp8TriHopper() && !(getenv("AF3_DOWN8") && !atoi(getenv("AF3_DOWN8")));
-        if (on && !tok && I == 1536 && krows >= 64) {      // (the padded rows past krows: bytes nobody reads the products of)
+        // (a Blackwell RTX card: only beside the up projection - which leaves Chai-1 on f16, whose folds it moved 0.2-1.1 A
+        // on 5CAJ at the same seed for 3% of its sampler; Protenix-2's move 0.01-0.05 A)
+        static const bool blackwell = fp8Tensor() && ccMajor() == 12;
+        static const bool on = (fp8TriHopper() || blackwell) && !(getenv("AF3_DOWN8") && !atoi(getenv("AF3_DOWN8")));
+        if (on && (up8 || !blackwell) && !tok && I == 1536 && krows >= 64) {      // (the padded rows past krows: bytes nobody reads the products of)
           static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
           static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
           (void)hook;
