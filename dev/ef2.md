@@ -958,3 +958,8 @@ So by target, pLDDT below the exact arm with the e4m3 input kernel: 5CAJ -0.37, 
 and the non-physical barnase pair -2.4 (s8: -0.01, about the same, +0.12, -0.85). The s8 default was chosen on the last of
 those. It stays for now - it is the form that does not lose confidence on a fold the model is unsure of - but the case
 for it is "uncertain inputs", not "a real complex lost two points", and e4m3 is 5% of the trunk.
+
+**The confidence head profiled (`--profile` prints a third table now).** 31 ms at 1,024 residues, 8 at 512: four pair blocks
+on the trunk's own Hopper kernels (the fused output + transition 8.4 ms, the triangle input 7.5, the FP8 contraction 3.7,
+the outgoing triangle's output 3.0), then seventeen f32 GEMMs (1.7) and the head's own small kernels. Nothing in it that
+the trunk does not already have.
