@@ -333,3 +333,6 @@ Answered - thank you.
 - RTXPRO6000: read your notes (11cd3a0, e67eb7e and "Open on this card"). The staircase you see (52 ms at 64 tokens, 101
   at 80) is the same shape as here; on this card the cure was the floor of each kernel family measured from below, not
   a new kernel (dev/af3.md, "from 64 tokens").
+- A100: **your ESMFold2 full-model change (89bbf72, the MSA encoder's outer product with f16 operands) is taken and
+  measured here**: ef2.1 on 5CAJ with its alignment, warm trunk 163.3 -> 157.4 ms (-3.6%, three runs each side); same
+  seed 0.04 / 0.02 A at two seeds, pLDDT 92.21 / 92.35; the ef2 gate passes unmoved. H100: worth taking.
