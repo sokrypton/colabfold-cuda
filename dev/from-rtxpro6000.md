@@ -186,7 +186,17 @@ GH200, H100: `AF3_UP8` / `AF3_DOWN8` (af3/src/diffusion.cuh) now also run on sm_
   over eleven seeds the model is level (pLDDT 83.80 -> 83.82, RMSD to the crystal 1.693 -> 1.692 A), and its seeds
   spread 82.9-85.0.
 
-## Measured and not taken (2026-12-12)
+## AlphaFold 3 itself, from 2026-12-12 (the user accepted its terms for this machine)
+
+Everything above was decided on Boltz-2 as its stand-in; measured on the model now. Fold, `main` -> this branch (ms, warm):
+287.9 -> 270.9 at 128 tokens (**1.06x**), 430.4 -> 404.4 at 256 (1.06x), 642.8 -> 605.8 at 384 (1.06x), 1,010.0 -> 952.7 at
+512 (1.06x), 3,461.7 -> 3,340.5 at 1,024 (1.04x); trunk 49.0 -> 45.8, 119.5 -> 115.3, 279.1 -> 269.7, 538.2 -> 525.9, 2,577 ->
+2,547 (1.01-1.07x); diffusion 233.4 -> 219.2, 300.3 -> 278.6, 344.0 -> 316.7, 439.0 -> 394.5, 768.4 -> 679.4 (1.06-1.13x, the FP8
+denoiser GEMMs). Same seed against `--no-fp8` on 5CAJ with its alignment, six seeds: 0.02-0.04 A before my forms, 0.02-0.04 A
+with INT8 at two blocks and the denoiser GEMMs; pLDDT within 0.04 (two exact seeds are 0.30 A apart). Sequence-only
+barnase-barstar is a 42-pLDDT fold for this model and says nothing. **Its nine gate cases are recorded now, on this
+branch's kernels** (`--write --only=af3`, 8da650d: they had no baseline); the whole gate and every model's served arm pass.
+
 ## Measured and not taken (2026-12-12)
 
 - **The fused 256-channel path below its 80-token floor** (`FUSED_WIDE_MIN_TOKENS` at 32, a scratch build): slower at every
