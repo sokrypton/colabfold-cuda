@@ -2282,18 +2282,26 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       gatherTransposedK<<<blocks(prs * C * sizeof(T) / 16), 256, 0, STREAM>>>(norm, g, n, C, r0, rows, sizeof(T));
       act = g;
     }
-    bool made = false;
+    bool made = false, g256K8 = false;
     if constexpr (std::is_same_v<T, half>) {
       if (g256) {                // (the first chunk's launch makes every pair's bias; the window is the chunk's rows)
+        static const bool g256Q8On = !(getenv("AF3_G256_Q8") && !atoi(getenv("AF3_G256_Q8")));
+        g256K8 = g256Q8On && (D == 32 || D == 64) && MASK_ALL_ONES && !flashRegStaged() && !FLASH_QHI && fl90::use(n, rows);
+        fl90::GATE_OUT = fl90::GateOut{};
+        if (g256K8) { fl90::GATE_OUT.qs = scale * LOG2E; fl90::GATE_OUT.k8 = true; fl90::GATE_OUT.q8 = true; }
         const bool first = r0 == 0;
         const std::string bp = pre + ".pairBiasProjection";
         const std::string wbn = heads == 16 ? bp : concatColumns(bp + "~pad16", C, {{bp, heads, false}, {"", 16 - heads, false}});
         made = tri90::gridIn256(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg), 4 * Wd, gateBias, qkvgOut, n,
                                 first ? 0 : r0 * n, first ? pairs : prs, tr, Wh(wbn), first ? bias : nullptr, heads, stride,
-                                tr && swapBias, first ? prs : SIZE_MAX);
+                                tr && swapBias, first ? prs : SIZE_MAX, g256K8 ? (scale * LOG2E) : 0.f);
         if (!made) { fprintf(stderr, "grid attention: gin256 refused a chunk it had taken\n"); lfExit(1); }
       }
     }
+    auto endG256K8 = [&]() {
+      if (g256K8 && !fl90::GATE_OUT.att) { fprintf(stderr, "grid attention: gin256 wrote K8/Q8 but flash90 did not consume it\n"); lfExit(1); }
+      if (g256K8) fl90::GATE_OUT = fl90::GateOut{};
+    };
     if (!made) {
       if (i8In) {
         if constexpr (std::is_same_v<T, half>)
@@ -2315,6 +2323,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         using B16 = __nv_bfloat16;
         B16* g16 = scratch<B16>("grid.gathered", prs * Wd);
         if (flashGrid2RDirect<B16>(qkvgOut, bias, stride, m, g16, n, heads, D, rows, scale, trOut)) {
+          endG256K8();
           linear<B16, B16>(g16, reinterpret_cast<B16*>(pairRow(into(pair), r0 * n, C)), prs, Wd, C, pre + ".outputProjection", false, 1.f);
           continue;
         }
@@ -2322,6 +2331,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       if (!PAIR16 && !outBias && trOut) {
         half* gh = scratch<half>("grid.gathered", prs * Wd);
         if (flashGrid2RDirect<half>(qkvgOut, bias, stride, m, gh, n, heads, D, rows, scale, true)) {
+          endG256K8();
           linear<half, float>(gh, into(pair), prs, Wd, C, pre + ".outputProjection", false, 1.f);
           continue;
         }
@@ -2330,6 +2340,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     T* gathered = scratch<T>("grid.gathered", prs * Wd);
     flashGrid<T>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D,
                  r0, rows, tr, scale);       // (no mask when every token is real: the unmasked kernel)
+    endG256K8();
     if (!tr && !outBias) {
       linearIntoPairRows<T>(gathered, into(pair), r0 * n, prs, Wd, C, pre + ".outputProjection");
       continue;

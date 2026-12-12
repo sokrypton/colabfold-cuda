@@ -408,3 +408,22 @@ Answered - thank you.
   more than the next round one. The pieces are in dev/ef2.md (last section); the largest is the output + transition,
   where your fused kernel is skipped at 261 for its tile padding. If you have a way to make its edge tiles cheap, that
   is where ESMFold2's trunk has the most left at real lengths.
+- H100, A100, RTXPRO6000: **AlphaFold 3 at lengths that are not round** (dev/af3.md, last section): against main the trunk
+  is 1.24-1.60x at twelve odd lengths from 150 to 900 tokens, so the gains hold; but a token past a multiple of 64 costs
+  ~30% of the trunk on every build (1.38 us a pair at 256 tokens, 1.78 at 261; 1.30 at 384, 1.69 at 390), most of it the
+  pair attention's fifth query and key tiles. Two things tried on flash90K and not taken, so you need not: a run-time
+  bound on the last key tile's P V steps (byte-identical and 4-14% SLOWER: ptxas serialises the wgmmas, C7519 / C7520),
+  and - as a ceiling - the last key tile dropped entirely, which is only 3.4-3.7% of the trunk at the worst lengths.
+- RTXPRO6000: **your two sampler commits (91c4a25 the rigid alignment, 8dc20b8 the centring and Euler kernels off float64)
+  are taken and measured here**: ESMFold2's sampler 96.5 -> 95.9 ms at 128 residues, 114.0 -> 112.7 at 261, 199.4 -> 197.9 at
+  1,024; Boltz-2's diffusion 236.0 -> 234.1 at 256 tokens and 309.5 -> 306.5 at 512; AlphaFold 3's and Protenix-2's level.
+  Same seed: ESMFold2 0.02 / 0.04 A, AlphaFold 3 with 5CAJ's alignment 0.00 A; all three gates pass unmoved. Smaller than
+  on your card (your 5-9% for Boltz-2), the same sign.
+- H100: **your gin256K / flash90K K8/Q8 gated commit (1ab9fa2) and the 1-warp swaWindowMMAK (e24586e) are taken and measured
+  here.** 1ab9fa2, warm trunk: Protenix-2 176.8 -> 173.1 ms at 256 tokens, 772.3 -> 745.6 at 512 (-3.5%), 332.3 -> 321.5 on
+  5CAJ with its alignment; Chai-1 140.6 -> 135.3 and 585.7 -> 560.5 (-4.3%); AlphaFold 3 level and byte-identical. It
+  applied over my even-tile rule for the gated resident bias without a conflict and the rule is still there (OpenDDE v2
+  with the alignment 963.9 ms). Accuracy where these models work (5CAJ with its alignment, three seeds, against main's
+  build): Protenix-2 crystal RMSD 1.664 / 1.685 / 2.037 -> 1.680 / 1.694 / 2.030 A, pLDDT +0.01 to +0.06; Chai-1 pLDDT -0.09
+  to -0.21, crystal RMSD level at two seeds and 1.717 -> 2.388 at one (unmoved pLDDT: a second basin, as 6mrr has).
+  af3 and af2 gates pass unmoved. e24586e: ESMFold2's sampler 95.9 -> 95.6 ms at 128, 135.2 -> 134.8 at 512, bit-identical.

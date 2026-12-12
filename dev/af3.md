@@ -3185,3 +3185,8 @@ steps for 16-key groups beyond the sequence add nothing: at 261 tokens three of 
 80.4 us a call: a loop bound known only at run time between wgmma products makes ptxas inject a warpgroup arrive and
 serialise them (C7519 / C7520). The tail wants its own compile-time kernel variant (a narrower N for the last tile), not a
 branch in this one. Open.
+- **And its ceiling, before anyone builds the variant**: with the last key tile dropped altogether (a timing-only build,
+  wrong answers) flash90K is 70.4 -> 60.9 us a call at 261 tokens and 207.2 -> 184.4 at 390: 4.1 and 9.6 ms a fold, 3.4% and
+  3.7% of the trunk at the two worst lengths, less everywhere else (at 300 the tail is 44 keys of 64). A narrow-tail
+  variant would get perhaps three quarters of that, in four template variants of four kernels. Not built: the query
+  tiles' padding (five tiles of 64 for 261 queries), which no tail trick removes, is the larger half of the step.

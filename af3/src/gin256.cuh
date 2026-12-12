@@ -20,7 +20,9 @@ static_assert(Q_SMEM <= 232448, "gin256 shared memory");
 struct QParams {
   CUtensorMap tm_w;          // Wq K-major e4m3 [NQ + 64 (n)][CZ (k)], the bias heads' 16 rows after NQ: box {128, 64, 1}, 128B swizzle
   float inv;                 // 1 / (16 x Wq's scale)
+  float invQ, invK;          // K8Q8: inv * (scale * LOG2E / 4) for Q, inv * 4 for K
   CUtensorMap tm_o;          // out f16 [window rows][NQ]: box {64, 64, 1}, 128B swizzle (the staged blocks)
+  CUtensorMap tm_o8;         // K8Q8: out bytes [window rows][2 * NQ]: box {64, 64, 1}, 64B swizzle (Q and K e4m3 blocks)
   const __nv_bfloat16* pair; const float* gamma; const float* beta; const float* qb; half* bias;
   size_t q0, rows, wRows;
   int n, heads, stride, tiles, nblk, gate0; bool tr, swap;
@@ -52,7 +54,7 @@ T90_DEVI void chainSS8Z(float (&acc)[32], uint64_t da, uint64_t db) {
 }
 #endif
 
-template <int NB>
+template <int NB, bool K8Q8 = false>
 __global__ void __launch_bounds__(NTHR, 1) gin256K(const __grid_constant__ QParams p) {
 #if LF_TRI90
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -71,6 +73,7 @@ __global__ void __launch_bounds__(NTHR, 1) gin256K(const __grid_constant__ QPara
     for (int s = 0; s < Q_NSLOT; ++s) { mbar_init(wFull + s, 1); mbar_init(wEmpty + s, 4 * NCWG); }
     fence_barrier_init();
     prefetch_map(&p.tm_w); prefetch_map(&p.tm_o);
+    if constexpr (K8Q8) prefetch_map(&p.tm_o8);
   }
   __syncthreads();
   if (wg == 0) {                                          // ---- producer: the bias weight once, then a block a slot for every tile in the window
@@ -181,6 +184,29 @@ __global__ void __launch_bounds__(NTHR, 1) gin256K(const __grid_constant__ QPara
         // waited for the store just before it to read its buffer, and that wait was most of the kernel outside its products)
         uint8_t* sbuf = sStage + cw * 24576 + (eb % 3) * 8192;
         ++eb;
+        if constexpr (K8Q8) {
+          if (b < NB / 2) {
+            // Q (b < NB/4) and K (NB/4 <= b < NB/2) as e4m3 bytes: 64 rows x 64 bytes under SWIZZLE_64B -> 4 KB TMA store
+            const bool isK = (b >= NB / 4);
+            const float sc = isK ? p.invK : p.invQ;
+            const int rl = 16 * wiw + g;
+            const uint32_t sw = ((uint32_t)rl >> 1) & 3u;
+#pragma unroll
+            for (int c = 0; c < 8; ++c) {
+              const uint32_t off = ((((uint32_t)(c >> 1)) ^ sw) << 4) + ((uint32_t)(c & 1) << 3) + 2u * q;
+              const uint16_t eA = (uint16_t)cvt_e4x2_q(acc[4 * c] * sc, acc[4 * c + 1] * sc);
+              const uint16_t eB = (uint16_t)cvt_e4x2_q(acc[4 * c + 2] * sc, acc[4 * c + 3] * sc);
+              *reinterpret_cast<uint16_t*>(sbuf + (uint32_t)rl * 64u + off) = eA;
+              *reinterpret_cast<uint16_t*>(sbuf + (uint32_t)(rl + 8) * 64u + off) = eB;
+            }
+            fence_proxy_async();
+            if (elect) asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
+            named_bar_sync(bar, 128);
+            const int col8 = isK ? (NB * 32 + 64 * (b - NB / 4)) : (64 * b);
+            if (elect) { tma_store_3d(&p.tm_o8, sbuf, col8, (int)wg0, 0); tma_commit(); }
+            return;
+          }
+        }
         const uint32_t sb_u = smem_u32(sbuf);
         const bool gate = p.qb && 64 * b >= p.gate0;
         uint32_t hA[8], hB[8];
@@ -263,7 +289,8 @@ inline bool gridIn256Use(int NQ, size_t rows, int heads) {
   return on && PAIR16 && (NQ == 512 || NQ == 1024) && rows >= (size_t)h90Min() * h90Min() && heads <= Q_HEADS && !(rows >> 32);
 }
 inline bool gridIn256(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, int NQ, const float* gateBias, half* out,
-                      int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride, bool swap, size_t whi) {
+                      int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride, bool swap, size_t whi,
+                      float qScaleLog2e = 0.f) {
   if ((NQ != 512 && NQ != 1024) || (q0 + rows) >> 32) return false;   // (gridIn256Use says whether the card and the build have it)
   static std::map<const half*, std::pair<uint8_t*, float>> packed8;       // (by the weight, as ptc::kMajor's: forgotten with it)
   static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
@@ -284,19 +311,33 @@ inline bool gridIn256(const float* pair, const float* lnScale, const float* lnOf
   QParams p;
   p.tm_w = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w8.first, {(uint64_t)CZ, (uint64_t)NQ + 64, 1}, {(uint64_t)CZ, (uint64_t)(NQ + 64) * CZ}, {128, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.inv = 1.f / (16.f * w8.second);
+  const bool k8q8 = qScaleLog2e > 0.f;
+  p.invQ = p.inv * (qScaleLog2e * 0.25f);
+  p.invK = p.inv * 4.f;
   const size_t wRows = whi < rows ? whi : rows;
   p.tm_o = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, {(uint64_t)NQ, wRows, 1}, {(uint64_t)NQ * 2, wRows * NQ * 2}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  if (k8q8) p.tm_o8 = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, out, {(uint64_t)NQ * 2, wRows, 1}, {(uint64_t)NQ * 2, wRows * NQ * 2}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_64B);
   p.pair = reinterpret_cast<const __nv_bfloat16*>(pair); p.gamma = lnScale; p.beta = lnOffset; p.qb = gateBias; p.bias = bias;
   p.q0 = q0; p.rows = rows; p.wRows = wRows;
   p.n = n; p.heads = heads; p.stride = stride; p.tr = tr; p.swap = swap; p.nblk = NQ / 64; p.gate0 = 3 * (NQ / 4);
   p.tiles = (int)((rows + T_BM - 1) / T_BM);
-  static bool attr8 = false, attr16 = false;
+  static bool attr8 = false, attr16 = false, attr8q = false, attr16q = false;
   if (p.nblk == 8) {
-    if (!attr8) { smemAttrNamed(gin256K<8>, (size_t)Q_SMEM, "tri90::gin256K<8>"); attr8 = true; }
-    gin256K<8><<<(unsigned)std::min(p.tiles, smCount()), NTHR, Q_SMEM, STREAM>>>(p);
+    if (k8q8) {
+      if (!attr8q) { smemAttrNamed((gin256K<8, true>), (size_t)Q_SMEM, "tri90::gin256K<8,1>"); attr8q = true; }
+      gin256K<8, true><<<(unsigned)std::min(p.tiles, smCount()), NTHR, Q_SMEM, STREAM>>>(p);
+    } else {
+      if (!attr8) { smemAttrNamed((gin256K<8, false>), (size_t)Q_SMEM, "tri90::gin256K<8>"); attr8 = true; }
+      gin256K<8, false><<<(unsigned)std::min(p.tiles, smCount()), NTHR, Q_SMEM, STREAM>>>(p);
+    }
   } else {
-    if (!attr16) { smemAttrNamed(gin256K<16>, (size_t)Q_SMEM, "tri90::gin256K<16>"); attr16 = true; }
-    gin256K<16><<<(unsigned)std::min(p.tiles, smCount()), NTHR, Q_SMEM, STREAM>>>(p);
+    if (k8q8) {
+      if (!attr16q) { smemAttrNamed((gin256K<16, true>), (size_t)Q_SMEM, "tri90::gin256K<16,1>"); attr16q = true; }
+      gin256K<16, true><<<(unsigned)std::min(p.tiles, smCount()), NTHR, Q_SMEM, STREAM>>>(p);
+    } else {
+      if (!attr16) { smemAttrNamed((gin256K<16, false>), (size_t)Q_SMEM, "tri90::gin256K<16>"); attr16 = true; }
+      gin256K<16, false><<<(unsigned)std::min(p.tiles, smCount()), NTHR, Q_SMEM, STREAM>>>(p);
+    }
   }
   return true;
 }
