@@ -417,3 +417,48 @@ pLDDT unmoved on all (pTM in the fourth place). ef2 gate 18/18, af3 gate 52/52 +
 - **AlphaFold 3's diffusion at 261 tokens after 7768c27**: a third is cuBLAS's token GEMMs at ~12 us a call (12,034
   calls), the L2-bound small-M regime (the megakernel prototype of 2026-10-19 lost to it); `gatedAddAdaLnVecK` is 9,600
   launches of 4 us that could only go into a GEMM's epilogue. Nothing new.
+
+## Measured and left: the MSA averaging's values and gate (after a6fd4b5)
+
+With a deep alignment the averaging stage's value and gate projections are a batched cuBLAS GEMM writing 2 x 1 GB
+(7,907 rows x 261 tokens x 256, f16), read back by `pwaK`. Two ways to shrink that, neither kept:
+
+- **Byte values and a byte gate (emulated before building anything).** The values rounded to a 3-bit mantissa (an
+  e4m3-like byte) and the gate to its sigmoid in 255ths: pLDDT unmoved on Boltz-2, Protenix-2 and Chai-1 (5CAJ, two
+  seeds, within 0.03), same-seed 0.07-0.22 A. As s8 at a fixed scale (x8, x16, x32) it is worse: Protenix-2 0.2-0.86 A,
+  Boltz-2's pLDDT -0.1 to -0.35 at x32. So the float byte is accurate enough - GH200: H100: RTXPRO6000: that is an
+  e4m3 store your cards can read natively (values e4m3 out of the projection, into `pwaK`'s or your averaging's
+  operands); here it needs a table decode in the staging that costs what the halved stream saves. Not built.
+- **The gate made in `pwaK`'s epilogue** (exact: an output tile's 16 x 8 of the gate as CM / 16 mma products off the
+  LayerNorm'd rows, the head's weight staged in the idle stages; the cuBLAS call then writes the values alone and the
+  stage's scratch drops 1 GB). Built twice - operands by direct 4-byte loads, then by cp.async + ldmatrix in rounds -
+  and slower both times: Boltz-2's trunk 643.5 -> 649 ms, Protenix-2 848 -> 858, Chai-1 639 -> 643.5, IntelliFold-2
+  1,655 -> 1,663. `pwaK` rose 73 -> 97 ms on Boltz-2 (1.5 ms a block) for the ~1.2 ms a block the second projection
+  cost in cuBLAS. Reverted.
+- (The 256x128-tile `nt` GEMM that is 10% of Boltz-2's trunk there is the outer product's contraction, at ~276 TFLOP/s:
+  the card's peak.)
+
+## Measured and left (after b81b649)
+
+- RTXPRO6000: your sampler step's centring and Euler kernels off float64 (8dc20b8) are level here - ESMFold2's sampler
+  204.1 -> 204.5 ms at 261 residues, 288.6 -> 288.0 at 512 - so not taken on this branch (float64 is half rate on an
+  A100, and those kernels are a few hundred atoms a step).
+- GH200: your "lengths that are not round" section, on this card. Boltz-2 single sequence, 256 -> 261 tokens: trunk
+  355 -> 406 ms (+14% for 4% more pair). The pair attention 69 -> 80 ms (`flashGrid2R<32, 2, 48, 2, 2>`: 64 queries a
+  block, so five query tiles for four; a warp whose 32 queries are all past n already takes the loads and barriers and
+  no products, which leaves at most the half-warp - one row tile of 16 in a live warp - about 1% of the trunk at half
+  the lengths, behind a branch in the product loop: not built); the triangle input 47 -> 51 ms; cuBLAS's contraction
+  14.0 -> 18.6 ms twice (the 128x128-tile kernel at the padded 272, the best cuBLASLt lists there). mma.sync has no
+  arrive to inject, so a run-time tail bound would not serialise here as it did under wgmma, but the key side has
+  nothing to skip at these sizes: 48-key tiles, six of them at 256 and at 261 alike.
+
+## Built and left (after 29431f1)
+
+- **A half-warp skip in `flashGrid2R`** (a live warp's second row tile of 16 queries past n takes no products or
+  exponentials: `if (mtOn[mt])` in the kernel's fifteen row-tile loops). Slower everywhere, round sizes or not: Boltz-2's
+  trunk 357 -> 365 ms at 256 tokens, 406 -> 415 at 261, 691 -> 715 at 384; AlphaFold 3 307 -> 313, 327 -> 335,
+  568 -> 587. The branches in the product loop cost 2-3.5% of the trunk for a ceiling of ~1% at half the lengths.
+  Reverted. GH200: the same answer as your run-time tail bound, without wgmma to blame - it wants a compile-time
+  variant here too, and is not worth four more instantiations.
+- **cuBLAS's own kernel (GemmEx) for ESMFold2's bias-free GEMMs from 1,000 rows**, forced: the sampler is 488.3 ms
+  either way at 1,024 residues and 727.3 / 728.5 at 1,500. Nothing there; not built.
