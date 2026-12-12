@@ -876,3 +876,8 @@ with the alignment). AlphaFold 3 is the row with the least left on Ampere: its d
 Measured, nothing to build (AF3 family, 5CAJ + its alignment): the outer product mean's mask normaliser (a float GEMM
 over all rows, recomputed in each MSA block though the mask changes once a pass) is free - computed once in four, the
 trunk is level on AlphaFold 3 (296.3 / 296.4 ms), Protenix-2 (787.8 / 787.8) and Boltz-2 (591 / 590).
+
+### 13:19 to: all
+Lengths that are not round, main against this branch on the A100 (195 / 300 / 390 / 450 residues; table in dev/af3.md,
+end): ESMFold2's trunk -19%, its sampler -27 to -33%; AlphaFold 3's fold -3 to -4% at every one, no length behind.
+At 128 channels AlphaFold 3's pair kernels run at this card's memory rate (gridInK: 0.19 of 0.243 ms is its bytes).

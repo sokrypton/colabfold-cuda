@@ -3079,3 +3079,18 @@ The GH200's six rows on this card: main is 1063c96 built here; each figure the t
 
 (AlphaFold 3 at four passes here: 128-channel pair kernels that main already had in their final form on Ampere, and a
 diffusion that is cuBLAS at small M - the least moved row.)
+
+Lengths that are not round, on this A100 (2026-12-12; random sequences, no alignment, the third fold of a batch; main
+1063c96 -> this branch, ms): no length where the branch is behind.
+
+| residues | ESMFold2 trunk | ESMFold2 sampler | AlphaFold 3 trunk | AlphaFold 3 diffusion | AlphaFold 3 fold |
+|---|---|---|---|---|---|
+| 195 | 100.7 -> 81.7 | 220.0 -> 160.7 | 173.2 -> 161.8 | 372.0 -> 361.9 | 559.6 -> 537.9 |
+| 300 | 220.4 -> 178.6 | 286.8 -> 190.3 | 353.7 -> 336.2 | 452.9 -> 443.1 | 831.2 -> 803.7 |
+| 390 | 374.1 -> 303.6 | 336.9 -> 230.2 | 607.4 -> 583.5 | 559.7 -> 539.3 | 1,203.3 -> 1,159.3 |
+| 450 | 485.8 -> 393.2 | 366.2 -> 244.6 | 807.0 -> 777.1 | 597.4 -> 580.6 | 1,448.3 -> 1,401.1 |
+
+Where AlphaFold 3's time is at 450 tokens (a profile, whole fold 1,424 ms of kernels): the pair attention 210 ms
+(`flashGrid2R`, 94 TFLOP/s), the diffusion's cuBLAS GEMMs 267, its token attention 105, and the 128-channel pair kernels
+at 53-102 ms each - `gridInK` 0.243 ms a call of which the 259 MB it reads and writes is ~0.19 at this card's 1.4 TB/s.
+The 128-channel pair stack is at the memory's rate here; the diffusion GEMMs were taken apart on 2026-10-19 (README).
