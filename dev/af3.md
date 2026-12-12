@@ -3276,3 +3276,26 @@ A from the short path without it, pLDDT to 0.06 (Protenix-2 94.86 / 94.64, Chai-
 | Chai-1 | 511.4 / 176.7 / 706.2 | 253.6 / 134.5 / 403.4 | 1.75x |
 | ESMFold2 (ef2-fast, sequence alone, 261 residues) | 233.5 (stages summed) | 152.4 | 1.53x |
 | ESMFold2 (ef2.1 with the alignment) | 393.6 | 267.4 | 1.47x |
+
+## The denoiser's token transition: the widening and its SwiGLU in one kernel (tokup90.cuh, 2026-12-12)
+
+A token block of every diffusion step was seven launches; three of them were the adaptive LayerNorm writing e4m3
+(`gatedAddAdaLnVecK`), cuBLASLt's FP8 768 -> 3,072 GEMM and `swigluK`. `tokup90::tokUp90K` is the last two: a block of it is
+one (64-row tile, 64-pair column chunk) - the tile's rows (48 KB) and the chunk's 128 weight rows (96 KB) whole in shared
+memory by TMA, 24 `m64n128k32` e4m3 products, and since a thread's accumulators hold both members of a pair the SwiGLU is
+done in registers and written e4m3 at x4 for the FP8 down projection. Same operands as the path it replaces.
+
+- Standalone at 261 rows: LayerNorm 3.06 us, GEMM 5.35, SwiGLU 2.17; the fused widening + SwiGLU 5.9 (120 blocks, an SM each).
+- **With the LayerNorm inside as well it is 22 us**, 17 of them the prologue: each of a tile's 24 blocks reads the tile's rows
+  of five arrays (590 KB a block, 70 MB a call for 3 MB of data). Not that. And at 512 rows (192 blocks, two waves) the fused
+  form is 9.7 us against 8.2, so it runs only where tiles x 24 <= the card's SMs: to 320 rows here.
+- The fold, 5CAJ with its alignment (off / on, `AF3_TOKUP90`): AlphaFold 3's diffusion 209.2 -> 203.8 ms (the fold 347.5 ->
+  341.8, -1.6%), Protenix-2's 227.4 -> 220.2 (555.2 -> 548.2). Boltz-2 (its transition reads the block's input) and Chai-1
+  (not on the FP8 widening) do not take it and are level.
+- Accuracy: 5CAJ at two seeds 0.02 A (AlphaFold 3) and 0.03-0.06 A (Protenix-2) from before, pLDDT to 0.02. Ligand bonds over
+  eight seeds of 6MRR + GOL + SEP3 (83 tokens, where it runs): 0.0472 -> 0.0437 A, pLDDT 89.11 -> 89.07. (The kitchen-sink
+  job is past 320 tokens and does not take it: its audit is identical to three places, as it must be.)
+- Gates: af3 re-recorded - openbind0-6mrr moved 1.774 -> 1.711 A at pLDDT 83.51 and af3-glycan (pLDDT 44-46, not a case that
+  folds) 44.28 -> 46.54; every other case inside its tolerance. af2 unmoved. sm_80 and sm_75 compile.
+- Left: the same for ESMFold2's token blocks (the same 768 -> 3,072 shape, `swigluRowsHK`), and wider cards (more SMs) get
+  it to more rows.

@@ -4,6 +4,7 @@
 #pragma once
 #include "atom.cuh"
 #include "sharded.cuh"
+#include "tokup90.cuh"    // (Hopper: the token transition's widening and SwiGLU in one kernel)
 
 constexpr float SIGMA_DATA = 16.f;
 
@@ -1578,7 +1579,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     bool up; std::string w1 = upGatedTransition1(B, C, I, up);
     // (a Hopper card's FP8 forms: the up projection an e4m3 GEMM too - the adaptive LayerNorm writes its output e4m3 at x16 into
     // bytes of its own, the weight e4m3. Emulated: 5CAJ 0.01 A from the exact fold at the same seed, dev/af3.md)
-    bool up8 = false;
+    bool up8 = false, upFused = false;
     if constexpr (std::is_same_v<T, half>) {
       static const bool on = fp8TriHopper() && !(getenv("AF3_UP8") && !atoi(getenv("AF3_UP8")));
       if (on && !tok && !noResidual && C == 768 && krows >= 64 && (ldr % 4) == 0 && (ldn % 4) == 0) {
@@ -1601,6 +1602,13 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         ADALN_E8 = 16.f;
         gatedAddAdaLn<T>(act, att, z, ldr, g + 2 * C, g + 3 * C, ldn, reinterpret_cast<T*>(tn8), krows, C, n, false);
         ADALN_E8 = 0.f;
+        // (...and where every block of it gets an SM, the widening and its SwiGLU one kernel - tokup90.cuh - writing the gated
+        // activation e4m3 at x4 as the FP8 down projection below wants it)
+        static const bool down8on = !(getenv("AF3_DOWN8") && !atoi(getenv("AF3_DOWN8")));
+        if (!up && I == 1536 && down8on && tokup90::use((size_t)krows)) {   // (grows is krows padded to 16: the same rows)
+          tokup90::run(tn8, prows, w8.first, w8.second, reinterpret_cast<uint8_t*>(gated), (size_t)krows, 16.f, 4.f);
+          upFused = true;
+        } else
         fp8GemmTN(N, (int)grows, C, 1.f / (16.f * w8.second), w8.first, C, 0, tn8, C, 0, wide, N, 0, 1, CUDA_R_16F);
         up8 = true;
       }
@@ -1631,14 +1639,17 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             w8.first = tri90_wpool8(e);
             tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
           }
-          SWIGLU_E8 = 4.f;
-          swiglu<T>(wide, gated, krows, I, up);
-          SWIGLU_E8 = 0.f;
+          if (!upFused) {
+            SWIGLU_E8 = 4.f;
+            swiglu<T>(wide, gated, krows, I, up);
+            SWIGLU_E8 = 0.f;
+          }
           fp8GemmTN(C, (int)grows, I, 1.f / (4.f * w8.second), w8.first, I, 0, gated, I, 0, proj, C, 0, 1, CUDA_R_16F);
           down8 = true;
         }
       }
       if (!down8) {
+        if (upFused) { fprintf(stderr, "diffusion: tokup90 ran without the FP8 down projection\n"); lfExit(1); }
         swiglu<T>(at(wide, (size_t)(up ? 3 : 2) * I), at(gated, I), krows, I, up);
         linear<T, T>(at(gated, I), at(proj, C), grows, I, C, B + ".ffwTransition2");
       }
