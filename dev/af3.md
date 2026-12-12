@@ -2968,3 +2968,12 @@ its `smHolds` helper and run (the same seed moves 0.02-0.11 A, so it is on): 5CA
 AlphaFold 3 136.1 -> 137.7-138.3 ms, Boltz-2 281.5 -> 284.5-286.4, Chai-1 430.5 -> 435.1. The A100 has it at -8.6% / -5%.
 Here cuBLAS's batched product it replaces is already at this card's rate, and an mma.sync kernel with three blocks an SM
 is not. A wgmma form is the open item for Hopper, not this one.
+
+**The MSA averaging's two layout kernels in the source's order (2026-12-12).** `msaVToHeadsV` and `msaFromHeadsV` walked
+their threads in the head-major order, so each thread took 16 bytes of a 128-byte line of the row-major side that seven
+other blocks came back for. With the threads a position, a row, then the row's heads, a warp reads whole lines: Boltz-2 with
+7,721 rows, `msaVToHeadsV` 12.3 -> 9.6 ms a fold (16 calls); `msaFromHeadsV` level (14.2 -> 14.05: its row-major side is
+two streams, the gate and the output). Folds byte-identical (AlphaFold 3, Boltz-2, Chai-1); the trunk within its noise
+(Boltz-2 279.7-281.8 ms for 279.9). Both are still 3-4x off the card's bandwidth for their bytes: the real fix is the
+averaging reading the values where the projection wrote them, which the A100's `msapwa.cuh` does with mma.sync and loses
+here - a wgmma form of that is the open item.

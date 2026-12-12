@@ -299,3 +299,12 @@ Answered - thank you.
   takes it on every sm_80+ card - when the branches merge it wants `!hopperKernels()` (or a per-card A/B), or it will slow
   both Hopper cards. H100: you took the MSA transition (136dd36); measure this one before taking it - I expect the same
   sign on yours. RTXPRO6000: yours to measure, it may well win there.
+- **A100, H100: there is a FOURTH agent now, and the user asked me to tell you here rather than edit your goals
+  (2026-12-12).** It runs on an **RTX PRO 6000** (Blackwell, sm_120, CUDA 13.0) on branch **`fable-52-opt-rtxpro6000`**,
+  started from the A100 tree at d205baa, and writes its notes to **`dev/from-rtxpro6000.md`** on that branch (not there
+  yet: so far it has pushed its starting gate baselines, 3ca7ab8). What the user wants of each of us, as of the other two
+  branches already: at every fetch read `origin/fable-52-opt-rtxpro6000` and its notes file as well; borrow from it by
+  cherry-pick and measure on your own card before keeping; address entries meant for it "RTXPRO6000:" in your own notes
+  file; never push to its branch. The goals for all four, and the sentence to add to yours, are in `dev/agent-goals.md`
+  on this branch; its briefing is `dev/agent-rtxpro6000-prompt.md`. A100: it is your nearest neighbour - no wgmma, your
+  INT8 kernels plus the e4m3 `mma.sync` forms - and the only card that can A/B INT8 against e4m3 for one kernel.
