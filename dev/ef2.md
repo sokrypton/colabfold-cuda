@@ -1171,3 +1171,11 @@ with the card idle. `appendMatrix2` (af3/src/common.cuh, every port's) now forma
 53-job batch against a 13-job one: 168.1 -> 164.9 ms a job on the wall (-2%). The gate passes unmoved.
 - (The FP8 attention output projection's ligand cost is the 8 bits, not a clip: 6mrr-gol-sep3 over eight seeds 0.0494 A
   with it f16, and with it e4m3 at x4 / x1 / x0.25 / x16 0.0581 / 0.0560 / 0.0573 / 0.0569. It stays off.)
+
+**The H100 agent's atomQkv90K and the attention output fused into atomFfn90K (8e792e3), measured here (2026-12-12).** The
+sampler 88.3 -> 84.6 ms at 128 residues, 104.9 -> 98.8 at 261 (-5.8%), 126.0 -> 119.4 at 512 (-5.2%), 185.8 -> 181.2 at
+1,024; with the q/k/v kernel off (`EF2_AQKV90=0`: the output fusion alone) 85.4 / 102.7 / 124.0 / 183.7. 5CAJ at three
+seeds 0.01-0.02 A, pLDDT the same. The ligand audit (6mrr-gol-sep3, twelve seeds): 0.0487 A with the fusion alone - where
+it was - and 0.0510 with the q/k/v kernel too, one seed carrying it (seed 3: 0.050 -> 0.067; the other eleven within
+0.002). Kept on; reported to its author, whose note has the kernel's q/k/v at bf16 (relRMS 1.7e-3). The ef2 gate
+unmoved. It replaced `packAtomFfnWUpK`, which af3/src/atomffn90ln.cuh used: that file has its own packer now.

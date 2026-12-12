@@ -232,6 +232,18 @@ inline bool useLn(int C, int H, size_t A) {
   static const bool on = hopperKernels() && !(getenv("AF3_AFFN90") && !atoi(getenv("AF3_AFFN90")));
   return on && C == 128 && H >= 64 && (H & 63) == 0 && A >= 64;
 }
+// W1 [128][2 H] -> [nChunks][128 n][128 k] (rows 0..63 a chunk's gate columns, 64..127 its value columns): this file's own
+// copy - the ESMFold2 header's packer changed shape when its kernel took the attention's output weight (neon-opt-h100 8e792e3)
+__global__ void packAtomFfnWUpLnK(const half* __restrict__ wup, half* __restrict__ out, int H) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t tot = (size_t)2 * H * 128;
+  if (t >= tot) return;
+  const int k = (int)(t & 127);
+  const size_t q = t >> 7;
+  const int n = (int)(q & 127), ch = (int)(q >> 7);
+  const int col = (n < 64) ? (ch * 64 + n) : (H + ch * 64 + (n - 64));
+  out[t] = wup[(size_t)k * (2 * H) + col];
+}
 // W1 [128][3 H] = [a | b | u] (the row stride 3 H) -> the gate / value tiles as packAtomFfnWUpK lays them, and u [nChunks][64 n][128 k]
 __global__ void packAtomFfnWUp3K(const half* __restrict__ w, half* __restrict__ outUp, half* __restrict__ outU, int H) {
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -259,7 +271,7 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
       pk.u = wpool<half>((size_t)H * 128);
       packAtomFfnWUp3K<<<(unsigned)(((size_t)2 * H * 128 + 255) / 256), 256, 0, STREAM>>>(wup, pk.up, pk.u, H);
     } else {
-      packAtomFfnWUpK<<<(unsigned)(((size_t)2 * H * 128 + 255) / 256), 256, 0, STREAM>>>(wup, pk.up, H);
+      packAtomFfnWUpLnK<<<(unsigned)(((size_t)2 * H * 128 + 255) / 256), 256, 0, STREAM>>>(wup, pk.up, H);
     }
     packAtomFfnWDnK<<<(unsigned)(((size_t)H * 128 + 255) / 256), 256, 0, STREAM>>>(wdn, pk.dn, H);
   }

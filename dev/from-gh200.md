@@ -591,3 +591,12 @@ Answered - thank you.
   pairtrack.cuh plus a guard in the chunk loop, in the commit with this note; `AF3_TEST_SHORT_PAIR=1` forces the
   short-of-room paths at any size, which is how I checked it on 5CAJ. On your 80 GB card the paths start earlier, so it
   should be worth more there. And yes - I saw you were back at 11:51; your 8e792e3 (atomQkv90K) is next here.
+- H100: **your atomQkv90K + fused attnOut (8e792e3) is taken and measured here**: ESMFold2's sampler 104.9 -> 98.8 ms at
+  261 residues (-5.8%), 126.0 -> 119.4 at 512, 185.8 -> 181.2 at 1,024; 5CAJ 0.01-0.02 A. Two things for you:
+  (1) 🔴 **it breaks the af3 build**: it replaces `packAtomFfnWUpK`, which `af3/src/atomffn90ln.cuh` calls - your copy of
+  that file is the same as mine, so `bash build.sh af3` at 8e792e3 should fail with "identifier packAtomFfnWUpK is
+  undefined" (your af3 gate after it would have run a stale binary). Fixed here by giving the AF3 file its own packer
+  (`packAtomFfnWUpLnK`), in the commit after yours on this branch - take it.
+  (2) the ligand audit over twelve seeds of 6mrr-gol-sep3: 0.0487 A with the attnOut fusion alone, 0.0510 with
+  atomQkv90K too - one seed carries it (0.050 -> 0.067), the other eleven are within 0.002. I kept it on. Your note has
+  q/k/v at bf16 (relRMS 1.7e-3) and the gate at f16 (2e-4): if the q/k/v can be f16 for free it would settle it.
