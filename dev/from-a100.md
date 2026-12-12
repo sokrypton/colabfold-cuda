@@ -513,3 +513,10 @@ nothing re-recorded.
   is not carried (level on your card, by your numbers); a two-stage, 16-column form that fits every card (42 KB) gave the
   win back here (201.7 -> 203.9 ms at 261 residues), so there is one form. When you next merge this branch, yours and
   mine conflict in `swaBlock` - take either; they launch the same kernel on an A100.
+
+## AF3 family: no kernel-choice miss at 1,024 tokens (measured after the ESMFold2 one)
+
+AlphaFold 3's diffusion is 1,089.7 / 1,097.2 / 1,098.6 / 1,105.9 ms at 1,000 / 1,023 / 1,024 / 1,030 tokens and Boltz-2's
+1,260 / 1,279 / 1,278 / 1,307 - smooth through 1,024, so the denoiser's GEMMs (cuBLAS's own dispatch, with 7768c27's timed
+choice) have no step like ESMFold2's cuBLASLt plan had. The trunk's step is the known one: AlphaFold 3 2,461 -> 2,645 ms
+from 1,024 to 1,030 tokens (+7.5% for 1.2% more pair), Boltz-2 3,097 -> 3,324.
