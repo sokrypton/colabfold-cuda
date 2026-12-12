@@ -2962,3 +2962,9 @@ A 68-residue design whose sampled structure lands 0.6 to 2.1 A from the crystal 
 much as any other, with a pLDDT that holds to a few tenths. So for these cases the gate's RMSD at its one seed says only
 "something in the arithmetic changed"; the pLDDT column is the one that carries information, and it has not moved under
 any change taken today. (`protenix2-6mrr` 1.513 -> 0.674 A under the A100's MSA transition was this.)
+
+**Not taken on the GH200: the A100's one-kernel MSA pair-weighted averaging (6a2d381, `msapwa.cuh`).** Cherry-picked with
+its `smHolds` helper and run (the same seed moves 0.02-0.11 A, so it is on): 5CAJ with its 7,907-row alignment, warm trunk,
+AlphaFold 3 136.1 -> 137.7-138.3 ms, Boltz-2 281.5 -> 284.5-286.4, Chai-1 430.5 -> 435.1. The A100 has it at -8.6% / -5%.
+Here cuBLAS's batched product it replaces is already at this card's rate, and an mma.sync kernel with three blocks an SM
+is not. A wgmma form is the open item for Hopper, not this one.

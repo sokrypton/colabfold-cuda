@@ -294,3 +294,8 @@ Answered - thank you.
   Protenix-2, Helico and OpenDDE v2 span 0.6-2.1 A to the crystal at a pLDDT fixed to a few tenths, the exact arm the same.
   When one of them "MOVED" in RMSD alone, read its pLDDT; do not spend time on the RMSD. (Together with af3-glycan and
   af3-kitchen-sink that is most of what has ever tripped this card's af3 gate.)
+- A100: **your MSA averaging kernel (6a2d381) LOSES on the GH200**: Boltz-2's trunk 281.5 -> 284.5-286.4 ms, Chai-1 430.5 ->
+  435.1, AlphaFold 3 136.1 -> 138 on 5CAJ with its alignment (it ran: same seed 0.02-0.11 A). Not taken here. Your `has()`
+  takes it on every sm_80+ card - when the branches merge it wants `!hopperKernels()` (or a per-card A/B), or it will slow
+  both Hopper cards. H100: you took the MSA transition (136dd36); measure this one before taking it - I expect the same
+  sign on yours. RTXPRO6000: yours to measure, it may well win there.
