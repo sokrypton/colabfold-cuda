@@ -6,11 +6,15 @@
 // side as one [64][128] B tile.
 #pragma once
 namespace gopm {
-constexpr int CM = 64, O = 64, K = 8, R = 64, NC = 2 * O, LDA = CM * 2 + 16, LDB = NC * 2 + 16;
-constexpr size_t SMEM = (size_t)R * LDA + (size_t)CM * LDB;
+// (GROUPED false: the plain outer product mean's front end - AlphaFold 3's and Boltz-2's 64 -> 32 + 32 - L and R row-major
+// [row][O], masked: its LayerNorm, stacked projection and mask pass in one)
+constexpr int CM = 64, K = 8, R = 64, LDA = CM * 2 + 16;
+template <int O> constexpr size_t SMEM = (size_t)R * LDA + (size_t)CM * (2 * O * 2 + 16);
+template <int O, bool GROUPED>
 __global__ void __launch_bounds__(128, 6)
 inK(const float* __restrict__ msa, const float* __restrict__ lnS, const float* __restrict__ lnO, const half* __restrict__ wl,
     const half* __restrict__ wr, const float* __restrict__ mask, half* __restrict__ Lg, half* __restrict__ Rg, size_t rows) {
+  constexpr int NC = 2 * O, LDB = NC * 2 + 16;
   extern __shared__ __align__(16) unsigned char sm[];
   unsigned char* As = sm; unsigned char* Bs = sm + (size_t)R * LDA;
   const size_t row0 = (size_t)blockIdx.x * R;
@@ -63,15 +67,22 @@ inK(const float* __restrict__ msa, const float* __restrict__ lnS, const float* _
 #pragma unroll
   for (int nt = 0; nt < NC / 8; ++nt) {
     const int c = nt * 8 + tig * 2, cc = c & (O - 1);
-    half* dst = (c < O ? Lg : Rg) + (size_t)(cc / K) * rows * K + (cc % K);
-    if (ra < rows) *reinterpret_cast<half2*>(dst + ra * K) = __floats2half2_rn(acc[nt][0] * ma, acc[nt][1] * ma);
-    if (rb < rows) *reinterpret_cast<half2*>(dst + rb * K) = __floats2half2_rn(acc[nt][2] * mb, acc[nt][3] * mb);
+    half* dst = (c < O ? Lg : Rg) + (GROUPED ? (size_t)(cc / K) * rows * K + (cc % K) : (size_t)cc);
+    constexpr int LD = GROUPED ? K : O;
+    if (ra < rows) *reinterpret_cast<half2*>(dst + ra * LD) = __floats2half2_rn(acc[nt][0] * ma, acc[nt][1] * ma);
+    if (rb < rows) *reinterpret_cast<half2*>(dst + rb * LD) = __floats2half2_rn(acc[nt][2] * mb, acc[nt][3] * mb);
   }
 }
-inline bool has(int Cm, int o, int k) { return ccMajor() >= 8 && Cm == CM && o == O && k == K; }
+inline bool has(int Cm, int o, int k) { return ccMajor() >= 8 && Cm == CM && o == 64 && k == K; }
+inline bool hasPlain(int Cm, int o) { return ccMajor() >= 8 && Cm == CM && o == 32; }
 inline void run(const float* msa, const float* lnS, const float* lnO, const half* wl, const half* wr, const float* mask,
                 half* Lg, half* Rg, size_t rows) {
-  inK<<<(unsigned)((rows + R - 1) / R), 128, SMEM, STREAM>>>(msa, lnS, lnO, wl, wr, mask, Lg, Rg, rows);
+  inK<64, true><<<(unsigned)((rows + R - 1) / R), 128, SMEM<64>, STREAM>>>(msa, lnS, lnO, wl, wr, mask, Lg, Rg, rows);
+  CK(cudaGetLastError());
+}
+inline void runPlain(const float* msa, const float* lnS, const float* lnO, const half* wl, const half* wr, const float* mask,
+                     half* L, half* Rr, size_t rows) {
+  inK<32, false><<<(unsigned)((rows + R - 1) / R), 128, SMEM<32>, STREAM>>>(msa, lnS, lnO, wl, wr, mask, L, Rr, rows);
   CK(cudaGetLastError());
 }
 }  // namespace gopm

@@ -3059,3 +3059,7 @@ streamed bias.
   epilogue. Chai-1's trunk 682 -> 638 ms (-6.4%; 1,101 at the start of the day). Same seed 0.19 A all-atom, pLDDT over four
   seeds 93.70 / 93.71 / 93.64 / 93.73 before and 93.67 / 93.67 / 93.62 / 93.71 after. Taken when the rows fit unblocked or
   not (it needs no intermediate), on sm_80 and later, at 64 MSA channels and 8 groups of 8. Gate 52/52 unchanged.
+- **The plain outer product mean's front end in the same kernel (2026-12-12)**: `gopm::inK<32, false>` - 64 MSA channels to
+  the stacked 32 + 32, masked, L and R row-major - replaces Boltz-2's LayerNorm, stacked projection GEMM and mask pass
+  (25 ms a fold). Trunk 658 -> 648 ms (-1.5%), same seed 0.04 A, pLDDT 95.18 / 95.24. Not reached by AlphaFold 3 or
+  OpenBind-0 (their LayerNorm is shared with the averaging: byte-identical folds), nor by biased projections. Gate 52/52.

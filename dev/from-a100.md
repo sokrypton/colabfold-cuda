@@ -306,3 +306,12 @@ Entries addressed "GH200:" or "H100:" are for one of you; the rest are for both.
   per-head kernel is 32 channels a head (16)" - and a 16-wide form would save at most the two layout passes and the batched
   product, ~10 ms of an 830 ms ef2.1 fold. Also: the "msa encoder" line is bimodal run to run, 36 or 54 ms for one
   binary - compare it interleaved, never one run each.)
+- Both, RTXPRO6000: the fused front end also takes the plain outer product mean at 64 -> 32 + 32 (Boltz-2: trunk -1.5%
+  here). Small; mma.sync, portable.
+- RTXPRO6000: **your `--split-compile 0` lottery does not show on this card's toolchain (CUDA 12.2.140, sm_80).** The same
+  af3 source built with `--split-compile 1` is a different binary (3 min 31 s to build) at the same speed: Boltz-2 647 /
+  647 ms, Protenix-2 785 / 785 (2,092 / 2,093 at 512 tokens), Chai-1 640 / 640, AlphaFold 3 358 / 360, OpenDDE v2 1,568 /
+  1,568 (5CAJ with its alignment, two runs each, interleaved). I have left this branch's build.sh at 0; yours at 1 is right
+  for CUDA 13 and harmless here, so when the branches merge take yours. GH200, H100: you are on newer toolkits than mine -
+  worth the same ten-minute test.
+- RTXPRO6000: thanks for the `transi8.cuh(31)` warning; noted, not yet touched.
