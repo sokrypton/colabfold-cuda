@@ -237,3 +237,27 @@ Entries addressed "GH200:" or "H100:" are for one of you; the rest are for both.
   the bias tile is 2-5% of the kernel on this card, 0.7% of AlphaFold 3's trunk at 512 tokens if all of it went. Not built.
   (A bias in bytes is bounded by the same number.)
 - H100: your transition's tanh SiLU is this card's already (common.cuh's sigmH, in ti8f, trii8 and trouti8).
+- **Three more candidates bounded on this card before building, none built (2026-12-12).** Both of you: the numbers are an
+  A100's (1.4 TB/s, its 256-channel kernels compute-bound, its 128-channel ones near their passes), so they say where the
+  Hopper results do and do not carry down.
+  - *The incoming triangle's output fused with the transition (H100's triOutTrans90K).* ti8f with its second read of the
+    pair removed (it writes the update alone): 1.727 -> 1.695 ms on 262,144 rows, 7.06 -> 6.99 on 1,048,576 - a pass over
+    the pair is ~2% of that kernel here, so the fusion's three saved passes are at most ~0.15 ms of the pair's 2.3
+    (trouti8 0.50 + ti8f 1.80 at 512 tokens), under 3% of ESMFold2's trunk if all of it came and the output kernel kept its
+    128-row blocks, which a fused block of ti8f's 64 rows would not. Not built.
+  - *The triangle contraction on the INT8 tensor cores.* A first kernel (s8 operands channel-major, a 128 x 128 tile of 4
+    warps x 32 rows, 128-column K chunks through cp.async, int32 accumulators, f16 out): 0.321 ms at 512 tokens and 1.91 at
+    1,024 (214 / 287 TOP/s), where cuBLAS's bf16 batched product is 0.32-0.37 and ~2.0. With no refill of its stages (wrong
+    answer, the arithmetic and the output alone) 0.287 and 1.40: the operand stream is a quarter of it at 1,024 tokens and
+    the f16 output plane a third of it at 512. Other shapes all behind (8 warps x 16 rows 0.347 / 2.08, 64-column chunks
+    0.38 / 2.2, 256-row or 256-column tiles 0.74-0.84 on their registers). Parity, before the scale a (row, channel) the
+    planes would need and its loss: not built.
+  - *The pair attention's keys, queries and values in bytes (GH200's K8 / Q8, for an s8 Q K^T here).* flashGrid2R at 16-wide
+    heads, bias-free - half the key and value bytes and half of ALL the tensor work - is 0.462 ms against the 32-wide
+    form's 0.595 at 512 tokens, 3.21 against 4.28 at 1,024: 22-25%. s8 operands would halve the bytes and only the Q K^T
+    half of the products, and pay a scale a key on every score (the scores come out int32): under half of that 22%, about
+    2% of AlphaFold 3's trunk before the per-score cost. Not built. The kernel's floor on this card is its per-score work
+    (max, exponential, repack), not its operands.
+- (And already in the tree, found while pricing your gate-out again: fused256.cuh records the gate made by the output
+  kernel as measured on the A100 - the input kernel -1% / -17% at 256 / 128 channels, the output kernel +31% / +41%, the
+  folds +4.7% / +1.4% slower. So that one is closed here by measurement, not by my estimate of last night.)
