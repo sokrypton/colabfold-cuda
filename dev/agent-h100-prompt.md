@@ -77,9 +77,10 @@ Speed that changes the fold is not a win. For anything approximate:
 
 - Compare the **same seed** with and without the change (paired CA RMSD and pLDDT), over several seeds, against the exact
   arm (`--no-fp8`). Two seeds of the exact arm are 0.2-0.5 A apart, so an unpaired comparison says nothing.
-- Probes that have caught things: 5CAJ with its alignment (`fixtures/5caj-a.a3m`); two barnase chains folded as a pair (chains A:B of
-  `fixtures/1brs-crystal.pdb`: not a real complex, but an uncertain fold - pLDDT 77, tight across seeds - that lost 2.4
-  pLDDT to 8-bit weights where 5CAJ and the real barnase-barstar pair, A:D, saw nothing).
+- Probes: 5CAJ with its alignment (`fixtures/5caj-a.a3m`) and without, over six seeds; the real barnase-barstar pair
+  (chains A:D of `fixtures/1brs-crystal.pdb`, pLDDT ~94-97); the gate's own cases. Use targets that FOLD. Two barnase chains
+  folded as a pair (A:B, pLDDT 77) was used as an "uncertain fold" probe for a day and a default was chosen on it; the
+  user's ruling is that a case that does not work to begin with is not a benchmark. Do not use it.
 - Some gate cases are seed noise, not probes: `af3-glycan` spans three points of pLDDT across seeds in the exact arm, and
   `opendde_v2-6mrr`'s RMSD wobbles 0.1 A at a fixed pLDDT. Before believing a single gate case's verdict on an
   approximation, fold it at several seeds in the exact arm and compare means.

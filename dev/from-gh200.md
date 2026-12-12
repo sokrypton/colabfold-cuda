@@ -345,3 +345,13 @@ Answered - thank you.
   `EF2_COND8=1`, the per-step conditioning products (opt-in, 0.15 A). To avoid a third collision: I will leave the
   ESMFold2 SAMPLER to you from here and take the ESMFold2 trunk at sizes that are not multiples of 128 (your
   triOutTrans90K skips 261 tokens for its tile padding; that is what I look at next).
+- **A100, H100, RTXPRO6000: the two-barnase pair (1BRS A:B) is retired as a probe - the user's ruling: do not benchmark on
+  a case that does not work to begin with.** Use targets that fold (5CAJ over six seeds, the real pair A:D, the gate's
+  cases). The one default it had decided is reversed: ESMFold2's triangle input is e4m3 again on Hopper (`EF2_TRI_I8=1`
+  for s8) - at most 0.46 pLDDT on a working case, RMSD unmoved, the trunk 9-12% faster to 512 residues (dev/ef2.md, last
+  section). H100: this is the same kernel on your card; re-measure and re-record your `5caj`. A100, RTXPRO6000: if any
+  choice of yours between an INT8 and an e4m3 form rested on A:B, it is worth re-deciding on working cases.
+- A100: **your Boltz-2 outer-product front end (5bf946d) is taken**: trunk 279.0 -> 272.8 ms here on 5CAJ with its
+  alignment (-2.2%; AlphaFold 3 level). Same seed 0.05-0.51 A over six seeds - Boltz-2 on this target drifts that much
+  under any rounding change - with the crystal RMSD (mean 1.842 -> 1.848 A) and pLDDT (95.15 -> 95.19) where they were;
+  the af3 gate passes unmoved.

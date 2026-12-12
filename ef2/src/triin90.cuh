@@ -771,16 +771,13 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
       pack8K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(wp, w8->first, scale, e);
     }
   }
-  // (the s8 form is the default since 2026-12-12; EF2_TRI_I8=0 is the e4m3 one, 5% of the trunk faster. On an UNCERTAIN fold -
-  // two barnase chains folded as a pair, 1BRS A:B, pLDDT 76.9 exact - the e4m3 weights cost 2.4 points and s8 0.8; on 5CAJ 0.37
-  // and 0.01; on the real barnase-barstar pair, A:D, pLDDT 94.4, neither costs anything: dev/ef2.md)
-  // (...in ESMFold2's build: Protenix-2 and Chai-1, which take this kernel through af3/src/pairtrack.cuh, keep e4m3 - their folds
-  // were within 0.03-0.06 A with it, and s8 costs their trunks 3.5%)
-#ifdef LF_EF2_BUILD
-  static const bool i8 = !(getenv("EF2_TRI_I8") && !atoi(getenv("EF2_TRI_I8")));
-#else
+  // (the e4m3 form is the default again: EF2_TRI_I8=1 is the s8 one. On targets that fold - 5CAJ over six seeds, the real
+  // barnase-barstar pair 1BRS A:D over four, the gate's cases - e4m3 costs 0.07-0.46 of pLDDT against the exact arm (5CAJ 0.36,
+  // A:D 0.07 below s8, 1qys 0.22, 6mrr-gol-sep3 0.46) at an unmoved RMSD, and the trunk is 9-12% faster to 512 residues (11.3 ->
+  // 9.9 ms at 128, 36.9 -> 33.9 at 256, 144.6 -> 131.8 at 512, 608.6 -> 584.2 at 1,024). s8 had been the default for one day on
+  // the evidence of two barnase chains folded as a pair (1BRS A:B, pLDDT 77: not a complex, and not a case that works) - a
+  // fold that fails anyway is not what a default is chosen on: dev/ef2.md)
   static const bool i8 = getenv("EF2_TRI_I8") && atoi(getenv("EF2_TRI_I8"));
-#endif
   static std::map<std::string, std::pair<uint8_t*, float*>> packed8s;
   static const bool hook8s = (FORGET_HOOKS.push_back([] { packed8s.clear(); }), true);
   (void)hook8s;
