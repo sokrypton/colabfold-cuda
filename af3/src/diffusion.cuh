@@ -1451,7 +1451,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         gatedAddAdaLn<T>(at(act, C), b > 0 ? at(proj, C) : nullptr, zPrev ? at(zPrev, ldr) : nullptr, ldr,
                          at(g, ldn), at(g + C, ldn), ldn, at(x, C), krows, C, n);
     }
-    { std::string wq = qkvgWeight(B, C, Wd, false); if (grows) linear<T, T>(at(x, C), at(qkvg, 4 * Wd), grows, C, 4 * Wd, wq); }
+    { std::string wq = qkvgWeight(B, C, Wd, false); if (grows) { TuneLinear tune; linear<T, T>(at(x, C), at(qkvg, 4 * Wd), grows, C, 4 * Wd, wq); } }
     bool kqNorm = hasW(B + ".queryLayerNormScale");
     if (kqNorm && krows) {
       if (Wd == 768)
@@ -1540,7 +1540,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         fp8GemmTN(C, (int)grows, Wd, (ADA_RAW ? 2.f : 1.f) / (2.f * w8.second), w8.first, Wd, 0, o8, Wd, 0, att, C, 0, 1, CUDA_R_16F);
       }
     } else
-    if (grows) linear<T, T>(at(o, Wd), at(att, C), grows, Wd, C, B + ".Transition2", false, 0.f, ADA_RAW ? 2.f : 1.f);
+    if (grows) { TuneLinear tune; linear<T, T>(at(o, Wd), at(att, C), grows, Wd, C, B + ".Transition2", false, 0.f, ADA_RAW ? 2.f : 1.f); }
     bool up; std::string w1 = upGatedTransition1(B, C, I, up);
     // (a Hopper card's FP8 forms: the up projection an e4m3 GEMM too - the adaptive LayerNorm writes its output e4m3 at x16 into
     // bytes of its own, the weight e4m3. Emulated: 5CAJ 0.01 A from the exact fold at the same seed, dev/af3.md)
@@ -1581,7 +1581,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       gatedAddAdaLn<T>(at(act, C), at(att, C), at(z, ldr), ldr, at(g + 2 * C, ldn), at(g + 3 * C, ldn), ldn, at(tn, C), krows, C, n, false);
     }
     if (grows) {
-      if (!up8) linear<T, T>(at(tn, C), at(wide, (size_t)(up ? 3 : 2) * I), grows, C, up ? 3 * I : 2 * I, w1);
+      if (!up8) { TuneLinear tune; linear<T, T>(at(tn, C), at(wide, (size_t)(up ? 3 : 2) * I), grows, C, up ? 3 * I : 2 * I, w1); }
       // (a Hopper card's FP8 forms: the down projection an e4m3 GEMM - the gated activation written e4m3 at x4 by the SwiGLU, the
       // weight e4m3. Emulated, both are free in the fold - 5CAJ 0.00-0.02 A from the exact one at the same seed, dev/af3.md - and
       // cuBLASLt's FP8 GEMM is ~1 us a call ahead of the f16 one at these shapes)
@@ -1614,7 +1614,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       }
       if (!down8) {
         swiglu<T>(at(wide, (size_t)(up ? 3 : 2) * I), at(gated, I), krows, I, up);
-        linear<T, T>(at(gated, I), at(proj, C), grows, I, C, B + ".ffwTransition2");
+        { TuneLinear tune; linear<T, T>(at(gated, I), at(proj, C), grows, I, C, B + ".ffwTransition2"); }
       }
     }
   }

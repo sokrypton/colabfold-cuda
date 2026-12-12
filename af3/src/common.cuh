@@ -2859,6 +2859,91 @@ __device__ __forceinline__ float sigmH(float x) {
 // The fast path's remaining f32 GEMMs (the conditioning, the atom blocks' aggregation and
 // broadcast projections, ...) on the tensor cores in TF32 - a 10-bit mantissa, as f16 has
 inline LF_TLS bool F32_TF32 = false;
+// A token-count f16 GEMM on the fastest kernel cuBLAS has for its shape (TuneLinear in scope: the diffusion transformer's four).
+// cuBLAS's own pick and cuBLASLt's heuristic each miss it at some row counts - on an A100, 768 -> 3,072: 24.4 us from GemmEx at
+// 600 rows where cuBLASLt has 20.3, 36.9 from cuBLASLt's first pick at 1,024 where GemmEx is 27.4; 1,536 -> 768 at 384 rows 14.7
+// against 11.7. So a shape's first call (never inside a graph's capture, and only where the result is overwritten) times GemmEx
+// against cuBLASLt's first pick for the shape and for the next multiple of 128 rows (9 calls each: 33 cost a 261-token fold 1%); a cuBLASLt kernel is kept where it is a
+// tenth faster than GemmEx (a twentieth chose kernels that lost inside the fold, where each block's weights are cold), the first of them within 3% of the best. No algorithm id is written down.
+inline LF_TLS int LINEAR_TUNE = 0;
+struct TuneLinear { TuneLinear() { ++LINEAR_TUNE; } ~TuneLinear() { --LINEAR_TUNE; } };
+struct TunedGemm { bool lt = false; cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t a, b, c; cublasLtMatmulAlgo_t algo; };
+template <class TY>
+inline bool tunedLinear(const half* X, TY* Y, size_t rows, int in, int out, const half* Wp, float alpha) {
+  static LF_TLS cublasLtHandle_t lt = nullptr;
+  static LF_TLS std::map<std::tuple<size_t, int, int, bool>, TunedGemm> plans;
+  const bool yHalf = std::is_same_v<TY, half>;
+  const float zero = 0.f;
+  auto it = plans.find({rows, in, out, yHalf});
+  if (it == plans.end()) {
+    cudaStreamCaptureStatus cap; CK(cudaStreamIsCapturing(STREAM, &cap));
+    if (cap != cudaStreamCaptureStatusNone) return false;            // (nothing can be timed inside a capture: cuBLAS's pick)
+    if (!lt) CB(cublasLtCreate(&lt));
+    TunedGemm p{};
+    CB(cublasLtMatmulDescCreate(&p.op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+    CB(cublasLtMatrixLayoutCreate(&p.a, CUDA_R_16F, out, in, out));
+    CB(cublasLtMatrixLayoutCreate(&p.b, CUDA_R_16F, in, rows, in));
+    CB(cublasLtMatrixLayoutCreate(&p.c, cudaType<TY>(), out, rows, out));
+    cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
+    size_t ws = 0;     // (no workspace: the call is captured in the denoiser's graph as it is)
+    CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
+    cublasLtMatmulHeuristicResult_t res[4]; int got = 0, gotUp = 0;
+    if (cublasLtMatmulAlgoGetHeuristic(lt, p.op, p.a, p.b, p.c, p.c, pref, 1, res, &got) != CUBLAS_STATUS_SUCCESS) got = 0;
+    const uint64_t up = (rows + 127) / 128 * 128;
+    if (up != rows) {
+      cublasLtMatrixLayout_t b2, c2;
+      CB(cublasLtMatrixLayoutCreate(&b2, CUDA_R_16F, in, up, in));
+      CB(cublasLtMatrixLayoutCreate(&c2, cudaType<TY>(), out, up, out));
+      if (cublasLtMatmulAlgoGetHeuristic(lt, p.op, p.a, b2, c2, c2, pref, 1, res + got, &gotUp) != CUBLAS_STATUS_SUCCESS) gotUp = 0;
+      CB(cublasLtMatrixLayoutDestroy(b2)); CB(cublasLtMatrixLayoutDestroy(c2));
+    }
+    CB(cublasLtMatmulPreferenceDestroy(pref));
+    auto config = [](cublasLtMatmulAlgo_t& al) {
+      int v[3] = {0, 0, 0}; size_t sz = 0; int k = 0;
+      for (auto attr : {CUBLASLT_ALGO_CONFIG_ID, CUBLASLT_ALGO_CONFIG_TILE_ID, CUBLASLT_ALGO_CONFIG_STAGES_ID})
+        cublasLtMatmulAlgoConfigGetAttribute(&al, attr, &v[k++], sizeof(int), &sz);
+      return std::make_tuple(v[0], v[1], v[2]);
+    };
+    auto timeOf = [&](auto run) {
+      run();                                           // (loads the kernel)
+      double best = 1e30;
+      for (int rep = 0; rep < 2; ++rep) {
+        CK(cudaStreamSynchronize(STREAM));
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int k = 0; k < 8; ++k) run();
+        CK(cudaStreamSynchronize(STREAM));
+        best = std::min(best, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+      }
+      return best;
+    };
+    const double tEx = timeOf([&] {
+      CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, out, (int)rows, in, &alpha, Wp, CUDA_R_16F, out, X, CUDA_R_16F, in, &zero,
+                      Y, cudaType<TY>(), out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    });
+    double tLt[4]; bool live[4] = {}; double bestLt = 1e30;
+    for (int i = 0; i < got + gotUp; ++i) {
+      cublasLtMatmulHeuristicResult_t chk;
+      if (cublasLtMatmulAlgoCheck(lt, p.op, p.a, p.b, p.c, p.c, &res[i].algo, &chk) != CUBLAS_STATUS_SUCCESS ||
+          chk.state != CUBLAS_STATUS_SUCCESS || chk.workspaceSize != 0) continue;
+      bool seen = false;
+      for (int j = 0; j < i; ++j) seen = seen || (live[j] && config(res[j].algo) == config(res[i].algo));
+      if (seen) continue;
+      bool ok = true;
+      tLt[i] = timeOf([&] {
+        ok = ok && cublasLtMatmul(lt, p.op, &alpha, Wp, p.a, X, p.b, &zero, Y, p.c, Y, p.c, &res[i].algo, nullptr, 0, STREAM) == CUBLAS_STATUS_SUCCESS;
+      });
+      if (!ok) continue;
+      live[i] = true; bestLt = std::min(bestLt, tLt[i]);
+    }
+    if (bestLt < 0.9 * tEx)
+      for (int i = 0; i < got + gotUp && !p.lt; ++i) if (live[i] && tLt[i] <= 1.03 * bestLt) { p.algo = res[i].algo; p.lt = true; }
+    it = plans.emplace(std::make_tuple(rows, in, out, yHalf), p).first;
+  }
+  const TunedGemm& p = it->second;
+  if (!p.lt) return false;
+  CB(cublasLtMatmul(lt, p.op, &alpha, Wp, p.a, X, p.b, &zero, Y, p.c, Y, p.c, &p.algo, nullptr, 0, STREAM));
+  return true;
+}
 // Row-major Y[rows x out] = X[rows x in] W + beta Y, W (in,out) or (out,in) if transposed.
 // X and W in T (W's f16 copy for half); Y in TY; f32 accumulation always.
 template <class T, class TY>
@@ -2872,6 +2957,9 @@ void linear(const T* X, TY* Y, size_t rows, int in, int out, const std::string& 
   if (lenW(w) != (size_t)in * out) {
     fprintf(stderr, "%s has %zu elements, not %d x %d\n", w.c_str(), lenW(w), in, out); lfExit(1);
   }
+  if constexpr (std::is_same_v<T, half>)
+    if (LINEAR_TUNE && !transposed && beta == 0.f && rows >= 64 && rows <= 16384 &&
+        tunedLinear<TY>(X, Y, rows, in, out, static_cast<const half*>(Wp), alpha)) return;
   bool tf32 = std::is_same_v<T, float> && F32_TF32;
   CB(cublasGemmEx(H, transposed ? CUBLAS_OP_T : CUBLAS_OP_N, CUBLAS_OP_N, out, (int)rows, in, &one,
                   Wp, cudaType<T>(), transposed ? in : out, X, cudaType<T>(), in, &beta,

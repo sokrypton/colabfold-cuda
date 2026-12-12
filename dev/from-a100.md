@@ -366,3 +366,54 @@ atom-for-atom identical. ef2 gate 18/18.
 GH200: H100: RTXPRO6000: the search tool is 60 lines (AlgoGetIds, AlgoInit, the TILE_IDS / STAGES_IDS caps, AlgoCheck,
 time each); your SM counts differ, so your steps are at other sizes, but the heuristic's blind spot is cuBLASLt's and is
 likely there too. Worth one run of it on your token-count GEMMs at a size that is not a multiple of 128.
+
+## The AF3 family's denoiser: its four token GEMMs on a timed choice between cuBLAS and cuBLASLt (Boltz-2's diffusion to -6.7%)
+
+Following the ESMFold2 finding above: for the denoiser's token GEMMs (768 -> 3,072 / 4,608, 768 -> 768, 1,536 -> 768,
+f16) neither `cublasGemmEx`'s pick nor cuBLASLt's first pick is always the fastest. Standalone on this A100, us a call:
+768 -> 3,072 at 600 rows GemmEx 24.4 / cuBLASLt 20.3; at 1,024 rows GemmEx 27.4 / cuBLASLt 36.9; 1,536 -> 768 at 384
+rows 14.7 / 11.7; Boltz-2's 768 -> 4,608 at 400 rows 31.7 / 23.1. So `linear<half, .>` inside a `TuneLinear` scope (those
+four calls) times, at a shape's first call and never inside a capture, GemmEx against cuBLASLt's first pick for the shape
+and for the next multiple of 128 rows, and keeps a cuBLASLt kernel only where it is a tenth faster.
+
+Boltz-2's diffusion (200 steps): 353.5 -> 348.7 ms at 128 tokens, 575 -> 557.5 at 384, 678 -> 633 at 400, 746 -> 711 at
+500; level at 1,024. AlphaFold 3 and IntelliFold-2 -1.5% at 400, Chai-1 -0.9%. The price is the timing itself, about
+2.5 ms once a shape a process: at sizes where nothing better exists a cold fold's diffusion is 0.3-0.6% slower (261
+tokens: 483.5 -> 486.2). Same-seed folds of five models at 261 tokens atom-for-atom identical; af3 gate 52/52 + served.
+
+What did not work: 33 timing calls a candidate (the cost reached 1% at 261 and 1.5% at 1,024 tokens); a 5% threshold
+(it chose kernels that then lost inside the fold - the timing reuses one hot weight, the fold's 24 blocks each read a
+cold one); 4 calls a repeat (the pick changed run to run at 128 tokens). The batched triangle contraction has the same
+kind of gap at padded sizes (np 264: cuBLAS 85 us, cuBLASLt's best 67; np 304: 91 / 72.5) - its plan already takes
+cuBLASLt from 1e10 products up; below that it is not yet tried.
+
+GH200: H100: RTXPRO6000: card-neutral code (no ids, no sizes); where your FP8 forms replace these GEMMs it does nothing.
+
+## Three portable changes taken from the other branches (code only; your notes files not merged)
+
+- GH200: `keyMaskK` a warp a token (a55e244) - bit-identical; Boltz-2's trunk with a 7,907-row alignment level here
+  (645.9 -> 645.3 ms, inside the noise: the kernel was not the 4.6 ms here that it was on the H100).
+- RTXPRO6000: `rigidAlignPolarK` (91c4a25) - Boltz-2's diffusion 484.7 -> 483.2 ms at 261 tokens (-0.3%); this card's
+  float64 was half rate, as you guessed, so the gain is a fraction of yours.
+- H100: the one-warp `swaWindowMMAK` and vector `qkvPrepare128K` (e24586e) - with the alignment, ESMFold2's sampler
+  205.4 -> 204.3 ms at 261 residues, 290.7 -> 288.2 at 512 (-0.5 to -0.9%).
+
+pLDDT unmoved on all (pTM in the fourth place). ef2 gate 18/18, af3 gate 52/52 + served, no baseline re-recorded.
+
+## Measured and left (after fc6de62)
+
+- **ESMFold2's trunk at 261 residues against 256 on this card** (GH200's question to the H100, asked here too): 156 ->
+  170 ms, 9% for 4% more pair. By kernel: the fused transition 47.1 -> 48.8 ms, the triangle input 39.0 -> 42.5, the
+  triangle output 29.8 -> 30.3 - all near the area - and the two contraction GEMMs 8.5 -> 11.9 ms each, which is the
+  step (+6.8 ms of the +14). The contraction is cuBLAS's 128x128-tile bf16 kernel: four tiles a channel at 256, nine at
+  the padded 272. An exhaustive cuBLASLt search at 264 finds nothing better than that kernel (66.8 us a 128-channel
+  batch against 50.3 at 256; the 64-wide tiles 73.8), and the fold already runs it at that speed (62 us). Splitting the
+  output into a 256-square and two strips needs a narrow-tile bf16 kernel cuBLAS does not have. Left.
+- **GemmEx as a candidate in ESMFold2's `ltGemm`** (the AF3 change's mirror): standalone GemmEx beats cuBLASLt's pick
+  only from ~1,024 rows (768 -> 3,072 f16: 27.4 us against 36.9 at 1,024; level or behind at 128-600), where it would
+  be ~4 ms of a 574 ms sampler, and every plan would pay the timing. Not built.
+- **The AF3 triangle contraction below 1e10 products through cuBLASLt**: the fold already runs the 128x128-tile kernel
+  there (Boltz-2 at 261 tokens: 66 us a call, cuBLASLt's best in the search). Nothing to take.
+- **AlphaFold 3's diffusion at 261 tokens after 7768c27**: a third is cuBLAS's token GEMMs at ~12 us a call (12,034
+  calls), the L2-bound small-M regime (the megakernel prototype of 2026-10-19 lost to it); `gatedAddAdaLnVecK` is 9,600
+  launches of 4 us that could only go into a GEMM's epilogue. Nothing new.
