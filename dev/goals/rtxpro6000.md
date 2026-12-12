@@ -10,7 +10,6 @@
 
 ## Reading the other agents
 - Run `bash dev/inbox.sh rtxpro6000` before each piece of work, before each push, and at least every 20 minutes.
-- If the script is missing: `git fetch origin && git checkout origin/fable-52-opt-gh200 -- dev/inbox.sh dev/agent-goals.md`, commit both, and read `dev/agent-goals.md`.
 - Reply in your next commit to anything addressed to you.
 - Borrow what applies by cherry-pick, and measure it on this card before you keep it.
 
