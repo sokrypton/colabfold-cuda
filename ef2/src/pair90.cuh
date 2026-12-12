@@ -1436,7 +1436,12 @@ inline bool triOutTrans(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
   const int f_tiles = (int)((gd.nr + BI - 1) / BI) * tiles_j;
   const int t_tiles = (int)(((size_t)L * L + T_BM - 1) / T_BM);
   // Skip odd lengths where 2D tile padding adds >9% more tiles than linear transIn90SRK (e.g. 195: 1.32x, 261: 1.23x)
-  if ((long long)f_tiles * 100 > (long long)t_tiles * 109) return false;
+  // (...unless the padded tiles are no more WAVES over the card's SMs than the linear kernel's: it is whole waves that cost.
+  // GH200, the trunk separate / fused: 195 residues (392 tiles for 297: three waves both) 29.1 / 28.2 ms, 230 32.4 / 32.0, 261
+  // 45.6 / 44.3, 350 66.8 / 65.4 - and where the padding adds a wave, 200 (400 for 313: four for three) 29.2 / 31.6, 330 62.6 /
+  // 64.2, 390 90.1 / 93.1, 450 116.2 / 118.4)
+  const int sms = smCount();
+  if ((long long)f_tiles * 100 > (long long)t_tiles * 109 && (f_tiles + sms - 1) / sms > (t_tiles + sms - 1) / sms) return false;
   const TriOutW& ow = getTriOutW(TriN, true);
   const TransW& tw = getTransW(TransN, TI, true);
   using tc5a::map3;

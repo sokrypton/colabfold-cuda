@@ -3,6 +3,7 @@
 // Transcribed from src/af3/diffusion/{atom-conditioning,atom-encoder}-reference.js. f32.
 #pragma once
 #include "pairtrack.cuh"
+#include "atomffn90ln.cuh"   // (Hopper: the atom blocks' transition in one kernel)
 #include "../../plm/esm2.cuh"
 
 // The adaptive LayerNorm's two forms: AlphaFold 3's sigmoid(scale) * LN(x; eps 1e-5) + shift, and chai-1's
@@ -851,19 +852,31 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
     attention = scratch<T>("ab.attention", qRows * C) + r0 * C;
     linear<T, T>(gathered, attention, R, Wd, C, B + ".Transition2");
   }
+  int I = C * 2;
+  bool up; std::string w1 = upGatedTransition1(B, C, I, up);
+  // (a Hopper card: the attention's gated add, the adaptive LayerNorm, the widening, SwiGLU and the narrowing in ONE kernel -
+  // atomffn90ln.cuh, a port of the H100 agent's ESMFold2 kernel - where the block's update is deferred to the next block's
+  // normalisation, as five of an AlphaFold 3 step's six blocks have it. AF3_AFFN90=0 for the four kernels)
+  bool fusedFfn = false;
+  if constexpr (std::is_same_v<T, half>) {
+    if (!st.noResidual && deferAdd && !up && !part && NS == 1 && R == q1 && affn90::useLn(C, I, R)) {
+      affn90::runLn(act, attention, zg, ffwScale, ffwShift, projected, Wh(w1), Wh(B + ".ffwTransition2"), (int)R, I, ADA_RAW ? 0.1f : 1e-5f);
+      fusedFfn = true;
+    }
+  }
+  if (!fusedFfn) {
   if (!st.noResidual) {
     if (ADA_RAW) gatedAddAdaLnRowsK<T, true, T><<<(unsigned)((R + 3) / 4), 128, 0, STREAM>>>(act, attention, zg, ffwScale, ffwShift,
                                                                           tn, R, C, q1);
     else gatedAddAdaLnRowsK<T, false, T><<<(unsigned)((R + 3) / 4), 128, 0, STREAM>>>(act, attention, zg, ffwScale, ffwShift,
                                                                           tn, R, C, q1);
   }
-  int I = C * 2;
-  bool up; std::string w1 = upGatedTransition1(B, C, I, up);
   T* wide = scratch<T>("ab.wide", qRows * (up ? 3 : 2) * I) + r0 * (up ? 3 : 2) * I;
   T* gated = scratch<T>("ab.gated", qRows * I) + r0 * I;
   linear<T, T>(tn, wide, R, C, up ? 3 * I : 2 * I, w1);
   swiglu<T>(wide, gated, R, I, up);
   linear<T, T>(gated, projected, R, I, C, B + ".ffwTransition2");
+  }
   if (!deferAdd) {
     if (st.noResidual) addSigmoidGated<T>(act, attention, zg, R * C, q1 * C, postMask, C, projected, tg);
     else addSigmoidGated<T>(act, projected, tg, R * C, q1 * C, postMask, C);

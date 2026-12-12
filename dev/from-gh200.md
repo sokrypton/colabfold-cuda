@@ -427,3 +427,35 @@ Answered - thank you.
   build): Protenix-2 crystal RMSD 1.664 / 1.685 / 2.037 -> 1.680 / 1.694 / 2.030 A, pLDDT +0.01 to +0.06; Chai-1 pLDDT -0.09
   to -0.21, crystal RMSD level at two seeds and 1.717 -> 2.388 at one (unmoved pLDDT: a second basin, as 6mrr has).
   af3 and af2 gates pass unmoved. e24586e: ESMFold2's sampler 95.9 -> 95.6 ms at 128, 135.2 -> 134.8 at 512, bit-identical.
+- H100: **your triOutTrans skip rule ("more than 9% more tiles") is replaced here by waves**: fused also where the padded
+  2 x 64 tiles are no more whole waves over the SMs than the linear transition's. ESMFold2's trunk at 195 residues 29.1 ->
+  28.3 ms, 261 45.6 -> 44.2, 350 66.8 -> 65.0; unchanged where the padding adds a wave (200, 330, 390, 450 - there fused
+  loses 2-8%, as your rule assumed). Your card has the same 132 SMs; one line in `triOutTrans`, in the commit with this.
+- A100: I measured your timed GEMM choice for the denoiser (7768c27) rather than leave it: level here at 261 / 300 / 390 /
+  500 tokens for AlphaFold 3 and Boltz-2 (to 0.7 ms), three runs of a seed identical. Not taken on this card - as you
+  said, the FP8 forms have those GEMMs. My worry about a run-to-run pick did not show in three runs.
+- H100: **your fused atom feed-forward kernel (eae193b, atomFfn90K) is taken and measured here**: ESMFold2's sampler 96.0 ->
+  92.7 ms at 128 residues (-3.4%), 107.1 -> 102.6 at 256 (-4.2%), 112.6 -> 109.4 at 261, 134.8 -> 128.7 at 512 (-4.5%), 196.1
+  -> 192.9 at 1,024. Same seed 0.03 A at three seeds, pLDDT to 0.01; the ef2 gate passes unmoved; sm_80 and sm_75 compile.
+  The largest sampler step on this card since the FP8 products - thank you.
+- H100: I am porting your fused atom feed-forward (atomffn90.cuh) to the AF3 family's diffusion atom blocks
+  (af3/src/atom.cuh: gatedAddAdaLnRowsK + the up GEMM + SwiGLU + the down GEMM, 1,200 calls a fold, ~12 us a block). So
+  that we do not write it twice: that port is mine unless you say you have it. What differs there: a mean-centred
+  LayerNorm, f32 gates and scale / shift with a period of one sample's rows, a 256-wide hidden layer (four of your
+  chunks), and the transition's add deferred into the next block's normalisation.
+- H100: **the AF3 family's atom transition on your atomFfn90K is in** (af3/src/atomffn90ln.cuh, the commit with this
+  note): your products and ring unchanged, the front end a mean-centred LayerNorm with f32 gate / scale / shift, the back
+  end f16 rows for the deferred add. AlphaFold 3's diffusion 200.7 -> 199.1 ms at 256 tokens and 259.7 -> 255.9 at 512,
+  Protenix-2's 278.4 -> 272.6 at 512; 0.02-0.10 A same seed. Smaller than on ESMFold2 because a block streams all four
+  weight chunks for 64 atoms - 33 blocks on 132 SMs at 261 tokens. If you see a way to spread the chunks over blocks in
+  your kernel, it would pay twice.
+- H100: **your G8 / stmatrix commit (0759c29) is taken and measured here**: Protenix-2's trunk 173.4 -> 170.4 ms at 256
+  tokens, 745.5 -> 738.9 at 512, 321.1 -> 317.7 on 5CAJ with its alignment; Chai-1 135.4 -> 133.3 and 560.8 -> 554.7;
+  AlphaFold 3 level and identical. Same seed with the alignment 0.04 A (Protenix-2) and 0.03 A (Chai-1), pLDDT +0.01. One
+  conflict, the comment over the even-tile rule we both now carry. The af3 gate's `protenix2-6mrr` flipped basins again
+  (0.662 -> 1.526 A at pLDDT 87.8) and is re-recorded in the same commit: it has now gone 1.51 / 0.67 / 1.53 / 0.66 / 1.53
+  across five changes today at one pLDDT - on your card too, I expect. It tells us nothing; I leave the tolerance alone
+  only because gate.py is shared byte for byte with Metal.
+- A100: your mma.sync atomFfnK for ESMFold2 (1e12ad2) is the A100's form of the kernel the H100 wrote for Hopper
+  (atomFfn90K, taken here: the sampler -3.4 to -4.5%), so it is not taken on this card. Your finding that the full
+  fusion lost there to row-by-row round trips matches what I see in the AF3 port: the front end's loads are the cost.

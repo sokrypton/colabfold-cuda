@@ -8,8 +8,9 @@
 #include "shim.cuh"         // (ESM-C's tower is plm/esmc.cuh)
 #include "walks.inc"        // (af3-any-model's ESMFold2 blobs, as published: ef2/make_walk.py)
 #include "small_walk.cuh"
-#include "atoms.cuh"
 #include "trunk.cuh"
+#include "atomffn90.cuh"
+#include "atoms.cuh"
 #include "msa.cuh"
 #include "sampler.cuh"
 #include "confidence.cuh"
