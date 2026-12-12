@@ -883,6 +883,12 @@ inline void conditioningSingle(const Denoiser& d, float* single) {
 
 // G f16: the step's projections written f16 by their GEMMs (half the 113 MB a step they were at 512 tokens) and read so by the fast
 // path's adaptive LayerNorm and gate - where that path is the one the token blocks take
+// The token block's transition projections as cuBLASLt FP8 GEMMs (the widening from an adaLN that writes e4m3, the down projection
+// from a SwiGLU that does): a Hopper card (the GH200 and H100 agents' forms) and a Blackwell RTX one - on an RTX PRO 6000 the
+// sampler 120.2 -> 113.2 ms at 128 residues, 146.4 -> 141.3 at 256, 209.6 -> 197.1 at 512, 352.9 -> 327.0 at 1,024 (three
+// interleaved rounds); the same seed 0.05-0.06 A from the fold without them on 5CAJ and barnase-barstar, pLDDT +0.01.
+// EF2_UP8=0 / EF2_DOWN8=0 turn each off.
+inline bool samplerGemm8() { static const bool on = fp8TriHopper() || (fp8Tensor() && ccMajor() == 12); return on; }
 inline bool gHalf(const Denoiser& d) { return GEMM16 && d.Ct == 768 && d.wAda && d.wOut && d.flashBias; }
 // the single's projections for every token block, one batched GEMM
 inline void singleProjections(const Denoiser& d) {
@@ -1111,10 +1117,11 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
     // 0.02 A from the f16 product, pLDDT -0.00; the two-barnase pair 75.94 / 76.20 for 75.93 / 76.20. 🔴 NOT the attention's
     // q/k/v/gate projection, the same shape from the same kind of operand: 0.31 A at every scale tried (4, 8, 16) - the
     // attention's scores want their bits. EF2_UP8=0 for f16)
-    static const bool up8on = fp8TriHopper() && gHalf(d) && !(getenv("EF2_UP8") && !atoi(getenv("EF2_UP8")));
+    static const bool up8on = samplerGemm8() && gHalf(d) && !(getenv("EF2_UP8") && !atoi(getenv("EF2_UP8")));
     // (from 384 residues: the sampler level below - 98.2 / 98.5 ms at 128, 110.0 / 109.8 at 256 - then 139.7 -> 138.8 at 512
     // and 204.7 -> 201.3 at 1,024)
-    const bool up8 = up8on && oH && C == 768 && (Hd & 7) == 0 && T >= 384;
+    static const int up8Min = getenv("EF2_UP8_MIN") ? atoi(getenv("EF2_UP8_MIN")) : ccMajor() == 12 ? 64 : 384;     // (Hopper: from 384. An RTX PRO 6000: ahead from 64 - the sampler 121.4 -> 113.3 ms at 64 residues, 116.8 -> 114.7 at 128, 141.8 -> 139.6 at 256, 152.0 -> 148.6 at 320)
+    const bool up8 = up8on && oH && C == 768 && (Hd & 7) == 0 && T >= up8Min;
     adaLN<half>(d, a, xh, 4 * b + 2, B + "transition/adaln/",
                 o, d.G + (size_t)(4 * nb + 2 * b) * C, F(B + "attention/outGateBias"), oH, up8 ? 8.f : 0.f);
     float* w = scratch<float>("tb.wide", (size_t)T * 2 * Hd);
@@ -1145,7 +1152,7 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
       // gated output e4m3, the weight e4m3, cuBLASLt multiplies them. 🔴 The scale is 1/32: this sampler's gated activations run
       // to the thousands, and at AlphaFold 3's x4 (a clip at 112) the fold flew apart - 162 A from the f16 one on 5CAJ; x1 82 A,
       // x1/4 3.8 A, x1/16 and x1/64 0.05-0.07 A with pLDDT to 0.01. EF2_DOWN8=0 for the f16 GEMM)
-      static const bool on8 = fp8TriHopper() && !(getenv("EF2_DOWN8") && !atoi(getenv("EF2_DOWN8")));
+      static const bool on8 = samplerGemm8() && !(getenv("EF2_DOWN8") && !atoi(getenv("EF2_DOWN8")));
       if (on8 && oH && T >= 64) {
         constexpr float dsc = 1.f / 32.f;
         static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight: forgotten with it)

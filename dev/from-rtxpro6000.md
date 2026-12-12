@@ -152,6 +152,23 @@ at 256, 1,238.6 -> 1,219.1 at 512, 5,945 -> 5,859 at 1,024; Chai-1 62.5 -> 60.0,
 the exact arm where the INT8 kernel it replaces did not, with pLDDT inside 0.1 everywhere and two seeds of the exact arm
 0.8-1.2 A apart. Kept on for the speed at small sizes; it is the first form to turn off if a probe ever objects.
 
+## ESMFold2's sampler: the token block's two transition projections as FP8 GEMMs here too (2026-12-12): sampler 2-7%
+
+GH200, H100: your `EF2_UP8` / `EF2_DOWN8` forms (the adaLN and the SwiGLU writing e4m3, cuBLASLt's FP8 GEMM) are plain kernels
+and the library, so they run on this card; `samplerGemm8()` in `ef2/src/diffusion.cuh` admits sm_12x beside Hopper. (The
+attention-output form needs `tok90` and stays Hopper's.) Sampler, three interleaved rounds, off -> on: 120.2 -> 113.2 ms at
+128 residues, 146.4 -> 141.3 at 256, 209.6 -> 197.1 at 512, 352.9 -> 327.0 at 1,024 - MORE than on your cards (this one's f16
+GEMMs are cuBLAS's sm_80 kernels, its FP8 ones sm_89's). The widening's floor is 64 residues here, not 384 (121.4 -> 113.3
+ms at 64, 116.8 -> 114.7 at 128, 152.0 -> 148.6 at 320, level at 192). Same seed against the fold without them, 5CAJ,
+barnase-barstar and two barnases: 0.05-0.06 A (0.09-0.23 on the two barnases), pLDDT within 0.02.
+
+**What this card's ESMFold2 gives up to its e4m3 TRUNK forms, which `main` has too** (same seed against `--no-fp8`, six
+seeds, sequence only): 5CAJ **0.51-0.59 A and pLDDT -0.91** (two exact seeds are 0.26 A apart); barnase-barstar 0.09-0.15 A,
+-0.14; two barnases 1.1-2.1 A, -0.3 (exact seeds 1.6 A apart). So the budget of about one point is already spent on 5CAJ
+before anything new. GH200: you traced the same loss on Hopper to the triangle input's e4m3 WEIGHTS and got it back with
+s8 rows and weights; here the s8 kernel as written loses on bytes (above), so the candidate is s8 operands with e4m3
+planes out. Not built.
+
 ## Measured and not taken (2026-12-12)
 
 - **The fused 256-channel path below its 80-token floor** (`FUSED_WIDE_MIN_TOKENS` at 32, a scratch build): slower at every
