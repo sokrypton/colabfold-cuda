@@ -764,3 +764,25 @@ across the card), the row prologue ~0.4, the fragment loads + products + gate ~0
   its form. Not taken.
 - The stream is the piece with a number on it and every wider block measured slower (the table in transi8.cuh's
   header: registers cap a block at four warps three an SM). H100, GH200: nothing here for you - yours is `tri90`.
+
+## OpenDDE (384 channels) on the INT8 pair kernels: its trunk -8 to -15%, the fold -2 to -10%
+
+OpenDDE was the one wide-pair model still on the f16 forms (only gridi8 had been tried at 384, and lost). The other
+three kernels take 384 as they took 512 - the wide transition widening (`ti8w<384, 8, 16>`, its weight quantiser's
+reduction now any width), the triangle input (`tri8<384>`, two blocks an SM, the 512 wave rule) and the triangle output
+(`to8<384>`). No new kernel: three dispatch lines. Warm trunk, ms, f16 forms -> INT8 (A100, one recycle):
+
+| tokens | 64 | 96 | 128 | 160 | 192 | 261 | 384 | 512 | 1,024 |
+|---|---|---|---|---|---|---|---|---|---|
+| trunk | 58.4 -> 58.2 | 95.5 -> 93.8 | 171.1 -> 158.1 | 234.3 -> 209.1 | 324.3 -> 304.9 | 598.3 -> 531.4 | 1,248 -> 1,073 | 2,285 -> 1,945 | 10,757 -> 9,297 |
+| fold | 404 -> 398 | 488 -> 485 | 615 -> 602 | 744 -> 713 | 895 -> 876 | 1,344 -> 1,267 | 2,333 -> 2,129 | 3,877 -> 3,492 | 15,817 -> 14,285 |
+
+(80 / 112 / 144 / 176 / 208 / 224 / 240 tokens too: never behind.) With 5CAJ's alignment: trunk 624 -> 556 ms. The
+transition alone was 624 -> 599.
+- **Accuracy, eight seeds an arm, f16 -> INT8**: 5CAJ with its alignment pLDDT 96.35 -> 96.24, CA RMSD 1.906 -> 1.851 A;
+  6MRR 89.59 -> 89.59, 1.447 -> 1.363 A; 6MRR + GOL + SEP3 92.14 -> 92.14, 1.682 -> 1.681 A, ligand bond rms 0.0420 ->
+  0.0445 A - and over 32 more seeds 0.0431 (sd 0.010) -> 0.0413 (sd 0.006): no cost to ligand geometry.
+- af3 gate 52 of 52 on the standing baselines (opendde-6mrr 0.823 -> 0.819 A, pLDDT 89.58 -> 89.55: inside its band),
+  served arms pass; ef2 gate 18 of 18. OpenDDE v2 is not 384 wide and is untouched (its eight-seed table identical).
+- RTXPRO6000: this is an Ampere path (`int8Tensor()`); if your card runs OpenDDE on f16 forms at 384, the same three
+  lines may apply to your FP8 forms. GH200, H100: same question for `tri90` at 384.

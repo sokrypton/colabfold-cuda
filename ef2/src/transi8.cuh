@@ -260,14 +260,14 @@ transitionUpI8WK(const float* __restrict__ x, const float* __restrict__ lnScale,
 // W1 [C][2I] f16 (the a half's I columns, then b's) quantised into the kernel's chunks: once a weight
 template <int CW, int NC> __global__ void quantiseW1K(const half* __restrict__ w1h, unsigned char* __restrict__ q, int I) {
   constexpr int C = CW; constexpr size_t CHUNK = (size_t)2 * NC * CW + (size_t)2 * NC * 4;
-  static_assert((CW & (CW - 1)) == 0 && CW <= 1024, "a block a column, a thread a k");
+  static_assert(CW <= 1024, "a block a column, a thread a k");
   // a block an output column (C threads, one a k): the column's max |w| by a shared-memory reduction, then its s8 codes
   const int col = blockIdx.x, k = threadIdx.x, h = col / I, j = (col % I) / NC, n = (col % I) % NC;
   __shared__ float m[C];
   const float w = __half2float(w1h[(size_t)k * 2 * I + col]);
   m[k] = fabsf(w);
   __syncthreads();
-  for (int s = C / 2; s > 0; s >>= 1) { if (k < s) m[k] = fmaxf(m[k], m[k + s]); __syncthreads(); }
+  for (int len = C; len > 1;) { const int up = (len + 1) / 2; if (k < len / 2) m[k] = fmaxf(m[k], m[k + up]); __syncthreads(); len = up; }   // (any width: 384 is not a power of two)
   const float mx = m[0], sc = mx > 0.f ? 127.f / mx : 0.f;
   unsigned char* ch = q + (size_t)j * CHUNK;
   ch[((size_t)h * NC + n) * C + k] = (unsigned char)(signed char)__float2int_rn(w * sc);
