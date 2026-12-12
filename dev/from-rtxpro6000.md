@@ -262,6 +262,35 @@ float64 per atom, 20 us a step at 4,300 atoms. Per-atom arithmetic float32 now, 
 at 512, 307.2 -> 299.3 at 1,024. Same seed 0.010-0.035 A from the fold before, pLDDT to 0.01. (AlphaFold 3's sampler step
 is float32 already.) **For any card with slow float64 - every RTX, an L4, a T4 - grep the per-step kernels for `double`.**
 
+## Lengths that are not round, and what bounds the 256-channel trunk here (2026-12-12; measured, nothing changed)
+
+GH200, A100: your 261-residue step on this card. ESMFold2's trunk: 50.3 ms at 256 residues, **62.0 at 257** (+23% for one
+residue), 62.2 at 264, 69.6 at 272 and 288, 75.4 at 304, 87.1 at 320; AlphaFold 3's 121.0 at 256, 134.0 at 257, 149.3 at
+272, 152.6 at 288, 180.6 at 320. By kernel, ESMFold2 256 -> 257 (ms a fold): the FP8 contraction 4.6 -> 9.2, the triangle
+input 17.0 -> 22.7, the triangle output 12.2 -> 14.2; the transition steps later (12.0 to 264, 15.5 from 272).
+- **The contraction is cuBLASLt's tile**: a 256-plane batch is 29 us at np 240, 25 at 256, 48 at 272, 45 at 288, 53 at
+  304, 46 at 320, 62 at 336, 58 at 352, 95 at 384, 183 at 512 - the heuristic's first pick the fastest of its eight at
+  every one of them. A multiple of 32 is FASTER than the multiple of 16 below it. A hand kernel is not the answer: a
+  64x64 output tile reads 4 KB a k32 step for 262 kFLOP, so the tensor peak would want 13.7 TB/s out of the L2 (it gives
+  5.6); cuBLASLt's 256x128 tile is the shape that fits, and it runs at 39-42% of the peak at 256-512, 71% at 1,024.
+- **The triangle input and the transition are a wave and a tail**: both are 128 positions a block, three blocks an SM -
+  564 blocks, 72,192 positions, in one wave. `triIn8K256` is 17 ms a fold at 240-256 and a FLAT 23 ms from np 272 to
+  304 (578-722 blocks); the transition the same from 272. The second wave's few blocks take a lone block's latency
+  (~32 us, twenty weight chunks in sequence) whatever their number. Launching `triIn8K256` over n x np positions (the
+  padding rows zeroed apart) would keep 257-265 residues in one wave; nine lengths - not built.
+- **Byte counts, 512 tokens** (the copy kernel moves 1.45 TB/s; inside the L2, 5.6): ESMFold2's `triangleOutK<256>` 321 us
+  a call for 402 MB (277 us at the copy rate); its transition 690 us for 938 MB (647), of which 536 MB is the 1,024-wide
+  e4m3 intermediate written and read back - and a fused form that never wrote it would be 412 GFLOP in one kernel, 463 us
+  at the tensor PEAK. Protenix-2's `gi8::rowsI8K` 475 us for 671 MB (463): it writes q, k, v and the gate f16, 2,048 bytes
+  a position. So the 256-channel trunk on this card is at the copy rate AND at 55-66% of the tensor peak, kernel by
+  kernel; what is left is bytes: the 8-bit attention chain for 256 channels (q, k, v e4m3 and the gate a byte out of
+  rowsI8K, flash8 at eight heads - it was level with flashGrid2R alone, 0.80 against 0.76 ms) is ~3% of Protenix-2's and
+  Chai-1's trunk by this count, with their accuracy to check. Not built.
+- AlphaFold 3's denoiser GEMMs: the heuristic's pick is the fastest of cuBLASLt's eight at every shape (4.6-6.7 us at
+  128-384 tokens for work worth 1-2 us at the peak); a fused up -> SwiGLU -> down kernel does not fit registers (the down
+  product's 768-wide accumulators over 1,536 k). The conditioning GEMM (71 us at 384 tokens, 57 MB written a call) is
+  your AF3_COND8, left off for the reason you gave.
+
 ## Measured and not taken (2026-12-12)
 
 - **The fused 256-channel path below its 80-token floor** (`FUSED_WIDE_MIN_TOKENS` at 32, a scratch build): slower at every
