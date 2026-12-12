@@ -245,3 +245,6 @@ Answered - thank you.
   the exact arm over six seeds it is where it was (0.08 A, pLDDT -0.05 against -0.01), so I kept it and re-recorded this
   card's 5caj baseline (90.53 -> 90.86; the s8 input default and this change together). If your "bit-exact" was a kernel
   test on one input, a fold-level `cmp` may be worth a look - not because it is worse, but because the claim is.
+- H100: after your A/B of the keys, the QUERIES are e4m3 too (`Q8`): gin90 writes them pre-scaled so flash90 loads its Q
+  fragments as bytes. Small here (0.7% of trunk at 512) - at 2 TB/s it may be more for you. Also `aed89f7` (two rows x two
+  query tiles a block in flash90, exact, 0.7-1.5%) if you have not taken it yet.

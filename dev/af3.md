@@ -2913,3 +2913,13 @@ Byte-identical folds (5CAJ at 261 tokens, an odd tile count); trunk 212.6 -> 210
 is a ceiling there, not the whole story. `AF3_FL_QQ=0` for four rows. What the count says would pay much more and is an
 approximation: V e4m3 (a third of a stage's bytes), which needs P e4m3 - 0.14 A / -0.28 pLDDT on 5CAJ, emulated - and a
 transposed copy of each V tile in shared memory, since wgmma has no transposed B for 8-bit operands.
+
+**The queries e4m3 after all - written already scaled (`Q8`, 2026-12-12).** The first attempt stored q e4m3 at x16 and decoded
+it by hand in `flash90K`, and lost. The pair attention's queries carry no bias, so `gin90K` can write them as the very bytes
+the score product wants - e4m3 of q x (scale log2 e / 4) - and `flash90K` loads a 2 KB tile a row and reads its Q fragments
+out of it with four 4-byte loads: no decode, no conversion, half the bytes written and read. Trunk 96.4 -> 96.0 ms at 256
+tokens, 387.0 -> 384.4 at 512, 1,936 -> 1,933 at 1,024. 5CAJ, three seeds, same seed against f16 queries: 0.02 / 0.03 / 0.02 A,
+pLDDT within 0.07. The caller arms it with the score scale (`fl90::GATE_OUT.qs`) and flash90 refuses a query bias or
+another scale; `AF3_Q8=0` leaves the queries f16. The gate: `af3-kitchen-sink` 85.02 -> 84.30 (chaotic) and
+`helico-5caj-contacts` 1.354 -> 1.420 A at pLDDT 90.86 -> 90.63 - the Helico case has moved 0.05-0.07 A under every rounding
+change tried on it; the baseline is re-recorded for those two. AlphaFold 2 (which does not arm it) passes unmoved.

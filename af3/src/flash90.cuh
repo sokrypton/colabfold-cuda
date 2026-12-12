@@ -37,6 +37,7 @@ static_assert(Lay<2, 3, 64>::BYTES <= 232448, "flash90 shared memory, 64-wide he
 // run its Hopper form leaves its flag down: the caller checks the chain is whole.
 struct GateOut {
   bool want = false, in = false, att = false, out = false;
+  float qs = 0.f; bool q8 = false;   // (the caller's score scale times log2 e, armed with `want`; q8: gin90 wrote the queries e4m3 at qs / 4)
   bool k8 = false;           // (gin90 wrote the keys e4m3 at x4, bytes at the head of their quarter; flash90 must take them so)
   const half* Wq = nullptr; const float* gamma = nullptr; const float* beta = nullptr; const float* qb = nullptr;
 };
@@ -46,6 +47,7 @@ struct Params {
   CUtensorMap mq;            // qkvg f16 [rows][n][4W]: dims {4W, n, rows}, box {32, 64, 1}, 64B swizzle
   CUtensorMap mb;            // bias f16 [heads][n][stride]: dims {stride, n, heads}, box {64, 64, 1}, 128B swizzle
   CUtensorMap mk8;           // K8: qkvg as bytes, box {32, 64, 1}, 32B swizzle: a head's e4m3 keys
+  CUtensorMap mq8;           // Q8: the same box unswizzled: an item's e4m3 queries
   CUtensorMap mg;            // qkvg again, box {32, 64, 1} unswizzled: a work item's q and gate tiles, read by plain loads
   void* out; const float* qBias;
   size_t outRowStride, outPosStride;
@@ -137,7 +139,8 @@ FL90_DEVI void ldsm4x(uint32_t (&r)[4], uint32_t a) {
 // K8 (D 32, no gate): the keys e4m3 from gin90's K8 - a 2 KB tile, one k32 product for the scores, Q e4m3 x1/4 in registers
 // QQ (with K8, four warpgroups): two rows x two query tiles a block where it was four rows x one - a stage is then two bias tiles
 // and two rows' keys and values, 28 KB where it was 32: the kernel sits on what it streams into shared memory (dev/af3.md)
-template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false>
+// Q8 (with QQ): the queries arrive e4m3 at the fragment's scale (gin90's Q8) and are loaded as they lie, a 2 KB tile a row
+template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false>
 __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_constant__ Params p) {
 #if LF_FL90
   using L = Lay<R, NST, D>;
@@ -174,10 +177,11 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
         const int qt = item % QT, rest = item / QT, row0 = (rest % RG) * RR, h = rest / RG, q0 = qt * TQ * BQ;
         if (kk >= 2) barWait(qEmpty + (kk & 1), ((kk >> 1) - 1) & 1);
         const uint32_t qg = su(smem) + L::QGS + (kk & 1) * L::QG;
-        barExpect(qFull + (kk & 1), p.noGate ? L::QG / 2 : L::QG);
+        barExpect(qFull + (kk & 1), Q8 ? R * 2048 : p.noGate ? L::QG / 2 : L::QG);
 #pragma unroll
         for (int r = 0; r < R; ++r) {
-          tma3(qg + r * 2 * KV_B, &p.mg, qFull + (kk & 1), h * D, QQ ? q0 + (r >> 1) * BQ : q0, QQ ? row0 + (r & 1) : row0 + r);
+          if constexpr (Q8) tma3(qg + r * 2 * KV_B, &p.mq8, qFull + (kk & 1), h * D, q0 + (r >> 1) * BQ, row0 + (r & 1));
+          else tma3(qg + r * 2 * KV_B, &p.mg, qFull + (kk & 1), h * D, QQ ? q0 + (r >> 1) * BQ : q0, QQ ? row0 + (r & 1) : row0 + r);
           if (!p.noGate) tma3(qg + r * 2 * KV_B + KV_B, &p.mg, qFull + (kk & 1), 3 * Wd + h * D, q0, row0 + r);
         }
       };
@@ -235,7 +239,13 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
         const __nv_fp8x2_e4m3 a(make_float2(v[0] * s4, v[1] * s4)), b(make_float2(v[2] * s4, v[3] * s4));
         return (uint32_t)(*reinterpret_cast<const uint16_t*>(&a)) | ((uint32_t)(*reinterpret_cast<const uint16_t*>(&b)) << 16);
       };
+      if constexpr (Q8) {          // (the bytes as gin90 wrote them: a register four k of one row)
+        const uint8_t* Q8s = reinterpret_cast<const uint8_t*>(Qs);
+        qa[0][0] = *reinterpret_cast<const uint32_t*>(Q8s + ql * D + 4 * tig); qa[0][1] = *reinterpret_cast<const uint32_t*>(Q8s + (ql + 8) * D + 4 * tig);
+        qa[0][2] = *reinterpret_cast<const uint32_t*>(Q8s + ql * D + 16 + 4 * tig); qa[0][3] = *reinterpret_cast<const uint32_t*>(Q8s + (ql + 8) * D + 16 + 4 * tig);
+      } else {
       qa[0][0] = q8(ql, 4 * tig); qa[0][1] = q8(ql + 8, 4 * tig); qa[0][2] = q8(ql, 16 + 4 * tig); qa[0][3] = q8(ql + 8, 16 + 4 * tig);
+      }
     } else {
 #pragma unroll
     for (int ks = 0; ks < D / 16; ++ks) {
@@ -406,6 +416,14 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           p.items = (int)((((size_t)n + BQ - 1) / BQ + 1) / 2 * ((r + 1) / 2) * heads);
           static LF_TLS bool attrQ = false;
           if (!attrQ) { CK(cudaFuncSetAttribute((flash90K<4, 3, OT, 1, 32, true, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); attrQ = true; }
+          if (GATE_OUT.q8) {             // (the queries e4m3 at this scale over four: no bias, and the scale gin90 was told)
+            if (qBias || fabsf(scale * LOG2E - GATE_OUT.qs) > 1e-6f * GATE_OUT.qs) { fprintf(stderr, "flash90: e4m3 queries written for another scale or under a query bias\n"); lfExit(1); }
+            p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+            static LF_TLS bool attrQ8 = false;
+            if (!attrQ8) { CK(cudaFuncSetAttribute((flash90K<4, 3, OT, 1, 32, true, true, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); attrQ8 = true; }
+            flash90K<4, 3, OT, 1, 32, true, true, true><<<(unsigned)std::min(p.items, sms), L::THREADS, L::BYTES, STREAM>>>(p);
+            continue;
+          }
           flash90K<4, 3, OT, 1, 32, true, true><<<(unsigned)std::min(p.items, sms), L::THREADS, L::BYTES, STREAM>>>(p);
           continue;
         }
