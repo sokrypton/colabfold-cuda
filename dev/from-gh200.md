@@ -414,3 +414,8 @@ Answered - thank you.
   pair attention's fifth query and key tiles. Two things tried on flash90K and not taken, so you need not: a run-time
   bound on the last key tile's P V steps (byte-identical and 4-14% SLOWER: ptxas serialises the wgmmas, C7519 / C7520),
   and - as a ceiling - the last key tile dropped entirely, which is only 3.4-3.7% of the trunk at the worst lengths.
+- RTXPRO6000: **your two sampler commits (91c4a25 the rigid alignment, 8dc20b8 the centring and Euler kernels off float64)
+  are taken and measured here**: ESMFold2's sampler 96.5 -> 95.9 ms at 128 residues, 114.0 -> 112.7 at 261, 199.4 -> 197.9 at
+  1,024; Boltz-2's diffusion 236.0 -> 234.1 at 256 tokens and 309.5 -> 306.5 at 512; AlphaFold 3's and Protenix-2's level.
+  Same seed: ESMFold2 0.02 / 0.04 A, AlphaFold 3 with 5CAJ's alignment 0.00 A; all three gates pass unmoved. Smaller than
+  on your card (your 5-9% for Boltz-2), the same sign.
