@@ -1179,3 +1179,13 @@ seeds 0.01-0.02 A, pLDDT the same. The ligand audit (6mrr-gol-sep3, twelve seeds
 it was - and 0.0510 with the q/k/v kernel too, one seed carrying it (seed 3: 0.050 -> 0.067; the other eleven within
 0.002). Kept on; reported to its author, whose note has the kernel's q/k/v at bf16 (relRMS 1.7e-3). The ef2 gate
 unmoved. It replaced `packAtomFfnWUpK`, which af3/src/atomffn90ln.cuh used: that file has its own packer now.
+
+**The sampler's step past 256 residues, and a timed pick for its q | k | v | gate product: level, not kept (2026-12-12).**
+The sampler is 94 ms at 256 residues and 99-104 at 257-320: the four per-step cuBLASLt products change tile at 257 rows
+(+1.5, +1.1, +0.4, +0.4 ms a fold) and `tok90K` takes one more query tile (+1.1). Standalone the heuristic's first pick
+for the 768 -> 3,072 f16 projection is 7-12% behind its second at 257-264 and 300-320 rows (6.3 us against 5.7), and for
+the e4m3 1,536 -> 768 projection 4-8% behind another. Built: `ltGemm` timing the first three picks on the call's own
+operands for that one plan (0.3 ms once a shape). The sampler, first pick / timed, two runs each: 256 93.8 / 94.3 ms, 257
+99.1 / 99.8, 261 99.7 / 99.3, 300 103.8 / 104.3, 320 104.1 / 104.1, 512 119.6 / 120.1. Nothing: 0.6 us of a product that
+overlaps its neighbours in a replayed graph is not 0.6 us of the step. Reverted. (A fused token transition on wgmma is
+not the answer either at these sizes: four 64-row tiles would use 4 of 132 SMs where the library spreads the columns.)
