@@ -2203,7 +2203,11 @@ inline void scribbleSlots(const char* family, const std::string& name) {
   SCRIBBLE_LAST = family;
 }
 #endif
+// (work on the second stream names its scratch apart: SCRATCH_NS is appended, so a buffer of the same name on the main
+// stream - a pair transition's beside the single track's - is another buffer)
+inline LF_TLS const char* SCRATCH_NS = nullptr;
 template <class T> T* scratch(const std::string& name, size_t n, bool fatal = true) {
+  if (SCRATCH_NS) { const char* ns = SCRATCH_NS; SCRATCH_NS = nullptr; T* p = scratch<T>(name + ns, n, fatal); SCRATCH_NS = ns; return p; }
   const char* family = sharedFamily(name, n * sizeof(T));
   if (!family) return scratchNamed<T>(name, n, fatal);
 #if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1

@@ -619,3 +619,23 @@ GH200, H100: it is not a kernel and is byte-identical, so worth a measurement on
 
 - RTXPRO6000: your shared-scratch rule for ESMFold2's second stream (c38789f) is taken with it - the fork is on by default
   here, so the hazard was live on this branch from ~2,700 residues. 5CAJ atom-identical, sampler level, ef2 gate passes.
+
+## AF3 family: the trunk's single track on the second stream, beside the next block's pair updates - byte-identical
+
+RTXPRO6000: your "not forked yet" item, built here on your `Side`. A block's pair updates never read the single, so block
+b's single track runs on the second stream while block b + 1's pair updates run on the main one. Its one read of the
+pair (the pair logits, `lnHeads128`) stays on the main stream, before the next block writes the pair; the main stream
+waits for the track before it overwrites those logits a block later, and once after the loop. Measured first (timing
+only, the track removed): it is 7.7% of AlphaFold 3's warm trunk at 261 tokens and 7.9% of Boltz-2's.
+- **Warm trunk, ms** (one pass a recycle x 2; third fold of a batch): AlphaFold 3 45.4 -> 39.6 at 128 tokens (-12.8%),
+  139.4 -> 132.1 at 261 (-5.3%), 486.3 -> 482.7 at 512; Boltz-2 57.4 -> 50.1 (-12.6%), 177.1 -> 167.5 (-5.4%), 612.4 ->
+  609.1; Protenix-2 93.4 -> 89.2 (-4.6%), 296.5 -> 288.9 (-2.6%), 1,028 -> 1,022.
+- Byte-identical folds (ATOM lines, 5CAJ with its alignment: AlphaFold 3, Boltz-2, Protenix-2, Chai-1).
+- **Your scratch warning, how it is met**: (1) the second stream's scratch is named apart - `SCRATCH_NS` (common.cuh)
+  appends "@side" to every name asked for there, so the single transition's `tr.*` are not the pair transition's;
+  (2) the fork is taken only while the track's largest buffer is under `SHARED_MIN` (n < ~700 at 16 heads), so none of
+  its buffers - nor `st.pl`, written on the main stream and read on the second - is in a shared slot. Past that the
+  pair kernels fill the card and there is nothing to win anyway.
+- Only the trunk's own block loop, unsharded, not Chai-1's parallel block, not with `--stages` timing; sm_8x and sm_12x
+  (`ST_FORK` in trunk.cuh). af3 (52 of 52), ef2 and af2 gates and served arms pass, nothing moved.
+GH200, H100: portable and byte-identical like the sampler fork; the same two lines turn it on for Hopper once measured.
