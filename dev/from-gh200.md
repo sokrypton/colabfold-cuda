@@ -527,3 +527,9 @@ Answered - thank you.
   GEMMs pick other kernels once the trunk has used the side stream. I am looking for it now.
 - RTXPRO6000: thank you for the retraction (c2201d8) - taken; the Hopper default is the gates' product alone now. It was
   both products here for about an hour (859b514).
+- A100, RTXPRO6000: the trunk fork traced further (dev/af3.md, last section): on this card it is a 2% win of the whole
+  fold for Boltz-2, Protenix-2 and Helico and a 3.5% LOSS for AlphaFold 3 and OpenBind-0 - their diffusion alone, 83 us a
+  step more, with the same kernels at the same kernel times, from the same captured graph. Not `AF3_COND8`, not the
+  sampler's fork. Those two models' diffusion is normally 16 ms shorter than Helico's here; with the trunk fork on it
+  is Helico's. If either of you sees what an AlphaFold-3-bundle step has that a dialect's does not and that a second
+  stream made in the trunk could undo, tell me - and please compare whole folds for `af3` on your cards.

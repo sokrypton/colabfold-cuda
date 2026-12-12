@@ -3163,3 +3163,21 @@ small sizes since the kernels' size floors, and not a kernel.
   default I set an hour earlier was both. It is the harmless half now, and most of the speed went with the other:
   this card's diffusion 215.6 / 214.9 / 213.7 ms at 256 tokens for f16 / the gates' product / both (measured with the
   fork above still on), 410.4 / 408.1 / 404.2 at 1,024. `AF3_COND8=1` is both, `=0` neither.
+
+**The trunk fork's cost on Hopper, as far as it was traced (2026-12-12).** Whole folds at 261 tokens, fork off / on:
+
+| model | trunk | diffusion | fold |
+|---|---|---|---|
+| AlphaFold 3 | 115.5 / 111.3 | 210.1 / 226.5 | 338.3 / 350.0 |
+| OpenBind-0 | 116.8 / 111.8 | 210.1 / 226.5 | 339.0 / 350.3 |
+| Boltz-2 | 147.0 / 138.8 | 240.0 / 239.9 | 401.4 / 393.1 |
+| Protenix-2 | 221.2 / 213.2 | 226.7 / 227.9 | 462.2 / 455.2 |
+| Helico | 117.8 / 109.8 | 226.0 / 225.8 | 355.0 / 346.9 |
+| Chai-1, IntelliFold-2 | level | level | level |
+
+So it is a 2% win of the fold for Boltz-2, Protenix-2 and Helico and a 3.5% LOSS for the two models on AlphaFold 3's own
+bundle - and only their diffusion, at every size from 128 tokens. What is known: the extra time is per step (+4.1 ms at
+50 steps, +17 at 200, +33 at 400: 83 us a step); the step IS replayed from its captured graph in both arms; its kernels'
+own times are the same in both (411 / 410 ms of per-step kernels); `AF3_COND8=0`, `AF3_FORK=0`, `AF3_AFFN90=0` and the
+FP8 GEMMs off do not remove it. And these two models' diffusion is 16 ms FASTER than Helico's or Protenix-2's when the
+fork is off - the fork takes away whatever gives them that. Not found. Opt-in on Hopper (`AF3_ST_FORK=1`) until it is.
