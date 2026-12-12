@@ -842,6 +842,7 @@ template <class Pack> inline const unsigned char* i8Packed(const std::string& ke
 // (an SM that holds `blocksAnSm` blocks of `bytes` shared memory each: an A100's 164 KB, not an sm_86 card's 100)
 inline bool smHolds(int blocksAnSm, size_t bytes) {
   static const int perSm = [] { int dev = 0, v = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&v, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev)); return v; }();
+  if (i8AtTwo()) return (size_t)perSm >= 2 * (bytes + 1024);     // (an RTX PRO 6000: common.cuh's i8AtTwo)
   return (size_t)perSm >= blocksAnSm * (bytes + 1024);
 }
 

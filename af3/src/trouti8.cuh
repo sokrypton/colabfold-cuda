@@ -229,7 +229,10 @@ inline bool run(const __nv_bfloat16* prod, const float* sc, const float* of, con
   static const int sms = [] { int dev = 0, v = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev)); return v; }();
   // (from 1.5 blocks an SM: the f16 form's 64-row blocks are ahead below it - 0.87x at 128 tokens, 0.99x at 144, 1.38x at 160)
   // (512 channels from half a block an SM: 1.11x at 96 tokens, 1.38x at 128, where the f16 form is 0.188 ms)
-  if (!PAIR16 || !int8Tensor() || (size_t)perSm < (C <= 256 ? 3 : 2) * ((size_t)bytes + 1024) || (plane + R - 1) / R * 2 < (size_t)sms * (C <= 256 ? 3 : 1)) return false;
+  // (an RTX PRO 6000 with an e4m3 gate - ESMFold2's: triangleOutK at 32-column stages is ahead, the trunk 232.7 against 237.6 ms at
+  // 512 residues, 953.8 against 957.7 at 1,024; with the f16 gate - Protenix-2, Chai-1 - this form is, 170 -> 164 ms of a 512-token fold)
+  if (i8AtTwo() && !std::is_same_v<T2, half>) return false;
+  if (!PAIR16 || !int8Tensor() || (size_t)perSm < (i8AtTwo() ? 2 : C <= 256 ? 3 : 2) * ((size_t)bytes + 1024) || (plane + R - 1) / R * 2 < (size_t)sms * (C <= 256 ? 3 : 1)) return false;
   using PT = __nv_bfloat16;
   static LF_TLS bool attr = false;
   if (!attr) { smemAttr((triOutI8K<PT, T2, C>), bytes); attr = true; }

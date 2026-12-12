@@ -1961,9 +1961,21 @@ inline bool fp8TriHopper() {
 // the 8-bit forms of a card without FP8: twice the f16 rate (an A100, registers only: 620 TOP/s against 310 TFLOP/s). An
 // approximation as FP8 is, and --no-fp8 turns these off too. (FP8 cards keep their e4m3 forms; Hopper its own.)
 static __global__ void int8ProbeK() {}
+// ...and a Blackwell RTX card (sm_12x: the same mma.sync s8, 892 TOP/s against e4m3's 890 and f16's 445 on an RTX PRO 6000,
+// registers only) for the AF3 family's 256-channel pair kernels that have no e4m3 form: the fused transition (ti8f), the pair
+// attention's input (gridi8) and the triangle's output (trouti8), at TWO blocks an SM - its 100 KB holds two of each where an
+// A100's 164 KB held three or four. Measured there (warm trunk, ms): Protenix-2 376 -> 347 at 256 tokens, 1,653 -> 1,417 at 512;
+// Chai-1 256 -> 244, 1,118 -> 996; ahead at every size from 80 tokens in 16-token steps, level at 64. Same seed against
+// --no-fp8 on 5CAJ with its alignment: 0.01-0.14 A, pLDDT within 0.02 (the forms off: 0.01-0.68 A). LF_I8=0 turns them off.
+inline bool i8AtTwo() {
+  static const bool on = ccOf() >= 120 && ccOf() < 130 && !(getenv("LF_I8") && !atoi(getenv("LF_I8")));
+  return on;
+}
 inline bool int8Tensor() {
   static const bool on = [] {
-    if (proc().noFp8 || ccOf() < 80 || ccOf() >= 89) return false;
+    if (proc().noFp8 || ccOf() < 80) return false;
+    // (8.9 - an L4 - and 10.0 - a B200 - unmeasured; Hopper has its own; sm_12x below)
+    if (ccOf() >= 89 && !i8AtTwo()) return false;
     cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, int8ProbeK));
     return a.ptxVersion >= 80;        // (not a T4's build run on this card)
   }();

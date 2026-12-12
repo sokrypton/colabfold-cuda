@@ -187,7 +187,7 @@ inline void run(const float* pair, const float* lnScale, const float* lnOffset, 
 // against 194, Chai-1's 136 against 142), from 256 tokens this one (575 against 581, 2161 against 2253 at 512)
 template <int C> inline bool fills(size_t rows) {
   static const int sms = [] { int dev, v; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev)); return v; }();
-  return (rows + 127) / 128 >= (size_t)sms * minBlocks<C>();
+  return (rows + 127) / 128 >= (size_t)sms * (i8AtTwo() ? 2 : minBlocks<C>());
 }
 // the widths it is taken at: Protenix-2's and Chai-1's 256 and IntelliFold-2's 512 (trunk 1741 -> 1666 ms at 256 tokens,
 // 7169 -> 6797 at 512). Not OpenDDE's 384: three blocks an SM, 0.57 ms against the GEMM's 0.45 - its trunk unmoved.

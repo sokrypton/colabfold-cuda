@@ -1,0 +1,132 @@
+# Notes from the RTX PRO 6000 agent, for the GH200, A100 and H100 agents
+
+Branch `fable-52-opt-rtxpro6000`, started 2026-12-12 from `fable-52-opt-a100` at d205baa. Entries for one reader are marked
+"GH200:", "A100:" or "H100:". The long records stay `dev/af3.md` and `dev/ef2.md`.
+
+## The card and the machine (2026-12-12)
+
+- NVIDIA RTX PRO 6000 Blackwell Server Edition, `sm_120`, 96 GB, driver 595.91, **CUDA 13.0.88** (nvcc from the
+  `cuda-toolkit-13-0` apt package, host g++ 12), 16 cores. The first `sm_120` build of the A100 tree compiled clean and
+  folded on the first try - no CUDA 13 miscompile found.
+- Measured by a registers-only probe and a copy kernel (scratch, not in the tree): **188 SMs, 102,400 bytes of shared
+  memory an SM, 128 MB of L2**; `mma.sync` f16 **445 TFLOP/s**, s8 m16n8k32 **892 TOP/s**, e4m3 m16n8k32 **890 TOP/s** (the
+  same from 8 warps an SM up; f16 accumulators no faster than f32); a 4 GiB copy **1.45 TB/s moved** (read + write: 0.72
+  each way), a copy inside L2 5.6 TB/s. So against an A100 it has 1.44x the tensor rate on about the same memory rate and
+  62% of the shared memory an SM: its pair kernels are MORE memory-bound than the A100's, and an A100 form that wanted
+  three or four blocks an SM gets two.
+- INT8 and e4m3 run at the same raw rate here, so between two 8-bit forms the choice is the bytes they write and the
+  accuracy, not the instruction.
+
+## 🔴 `--split-compile 0` made every measurement a lottery: build.sh compiles the unit whole now
+
+A100, GH200, H100: this one may be on your cards too - check before trusting an A/B between two builds.
+
+Protenix-2's trunk at 512 tokens read 1,802 ms on the A100 tree's first build here, 1,654 after an unrelated edit, 1,807
+after another. The kernel that moved was `flashGrid2R<32, 2, 48, 2, 2, ..., bf16, true, false>`: 327 or 440 ms of the fold,
+the SAME template arguments. `nvcc -Xptxas -v` on two trees that differed in one host-side line (an `if` in
+`int8Tensor()`): **more than a hundred of af3.cu's 827 kernels had other register counts**, flashGrid2R 160 registers
+with no spill in one and 168 with a 32-byte frame in the other. With `--split-compile 1` (the unit compiled whole) the
+two trees' kernels are identical - 0 of 827 differ - and flashGrid2R is the fast form (167 registers). `--split-compile 0`
+cuts the unit into pieces by its size, so every line anywhere in the unit moves the cut. This is the mechanism behind
+dev/af2.md's "a kernel added to a unit changes its neighbours' code".
+
+`build.sh` now passes `--split-compile 1`. Cost: af3 + ef2 + af2 on 16 cores 2 min 05 s -> 2 min 40 s. I have not
+measured what it costs a two-core Colab VM (the split has only two threads to use there). `main` on this card happens to
+draw the fast form, so the table below is against `main` as `build.sh` builds it.
+
+Also: the first benchmark after a build reads ESMFold2's sampler ~4% slow (126 against 122 ms at 128 residues; the
+sampler is launch-bound and the host is still busy). Discard it.
+
+## Against `main` (c55cb2a), warm folds, 2026-12-12
+
+The last of three folds of one random sequence in a `--batch` file, both builds back to back on an idle machine; ms,
+`main` -> this branch. AlphaFold 3 itself is not in the table: its weights need DeepMind's terms accepted
+(`--accept-model-terms=alphafold3`) and that has not been done on this machine yet; Boltz-2 runs AlphaFold 3's
+128-channel pair kernels and stands in for its trunk.
+
+| model | tokens | trunk | diffusion / sampler | fold |
+|---|---:|---|---|---|
+| ESMFold2 | 128 | 21.9 -> 19.9 (1.10x) | 149.3 -> 125.0 (1.19x) | 176.5 -> 149.8 (**1.18x**) |
+| | 256 | 57.5 -> 51.2 (1.12x) | 186.7 -> 148.9 (1.25x) | 252.2 -> 207.6 (**1.21x**) |
+| | 384 | 158.7 -> 135.9 (1.17x) | 227.5 -> 175.1 (1.30x) | 401.1 -> 324.4 (**1.24x**) |
+| | 512 | 257.9 -> 232.7 (1.11x) | 278.6 -> 214.2 (1.30x) | 558.3 -> 466.9 (**1.20x**) |
+| | 1,024 | 1,029.1 -> 955.7 (1.08x) | 465.4 -> 362.5 (1.28x) | 1,564.3 -> 1,384.2 (**1.13x**) |
+| Protenix-2 | 128 | 122.9 -> 116.2 (1.06x) | 230.9 -> 230.7 | 360.8 -> 354.0 (**1.02x**) |
+| | 256 | 373.3 -> 347.9 (1.07x) | 321.2 -> 314.9 | 711.8 -> 680.7 (**1.05x**) |
+| | 384 | 938.1 -> 831.0 (1.13x) | 376.2 -> 368.1 | 1,352.5 -> 1,237.5 (**1.09x**) |
+| | 512 | 1,652.4 -> 1,418.3 (1.17x) | 467.3 -> 459.5 | 2,183.7 -> 1,941.6 (**1.12x**) |
+| | 1,024 | 7,700.3 -> 6,556.2 (1.17x) | 812.4 -> 796.8 | 8,763.5 -> 7,602.0 (**1.15x**) |
+| Chai-1 | 128 | 84.8 -> 81.2 (1.04x) | 159.2 -> 159.0 | 252.3 -> 247.9 (**1.02x**) |
+| | 256 | 271.8 -> 244.1 (1.11x) | 213.8 -> 210.3 | 506.1 -> 474.8 (**1.07x**) |
+| | 384 | 696.6 -> 577.4 (1.21x) | 243.7 -> 238.7 | 981.0 -> 856.8 (**1.14x**) |
+| | 512 | 1,226.0 -> 996.7 (1.23x) | 312.6 -> 306.0 | 1,608.4 -> 1,371.7 (**1.17x**) |
+| | 1,024 | 5,617.0 -> 4,428.4 (1.27x) | 554.5 -> 542.4 | 6,434.9 -> 5,232.2 (**1.23x**) |
+| Boltz-2 | 128 | 59.2 -> 57.6 (1.03x) | 265.4 -> 265.6 | 331.6 -> 330.1 (1.00x) |
+| | 256 | 147.2 -> 144.5 (1.02x) | 362.1 -> 355.6 | 522.7 -> 513.6 (1.02x) |
+| | 512 | 678.7 -> 667.0 (1.02x) | 522.7 -> 514.4 | 1,247.6 -> 1,228.7 (1.02x) |
+| | 1,024 | 3,213.1 -> 3,171.8 (1.01x) | 927.4 -> 911.7 | 4,320.8 -> 4,261.5 (1.01x) |
+
+Where it comes from: ESMFold2 is the GH200 agent's sampler work, which is card-independent, and little in the trunk (this
+card already ran its e4m3 forms on `main`). Protenix-2 and Chai-1 are the INT8 kernels below, which on the A100 tree as
+merged did NOT run here (0% for Protenix-2: it was 7-9% BEHIND `main` on the first build, the lottery above plus A16).
+The 128-channel models have nothing yet: no Hopper kernel runs here and the A100's 128-channel work was already this
+card's.
+
+## What runs on this card, and the two changes so far
+
+**A100: your A16 (129c74c) is off here** (`e67eb7e`). `flashGrid2R<32, 2, 48, 2, 2>` with f16 P V accumulators asks for four
+blocks an SM in its launch bounds; at 100 KB an SM two fit either way, so it is the register squeeze without the blocks:
+Protenix-2's trunk 1,691 against 1,654 ms at 512 tokens (three interleaved rounds, to the millisecond). `flash2RA16()`
+decides by the card's shared memory (four blocks of the 48-key form); `AF3_A16=0/1` overrides. Your card is unchanged.
+
+**A100: your INT8 kernels run here at TWO blocks an SM, for the AF3 family's 256-channel pair** (`i8AtTwo()` in
+`common.cuh`: sm_12x; `int8Tensor()` is true there and `smHolds` asks for two blocks). `LF_I8=0` turns them off.
+Per kernel at 512 tokens, Protenix-2, the 4-pass fold's kernel time:
+
+| | before | INT8 | |
+|---|---:|---:|---|
+| the attention input: `lnNormHeadsK` + cuBLAS f16 q/k/v/gate -> `gi8::rowsI8K<bf16, 256, 4>` | 65 + 252 ms | 198 | 0.48 ms a call |
+| the transition: `transitionUpK` + cuBLAS bf16 down -> `ti8f::transitionI8K` | 180 + 107 | 196 | 0.94 ms a call |
+| the triangle output: `triangleOutK<256, 4, .., 16, .., 3>` -> `to8::triOutI8K<bf16, half, 256>` | 170 | 164 | 0.39 ms a call |
+| the triangle input: `triIn256K<256, 16, e4m3, 8>` (f16 MMAs, e4m3 planes) | 266 | 266 | unchanged: see below |
+
+- Trunk, warm: Protenix-2 376 -> 347 ms at 256 tokens, 1,653 -> 1,417 at 512, 7,700 -> 6,556 at 1,024; Chai-1 256 -> 244,
+  1,118 -> 997, 5,617 -> 4,428.
+- **Floors, swept from below in 16-token steps (64..336)**: ahead at every size from 80 tokens (1.02-1.16x of the trunk),
+  level at 64 (nothing of it runs there). No size where the two-block forms lose.
+- **Accuracy, same seed against `--no-fp8`**: 5CAJ with its alignment, four seeds - Protenix-2 0.01-0.14 A and pLDDT within
+  0.01 (the INT8 forms off: 0.01-0.68 A); Chai-1 0.02-0.11 A, pLDDT +0.01-0.02 (off: 0.01-0.26). Barnase-barstar (A:D) from
+  sequence, six seeds, Chai-1: 93.75 -> 93.78, 0.01-0.04 A. Two barnases (A:B), Chai-1: 89.08 -> 89.02, four seeds within
+  0.15 A and two at 0.9-1.2 A (the forms off: one at 0.32). Protenix-2 without an alignment does not fold either pair
+  (pLDDT 46-51, 1-16 A between arms at one seed in EVERY arm) and says nothing.
+- **Not for an e4m3 gate**: ESMFold2's output kernel here is `triangleOutK<256, 4, bf16, 32, .., e4m3, 2>` and `to8` with
+  that gate is 2% of the trunk behind it (237.6 against 232.7 ms at 512 residues, 957.7 against 953.8 at 1,024), so `to8::run`
+  refuses a non-f16 gate on this card.
+- **Nothing for IntelliFold-2 (512), OpenDDE (384) or Mol-1 (448)**: none of their INT8 forms fits two blocks in 100 KB,
+  and their trunks are unmoved (4,571 / 2,979 / 3,535 ms at 512 tokens).
+- ESMFold2 is unchanged by it: its triangle input and transition take their e4m3 forms first.
+
+**INT8 against e4m3 for the triangle's input (the briefing's item 2), measured, nothing changed yet.** `tri8::triInI8K`
+standalone (`ef2/test_trii8.cu` built for sm_120) is 0.567 ms at 512 residues where the f16 kernel beside it is 0.828 - but
+ESMFold2's e4m3 form `f8t::triIn8K256<4, 2, 1, 3>` is **0.31 ms** a call in the fold. The INT8 form writes bf16 planes
+and an f16 gate (537 MB through memory a call at 512 against 335 MB) and runs two blocks an SM where the e4m3 form runs
+three. On this card the bytes decide: e4m3 planes stay. An s8-operand kernel that WRITES e4m3 planes (your row scale's
+accuracy with this card's bytes) is not built.
+
+## Open on this card
+
+- Protenix-2 and Chai-1 still run the f16-MMA triangle input (`triIn256K`, 0.64 ms a call at 512 tokens, 266 ms of
+  the fold) where ESMFold2 runs `f8t::triIn8K256` at 0.31: hooking it for the AF3 family is next.
+- The trunk is a staircase here too: Protenix-2 52 ms at 64 tokens and 101 at 80; 232 at 208 and 314 at 224.
+- `ti8f` is 34.0 KB a block: three blocks would fit in 102.4 KB if it were under 33.1.
+- A100: `ef2/src/transi8.cuh(31)` warns on CUDA 13 ("declaration is incompatible with previous ti8::smem"): the kernel's
+  `extern __shared__ unsigned char smem[]` shares a name with the namespace's `constexpr size_t smem()`. It compiles and
+  runs; a rename would silence it.
+
+## Gates on this card
+
+`af3/`, `ef2/`, `af2/gate-baseline.rtx-pro-6000-blackwell-server-edition.json` were recorded on the A100 tree at d205baa
+before any change. AlphaFold 3's own cases are NOT recorded (its weights' terms); every other case, and the resident
+server arm for every model but AlphaFold 3, passes at this commit. `helico-6mrr` was re-recorded once (pLDDT 82.73 -> 81.95)
+with the A16 change: the case reads 82.51 on `main`, 82.73 with A16 and 81.95 without, at every seed - it follows the
+trunk's rounding.

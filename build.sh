@@ -164,6 +164,11 @@ for port in "${ports[@]}"; do
   if [ -z "$nvcc_bin" ]; then for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid"; done
     echo "nvcc not found: install the CUDA toolkit (12.x or 13.x, with cuBLAS) and put its bin/ on PATH" >&2; exit 1; fi
   building+=("./cf-$port")
+  # (--split-compile 1, the unit compiled WHOLE: with --split-compile 0 nvcc cuts the unit into pieces by its size, and a kernel's
+  # code then depends on every other line of the unit - on an RTX PRO 6000 (CUDA 13.0) two af3 builds whose sources differed in
+  # one host-side line had 100+ of 827 kernels at other register counts, and flashGrid2R<32, 2, 48, 2, 2> came out 327 or 440 ms
+  # of a 512-token Protenix-2 fold (its trunk 1,653 or 1,807 ms) by that lottery. Whole, the two builds' kernels are identical
+  # (0 of 827 differ) and it is the fast one. The cost is the compile: af3 + ef2 + af2 on 16 cores 2 min 05 s -> 2 min 40 s)
   # (-O1: nvcc's -O is the HOST code's level - the device code is optimised either way, its SASS byte-identical
   # - and host -O3 was 40% of AF3's compile for no measurable run time; -O0 costs a fold 7%)
   # (compiled to an object while standalone.o builds, then linked once it has)
@@ -174,9 +179,9 @@ for port in "${ports[@]}"; do
   case "$port" in msap|bioemu2) others+=("$here/ef2/src/fp8tri.cu") ;; esac
   # (af2 links omm's relax - AlphaFold2's amber relax, cf-af2 --relax - as a unit of its own)
   [ "$port" != af2 ] || others+=("$here/omm/relax/relax_lib.cu")
-  ( cd "$here/$port" && $prio nvcc -O1 -std=c++17 $archflags --split-compile 0 --default-stream per-thread $fast "${cupti[@]}" ${defines[@]+"${defines[@]}"} -c src/$port.cu \
+  ( cd "$here/$port" && $prio nvcc -O1 -std=c++17 $archflags --split-compile 1 --default-stream per-thread $fast "${cupti[@]}" ${defines[@]+"${defines[@]}"} -c src/$port.cu \
       -o "$out.o" >> "$log" 2>&1 \
-    && for x in ${others[@]+"${others[@]}"}; do $prio nvcc -O1 -std=c++17 $archflags --split-compile 0 --default-stream per-thread $fast "${cupti[@]}" \
+    && for x in ${others[@]+"${others[@]}"}; do $prio nvcc -O1 -std=c++17 $archflags --split-compile 1 --default-stream per-thread $fast "${cupti[@]}" \
          ${defines[@]+"${defines[@]}"} -c "$x" -o "$out.$(basename "$x" .cu).o" >> "$log" 2>&1 || exit 1; done \
     && until [ ${#link[@]} = 0 ] || [ "$(cat "$linkstamp" 2>/dev/null)" = "$linkwant" ]; do
          [ "$(cat "$linkstamp" 2>/dev/null)" != failed ] || { echo "FAILED $port: no featuriser object" >> "$log"; exit 1; }
