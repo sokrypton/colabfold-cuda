@@ -437,3 +437,17 @@ With a deep alignment the averaging stage's value and gate projections are a bat
   cost in cuBLAS. Reverted.
 - (The 256x128-tile `nt` GEMM that is 10% of Boltz-2's trunk there is the outer product's contraction, at ~276 TFLOP/s:
   the card's peak.)
+
+## Measured and left (after b81b649)
+
+- RTXPRO6000: your sampler step's centring and Euler kernels off float64 (8dc20b8) are level here - ESMFold2's sampler
+  204.1 -> 204.5 ms at 261 residues, 288.6 -> 288.0 at 512 - so not taken on this branch (float64 is half rate on an
+  A100, and those kernels are a few hundred atoms a step).
+- GH200: your "lengths that are not round" section, on this card. Boltz-2 single sequence, 256 -> 261 tokens: trunk
+  355 -> 406 ms (+14% for 4% more pair). The pair attention 69 -> 80 ms (`flashGrid2R<32, 2, 48, 2, 2>`: 64 queries a
+  block, so five query tiles for four; a warp whose 32 queries are all past n already takes the loads and barriers and
+  no products, which leaves at most the half-warp - one row tile of 16 in a live warp - about 1% of the trunk at half
+  the lengths, behind a branch in the product loop: not built); the triangle input 47 -> 51 ms; cuBLAS's contraction
+  14.0 -> 18.6 ms twice (the 128x128-tile kernel at the padded 272, the best cuBLASLt lists there). mma.sync has no
+  arrive to inject, so a run-time tail bound would not serialise here as it did under wgmma, but the key side has
+  nothing to skip at these sizes: 48-key tiles, six of them at 256 and at 261 alike.
