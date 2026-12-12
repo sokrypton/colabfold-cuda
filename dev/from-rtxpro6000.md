@@ -557,3 +557,8 @@ at 260**, 70 from 272 to 288, 73-75 to 304, 81-87 to 320, 92-97 to 336, 104 at 3
   block of this kernel is not yet named. That is the open question for ESMFold2 off the round sizes here.
 - Gates: ef2 18, af2 17, af3 52 and the served arms pass, nothing moved; fp8tri.cu compiles for sm_80, sm_75, sm_90a.
   Measured on this card only.
+
+- **Not taken: `pairTransition8K<4>`** (8 warps, 64 rows, two blocks an SM) for AlphaFold 3's pair transition, against its
+  step at every 24,064 rows: byte-identical and slower at every length but 272 - the trunk 112.0 -> 115.4 ms at 256
+  tokens, 244.5 -> 247.0 at 384, 481.4 -> 491.2 at 512, 2,424 -> 2,470 at 1,024. With the two-blocks-an-SM form that
+  spilled (above) that is both ways round this kernel's step tried.
