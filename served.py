@@ -28,7 +28,7 @@ TOL_RMS, TOL_MAX = 0.05, 0.5
 # the flags only a featuriser reads (cpp/featurise/standalone.h, inputFlags; and standalone.cpp's BIOEMU2_INPUT)
 INPUT_FLAGS = {"job", "sequence", "a3m", "paired-a3m", "search", "search-templates", "template", "template-search-chains",
                "kinds", "ligands", "smiles", "modify", "max-msa", "max-extra", "msa-mask", "template-pad",
-               "no-span-chains", "ccd", "mode", "contacts", "propagate-from", "lag-ns", "propagation-steps"}
+               "no-span-chains", "ccd", "mode", "contacts", "propagate-from", "lag-ns", "propagation-steps", "cyclic-chains"}
 # the dictionary the standalone hands its featuriser when it is on disk (standalone.cpp ccdFlag: fetch.h's
 # ccdPath(home()), $HOME/.cache/localfold/ccd/components.cif). It was this checkout's ccd/, which nothing writes, so the
 # served arm's featuriser read the RCSB's components one by one where the cold fold read the whole dictionary - two

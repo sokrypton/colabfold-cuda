@@ -7,6 +7,35 @@ since have been removed (the section says so where it was).
 
 ## From the guide
 
+### Chai-1 experimental macrocycle offsets (2026-12-12)
+
+Ported `/home/a/Development/python/chai-lab`'s active `cyclic_chains` change (`a9d19e3`, with the argument and
+validation fixes `b60a5bd`/`f2d3218`). Its earlier automatic terminal bond and 4 Å contact restraint were reverted
+(`e5d3b18`, `1bee5c6`); the remaining test asserting those features is stale. This port therefore changes only
+RelativeSequenceSeparation, at both `chaiRelativeEncodingK` and `chaiStructurePairK`, in their vector and scalar
+paths. `chaiCyclicOffset` matches `delta - L * torch.round(delta.float() / L)` with integer ties-to-even rounding.
+The period is residues, not tokens: every atom token of a modified residue shares its chain's period. Other
+chains and cross-chain features keep their previous encoding.
+
+The featuriser accepts `--cyclic-chains=0,1` (polymer chain indices) or top-level `cyclicChains` (job chain IDs),
+and exports the optional `batch.features.cyclicPeriod` int32 vector. Linear inputs retain identical exported
+entries. Both CUDA sites read the current input's vector directly; no resident cache or global cyclic state is
+introduced. Standalone and served flag splitting both route the selector to the featuriser.
+
+CPU regressions, after `bash build.sh featurise`:
+
+```sh
+python3 cpp/featurise/chai_cyclic_test.py
+c++ -std=c++17 -O2 -ffp-contract=off cpp/featurise/chai_cyclic_test.cpp -o /tmp/chai_cyclic_test
+/tmp/chai_cyclic_test
+```
+
+These cover the source rounding rule and bins, linear controls, independent homomer copies, mixed complexes,
+atomized modifications, numbering, explicit contacts/bonds, and invalid selectors. This development host has a
+CUDA toolkit but no working GPU driver; CUDA compilation is checked, while prediction quality and closure geometry
+still require a GPU run. Shared C++ edits live inside the `cpp/` submodule and must be committed there before
+publishing a parent pin.
+
 The guide's own development detail, moved here as it stood; the user facts it carried are in the README.
 
 ### The port, as the guide introduced it

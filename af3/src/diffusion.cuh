@@ -119,6 +119,7 @@ inline std::function<void(const float*, size_t, size_t)> PAIR_CHUNK_SINK;
 // relative entity (the dense entity rank, 1 +- 1), the residue and token separations (as the trunk's), the two
 // restraints at their masked column - plus a bond term from the declared-bond matrix (declaredBondMatrix)
 __global__ void chaiStructurePairK(const float* __restrict__ trunkPair, int Czt, const int* __restrict__ residueIndex,
+                                   const int* __restrict__ cyclicPeriod,
                                    const int* __restrict__ tokenIndex, const int* __restrict__ asymId,
                                    const int* __restrict__ entityRank, const int* __restrict__ symRank,
                                    const float* __restrict__ Wp, const float* __restrict__ bias,
@@ -140,7 +141,8 @@ __global__ void chaiStructurePairK(const float* __restrict__ trunkPair, int Czt,
     int ai = __ldg(asymId + i), aj = __ldg(asymId + j);
     int ri = __ldg(residueIndex + i), rj = __ldg(residueIndex + j);
     bool sameChain = ai == aj;
-    int rss = sameChain ? clip(ri - rj + 33, 0, 65) : 66;
+    int rss = lf::chaiSequenceSeparationClass(ri, rj, sameChain,
+      cyclicPeriod ? __ldg(cyclicPeriod + i) : 0, cyclicPeriod ? __ldg(cyclicPeriod + j) : 0);
     int rts = sameChain && ri == rj ? clip(__ldg(tokenIndex + i) - __ldg(tokenIndex + j) + 32, 0, 65) : 66;
     int relEntity = __ldg(entityRank + i) - __ldg(entityRank + j);
     int rchain = relEntity != 0 ? 5 : clip(__ldg(symRank + i) - __ldg(symRank + j) + 2, 0, 4);
@@ -171,7 +173,8 @@ __global__ void chaiStructurePairK(const float* __restrict__ trunkPair, int Czt,
   c -= Czt;
   int i = (int)(ij / n), j = (int)(ij % n);
   bool sameChain = asymId[i] == asymId[j];
-  int rss = sameChain ? clip(residueIndex[i] - residueIndex[j] + 33, 0, 65) : 66;
+  int rss = lf::chaiSequenceSeparationClass(residueIndex[i], residueIndex[j], sameChain,
+    cyclicPeriod ? cyclicPeriod[i] : 0, cyclicPeriod ? cyclicPeriod[j] : 0);
   int rts = sameChain && residueIndex[i] == residueIndex[j] ? clip(tokenIndex[i] - tokenIndex[j] + 32, 0, 65) : 66;
   int relEntity = entityRank[i] - entityRank[j];
   int rchain = relEntity != 0 ? 5 : clip(symRank[i] - symRank[j] + 2, 0, 4);
@@ -271,6 +274,7 @@ inline Conditioning diffusionConditioning(const float* trunkSingle, const float*
       };
       if (chai) {
         chaiStructurePairK<<<blocks(((Czt & 3) == 0 && (Cz & 3) == 0) ? (r * (width >> 2)) : (r * width)), 256, 0, STREAM>>>(trunkPair, Czt, Idev("batch.features.residueIndex"),
+          M.has("batch.features.cyclicPeriod") ? Idev("batch.features.cyclicPeriod") : nullptr,
           Idev("batch.features.tokenIndex"), Idev("batch.features.asymId"), denseRank("batch.features.entityId"),
           denseRank("batch.features.symId"), W(P + ".structurePairWeights"), W(P + ".structurePairBias"),
           M.has("batch.declaredBondMatrix") ? Fdev("batch.declaredBondMatrix") : nullptr, W(P + ".structureBondWeights"), f2, n, Cz, p0, r);

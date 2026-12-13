@@ -94,6 +94,23 @@ For the common cases, instead of a job file:
 | `--ligands=GOL,ATP` | ligands by CCD code, one copy each |
 | `--smiles='CCO\|c1ccccc1'` | ligands by SMILES, `\|`-separated; the conformer is built natively |
 | `--modify=SEP@3[@<chain>]` | modified residues or bases, `CODE@position` (1-based), comma-separated; the chain is a number from 0 |
+| `--cyclic-chains=0,1` | Chai-1 experimental cyclic sequence offsets for the listed protein chains (0-based, polymers first) |
+
+For Chai-1 macrocycles, `--cyclic-chains` ports the experimental `cyclic_chains` relative-offset hack from
+`chai-lab`: the first and last residues become neighbors in the sequence-separation features read by both the
+trunk and diffusion. For a peptide by itself:
+
+```sh
+./cf-af3 --model=chai1 --sequence=GAAL --cyclic-chains=0 --out=cyclic.pdb
+```
+
+For a target followed by a cyclic peptide, use `--sequence=<target>:<peptide> --cyclic-chains=1`.
+An AF3 job JSON can instead carry the native extension `"cyclicChains": ["PEP"]`, selecting its protein chain IDs
+(see [the example job](../fixtures/chai1-cyclic.json)). Copies with separate IDs can be selected independently.
+The period is the chain's residue count, including modified residues, and wraps only pairs within that chain.
+This matches `chai-lab`'s active implementation, including its ties-to-even rounding for even-length rings.
+It is an experimental prediction bias and does not guarantee peptide closure. Any desired terminal C–N bond or
+distance restraint must be supplied explicitly through `bondedAtomPairs` or `constraints`.
 
 ### Alignments
 

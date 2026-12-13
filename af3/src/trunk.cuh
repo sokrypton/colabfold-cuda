@@ -5,6 +5,7 @@
 #include "sharded.cuh"
 #include "constraints.cuh"
 #include "../../cpp/featurise/msa_draw.h"
+#include "../../cpp/featurise/chai_cyclic.h"
 
 // which rows a trunk pass reads (cpp/featurise/msa_draw.h, shared/af3/msa-draw.js): "slot", every fold's default -
 // AF3's fresh draw every pass (chai-1: its prefix), each chain's gaps in a drawn row then filled from that chain's own
@@ -212,6 +213,7 @@ __global__ void relativeEncodingK(const int* residueIndex, const int* tokenIndex
 // projection, bond[i][j] * Wbond (chai1_bond_trunk). Either absent (revision 2, or no bond declared) adds nothing.
 template <class PT = float>
 __global__ void chaiRelativeEncodingK(const int* __restrict__ residueIndex, const int* __restrict__ tokenIndex,
+                                      const int* __restrict__ cyclicPeriod,
                                       const int* __restrict__ asymId, const int* __restrict__ entityId,
                                       const int* __restrict__ symId, const float* __restrict__ Wpos,
                                       const float* __restrict__ bias, const float* __restrict__ ce,
@@ -225,7 +227,8 @@ __global__ void chaiRelativeEncodingK(const int* __restrict__ residueIndex, cons
     int ai = __ldg(asymId + i), aj = __ldg(asymId + j);
     int ri = __ldg(residueIndex + i), rj = __ldg(residueIndex + j);
     bool sameChain = ai == aj;
-    int rss = sameChain ? clip(ri - rj + 33) : 66;
+    int rss = lf::chaiSequenceSeparationClass(ri, rj, sameChain,
+      cyclicPeriod ? __ldg(cyclicPeriod + i) : 0, cyclicPeriod ? __ldg(cyclicPeriod + j) : 0);
     int rts = sameChain && ri == rj ? clip(__ldg(tokenIndex + i) - __ldg(tokenIndex + j) + 32) : 66;
     float4 b4 = __ldg(reinterpret_cast<const float4*>(bias + c));
     float4 w0 = __ldg(reinterpret_cast<const float4*>(Wpos + (size_t)rss * C + c));
@@ -252,7 +255,8 @@ __global__ void chaiRelativeEncodingK(const int* __restrict__ residueIndex, cons
   if (t >= (size_t)n * n * C) return;
   int c = (int)(t % C); size_t ij = t / C; int i = (int)(ij / n), j = (int)(ij % n);
   bool sameChain = asymId[i] == asymId[j];
-  int rss = sameChain ? clip(residueIndex[i] - residueIndex[j] + 33) : 66;
+  int rss = lf::chaiSequenceSeparationClass(residueIndex[i], residueIndex[j], sameChain,
+    cyclicPeriod ? cyclicPeriod[i] : 0, cyclicPeriod ? cyclicPeriod[j] : 0);
   int rts = sameChain && residueIndex[i] == residueIndex[j] ? clip(tokenIndex[i] - tokenIndex[j] + 32) : 66;
   float v = bias[c] + Wpos[(size_t)rss * C + c] + Wpos[(size_t)(67 + rts) * C + c];
   if (ce) {
@@ -946,7 +950,8 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
   if (sharded(t) && (chai || !t.inPlaceRecycle)) { fprintf(stderr, "a sharded pair recycles in place, and not chai-1\n"); lfExit(1); }
   auto chaiRelEnc = [&]() {
     WITH_PT(t.p16, chaiRelativeEncodingK<PT><<<blocks((C & 3) == 0 ? (pairs * (C >> 2)) : (pairs * C)), 256, 0, STREAM>>>(Idev("batch.features.residueIndex"),
-      Idev("batch.features.tokenIndex"), Idev("batch.features.asymId"), Idev("batch.features.entityId"),
+      Idev("batch.features.tokenIndex"), M.has("batch.features.cyclicPeriod") ? Idev("batch.features.cyclicPeriod") : nullptr,
+      Idev("batch.features.asymId"), Idev("batch.features.entityId"),
       Idev("batch.features.symId"), W(E + "positionActivations"), W(E + "positionActivationsBias"),
       hasW(E + "chaiChainEntity") ? W(E + "chaiChainEntity") : nullptr,
       M.has("batch.declaredBondMatrix") ? Fdev("batch.declaredBondMatrix") ? Fdev("batch.declaredBondMatrix") : nullptr : nullptr,
