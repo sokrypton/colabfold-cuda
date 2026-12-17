@@ -276,6 +276,7 @@ There is no `gate.py` for omm. Its checks need OpenMM in Python and a GPU:
 ```
 python omm/openmm/test_parity.py [--system=dhfr] [--only=name,...]       # each NonbondedForce setting against stock OpenMM's PME in double
 python omm/openmm/test_integrator.py [--system=dhfr] [--only=name,...]   # omm's integrators against what a user does between steps
+python omm/openmm/test_units.py                                           # the integrators' arguments as floats and as openmm.unit quantities (no GPU)
 python omm/tools/validate.py nve|nvt|npt --system=dhfr --sys-file=dhfr.ommsys --ps=200   # long runs against stock OpenMM: drift, energy, density
 ```
 

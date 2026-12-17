@@ -119,7 +119,7 @@ def NoseHooverIntegrator(temperature, collision_frequency, step_size, chain_leng
     xml = (f'<?xml version="1.0" ?>\n<Integrator type="OmmLangevinMiddleIntegrator" version="1" stepSize="{v(step_size, u.picosecond)!r}" '
            f'constraintTolerance="{constraint_tolerance!r}" temperature="{v(temperature, u.kelvin)!r}" friction="0.0" randomSeed="0" graphSteps="{int(graph_steps)}" '
            f'tuneList="{int(bool(tune_list))}" constraintKernel="{("auto", "block", "grid").index(constraint_kernel)}" deviceBarostat="{("openmm", "device").index(barostat)}" nhChain="{int(chain_length)}" nhMTS="{int(num_mts)}" nhYS="{int(num_yoshida_suzuki)}" nativeLoop="{int(bool(native_loop))}" '
-           f'nhFrequency="{v(collision_frequency, 1/u.picosecond)!r}" integrationForceGroups="-1"/>')
+           f'nhFrequency="{v(collision_frequency, u.picosecond**-1)!r}" integrationForceGroups="-1"/>')
     return openmm.XmlSerializer.deserialize(xml)
 
 def VerletIntegrator(step_size, graph_steps=50, constraint_tolerance=1e-5, tune_list=True, constraint_kernel='auto', barostat='device', native_loop=True):
@@ -156,6 +156,6 @@ def LangevinMiddleIntegrator(temperature, friction, step_size, graph_steps=50, s
     if barostat not in ('device', 'openmm'): raise ValueError(f"barostat={barostat!r}: 'device' or 'openmm'")
     load()
     xml = (f'<?xml version="1.0" ?>\n<Integrator type="OmmLangevinMiddleIntegrator" version="1" stepSize="{v(step_size, u.picosecond)!r}" '
-           f'constraintTolerance="{constraint_tolerance!r}" temperature="{v(temperature, u.kelvin)!r}" friction="{v(friction, 1/u.picosecond)!r}" '
+           f'constraintTolerance="{constraint_tolerance!r}" temperature="{v(temperature, u.kelvin)!r}" friction="{v(friction, u.picosecond**-1)!r}" '
            f'randomSeed="{int(seed)}" graphSteps="{int(graph_steps)}" tuneList="{int(bool(tune_list))}" constraintKernel="{("auto", "block", "grid").index(constraint_kernel)}" deviceBarostat="{("openmm", "device").index(barostat)}" nativeLoop="{int(bool(native_loop))}" integrationForceGroups="-1"/>')
     return openmm.XmlSerializer.deserialize(xml)
