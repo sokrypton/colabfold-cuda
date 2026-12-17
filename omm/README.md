@@ -18,6 +18,11 @@ There is no `cf-` command for omm at the top of the checkout. The plugin and `om
 Linux with the CUDA toolkit (`nvcc` on the PATH). The build lines use `-arch=native`, which compiles for the GPU in
 this machine; give a compute capability instead (`-arch=sm_80` for an A100) to build for another.
 
+**A packaged plugin built on omm:** [openmm-opt](https://github.com/gelnesr/openmm-opt) is the OpenMM plugin taken
+further. It installs with `pip` into an existing OpenMM (8.1 or later, CUDA 11.7 or later, Pascal GPUs onward),
+computes OpenMM's own `NonbondedForce` with no change to a script, and adds a graph-replaying `LangevinMiddleIntegrator`
+and Monte Carlo barostat moves on the GPU. Its README reports 2.2-3.5x over stock OpenMM on an A100 and an H100.
+
 ## Quick start
 
 The OpenMM plugin. It needs OpenMM's CUDA headers (conda's `openmm` package has them; the numbers here are with
