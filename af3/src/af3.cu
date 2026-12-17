@@ -115,6 +115,18 @@ static bool applyRunDefaults(const std::string& family, bool setR, bool setS, bo
   return true;
 }
 
+// --native-sampler: each model's own upstream diffusion sampler and per-pass MSA draw where the command did not set
+// them explicitly - Euler on Karras (--update=euler --schedule=karras), AlphaFold 3's own MSA draw (--msa-draw=pass),
+// and Chai-1's two-call second-order step (--chai-second-order).
+static void applyNativeSampler(const std::string& family, bool setUpdate, bool setSchedule, bool setMsaDraw,
+                               DiffusionOptions& diffusion) {
+  if (!setUpdate) { diffusion.exponential = false; diffusion.multistep = false; }
+  if (!setSchedule) { diffusion.geometric = false; diffusion.scheduleGiven = true; }
+  if (!setMsaDraw) MSA_DRAW = "pass";
+  const std::string name = family.empty() ? "" : lf::weights::dialectNamed(family).t->name;
+  if (name == "chai1") CHAI_SECOND_ORDER = true;
+}
+
 static int foldMain(int argc, char** argv) {
   if (argc < 2) { fprintf(stderr, "usage: af3 <data-dir> --weights=<dir> --family=<model> [--exact] [--out=fold.pdb]\n"); return 1; }
   // the big-input paths when 18x the f32 pair does not fit the room (common.cuh, shortPair)
@@ -138,7 +150,7 @@ static int foldMain(int argc, char** argv) {
   // --af3-defaults: AlphaFold 3's own run_alphafold.py settings - 10 recycles (11 trunk passes) and
   // 5 diffusion samples - where the command does not set them; the plain defaults are the page's
   bool embeddingsOnly = false, pairFp32 = false;
-  bool af3Defaults = false, modelDefaults = false, saveEmbeddings = false, saveDistogram = false;
+  bool af3Defaults = false, modelDefaults = false, nativeSampler = false, saveEmbeddings = false, saveDistogram = false;
   uint64_t seed = 42; std::string out = "fold.pdb", bundleDir, family, seedsArg, framesDir, esmBundle;
   bool savePlm = false;
   bool waitInput = false;   // start up (CUDA, the weights on the device) while the input is still being exported
@@ -165,6 +177,7 @@ static int foldMain(int argc, char** argv) {
     else if (!strncmp(argv[i], "--samples=", 10)) samples = atoi(argv[i] + 10);
     else if (!strcmp(argv[i], "--af3-defaults")) af3Defaults = true;
     else if (!strcmp(argv[i], "--defaults")) modelDefaults = true;   // the model's own package's (nativeRunSettings)
+    else if (!strcmp(argv[i], "--native-sampler")) nativeSampler = true;   // upstream Euler/Karras + pass MSA draw
     else if (!strncmp(argv[i], "--msa-draw=", 11)) { if (!msaDrawFlag(argv[i] + 11)) return 1; }   // slot (default) | pass
     else if (int r = diffusionFlag(argv[i], diffusion)) { if (r < 0) return 1; }                 // --schedule=, --update=, --no-churn (sampler.cuh)
     else if (!strncmp(argv[i], "--sigma-max=", 12)) SAMPLER_SIGMA_MAX = atof(argv[i] + 12);   // where diffusion starts
@@ -250,6 +263,15 @@ static int foldMain(int argc, char** argv) {
     }
     if (modelDefaults) { if (!applyRunDefaults(family, setR, setS, setSteps, recycles, samples, steps)) return 1; }
     else { if (!setR) recycles = 10; if (!setS) samples = 5; }
+  }
+  if (nativeSampler) {
+    bool setUpdate = false, setSchedule = false, setMsaDraw = false;
+    for (int i = 2; i < argc; ++i) {
+      setUpdate |= !strncmp(argv[i], "--update=", 9);
+      setSchedule |= !strncmp(argv[i], "--schedule=", 11) || !strncmp(argv[i], "--schedule-split=", 17);
+      setMsaDraw |= !strncmp(argv[i], "--msa-draw=", 11);
+    }
+    applyNativeSampler(family, setUpdate, setSchedule, setMsaDraw, diffusion);
   }
   if (embeddingsOnly && samples != 1) {
     fprintf(stderr, "--embeddings-only requires one sample (use --samples=1 with multi-sample defaults)\n"); return 1;
@@ -542,7 +564,14 @@ static int foldMain(int argc, char** argv) {
   printf("trunk: %d tokens, %d MSA rows, pair %d, single %d, msa %d; %s path\n", t.n, t.S, t.C, t.Cs, t.Cm,
          fast ? "f16" : "f32");
   if (t.native && t.drawn) printf("trunk: protenix's MSA draw - a count of 1 to %d rows afresh each pass\n", t.Smax);
-  else if (t.drawn) printf("trunk: the %d MSA rows drawn from %d afresh each pass\n", t.S, t.P);
+  else if (t.drawn) printf("trunk: the %d MSA rows drawn from %d afresh each pass (%s)\n", t.S, t.P, t.slot ? "slot" : t.drawMode.c_str());
+  if (!embeddingsOnly) {
+    const bool chai = M.flag("trunk.dialect.chaiSampler");
+    const char* upd = diffusion.multistep ? "multistep" : diffusion.exponential ? "exponential" : "euler";
+    const char* sch = chai && !diffusion.scheduleGiven ? "karras" : (diffusion.geometric ? "geometric" : "karras");
+    printf("sampler: %s/%s%s%s\n", upd, sch, chai && CHAI_SECOND_ORDER ? " (second-order)" : "",
+           diffusion.churn ? "" : " (no-churn)");
+  }
   // (protenix's MC dropout on the recycled pair: decided once a seed - mcDropoutApplies - so its trunk is the seed's own)
   const double mcOdds = M.meta("trunk.dialect.recycleMcDropoutOdds", 0);
   const bool mcPossible = t.mcThreshold > 0 && mcOdds > 0;
@@ -1325,12 +1354,18 @@ static int foldMain(int argc, char** argv) {
       diffusion = diffusion0; recycleTolerance = tolerance0;
       saveEmbeddings = embeddings0; saveDistogram = distogram0; CHAI_SECOND_ORDER = secondOrder0;
       framesDir.clear();
-      bool jobSeed = false, jobDefaults = false, jobModelDefaults = false, setR = false, setS = false, setSteps = false; seed = seedArg; seedsArg = seedsArg0;
+      bool jobSeed = false, jobDefaults = false, jobModelDefaults = false, jobNativeSampler = false;
+      bool setR = false, setS = false, setSteps = false, setUpdate = false, setSchedule = false, setMsaDraw = false;
+      seed = seedArg; seedsArg = seedsArg0;
       for (auto& f : flags) {
         if (!f.compare(0, 6, "--out=")) out = f.substr(6);
         else if (!f.compare(0, 10, "--samples=")) { samples = atoi(f.c_str() + 10); setS = true; }
         else if (!f.compare(0, 8, "--steps=")) { steps = atoi(f.c_str() + 8); setSteps = true; }
-        else if (int r = diffusionFlag(f.c_str(), diffusion)) { if (r < 0) return 1; }
+        else if (int r = diffusionFlag(f.c_str(), diffusion)) {
+          if (r < 0) return 1;
+          if (!f.compare(0, 9, "--update=")) setUpdate = true;
+          if (!f.compare(0, 11, "--schedule=") || !f.compare(0, 17, "--schedule-split=")) setSchedule = true;
+        }
         else if (!f.compare(0, 12, "--sigma-max=")) SAMPLER_SIGMA_MAX = atof(f.c_str() + 12);
         else if (!f.compare(0, 9, "--frames=")) framesDir = f.substr(9);
         else if (!f.compare(0, 11, "--recycles=")) { recycles = atoi(f.c_str() + 11); setR = true; }
@@ -1338,7 +1373,8 @@ static int foldMain(int argc, char** argv) {
         else if (!f.compare(0, 8, "--seeds=")) seedsArg = f.substr(8);
         else if (f == "--af3-defaults") jobDefaults = true;
         else if (f == "--defaults") jobModelDefaults = true;
-        else if (!f.compare(0, 11, "--msa-draw=")) { if (!msaDrawFlag(f.substr(11))) return 1; }
+        else if (f == "--native-sampler") jobNativeSampler = true;
+        else if (!f.compare(0, 11, "--msa-draw=")) { if (!msaDrawFlag(f.substr(11))) return 1; setMsaDraw = true; }
         else if (!f.compare(0, 20, "--recycle-tolerance=")) recycleTolerance = atof(f.c_str() + 20);
         else if (f == "--save-embeddings") saveEmbeddings = true;
         else if (f == "--save-distogram") saveDistogram = true;
@@ -1353,14 +1389,15 @@ static int foldMain(int argc, char** argv) {
         }
         else {
           fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --samples, --steps, "
-                          "--recycles, --seed(s), the sampler's, --frames, --defaults, --af3-defaults, --msa-draw, --recycle-tolerance, --save-*, "
-                          "--chai-second-order); the rest are the server's, given when it starts\n", f.c_str());
+                          "--recycles, --seed(s), the sampler's, --frames, --defaults, --af3-defaults, --native-sampler, --msa-draw, "
+                          "--recycle-tolerance, --save-*, --chai-second-order); the rest are the server's, given when it starts\n", f.c_str());
           return 1;
         }
       }
       if (jobDefaults && jobModelDefaults) { fprintf(stderr, "--af3-defaults and --defaults are two settings: give one\n"); return 1; }
       if (jobDefaults) { if (!setR) recycles = 10; if (!setS) samples = 5; }     // (as --af3-defaults does a cold fold)
       if (jobModelDefaults && !applyRunDefaults(family, setR, setS, setSteps, recycles, samples, steps)) return 1;
+      if (jobNativeSampler) applyNativeSampler(family, setUpdate, setSchedule, setMsaDraw, diffusion);
       if (!framesDir.empty() && !framesDirReady(framesDir)) return 1;
       seedGiven = jobSeed; seedNow = jobSeed ? seed : seedArg;
       inputs = {input}; outs = {out};
