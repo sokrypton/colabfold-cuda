@@ -191,6 +191,22 @@ inline AffinityOut affinityModule(const float* trunkPair, const float* sInputs, 
   return out;
 }
 
+// The head's s_inputs: Boltz's input embedder with affinity=True (trunkv2.py InputEmbedder), which differs from the
+// trunk's only in its profile term - msa_profile_encoding([profile_affinity, deletion_mean_affinity]), a bias-free
+// projection - so it is the trunk's s_inputs (s, n x C, in place) less the profile that read plus the head's (atom.cuh
+// targetFeatSumK's terms: the 31 profile rows, the deletion mean's, and Boltz's DN rows on a DNA token)
+__global__ void affinityInputsK(float* s, const float* profile, const float* delMean, const float* affProfile,
+                                const int* isDna, const float* wProf, const float* dnProf, int n, int C) {
+  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= (size_t)n * C) return;
+  const int t = (int)(i / C), c = (int)(i % C);
+  float v = 0;
+  for (int k = 0; k < 31; ++k) v += (affProfile[t * 31 + k] - profile[t * 31 + k]) * wProf[k * C + c];
+  v -= delMean[t] * wProf[31 * C + c];            // (the head's deletion mean is zero)
+  if (dnProf && isDna && isDna[t]) v += (affProfile[t * 31 + 30] - profile[t * 31 + 30]) * dnProf[c];
+  s[i] += v;
+}
+
 // Both ensembles, averaged as boltz2.py averages them (pred_value, and the probabilities - not the logits).
 inline AffinityResult affinityHead(const float* trunkPair, const float* sInputs, const float* rep, const float* binder,
                                    const float* receptor, int n, const AffinityTap& tap = {}) {

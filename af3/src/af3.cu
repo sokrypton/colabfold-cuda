@@ -19,6 +19,7 @@
 #include "sampler.cuh"
 #include "../../cpp/af3/src/scores.cuh"
 #include "confidence.cuh"
+#include "affinity.cuh"
 #include "structural.cuh"
 #include "../../cpp/featurise/af3_weights.h"   // the weight walk: the bundle read as published, no map
 #include "profile.cuh"
@@ -147,6 +148,7 @@ static int foldMain(int argc, char** argv) {
                             // queue can outlast any timeout
   double memoryGB = 0;
   std::string serveDir;     // --serve=DIR: stay up, the weights resident, folding each job dropped in DIR
+  std::string affinityChain; // --affinity=<chain>: boltz2's affinity head for that ligand, after a second pass (Boltz's)
   // the fast path is the default; --exact is the float32 path the oracles hold to 1e-6 (--fast, which names the default, is still accepted)
   { bool ex = false, fa = false;
     for (int i = 2; i < argc; ++i) { ex |= !strcmp(argv[i], "--exact"); fa |= !strcmp(argv[i], "--fast"); }
@@ -184,6 +186,7 @@ static int foldMain(int argc, char** argv) {
     else if (!strcmp(argv[i], "--wait-input")) waitInput = true;
     else if (!strcmp(argv[i], "--wait-input=0")) { waitInput = true; waitForever = true; }   // (standalone: its own featuriser)
     else if (!strncmp(argv[i], "--serve=", 8)) serveDir = argv[i] + 8;
+    else if (!strncmp(argv[i], "--affinity=", 11)) affinityChain = argv[i] + 11;
     else if (!strcmp(argv[i], "--detach-output")) {}                              // (read below)
     else { fprintf(stderr, "Error: unknown flag %s (--help lists every flag)\n", argv[i]); return 1; }     // (as af2 and ef2 refuse one)
   }
@@ -197,6 +200,14 @@ static int foldMain(int argc, char** argv) {
     fprintf(stderr, "--embeddings-only requires no frames, no server and no distogram\n"); return 1;
   }
   if (!framesDir.empty() && !framesDirReady(framesDir)) return 1;
+  if (!affinityChain.empty()) {
+    // Boltz-2's affinity: genuine Boltz-2 runs a second inference over its first prediction's best structure, cropped
+    // around the ligand (cpp/featurise/boltz_affinity.h) - which needs the input's own flags to featurise it again
+    const char* why = family != "boltz2" ? "only boltz2 predicts affinity" : !serveDir.empty() ? "not on a server"
+                    : embeddingsOnly ? "it folds" : mg::WORLD > 1 ? "on one GPU" : !lf::standalone::AFFINITY_FEATURISE
+                    ? "a job or a sequence (cf-af3 --job=...), not a featurised directory" : nullptr;
+    if (why) { fprintf(stderr, "--affinity: %s\n", why); return 1; }
+  }
   if (memoryGB > 0) memBudget((size_t)(memoryGB * 1e9));     // (before the weights: they count)
   auto t0 = std::chrono::steady_clock::now();
   // a batch: `af3 dir1,dir2,... --out=a.pdb,b.pdb` folds each input in this one process, the weights
@@ -295,6 +306,9 @@ static int foldMain(int argc, char** argv) {
   if (haveWeights) { M.upload(0); if (fast) warmSegmentHalf(0); }      // now, beside the cuBLAS warm-up (both are needed before any fold)
   if (!esmBundle.empty()) M.upload(esmSeg);
   if (cublasWarm.joinable()) cublasWarm.join();
+  // Boltz-2's affinity pass (--affinity): the first fold's best sample, the pass's best-ipTM sample, and the head's answer
+  bool affinityPass = false, affinityDone = false; std::vector<float> affinityFirstX, affinityX; double affinityIptm = 0;
+  AffinityResult affinityResult;
   auto runInput = [&](size_t which) -> int {
   if (waitInput) {          // the exporter writes model.idx last, by a rename
     std::string idx = inputs[which] + "/model.idx";
@@ -1203,7 +1217,7 @@ static int foldMain(int argc, char** argv) {
         bool last = c0 + k + 1 == runs.size();
         const bool shortHere = shortPair((size_t)t.n * t.n, t.C);
         const size_t trunkPairB = (size_t)t.n * t.n * t.C * (TRUNK_PAIR16 ? 2 : 4);
-        ck = confidenceHead(t.pair, t.single, t.targetFeat, dBeta, t.seqMask, t.pairMask, t.n, last && shortHere,
+        ck = confidenceHead(t.pair, t.single, t.targetFeat, dBeta, t.seqMask, t.pairMask, t.n, last && shortHere && !affinityPass,
                             [&] {     // (only where what the head still makes - its triangle's b, a whole bf16 pair - would not fit
                                       // beside it: parked where it was not needed, 4,096 tokens on an A100 spent 4.8 s more in the head)
                               if (last || !shortHere) return;
@@ -1249,6 +1263,10 @@ static int foldMain(int argc, char** argv) {
         ranking.push_back(row);
       }
       if (!std::isfinite(dp->score)) { fprintf(stderr, "sample %d: ranking score %f is not finite\n", dp->k, dp->score); lfExit(1); }
+      // (Boltz's affinity head reads the pass's sample of highest ipTM: boltz2.py argsort(iptm, descending)[0])
+      if (affinityPass && dp->ck.iptm == dp->ck.iptm && (affinityX.empty() || dp->ck.iptm > affinityIptm)) {
+        affinityIptm = dp->ck.iptm; affinityX = dp->xk;
+      }
       if (dp->score > bestScore || x.empty()) {
         bestScore = dp->score; best = dp->sk; bestSeed = dp->sd; conf = std::move(dp->ck); x = std::move(dp->xk); bestSS = dp->ss;
         bestContact = contact;           // (its own trunk's: one a seed)
@@ -1276,6 +1294,34 @@ static int foldMain(int argc, char** argv) {
     }
     auto f2 = clock();
     auto f3 = f2;
+    if (lastGroup && !affinityChain.empty() && !affinityPass) affinityFirstX = x;
+    if (lastGroup && affinityPass) {     // the affinity head, on this pass's trunk and its best-ipTM sample (affinity.cuh)
+      const int n = t.n;
+      if (affinityX.empty()) { fprintf(stderr, "Boltz-2's affinity pass: no sample has an ipTM to choose by\n"); lfExit(1); }
+      if (!t.pair) unparkFromHost(t.pair, (size_t)t.n * t.n * t.C * (TRUNK_PAIR16 ? 2 : 4));
+      const int* pbI = M.i("batch.tokenAtomsToPseudoBeta.indices");
+      const float* pbM = M.f("batch.tokenAtomsToPseudoBeta.mask");
+      const int* binderOf = M.i("batch.affinityBinder");
+      auto flagAt = [&](const char* k, int i) { return M.has(k) && M.i(k)[i] != 0; };
+      std::vector<float> host((size_t)n * 5);      // rep (n x 3: Boltz's token_to_rep_atom, AF3's pseudo-beta), binder, receptor
+      for (int i = 0; i < n; ++i) {
+        if (!(pbM[i] > 0)) { fprintf(stderr, "token %d has no representative atom for the affinity head\n", i); lfExit(1); }
+        for (int k = 0; k < 3; ++k) host[(size_t)i * 3 + k] = affinityX[(size_t)pbI[i] * 3 + k];
+        host[(size_t)n * 3 + i] = binderOf[i] ? 1.f : 0.f;
+        host[(size_t)n * 4 + i] = flagAt("batch.isDna", i) || flagAt("batch.isRna", i) || flagAt("batch.isLigand", i) ? 0.f : 1.f;
+      }
+      float* dev = dalloc(host.size());
+      float* sAff = dalloc((size_t)n * t.F);
+      CK(cudaMemcpyAsync(dev, host.data(), host.size() * 4, cudaMemcpyHostToDevice, STREAM));
+      CK(cudaMemcpyAsync(sAff, t.targetFeat, (size_t)n * t.F * 4, cudaMemcpyDeviceToDevice, STREAM));
+      const std::string TS = "targetFeat.encoder.targetFeatSum.";
+      affinityInputsK<<<blocks((size_t)n * t.F), 256, 0, STREAM>>>(sAff, Fdev("batch.profile"), Fdev("batch.deletionMean"),
+        Fdev("batch.affinityProfile"), flagDev("batch.isDna"), W(TS + "msaProfile"),
+        hasW(TS + "dnMsaProfile") ? W(TS + "dnMsaProfile") : nullptr, n, t.F);
+      affinityResult = affinityHead(t.pair, sAff, dev, dev + (size_t)n * 3, dev + (size_t)n * 4, n);
+      CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(dev)); CK(cudaFree(sAff));
+      affinityDone = true;
+    }
     if (lastGroup) {      // (the fold's outputs, once its every seed has run)
     std::vector<size_t> order;
     try { order = writeStructure(out, x, conf.plddt.data()); }   // per-atom pLDDT in the B-factor column
@@ -1375,15 +1421,57 @@ static int foldMain(int argc, char** argv) {
   }
   bool detach = false;
   for (int i = 2; i < argc; ++i) if (!strcmp(argv[i], "--detach-output")) detach = true;
+  if (!affinityChain.empty() && inputs.size() != 1) { fprintf(stderr, "--affinity: one input\n"); return 1; }
   for (size_t which = 0; which < inputs.size(); ++which) {
     int seg = (int)M.segs.size();
     int code = runInput(which);
     if (code) return code;
+    if (!affinityChain.empty() && !affinityPass) {
+      // Boltz-2's second inference (main.py's affinity block): the best sample cropped around the ligand and featurised
+      // again (method "other", no templates), folded at 5 recycles, 200 steps and 3 samples, then the head
+      if (affinityFirstX.empty()) { fprintf(stderr, "--affinity: the fold kept no structure\n"); return 1; }
+      const std::string coords = inputs[which] + "/affinity.coords";
+      { FILE* f = fopen(coords.c_str(), "wb");
+        if (!f || fwrite(affinityFirstX.data(), 4, affinityFirstX.size(), f) != affinityFirstX.size()) { fprintf(stderr, "cannot write %s\n", coords.c_str()); return 1; }
+        fclose(f); }
+      std::string again;
+      try { again = lf::standalone::AFFINITY_FEATURISE(coords, affinityChain); }
+      catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 1; }
+      CK(cudaDeviceSynchronize());
+      freeTrunk(t);
+      CHIRALITY = Chirality{};
+      forgetEntries(M.unload(seg));
+      inputs.push_back(again); outs.push_back("/dev/null");
+      recycles = 5; steps = 200; samples = 3; seedsArg.clear(); affinityPass = true;
+      framesDir.clear(); saveEmbeddings = saveDistogram = false;     // (the pass streams and saves nothing)
+      // ...in float32, whatever the fold's precision: the head reads the trunk's pair, and the fast trunk's (bf16 pair,
+      // f16 products) moved it ~5% from genuine Boltz-2's where the float32 trunk's is ~1% - streptavidin-biotin over six
+      // conformer draws, log10 IC50 -0.50..-0.63 float32 against -0.27..+0.70 fast; genuine -0.51..-0.59 over six draws,
+      // and its own bf16 and float32 agree (the pass is 256 tokens at most: a few seconds)
+      fast = DIFF_HALF = ATOM_HALF = CONF_HALF = F32_TF32 = false;
+      printf("affinity: Boltz-2's second pass, %d recycles, %d steps, %d samples\n", recycles, steps, samples);
+      continue;
+    }
     if (which + 1 < inputs.size()) {       // the next input reads its own fields afresh
       CK(cudaDeviceSynchronize());
       freeTrunk(t);
       CHIRALITY = Chirality{};
       forgetEntries(M.unload(seg));
+    }
+  }
+  if (affinityDone) {      // Boltz's affinity_<id>.json, beside the structure
+    const std::string o = outs[0], ext = cifPath(o) ? ".cif" : ".pdb";
+    const std::string path = (o.size() > 4 && o.substr(o.size() - 4) == ext ? o.substr(0, o.size() - 4) : o) + "_affinity.json";
+    const AffinityResult& r = affinityResult;
+    printf("affinity: log10(IC50 / uM) %.4f  binder probability %.4f  (ensemble 1: %.4f %.4f, 2: %.4f %.4f)%s%s\n",
+           r.value, r.prob, r.m1.value, r.m1.prob, r.m2.value, r.m2.prob, o == "/dev/null" ? "" : " -> ", o == "/dev/null" ? "" : path.c_str());
+    if (o != "/dev/null") {
+      FILE* f = openOut(path, "w");
+      fprintf(f, "{\n  \"affinity_pred_value\": %.9g,\n  \"affinity_probability_binary\": %.9g,\n"
+                 "  \"affinity_pred_value1\": %.9g,\n  \"affinity_probability_binary1\": %.9g,\n"
+                 "  \"affinity_pred_value2\": %.9g,\n  \"affinity_probability_binary2\": %.9g\n}\n",
+              r.value, r.prob, r.m1.value, r.m1.prob, r.m2.value, r.m2.prob);
+      fclose(f);
     }
   }
   if (detach) { printf("af3: done\n"); fflush(stdout); fflush(stderr); fclose(stdout); }
