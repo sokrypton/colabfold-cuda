@@ -16,6 +16,38 @@ ESM2 uses explicit CUDA intrinsics for division and softmax exponentials to matc
 Compare both paths on the same GPU with the same input, weights and precision.
 Use `--no-fp8` if only one path has enough memory for the FP8 weights.
 
+## ESM-C SAE checks
+
+With NumPy and safetensors, `--refusals-only` checks the CLI and file formats without tower weights.
+The default test adds the 300M tower for ties, chunk boundaries, old configs and non-unit normalization
+statistics. For each `(name, K)` in `CASES` in [test_sae.py](../plm/test_sae.py), put `config.json` and
+`layer_K.safetensors` in `snapshots/ESMC-<name>/` as in the [README](../plm/README.md#esm-c-sparse-autoencoders).
+The SAE shards total 1.1 GB for `CASES` and another 10.3 GB for `HEAVY`.
+
+```sh
+python plm/test_sae.py --refusals-only
+python plm/test_sae.py --snapshots=snapshots          # add --heavy for the full set
+python plm/test_annotate_sae.py --annotations=atlas/uniref90_feature_table.parquet
+```
+
+The reference is Biohub's `esm==3.5.1` on CUDA with float32 PyTorch, TF32 off. Feed it the states exported
+by `cf-plm` without the SAE so tower quantization cancels out. For `use_residual_update_instead_of_states`,
+`esm` requests K−1 and K and subtracts the former, except at K = 0. The encoder centers each row, divides by
+the sample standard deviation plus `1e-5`, subtracts `b_dec` and projects in FP32. The decoder stays on disk.
+
+Compare the magnitudes at the returned IDs and in rank order with `atol=rtol=2e-5`. Require the same IDs
+where the gap at k exceeds that tolerance. PyTorch can pick different IDs for ties. Stable sorts keep
+the lowest IDs first across 2048-feature tiles. Scale after selection to preserve the order. The Atlas
+test (NumPy and PyArrow, CPU only) checks the published table and rejects another encoder of the same size.
+
+On an H100 NVL (CUDA 13.2, PyTorch 2.14.1+cu130), all 18 comparisons including `--heavy` passed. The largest
+absolute difference at a returned ID was `9.54e-6` (6B, 131072 features). The int8 tower reads the matrices
+through the requested block directly into their resident slots. Layer 0 skips the block allocation, saving 6.35 GB on 6B.
+
+For 16 sequences of 1024 residues each, the [6B layer-60 example](../plm/README.md#atlas-annotations) took
+3.02 s with all positive features and 2.04 s with `--top-k=3` on the same H100. Both are medians of seven
+runs with cached weights, from starting `cf-plm` through writing the TSV.
+
 ## ESM3 Small Open parity
 
 Build `cf-plm` and set `SNAPSHOT` to the local ESM3 Small Open snapshot containing `data/weights/` and `data/1utn.pdb`.

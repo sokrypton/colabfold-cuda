@@ -2,6 +2,7 @@
 #include "../esmc.cuh"
 #include "../esm2.cuh"
 #include "../esm3_input.cuh"
+#include "../sae.cuh"
 #include "../../cpp/featurise/fetch.h"
 #include <fstream>
 
@@ -63,15 +64,21 @@ static std::vector<int> parseLayers(const std::string& arg, const std::string& m
   return wanted;
 }
 
-// int64 offsets (a float32 array, as the fold's _plm_offsets.npy is, is exact only to 2^24 residues)
-static void writeOffsets(const std::string& path, const std::vector<int64_t>& offsets) {
-  std::string header = "{'descr': '<i8', 'fortran_order': False, 'shape': (" + std::to_string(offsets.size()) + ",), }";
+// Integer counterpart of openNpy for FASTA offsets and SAE feature IDs.
+static FILE* openIntegerNpy(const std::string& path, const std::string& dtype, size_t rows, int cols = 0) {
+  std::string shape = std::to_string(rows) + "," + (cols ? " " + std::to_string(cols) : "");
+  std::string header = "{'descr': '" + dtype + "', 'fortran_order': False, 'shape': (" + shape + "), }";
   size_t total = 10 + header.size() + 1;
   header += std::string((64 - total % 64) % 64, ' ') + "\n";
   FILE* f = openOut(path, "wb");
   fwrite("\x93NUMPY\x01\x00", 1, 8, f);
   uint16_t len = (uint16_t)header.size(); fwrite(&len, 2, 1, f);
   fwrite(header.data(), 1, header.size(), f);
+  return f;
+}
+
+static void writeOffsets(const std::string& path, const std::vector<int64_t>& offsets) {
+  FILE* f = openIntegerNpy(path, "<i8", offsets.size());  // float32 is exact only to 2^24 residues
   fwrite(offsets.data(), sizeof(int64_t), offsets.size(), f);
   closeNpy(f, path);
 }
@@ -132,6 +139,7 @@ struct EsmcReplay {
 static const char* USAGE =
   "cf-plm --model=esm2-3b|esmc-300m|esmc-600m|esmc-6b (--sequence=SEQ | --fasta=FILE) [--out=PREFIX]\n"
   "       [--layer=K[,K...]] [--weights=DIR | --weights-dir=DIR] [--exact] [--no-fp8]\n"
+  "       [--sae=DIR [--sae-normalize]]\n"
   "cf-plm --model=esm3-small (--sequence=SEQ | --input=FILE.json) [--out=PREFIX]\n"
   "       [--weights=DIR | --weights-dir=DIR] [--exact]\n"
   "  --layer     state after K blocks (0 for the embedding, -1 for the final normalized state by default)\n"
@@ -139,15 +147,18 @@ static const char* USAGE =
   "              One layer writes PREFIX_embeddings.npy. A list runs through the deepest requested layer\n"
   "              once and writes PREFIX_layer_K_embeddings.npy per layer using the nonnegative index K.\n"
   "  --sequence  one protein chain, one float32 row per residue\n"
+  "  --sae=DIR   Biohub ESM-C snapshot, one layer, no --graph. Give --layer if several are available.\n"
+  "              Also writes PREFIX_sae_ids.npy, PREFIX_sae_values.npy and PREFIX_sae.json.\n"
+  "  --sae-normalize  apply feature max and IDF after top-k selection\n"
   "  --graph     replay the ESM-C tower for consecutive equal-length FASTA records\n"
   "  --fasta     chains in file order, weights loaded once. All layers share PREFIX_offsets.npy (int64, each\n"
   "              record's first row and then the total) and PREFIX_ids.txt (each header's first word)\n";
 
 static int run(int argc, char** argv) {
   processSettings(argc, argv);
-  bool graph = false;
+  bool graph = false, normalize = false;
   bool exact = false, fast = false;
-  std::string model, input, sequence, fasta, bundle, home, out = "plm", layerArg;
+  std::string model, input, sequence, fasta, bundle, home, out = "plm", layerArg, saeDir;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--help" || a == "-h") { fputs(USAGE, stdout); return 0; }
@@ -161,6 +172,10 @@ static int run(int argc, char** argv) {
     } else if (!a.find("--weights=")) bundle = a.substr(10);   // (--bundle=, its old name, rewritten by processSettings)
     else if (!a.find("--weights-dir=")) home = a.substr(14);
     else if (!a.find("--out=")) out = a.substr(6);
+    else if (!a.find("--sae=")) {
+      if (!saeDir.empty() || a.size() == 6) throw std::runtime_error("give --sae=DIR once with a snapshot directory");
+      saeDir = a.substr(6);
+    } else if (a == "--sae-normalize") normalize = true;
     else if (a == "--graph") graph = true;
     else if (a == "--exact") exact = true;
     else if (a == "--fast") fast = true;
@@ -168,6 +183,9 @@ static int run(int argc, char** argv) {
   }
   const bool esm2Model = model == "esm2-3b";
   const bool small = model == "esmc-300m", medium = model == "esmc-600m";
+  if (normalize && saeDir.empty()) throw std::runtime_error("--sae-normalize requires --sae=DIR");
+  if (!saeDir.empty() && ((!small && !medium && model != "esmc-6b") || graph))
+    throw std::runtime_error("--sae requires ESM-C without --graph");
   if (graph && (esm2Model || fasta.empty())) throw std::runtime_error("--graph requires ESM-C and --fasta");
   if (!home.empty() && !bundle.empty()) throw std::runtime_error("--weights= names the weights, --weights-dir= where they are fetched: give one");
   if (model == "esm3-small") {
@@ -189,6 +207,12 @@ static int run(int argc, char** argv) {
   const int width = small ? 960 : medium ? 1152 : 2560;
   const int layers = esm2Model ? 36 : small ? 30 : medium ? 36 : 80;
   auto wanted = parseLayers(layerArg, model, layers);
+  std::unique_ptr<sae::Encoder> encoder;
+  if (!saeDir.empty()) {
+    if (wanted.size() != 1) throw std::runtime_error("--sae accepts only one --layer index");
+    encoder = std::make_unique<sae::Encoder>(saeDir, width, layers, layerArg.empty() ? -1 : wanted.front());
+    wanted.front() = encoder->layer;
+  }
   const int layer = wanted.back();
   if (bundle.empty()) {
     if (home.empty()) home = lf::fetch::home();
@@ -207,7 +231,8 @@ static int run(int argc, char** argv) {
   CB(cublasCreate(&H));
   CB(cublasSetStream(H, STREAM));
   void* workspace; CK(cudaMalloc(&workspace, 64 << 20)); CB(cublasSetWorkspace(H, workspace, 64 << 20));
-  for (int i = 0; i < (int)M.segs.size(); ++i) M.upload(i);
+  if (!encoder || !sae::uploadTower(layer))
+    for (int i = 0; i < (int)M.segs.size(); ++i) M.upload(i);
   int ffn = 0;
   if (!esm2Model) {
     CB(cublasSetMathMode(H, FAST ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));
@@ -219,7 +244,13 @@ static int run(int argc, char** argv) {
     return out + (wanted.size() == 1 ? "" : "_layer_" + std::to_string(k)) + "_embeddings.npy";
   };
   std::vector<FILE*> files(layers + 1);
+  // Invalidate any previous codebook identity before overwriting this prefix's SAE outputs.
+  const std::string metadataPath = out + "_sae.json";
+  FILE* metadata = encoder ? openOut(metadataPath, "wb") : nullptr;
   for (int k : wanted) files[k] = openNpy(embeddings(k), {(size_t)offsets.back(), (size_t)width});
+  const std::string idsPath = out + "_sae_ids.npy", valuesPath = out + "_sae_values.npy";
+  FILE* featureIds = encoder ? openIntegerNpy(idsPath, "<i4", offsets.back(), encoder->k) : nullptr;
+  FILE* featureValues = encoder ? openNpy(valuesPath, {(size_t)offsets.back(), (size_t)encoder->k}) : nullptr;
   EsmcReplay replay;
   for (auto& r : records) {
     if (graph && replay.length != r.sequence.size()) replay.reset(r.sequence.size());
@@ -252,6 +283,7 @@ static int run(int argc, char** argv) {
       CK(cudaMemsetAsync(chain, 0, tokens.size()*sizeof(int), STREAM));
       auto forward = [&] {
         esmcTower(e, ids, chain, [&](int k, const float* x) {
+          if (encoder) encoder->onState(k, x + width, count);
           if (k < layer) earlier(k, x + width);
           if (k == layer) replay.output = x + width;
         }, nullptr, nullptr, nullptr, layer < layers ? layer : -1, /*singleChain=*/true, /*matchFold=*/true);
@@ -263,14 +295,28 @@ static int run(int argc, char** argv) {
       if (replay.earlier)
         for (size_t i = 0; i + 1 < wanted.size(); ++i) save(wanted[i], replay.earlier + i * count);
       save(layer, replay.output);
+      if (encoder) encoder->write(replay.output, n, normalize, featureIds, featureValues);
     }
   }
   for (int k : wanted) closeNpy(files[k], embeddings(k));
+  if (encoder) {
+    closeNpy(featureIds, idsPath);
+    closeNpy(featureValues, valuesPath);
+  }
   if (batch) {
     writeOffsets(out + "_offsets.npy", offsets);
     FILE* names = openOut(out + "_ids.txt", "w");
     for (auto& r : records) fprintf(names, "%s\n", r.name.c_str());
     closeNpy(names, out + "_ids.txt");
+  }
+  if (encoder) {
+    fprintf(metadata, "{\"model\":\"%s\",\"layer\":%d,\"codebook_dim\":%d,\"k\":%d,"
+                      "\"residual_update\":%s,\"normalized\":%s,\"fasta\":%s,\"residues\":%lld,"
+                      "\"encoder_fingerprint\":\"%016llx\"}\n",
+            model.c_str(), layer, encoder->features, encoder->k, encoder->difference ? "true" : "false",
+            normalize ? "true" : "false", batch ? "true" : "false", (long long)offsets.back(),
+            (unsigned long long)encoder->fingerprint);
+    closeNpy(metadata, metadataPath);
   }
   replay.reset();
   releaseScratch();

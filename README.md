@@ -37,7 +37,7 @@ authors' documented speed options, and Anthropic's kit where it covers the model
 | `grad/train-boltz2`* | Training (experimental): Boltz-2's own recipe, its structure and confidence stages | [`grad/`](grad/README.md) |
 | `grad/train-protenix`* | Training (experimental): Protenix's own recipe for Protenix-2 | [`grad/`](grad/README.md) |
 | `cf-af2 --relax` | AlphaFold 2's amber relax on the GPU; also an OpenMM plugin for molecular dynamics (omm) | [`omm/`](omm/README.md) |
-| `./cf-plm` | Per-residue states from ESM-C, ESM2 and ESM3 Small Open | [`plm/`](plm/README.md) |
+| `./cf-plm` | Per-residue states from ESM-C, ESM2 and ESM3 Small Open, plus sparse autoencoder features from ESM-C | [`plm/`](plm/README.md) |
 | | The featurisers (a job JSON in, each port's input out), the weight fetcher, and the C++ shared with [colabfold-metal](https://github.com/sokrypton/colabfold-metal) | `cpp/` |
 
 `build.sh` builds the `cf-` commands into the top of the checkout. The starred training commands, omm's
