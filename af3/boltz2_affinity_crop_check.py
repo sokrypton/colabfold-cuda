@@ -2,7 +2,11 @@
 AffinityCropper, and the same structure's token centres handed to cpp/featurise (--affinity-coords) - the residues
 each keeps, compared.
 
-  ~/venv_boltz/bin/python af3/boltz2_affinity_crop_check.py <boltz out_dir> <record id> <featuriser binary> <job.json> <binder chain> <work>
+  ~/venv_boltz/bin/python af3/boltz2_affinity_crop_check.py <boltz out_dir> <record id> <featuriser binary> <job.json> <binder chain> <work> [--atoms]
+
+By default every slot of a token sits at Boltz's own centre for it, which checks the crop alone. --atoms puts each of
+Boltz's atoms in its own slot (by name; a ligand token's one atom), so the featuriser picks each token's centre atom
+itself, as it does on a fold - and each token's centre is compared with Boltz's center_coords.
 """
 import json, subprocess, sys
 from pathlib import Path
@@ -48,7 +52,31 @@ subprocess.run([featurise, str(w / "full"), f"--job={job}", "--no-weights", "--f
 get, meta = entries(w / "full")
 T, D = int(meta("batch.tokens")), int(meta("batch.dense"))
 assert T == len(tok.tokens), (T, len(tok.tokens))
-coords = np.repeat(centres[:, None, :], D, axis=1).astype(np.float32)   # every slot of a token at its centre
+def name_at(get, flat):
+    return "".join(chr(int(v) + 32) for v in get("batch.refAtomNameChars")[flat * 4:flat * 4 + 4] if v)
+
+if "--atoms" in sys.argv[7:]:
+    atoms = tok.structure.atoms
+    mask = get("batch.refMask")
+    coords = np.zeros((T, D, 3), np.float32)
+    missing = []
+    for t, bt in enumerate(tok.tokens):
+        theirs_t = atoms[bt["atom_idx"]:bt["atom_idx"] + bt["atom_num"]]
+        by_name = {str(a["name"]): a["coords"] for a in theirs_t}
+        for a in range(D):
+            if not mask[t * D + a] > 0:
+                continue
+            if bt["mol_type"] == 3:   # (a ligand token: one atom)
+                assert len(theirs_t) == 1, (t, len(theirs_t))
+                coords[t, a] = theirs_t[0]["coords"]
+            elif name_at(get, t * D + a) in by_name:
+                coords[t, a] = by_name[name_at(get, t * D + a)]
+            else:
+                missing.append((t, name_at(get, t * D + a)))
+                coords[t, a] = bt["center_coords"]
+    print(f"atoms: {len(missing)} of our live slots have no atom of that name in Boltz's token {missing[:8]}")
+else:
+    coords = np.repeat(centres[:, None, :], D, axis=1).astype(np.float32)   # every slot of a token at its centre
 coords.tofile(w / "coords.f32")
 p = subprocess.run([featurise, str(w / "crop"), f"--job={job}", "--no-weights", "--family=boltz2",
                     f"--affinity-coords={w / 'coords.f32'}", f"--affinity-binder={binder}"], capture_output=True, text=True)
@@ -59,3 +87,16 @@ ours = sorted((int(a) - 1, int(r) - 1) for a, r, l in zip(asym, resi, lig) if no
 print(f"Boltz keeps {len(theirs)} polymer tokens + {lig_theirs} ligand; ours {len(ours)} + {int(lig.sum())}")
 print("identical" if ours == theirs and lig_theirs == int(lig.sum()) else
       f"DIFFER: only Boltz {sorted(set(theirs) - set(ours))[:20]}  only ours {sorted(set(ours) - set(theirs))[:20]}")
+
+if "--atoms" in sys.argv[7:]:   # each token's centre: ours (CA, C1', a ligand's atom) against Boltz's center_coords
+    get, meta = entries(w / "full")
+    mask, lig = get("batch.refMask"), get("batch.isLigand")
+    nuc = get("batch.isDna") + get("batch.isRna")
+    off = []
+    for t, bt in enumerate(tok.tokens):
+        want = "" if lig[t] else "C1'" if nuc[t] else "CA"
+        a = next(a for a in range(D) if mask[t * D + a] > 0 and (not want or name_at(get, t * D + a) == want))
+        d = float(np.linalg.norm(coords[t, a] - bt["center_coords"]))
+        if d > 1e-4:
+            off.append((t, bt["res_name"], round(d, 3)))
+    print(f"centres: {T - len(off)} of {T} tokens at Boltz's center_coords" + (f"; off {off[:10]}" if off else ""))
