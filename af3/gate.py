@@ -104,8 +104,9 @@ def cases():
                 [crystal_5caj, "A"]))
     # Boltz-2's binding affinity (--affinity): the binder's SMILES standardised, the first fold's best sample cropped
     # to 256 tokens around it (223 of 292 here), the crop folded again with its own alignment rows, then the head
-    out.append(("boltz2-5caj-atp-affinity", "boltz2", [f"--sequence={seq}", f"--a3m={a3m}", f"--smiles={ATP_4MINUS}"],
-                ["--affinity=B"], [crystal_5caj, "A"]))
+    # (--affinity is the featuriser's flag as well as the fold's: it standardises the binder and records the input's flags)
+    out.append(("boltz2-5caj-atp-affinity", "boltz2", [f"--sequence={seq}", f"--a3m={a3m}", f"--smiles={ATP_4MINUS}",
+                "--affinity=B"], [], [crystal_5caj, "A"]))
     # Helico: from the sequence alone, and a NATURAL protein with a contact list (fixtures/5caj-a.contacts, the crystal's
     # CB pairs within 8 A, dev/tools/helico_contacts_from_pdb.py) - where the contact table is the whole fold (pLDDT 27
     # without it, 91 with), so a build that dropped the table, or read it wrong, cannot pass. A designed protein could:
@@ -142,7 +143,7 @@ def run(name, model, inputs, fold, ref, codes=None):
     timing = re.search(r"total ([\d.]+) ms", text)
     got = {"rmsd": float(r.group(1)) if r else None, "plddt": float(m.group(1)), "ptm": m.group(2),
            "ms": float(timing.group(1)) if timing else None}
-    if "--affinity=B" in fold:
+    if "--affinity=B" in inputs:
         a = re.search(r"^affinity: log10\(IC50 / uM\) (-?[\d.]+)\s+binder probability ([\d.]+)", text, re.M)
         if not a or not os.path.exists(pdb[:-4] + "_affinity.json"):
             return {"error": "no affinity result"}
@@ -157,10 +158,10 @@ def run(name, model, inputs, fold, ref, codes=None):
     return got
 
 
-def folded_again():
-    """The cases the served and batch arms fold again: all but the affinity case, which cf-af3 refuses on a resident
-    server and in a --batch (its second featurisation is the standalone front end's)."""
-    return [c for c in cases() if not any(f.startswith("--affinity") for f in c[3])]
+def batched_again():
+    """The cases the batch arm folds again: all but the affinity case, which cf-af3 refuses in a --batch (one input; a
+    resident server takes it, and the served arm folds it again, its affinity held to the cold fold's byte for byte)."""
+    return [c for c in cases() if not any(f.startswith("--affinity") for f in c[2])]
 
 
 def served_seeds():
@@ -208,7 +209,7 @@ def served_arm():
     sys.path.insert(0, os.path.dirname(HERE))
     from served import served, split, weights
     by_model = {}
-    for case in folded_again():
+    for case in cases():
         by_model.setdefault(case[1], []).append(case)
     problems = []
     for model, group in by_model.items():
@@ -232,7 +233,7 @@ def batch_arm():
     """The cases again as one --batch a model (served.py batched), each held to its own cold fold above."""
     sys.path.insert(0, os.path.dirname(HERE))
     from served import batch_arm as arm
-    return arm("af3", [(c[0], [f"--model={c[1]}", *c[2], *c[3]], os.path.join(TMP, c[0] + ".pdb")) for c in folded_again()], TMP)
+    return arm("af3", [(c[0], [f"--model={c[1]}", *c[2], *c[3]], os.path.join(TMP, c[0] + ".pdb")) for c in batched_again()], TMP)
 
 
 def run_defaults_rows():
