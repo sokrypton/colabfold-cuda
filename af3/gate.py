@@ -158,12 +158,6 @@ def run(name, model, inputs, fold, ref, codes=None):
     return got
 
 
-def batched_again():
-    """The cases the batch arm folds again: all but the affinity case, which cf-af3 refuses in a --batch (one input; a
-    resident server takes it, and the served arm folds it again, its affinity held to the cold fold's byte for byte)."""
-    return [c for c in cases() if not any(f.startswith("--affinity") for f in c[2])]
-
-
 def served_seeds():
     """🔴 A RESIDENT SERVER MUST FOLD A JOB AT THAT JOB'S --seed: it parsed the flag and then folded at its own
     start-up seed, so two folds of one input at two seeds were one fold (fixed 2026-10-30). Every case above runs
@@ -233,7 +227,7 @@ def batch_arm():
     """The cases again as one --batch a model (served.py batched), each held to its own cold fold above."""
     sys.path.insert(0, os.path.dirname(HERE))
     from served import batch_arm as arm
-    return arm("af3", [(c[0], [f"--model={c[1]}", *c[2], *c[3]], os.path.join(TMP, c[0] + ".pdb")) for c in batched_again()], TMP)
+    return arm("af3", [(c[0], [f"--model={c[1]}", *c[2], *c[3]], os.path.join(TMP, c[0] + ".pdb")) for c in cases()], TMP)
 
 
 def run_defaults_rows():

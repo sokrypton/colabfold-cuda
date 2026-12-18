@@ -189,8 +189,15 @@ def batched(port, command, cases, tmp):
             continue
         rms, top = got
         ok = rms <= TOL_RMS and top <= TOL_MAX
-        print(f"  batched {name:24s} against its cold fold: rms {rms:.4f} A  max {top:.3f} A  " + ("ok" if ok else "MOVED"),
-              flush=True)
+        # Boltz-2's affinity (--affinity on the line): its <out>_affinity.json, byte for byte the cold fold's
+        cold_aff, warm_aff = cold[:-4] + "_affinity.json", out[:-4] + "_affinity.json"
+        same = None
+        if os.path.exists(cold_aff):
+            same = os.path.exists(warm_aff) and open(cold_aff).read() == open(warm_aff).read()
+            if not same:
+                problems.append(f"{name} (batched): its affinity is not its cold fold's" + ("" if os.path.exists(warm_aff) else " (none written)"))
+        print(f"  batched {name:24s} against its cold fold: rms {rms:.4f} A  max {top:.3f} A  "
+              + ("affinity identical  " if same else "") + ("ok" if ok and same is not False else "MOVED"), flush=True)
         if not ok:
             problems.append(f"{name} (batched): rms {rms:.3f} A, max {top:.2f} A from its cold fold")
     return problems
