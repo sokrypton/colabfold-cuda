@@ -1,6 +1,9 @@
 """Stock OpenMM, NVT (Langevin middle, 2 fs, HBonds, mixed, PME 5e-4, no dispersion correction): potential and
 temperature every 100 steps - the trajectory omm-md is compared against.  run omm/tools/openmm_trajectory.py dhfr|apoa1 <steps>"""
 import sys, os, openmm as mm, openmm.app as app, openmm.unit as u
+try:   # installed, openmm-opt computes every NonbondedForce (its .pth loads it): off, so the reference is stock OpenMM's
+    import openmm_opt; openmm_opt.set_drop_in(False)
+except ImportError: pass
 D=os.path.join(sys.prefix,'share/openmm/examples/benchmarks'); name=sys.argv[1]
 pdb=app.PDBFile(os.path.join(D,{'dhfr':'5dfr_solv-cube_equil.pdb','apoa1':'apoa1.pdb'}[name]))
 ff=app.ForceField('amber14-all.xml','amber14/tip3p.xml')

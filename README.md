@@ -268,3 +268,5 @@ Contributors (their pull requests are in the history):
 - **[Diego Javier Zea](https://github.com/diegozea)**: AlphaFold 2's inference-time dropout and multi-template input.
 - **[Danial Gharaie](https://github.com/Danialgharaie)**: ESMFold2's inference options.
 - **[Arne Elofsson](https://github.com/arneelof)**: the requests and test data behind `--batch` and `--pair-by`.
+- **[Gina El Nesr](https://github.com/gelnesr)**: omm's OpenMM-parity and robustness fixes, and its engine and OpenMM plugin
+  as [openmm-opt](https://github.com/gelnesr/openmm-opt).

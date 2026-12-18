@@ -1,13 +1,13 @@
 // omm's nonbonded force on an exported system, once: forces written for the reference checkers, and timed.
 //
-//   nvcc -O3 -std=c++17 -arch=sm_80 -o omm/nbtest omm/src/nbtest.cu -lcufft
+//   nvcc -O3 -std=c++17 -arch=sm_80 -o omm/nbtest omm/src/nbtest.cu -lcufft -lcuda
 //   omm/nbtest --system=<file.ommsys> [--c=9.99] [--degree=7] [--skin=0.1] [--col=0.45] [--P=5] [--c1=12] [--nf=N]
 //              [--short] [--out=<forces.bin>] [--reps=200]
 //
 // --out writes int32 n, the forces as float64 n*3 in the system's atom order, and the energy as float64: the whole
 // nonbonded force (pairs, exceptions, mesh, self, background), or with --short the pairs and exceptions alone
 // (ref/check_shortrange.py).
-#include "nonbonded.cuh"
+#include "../openmm-opt/src/nonbonded.cuh"   // (the engine: openmm-opt, a submodule)
 #include <cstring>
 #include <string>
 
@@ -52,7 +52,8 @@ static int run(int argc, char** argv) {
     CK(cudaMemcpy(dpos, hs.pos.data(), 3 * n * 8, cudaMemcpyHostToDevice)); CK(cudaMemcpy(dq, hs.q.data(), n * 8, cudaMemcpyHostToDevice));
     toPosq<<<(n + 255) / 256, 256>>>(n, dpos, dq, posq);
     cudaStream_t st = 0;
-    nb.rebuild(posq, st); nb.gather(posq, st); CK(cudaDeviceSynchronize()); nb.checkFlags("rebuild");
+    nb.rebuild(posq, st); nb.gather(posq, st); nb.relistIfNotTaken(posq, st);   // (a layout that did not fit: the old one's lists)
+    CK(cudaDeviceSynchronize()); nb.checkFlags("rebuild");
     std::vector<int> hl(nb.maxGroups); CK(cudaMemcpy(hl.data(), nb.llen, nb.maxGroups * 4, cudaMemcpyDeviceToHost));
     long long tot = 0; int mx = 0; for (int v : hl) { tot += v; mx = std::max(mx, v); }
     printf("%d atoms, %d x %d columns of %.3f x %.3f nm, list %lld entries (max %d), mesh %d x %d x %d (P %d, c1 %g), self %.2f, background %.2f kJ/mol\n",
@@ -62,7 +63,7 @@ static int run(int argc, char** argv) {
     if (shortOnly) {
         CK(cudaMemset(nb.fslot, 0, nb.maxSlots * sizeof(float4))); CK(cudaMemset(nb.energy, 0, 8));
         nb.pairs(true, 0);
-        exceptionForces<<<(nb.nexc + 255) / 256, 256>>>(nb.nexc, nb.ei, nb.ej, nb.eprm, nb.inv, nb.spos, nb.img, nb.fslot, nb.energy);
+        exceptionForces<<<(nb.nexc + 255) / 256, 256>>>(nb.nexc, nb.ei, nb.ej, nb.eprm, nb.inv, nb.spos, nb.img, nb.fslot, nb.energy, nb.sc6, (float)nb.prm.ljBeta);   // (as forces() calls it)
     } else nb.forces(true, st);
     nb.addForces(f, st);
     CK(cudaDeviceSynchronize()); CK(cudaGetLastError()); nb.checkFlags("forces");

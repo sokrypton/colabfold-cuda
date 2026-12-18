@@ -16,7 +16,7 @@ template<class T> inline float scale(Site site) {
   return float(T(1.f / float(keep)));
 }
 
-// Philox4x32-10, as in omm/src/integrate.cuh. No global generator or mutable
+// Philox4x32-10, as in omm/openmm-opt/src/integrate.cuh. No global generator or mutable
 // cursor: skip an empty MSA, warm up, or change another stack's size and the
 // same logical site still draws the same mask.
 __global__ void drawK(unsigned char* masks, unsigned seed, int pass, Stack stack, int L, int pairC, int msaC) {

@@ -23,6 +23,9 @@ then the rest of the system (omm-md reads it; nbtest stops before it):
 import argparse, os, sys, struct
 import numpy as np
 import openmm as mm, openmm.app as app, openmm.unit as u
+try:   # installed, openmm-opt computes every NonbondedForce (its .pth loads it): off, so the reference is stock OpenMM's
+    import openmm_opt; openmm_opt.set_drop_in(False)
+except ImportError: pass
 
 ap = argparse.ArgumentParser()
 ap.add_argument('--system', default='dhfr'); ap.add_argument('--out', required=True)
