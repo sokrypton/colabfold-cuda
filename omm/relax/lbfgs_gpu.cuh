@@ -1,8 +1,8 @@
-// omm's relax: liblbfgs's L-BFGS (lbfgs/lbfgs.cpp: m = 6, the backtracking line search to the strong Wolfe conditions,
-// ftol 1e-4, wolfe 0.9, 40 trials, steps 1e-20..1e20; convergence |g| / max(1, |x|) <= epsilon) with every vector on
-// the GPU, on a GpuEval's energy: the positions are the evaluator's own x, the gradient its forces negated (and zeroed
-// on the atoms a mask holds fixed). The host keeps only liblbfgs's control flow and its scalars, which the kernels
-// read from and write to pinned host memory directly: a line-search trial is one graph (x = xp + step d, the energy,
+// omm's relax: liblbfgs's L-BFGS (its control flow: cpp/relax/lbfgs_run.h) with every vector on the GPU, in float, on a
+// GpuEval's energy: the positions are the evaluator's own displacement x (from its start x0), the gradient its forces
+// negated (and zeroed on the atoms a mask holds fixed); per-thread and per-block sums in float, the blocks' added and
+// the recursion's scalars in double. The host keeps only the control flow and its scalars, which the kernels read
+// from and write to pinned host memory directly: a line-search trial is one graph (x = xp + step d, the energy,
 // g, g.d), an iteration's update another (s, y, the norms, the two-loop recursion in its compact form, the next g.d:
 // one cooperative kernel; then the next line search's first trial, at step 1, ahead of knowing whether there is one).
 // The dot products sum in a different order from liblbfgs's serial loops, and the recursion is taken through them -
@@ -10,11 +10,11 @@
 #pragma once
 #include "relax_gpu.cuh"
 #include <cooperative_groups.h>
-#include "lbfgs/lbfgs.h"   // (its status codes)
+#include "lbfgs_run.h"
 
 namespace omm_relax {
 
-constexpr int LBT = 256, LBM = 6, LBP = 128;   // threads a block, liblbfgs's m, at most this many blocks (partial sums)
+constexpr int LBT = 256, LBM = LBFGS_M, LBP = 128;   // threads a block, liblbfgs's m, at most this many blocks (partial sums)
 constexpr int LBQ = 6 + 5 * (LBM - 1);         // lbUpdate's first-pass sums
 static_assert(LBT >= LBQ, "lbPartN writes a sum a thread");
 
@@ -23,42 +23,42 @@ static_assert(LBT >= LBQ, "lbPartN writes a sum a thread");
 struct LbHost { int ctl[2]; double stp; double trial[LBP]; double energy; double norm2[2]; double next[LBP]; double start[2][LBP]; };
 
 struct LbDev {
-    int n3, nb; double *x, *g, *xp, *gp, *d, *S, *Y, *ys, *f, *energy;
+    int n3, nb; const float* x0; float *x, *g, *xp, *gp, *d, *S, *Y, *f; double *ys, *energy;
     double *u1;        // lbUpdate's first-pass partial sums (LBQ x LBP)
     double *sy, *yy;   // the Gram matrices s_i.y_j, y_i.y_j by slot (m x m)
     const char* mask; LbHost* h;
 };
 
 // a block's partials of N per-thread values at once: out[q * stride + blockIdx.x]
-template <int N> __device__ void lbPartN(const double (&v)[N], double* out, int stride) {
-    __shared__ double shn[LBT / 32][N];
+template <int N> __device__ void lbPartN(const float (&v)[N], double* out, int stride) {   // (summed in float; out in double)
+    __shared__ float shn[LBT / 32][N];
     #pragma unroll
-    for (int q = 0; q < N; q++) { double a = v[q]; for (int o = 16; o; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o); if ((threadIdx.x & 31) == 0) shn[threadIdx.x >> 5][q] = a; }
+    for (int q = 0; q < N; q++) { float a = v[q]; for (int o = 16; o; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o); if ((threadIdx.x & 31) == 0) shn[threadIdx.x >> 5][q] = a; }
     __syncthreads();
-    if (threadIdx.x < N) { double t = 0; for (int w = 0; w < LBT / 32; w++) t += shn[w][threadIdx.x]; out[(size_t)threadIdx.x * stride + blockIdx.x] = t; }
+    if (threadIdx.x < N) { float t = 0; for (int w = 0; w < LBT / 32; w++) t += shn[w][threadIdx.x]; out[(size_t)threadIdx.x * stride + blockIdx.x] = t; }
 }
 #define LB_FOR(k) for (int k = blockIdx.x * LBT + threadIdx.x; k < L.n3; k += L.nb * LBT)
 
 // a trial: x = xp + step d, and the forces and energy zeroed for the evaluation
 __global__ void lbTrial(LbDev L) {
-    __shared__ double s; if (threadIdx.x == 0) s = L.h->stp; __syncthreads();
+    __shared__ float s; if (threadIdx.x == 0) s = (float)L.h->stp; __syncthreads();
     LB_FOR(k) { L.x[k] = L.xp[k] + s * L.d[k]; L.f[k] = 0; }
     if (blockIdx.x == 0 && threadIdx.x == 0) *L.energy = 0;
 }
 // its gradient, g.d and the energy
 __global__ void lbGrad(LbDev L) {
-    double v[1] = {0};
-    LB_FOR(k) { const double gk = (!L.mask || L.mask[k / 3]) ? -L.f[k] : 0.0; L.g[k] = gk; v[0] += gk * L.d[k]; }
+    float v[1] = {0};
+    LB_FOR(k) { const float gk = (!L.mask || L.mask[k / 3]) ? -L.f[k] : 0.f; L.g[k] = gk; v[0] += gk * L.d[k]; }
     lbPartN<1>(v, L.h->trial, LBP);
     if (blockIdx.x == 0 && threadIdx.x == 0) L.h->energy = *L.energy;
 }
 // the start: xp = x, gp = g, and |x|^2, |g|^2
 __global__ void lbStart(LbDev L) {
-    double v[2] = {0, 0};
-    LB_FOR(k) { L.xp[k] = L.x[k]; L.gp[k] = L.g[k]; v[0] += L.x[k] * L.x[k]; v[1] += L.g[k] * L.g[k]; }
+    float v[2] = {0, 0};
+    LB_FOR(k) { L.xp[k] = L.x[k]; L.gp[k] = L.g[k]; const float a = L.x0[k] + L.x[k]; v[0] += a * a; v[1] += L.g[k] * L.g[k]; }
     lbPartN<2>(v, L.h->start[0], LBP);
 }
-__global__ void lbScaleNeg(LbDev L, double s) { LB_FOR(k) L.d[k] = -s * L.g[k]; }
+__global__ void lbScaleNeg(LbDev L, float s) { LB_FOR(k) L.d[k] = -s * L.g[k]; }
 
 // an iteration's update, one cooperative kernel: liblbfgs's two-loop recursion in its compact form - every dot product
 // it takes, written through the ones a pass can compute at once. Pass 1: s = x - xp, y = g - gp into the newest slot
@@ -75,21 +75,21 @@ __global__ void __launch_bounds__(LBT) lbUpdate(LbDev L) {
     if (threadIdx.x < 2) ctl[threadIdx.x] = L.h->ctl[threadIdx.x];
     __syncthreads();
     const int e = ctl[0], bound = ctl[1], m = LBM;
-    int slot[LBM]; const double* sp[LBM]; const double* yp[LBM];
+    int slot[LBM]; const float* sp[LBM]; const float* yp[LBM];
     #pragma unroll
     for (int t = 0; t < LBM; t++) { slot[t] = ((e - t) % m + m) % m; sp[t] = L.S + (size_t)slot[t] * L.n3; yp[t] = L.Y + (size_t)slot[t] * L.n3; }
     {
-        double acc[LBQ];
+        float acc[LBQ];
         #pragma unroll
         for (int q = 0; q < LBQ; q++) acc[q] = 0;
-        double* se = L.S + (size_t)e * L.n3; double* ye = L.Y + (size_t)e * L.n3;
+        float* se = L.S + (size_t)e * L.n3; float* ye = L.Y + (size_t)e * L.n3;
         LB_FOR(k) {
-            const double xk = L.x[k], gk = L.g[k], sk = xk - L.xp[k], yk = gk - L.gp[k];
+            const float xk = L.x[k], gk = L.g[k], sk = xk - L.xp[k], yk = gk - L.gp[k], ak = L.x0[k] + xk;
             se[k] = sk; ye[k] = yk; L.xp[k] = xk; L.gp[k] = gk;
-            acc[0] += xk * xk; acc[1] += gk * gk; acc[2] += yk * sk; acc[3] += yk * yk; acc[4] += sk * gk; acc[5] += yk * gk;
+            acc[0] += ak * ak; acc[1] += gk * gk; acc[2] += yk * sk; acc[3] += yk * yk; acc[4] += sk * gk; acc[5] += yk * gk;
             #pragma unroll
             for (int t = 1; t < LBM; t++) if (t < bound) {
-                const double su = sp[t][k], yu = yp[t][k]; double* a = acc + 6 + 5 * (t - 1);
+                const float su = sp[t][k], yu = yp[t][k]; float* a = acc + 6 + 5 * (t - 1);
                 a[0] += sk * yu; a[1] += su * yk; a[2] += yk * yu; a[3] += su * gk; a[4] += yu * gk;
             }
         }
@@ -149,11 +149,11 @@ __global__ void __launch_bounds__(LBT) lbUpdate(LbDev L) {
         }
         __syncthreads();
     }
-    double v[1] = {0}; const double gamma = coef[2 * LBM]; double cs[LBM], cy[LBM];
+    float v[1] = {0}; const float gamma = (float)coef[2 * LBM]; float cs[LBM], cy[LBM];
     #pragma unroll
-    for (int t = 0; t < LBM; t++) { cs[t] = coef[t]; cy[t] = coef[LBM + t]; }
+    for (int t = 0; t < LBM; t++) { cs[t] = (float)coef[t]; cy[t] = (float)coef[LBM + t]; }
     LB_FOR(k) {
-        const double gk = L.g[k]; double dk = -gamma * gk;
+        const float gk = L.g[k]; float dk = -gamma * gk;
         #pragma unroll
         for (int t = 0; t < LBM; t++) if (t < bound) dk += cs[t] * sp[t][k] + cy[t] * yp[t][k];
         L.d[k] = dk; v[0] += gk * dk;
@@ -162,10 +162,12 @@ __global__ void __launch_bounds__(LBT) lbUpdate(LbDev L) {
 }
 
 // L-BFGS on E's energy from E.x (device) - x left there (the last accepted point; the previous on a failed line
-// search, as liblbfgs reverts); mask (device, per atom) the atoms that move, null all. run() returns liblbfgs's status.
+// search, as liblbfgs reverts); only the atoms E.mask() names move (null: all). run() returns liblbfgs's status. The
+// operations lbfgsRun asks for (lbfgs_run.h's Ops) are its members.
 struct GpuLbfgs {
     GpuEval& E; LbDev L{}; LbHost* H = nullptr;   // (H pinned and mapped: L.h its device address)
-    cudaGraphExec_t trial = nullptr, update = nullptr;
+    cudaGraphExec_t trialGraph = nullptr, updateGraph = nullptr;
+    template <class Eval> explicit GpuLbfgs(Eval& e) : GpuLbfgs(e, e.mask()) {}
     GpuLbfgs(GpuEval& e, const char* mask) : E(e) {
         L.n3 = 3 * E.n; L.nb = std::min(LBP, (L.n3 + LBT - 1) / LBT);
         {   // (lbUpdate's blocks must all be resident at once)
@@ -173,17 +175,18 @@ struct GpuLbfgs {
             RCK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, lbUpdate, LBT, 0));
             L.nb = std::min(L.nb, sms * per); if (L.nb < 1) fail("lbUpdate cannot run on this GPU");
         }
-        L.g = E.alloc<double>(L.n3); L.xp = E.alloc<double>(L.n3); L.gp = E.alloc<double>(L.n3); L.d = E.alloc<double>(L.n3);
-        L.S = E.alloc<double>((size_t)LBM * L.n3); L.Y = E.alloc<double>((size_t)LBM * L.n3); L.ys = E.alloc<double>(LBM);
+        L.g = E.alloc<float>(L.n3); L.xp = E.alloc<float>(L.n3); L.gp = E.alloc<float>(L.n3); L.d = E.alloc<float>(L.n3);
+        L.S = E.alloc<float>((size_t)LBM * L.n3); L.Y = E.alloc<float>((size_t)LBM * L.n3); L.ys = E.alloc<double>(LBM);
         L.u1 = E.alloc<double>((size_t)LBQ * LBP); L.sy = E.alloc<double>(LBM * LBM); L.yy = E.alloc<double>(LBM * LBM);
-        L.x = E.x; L.f = E.f; L.energy = E.energy; L.mask = mask;
+        L.x0 = E.x0; L.x = E.x; L.f = E.f; L.energy = E.energy; L.mask = mask;
         RCK(cudaHostAlloc(&H, sizeof(LbHost), cudaHostAllocMapped)); RCK(cudaHostGetDevicePointer((void**)&L.h, H, 0));
     }
     ~GpuLbfgs() {
-        if (trial) cudaGraphExecDestroy(trial);
-        if (update) cudaGraphExecDestroy(update);
+        if (trialGraph) cudaGraphExecDestroy(trialGraph);
+        if (updateGraph) cudaGraphExecDestroy(updateGraph);
         if (H) cudaFreeHost(H);
     }
+    GpuLbfgs(const GpuLbfgs&) = delete; GpuLbfgs& operator=(const GpuLbfgs&) = delete;
     double hsum(const double* p) const { double t = 0; for (int b = 0; b < L.nb; b++) t += p[b]; return t; }
     template <class F> cudaGraphExec_t capture(F body) {
         cudaGraph_t g; cudaGraphExec_t x; RCK(cudaStreamBeginCapture(E.st, cudaStreamCaptureModeThreadLocal)); body();
@@ -193,66 +196,35 @@ struct GpuLbfgs {
         lbTrial<<<L.nb, LBT, 0, E.st>>>(L); E.launchEval(false); lbGrad<<<L.nb, LBT, 0, E.st>>>(L);
     }
     void launch(cudaGraphExec_t g) { RCK(cudaGraphLaunch(g, E.st)); RCK(cudaStreamSynchronize(E.st)); }
-    // one line-search trial at step: f, and g.d
-    double runTrial(double step, double& dg) {
-        if (!trial) trial = capture([&] { trialKernels(); });
-        H->stp = step; launch(trial);
+    // lbfgsRun's operations
+    double trial(double step, double& dg) {
+        if (!trialGraph) trialGraph = capture([&] { trialKernels(); });
+        H->stp = step; launch(trialGraph);
         dg = hsum(H->trial); return H->energy;
     }
-    // an iteration's update into the direction, and the next line search's first trial (step 1) ahead of knowing
-    // whether there is one (taken back if not): |x|, |g| and the next g.d, the trial's f and g.d
-    double runUpdateTrial(int end, int bound, double& xnorm, double& gnorm, double& dginit, double& dg) {
-        if (!update) update = capture([&] {
+    double start(double& xnorm, double& gnorm) {   // (a trial of step 0 from xp = x, d = 0; then xp, gp and the norms)
+        RCK(cudaMemcpyAsync(L.xp, L.x, L.n3 * 4, cudaMemcpyDeviceToDevice, E.st)); RCK(cudaMemsetAsync(L.d, 0, L.n3 * 4, E.st));
+        double dg; const double fx = trial(0.0, dg);
+        lbStart<<<L.nb, LBT, 0, E.st>>>(L); RCK(cudaStreamSynchronize(E.st)); RCK(cudaGetLastError());
+        xnorm = std::sqrt(hsum(H->start[0])); gnorm = std::sqrt(hsum(H->start[1]));
+        return fx;
+    }
+    void steepest(double s) { lbScaleNeg<<<L.nb, LBT, 0, E.st>>>(L, (float)s); }
+    double updateTrial(int end, int bound, double& xnorm, double& gnorm, double& dginit, double& dg) {
+        if (!updateGraph) updateGraph = capture([&] {
             void* args[] = {&L}; RCK(cudaLaunchCooperativeKernel((void*)lbUpdate, L.nb, LBT, args, 0, E.st));
             trialKernels();
         });
-        H->ctl[0] = end; H->ctl[1] = bound; H->stp = 1.0; launch(update);
+        H->ctl[0] = end; H->ctl[1] = bound; H->stp = 1.0; launch(updateGraph);
         xnorm = std::sqrt(H->norm2[0]); gnorm = std::sqrt(H->norm2[1]); dginit = hsum(H->next);
         dg = hsum(H->trial); return H->energy;
     }
     void revert() {   // (x, g back to the iteration's point: a speculative trial taken back)
-        RCK(cudaMemcpyAsync(L.x, L.xp, L.n3 * 8, cudaMemcpyDeviceToDevice, E.st)); RCK(cudaMemcpyAsync(L.g, L.gp, L.n3 * 8, cudaMemcpyDeviceToDevice, E.st));
+        RCK(cudaMemcpyAsync(L.x, L.xp, L.n3 * 4, cudaMemcpyDeviceToDevice, E.st)); RCK(cudaMemcpyAsync(L.g, L.gp, L.n3 * 4, cudaMemcpyDeviceToDevice, E.st));
         RCK(cudaStreamSynchronize(E.st));
     }
-    int run(double epsilon, int maxIterations, int& evaluations) {
-        const double ftol = 1e-4, wolfe = 0.9, minStep = 1e-20, maxStep = 1e20; const int maxLinesearch = 40;
-        // the first evaluation at x: a trial of step 0 from xp = x, d = 0
-        RCK(cudaMemcpyAsync(L.xp, L.x, L.n3 * 8, cudaMemcpyDeviceToDevice, E.st)); RCK(cudaMemsetAsync(L.d, 0, L.n3 * 8, E.st));
-        double dg; double fx = runTrial(0.0, dg); evaluations++;
-        lbStart<<<L.nb, LBT, 0, E.st>>>(L); RCK(cudaStreamSynchronize(E.st)); RCK(cudaGetLastError());
-        double xnorm = std::sqrt(hsum(H->start[0])), gnorm = std::sqrt(hsum(H->start[1]));
-        if (xnorm < 1.0) xnorm = 1.0;
-        if (gnorm / xnorm <= epsilon) return LBFGS_ALREADY_MINIMIZED;   // (each return with st idle)
-        lbScaleNeg<<<L.nb, LBT, 0, E.st>>>(L, 1.0 / gnorm);   // (d = -g / |g|, so g.d = -|g|)
-        double dginit = -gnorm, step = 1.0, f1 = 0, dg1 = 0; int k = 1, end = 0; bool first = false;   // (first: the step-1 trial already run)
-        for (;;) {
-            // the line search (xp, gp: the current point, set by lbStart or the update)
-            if (dginit > 0) { if (first) revert(); else RCK(cudaStreamSynchronize(E.st)); return LBFGSERR_INCREASEGRADIENT; }
-            if (first) evaluations++;
-            const double finit = fx, dgtest = ftol * dginit; int count = 0, ls = 0;
-            for (;;) {
-                if (first) { fx = f1; dg = dg1; first = false; } else { fx = runTrial(step, dg); evaluations++; }
-                count++;
-                double width;
-                if (fx > finit + step * dgtest) width = 0.5;
-                else if (dg < wolfe * dginit) width = 2.1;
-                else if (dg > -wolfe * dginit) width = 0.5;
-                else { ls = count; break; }
-                if (step < minStep) { ls = LBFGSERR_MINIMUMSTEP; break; }
-                if (step > maxStep) { ls = LBFGSERR_MAXIMUMSTEP; break; }
-                if (maxLinesearch <= count) { ls = LBFGSERR_MAXIMUMLINESEARCH; break; }
-                step *= width;
-            }
-            if (ls < 0) { revert(); return ls; }   // (back to the previous point)
-            // the norms, and (ahead of liblbfgs's tests - taken back if one stops it) the next direction and its first trial
-            const int bound = LBM <= k ? LBM : k;
-            f1 = runUpdateTrial(end, bound, xnorm, gnorm, dginit, dg1); first = true;
-            if (xnorm < 1.0) xnorm = 1.0;
-            if (gnorm / xnorm <= epsilon) { revert(); return LBFGS_SUCCESS; }
-            if (maxIterations != 0 && maxIterations < k + 1) { revert(); return LBFGSERR_MAXIMUMITERATION; }
-            ++k; end = (end + 1) % LBM; step = 1.0;
-        }
-    }
+    void idle() { RCK(cudaStreamSynchronize(E.st)); }
+    int run(double epsilon, int maxIterations, int& evaluations) { return lbfgsRun(*this, epsilon, maxIterations, evaluations); }
 };
 
 }  // namespace omm_relax

@@ -4,6 +4,10 @@ AlphaFold 2's amber relax - the step that fixes a prediction's clashes and bond 
 natively on the GPU, the same procedure as `alphafold.relax.AmberRelaxation` with `run_alphafold.py`'s settings, with
 no Python, OpenMM or PDBFixer at run time.
 
+The procedure is host C++ shared with colabfold-metal, in `cpp/relax` (colabfold-cpp); this directory is its CUDA
+backend (`relax_backend.h`: the force field, the minimizer's vectors and the clash check on the GPU, in float -
+`cpp/relax/README.md`, "A backend") and the two entry points.
+
 It works today, in two ways: `cf-af2 --relax` relaxes the fold it has just made, and `omm/omm-relax` relaxes any
 predicted protein PDB.
 
@@ -13,7 +17,7 @@ predicted protein PDB.
 (`-arch=native` builds for this machine's GPU; or give a compute capability, `-arch=sm_80` for an A100):
 
 ```
-nvcc -O3 -std=c++17 -arch=native -Iomm/relax -o omm/omm-relax omm/relax/relax_main.cu omm/relax/lbfgs/lbfgs.cpp
+nvcc -O3 -std=c++17 -arch=native -Iomm/relax -Icpp/relax -o omm/omm-relax omm/relax/relax_main.cu cpp/relax/lbfgs/lbfgs.cpp
 ```
 
 ```
@@ -43,11 +47,11 @@ CA B-factor in the prediction (with `cf-af2`, the residue's pLDDT).
 
 | AlphaFold 2 (alphafold/relax) | here |
 |---|---|
-| `clean_protein`: PDBFixer adds the C-terminal OXT (and moves it in its soft force field), then hydrogens at pH 7 (Modeller: HIS by the H-bond test, CYX in a disulfide; each hydrogen started along its bonds with a random tilt and moved alone in Modeller's force field); one-residue chains removed | `cleanup.h`, the same rules, terms and minimizer settings (the tilt seeded: `--seed`); the hydrogens' force field and their L-BFGS on the GPU |
-| amber99sb (`createSystem`, NoCutoff, HBonds constraints) | `relax.h` from `amber99sb.inc`, which `gen_amber99sb.py` writes by having OpenMM parameterise every amber99sb protein template; the impropers matched on the real atom order with OpenMM's own rules |
-| heavy atoms restrained at 10 kcal/mol/A^2 to the cleaned positions | the same (`relax_gpu.cuh`: every pair on the GPU, no cutoff) |
-| `LocalEnergyMinimizer` at 2.39 kcal/mol (10 kJ/mol/nm), no iteration limit | `minimize.h`: OpenMM 8.6's CPU-platform minimizer (liblbfgs's L-BFGS, run on the GPU by `lbfgs_gpu.cuh`; constraints as stiffening springs, then SHAKE) |
-| `find_structural_violations` (bonds and angles at 12 sigma, clashes at 1.5 A, within-residue bounds); up to 3 passes, violating residues released from their restraints, hydrogens placed afresh each pass | `violations.h` (tables from `alphafold.common.residue_constants`: `gen_af2_violations.py`; the clash check on the GPU), `pipeline.h` |
+| `clean_protein`: PDBFixer adds the C-terminal OXT (and moves it in its soft force field), then hydrogens at pH 7 (Modeller: HIS by the H-bond test, CYX in a disulfide; each hydrogen started along its bonds with a random tilt and moved alone in Modeller's force field); one-residue chains removed | `cpp/relax/cleanup.h`, the same rules, terms and minimizer settings (the tilt seeded: `--seed`); the hydrogens' force field and their L-BFGS on the GPU |
+| amber99sb (`createSystem`, NoCutoff, HBonds constraints) | `cpp/relax/relax.h` from `amber99sb.inc`, which `gen_amber99sb.py` writes by having OpenMM parameterise every amber99sb protein template; the impropers matched on the real atom order with OpenMM's own rules |
+| heavy atoms restrained at 10 kcal/mol/A^2 to the cleaned positions | the same (`relax_gpu.cuh`: every pair on the GPU, no cutoff, in float) |
+| `LocalEnergyMinimizer` at 2.39 kcal/mol (10 kJ/mol/nm), no iteration limit | `cpp/relax/minimize.h`: OpenMM 8.6's CPU-platform minimizer (liblbfgs's L-BFGS, its control flow `cpp/relax/lbfgs_run.h`, its vectors on the GPU by `lbfgs_gpu.cuh`; constraints as stiffening springs, then SHAKE) |
+| `find_structural_violations` (bonds and angles at 12 sigma, clashes at 1.5 A, within-residue bounds); up to 3 passes, violating residues released from their restraints, hydrogens placed afresh each pass | `cpp/relax/violations.h` (tables from `alphafold.common.residue_constants`: `gen_af2_violations.py`; the clash check on the GPU: `relax_backend.h`), `cpp/relax/pipeline.h` |
 | the relaxed PDB with hydrogens, each atom's B-factor its residue's CA B-factor in the prediction | the same |
 
 ## Against AlphaFold's own
@@ -85,16 +89,16 @@ violation check gives the same residues as AlphaFold's on every structure tried.
 `af2_reference.py` runs AlphaFold's own relax on the same prediction (it needs `alphafold`, OpenMM and PDBFixer):
 
 ```
-python omm/relax/af2_reference.py --pdb=fold.pdb --out=fold-af2-relaxed.pdb [--cpu]
+python cpp/relax/af2_reference.py --pdb=fold.pdb --out=fold-af2-relaxed.pdb [--cpu]
 ```
 
 Compare its heavy atoms with `omm-relax`'s; AlphaFold's own runs differ from each other by a few hundredths of an
-angstrom (table above). `test_ff.cpp` holds the force field to OpenMM's energies (`af2_terms.py`).
+angstrom (table above). `cpp/relax/test_ff.cpp` holds the force field to OpenMM's energies (`af2_terms.py`).
 
 ## Credits
 
 The procedure and its settings are AlphaFold 2's (google-deepmind/alphafold, `alphafold/relax`); the force field is
-amber99sb as OpenMM parameterises it. `lbfgs/` is liblbfgs (Copyright (c) 1990 Jorge Nocedal, 2007-2010 Naoaki
+amber99sb as OpenMM parameterises it. `cpp/relax/lbfgs/` is liblbfgs (Copyright (c) 1990 Jorge Nocedal, 2007-2010 Naoaki
 Okazaki), under the permission notice in its files.
 
 Development notes: [dev/omm.md](../../dev/omm.md).

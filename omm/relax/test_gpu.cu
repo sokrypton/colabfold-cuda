@@ -1,6 +1,6 @@
 // omm's relax energy on the GPU against the host's (double): a cleaned structure, its positions jittered (so the
 // restraints pull), energy and forces.   test_gpu <clean.pdb>
-#include "relax_gpu.cuh"
+#include "relax_backend.h"
 #include <fstream>
 #include <iterator>
 #include <random>

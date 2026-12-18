@@ -287,7 +287,7 @@ the export above; or `--arms=omm,stock` without them). Each test prints ok or FA
 
 ESP is by Liang, Lu, Barnett, Greengard and Jiang ([arXiv:2505.09727](https://arxiv.org/abs/2505.09727)). The physics,
 force fields and the plugin interface are OpenMM's. The code here is the repository's own (see the top-level
-[README](../README.md)); `relax/lbfgs` is liblbfgs (Copyright (c) 1990 Jorge Nocedal, 2007-2010 Naoaki Okazaki), under
+[README](../README.md)); `cpp/relax/lbfgs` is liblbfgs (Copyright (c) 1990 Jorge Nocedal, 2007-2010 Naoaki Okazaki), under
 the permission notice in its own files.
 
 ## Layout
