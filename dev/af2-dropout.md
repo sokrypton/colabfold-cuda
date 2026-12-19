@@ -106,11 +106,23 @@ recycled state to float16 on the host.
 
 `--common-frame` writes a separate input, translating each template's first N
 to (1, 0, 0) for **both** implementations. The first pre-omega uses two padded
-points. CUDA sets it to zero. Normalising this degenerate frame in JAX can
-amplify roundoff into a spurious angle. The control preserves internal geometry
+points. Even with the angle masked, the template projection reads its
+sine and cosine. Normalising this degenerate frame can amplify roundoff.
+For masked monomer torsions with two zero leading points, including starts
+after gaps, `--exact` follows the float32 order observed in JAX on NVIDIA GPUs.
+The default fast path keeps its original arithmetic and sets the first pre-omega to zero.
+CPU JAX can give a different angle. The control preserves internal geometry
 within float32 rounding. It needs the first N in every template and does not
-resolve undefined torsions at internal gaps. To test original coordinates,
-omit this option and point both scripts at the original prepared directory.
+resolve undefined torsions at internal gaps.
+
+To test the original coordinates, repeat the two Python commands before the
+final rebuild, using a CUDA build of jaxlib (tested with `0.4.23+cuda12.cudnn89`).
+Set `JAX_PLATFORMS=cuda` for the export, omit `--common-frame` and pass
+`--input="$p/prepared"` to both scripts. Use `--out="$p/raw-oracle"` for the
+export and `--oracle="$p/raw-oracle" --out="$p/raw-test"` for the test.
+In exact mode the test checks the template feature relative RMS error against
+1e-4 and logs it in `exact/oracle.log`. The subsequent fast check can still
+fail on the original coordinates. Keep the common-frame control for both modes.
 
 `af2/dropout_test.py` checks the one-pass atom37, final pair and first-block
 pair relative RMS errors against the existing gate bounds. It also reruns the

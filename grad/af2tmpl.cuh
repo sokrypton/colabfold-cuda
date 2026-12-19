@@ -164,7 +164,11 @@ __global__ void tmplPairFeatK(const int* tAatype, const real* tPos, const real* 
   int pi = rawAi == 7 ? 1 : 3, pj = rawAj == 7 ? 1 : 3;
   real pb = tMask[(size_t)i * 37 + pi] * tMask[(size_t)j * 37 + pj];
   real d2 = 0;
-  for (int k = 0; k < 3; ++k) { real d = tPos[((size_t)i * 37 + pi) * 3 + k] - tPos[((size_t)j * 37 + pj) * 3 + k]; d2 += d * d; }
+  for (int k = 0; k < 3; ++k) {
+    real d = tPos[((size_t)i * 37 + pi) * 3 + k] - tPos[((size_t)j * 37 + pj) * 3 + k];
+    if (!multimer && sizeof(real) == 4) d2 += __fmul_rn(d, d);  // Match exact monomer template bins.
+    else d2 += d * d;
+  }
   int dbin = -1;
   if (!multimer || pb != 0)
     for (int b = 0; b < 39; ++b) {

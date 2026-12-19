@@ -166,10 +166,10 @@ def main():
 
     if T > 0 and not multimer:      # the monomer template rows' 57 features, as modules.py builds them
         from alphafold3.af2.model import all_atom
-        ret = all_atom.atom37_to_torsion_angles(aatype=templates["template_aatype"],
-                                                all_atom_pos=templates["template_all_atom_positions"],
-                                                all_atom_mask=templates["template_all_atom_mask"],
-                                                placeholder_for_undefined=False)
+        # Match the compiled model's operation order at degenerate, padded template starts.
+        torsions = jax.jit(all_atom.atom37_to_torsion_angles, static_argnames="placeholder_for_undefined")
+        ret = torsions(templates["template_aatype"], templates["template_all_atom_positions"],
+                       templates["template_all_atom_mask"], placeholder_for_undefined=False)
         feat = np.concatenate([np.eye(22, dtype=np.float32)[np.asarray(templates["template_aatype"])],
                                np.asarray(ret["torsion_angles_sin_cos"]).reshape(T, L, 14),
                                np.asarray(ret["alt_torsion_angles_sin_cos"]).reshape(T, L, 14),

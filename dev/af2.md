@@ -111,8 +111,11 @@ goes.
 | 5CAJ with its crystal (monomer template) | 2.0e-5 | 1.2e-3 | 47.41 both |
 | model_1_ptm, four recycled passes (`--passes 4`) | 1.2e-6 | | |
 
-Every intermediate seam is 1e-8 to 5e-7 in float32 (the monomer template's torsion rows are
-1.5e-5, computed in double because a degenerate dihedral is ill-conditioned in f32).
+In the original measurements above, intermediate relative RMS errors were 1e-8 to 5e-7 in
+float32 and 1.5e-5 for monomer template torsion rows. Torsions use double precision except
+for masked frames with two leading zero points in `--exact`. Those follow GPU JAX float32
+arithmetic because the template projection still reads the angle. At strict template distance
+bin edges, `--exact` also rounds each squared component before summing.
 
 ## `--fast` (the default since 2026-11-16; `--exact` is the float32 oracle path)
 

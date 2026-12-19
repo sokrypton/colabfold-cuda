@@ -47,14 +47,18 @@ def masks(path, length, templates, passes):
     return digests
 
 
-def reference(oracle, mode, run, root):
+def reference(oracle, mode, run, root, templates):
     # The same one-pass atom37, final pair and block-zero pair bounds as gate.py.
     exact = mode == 'exact'
     bounds = (1e-4, 1e-4, 1e-5) if exact else (.02, .005, .002)
     env = dict(os.environ, AF2_TEST_MASKS=str(oracle))
     path = root / 'oracle.pdb'
     log = run(path, ['--use-dropout', '--recycles=0', f'--oracle={oracle}'], env)
-    for label, bound in zip(('atom37 positions', 'evoformer pair', 'evoformer block 0 pair'), bounds):
+    checks = list(zip(('atom37 positions', 'evoformer pair', 'evoformer block 0 pair'), bounds))
+    if exact and templates:
+        # A masked pre-omega at a padded start still reaches the template projection.
+        checks.insert(0, ('template torsion features', 1e-4))
+    for label, bound in checks:
         match = re.search(rf'{label}\s+relRMS (\S+)', log)
         assert match and float(match[1]) <= bound, (label, bound, log)
     # Also use normal storage/fusion (--oracle uses float pair and MSA
@@ -102,7 +106,7 @@ def check(args, mode, root, x):
         return p.stdout
 
     if args.oracle:
-        reference(args.oracle, mode, run, root)
+        reference(args.oracle, mode, run, root, templates)
 
     def flags(seed, default=None):
         opts = [f'--recycles={passes - 1}']
