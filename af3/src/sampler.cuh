@@ -4,6 +4,7 @@
 #include <charconv>
 #include "diffusion.cuh"
 #include "../../cpp/af3/src/rigid.cuh"
+#include "../../cpp/structure.h"   // (chainLabel: the job's chain ids)
 #include "frames.cuh"
 #include <random>
 #include <condition_variable>
@@ -673,10 +674,7 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
   const int* asym = M.i(M.has("batch.outputAsymId") ? "batch.outputAsymId" : "batch.asymId");
   const int* res = M.i("batch.residueIndex");
   const float* seq = M.f("batch.seqMask");
-  auto chainId = [](int a) {
-    std::string id; for (a = a - 1; ; a = a / 26 - 1) { id.insert(id.begin(), (char)('A' + a % 26)); if (a < 26) break; }
-    return id;
-  };
+  auto chainId = [](int a) { return chainLabel(a); };   // (the job's own ids: structure.h)
   // into one buffer and out in one write: a fprintf a number was 27 ms of every sample's file (two 261 x 261
   // matrices); std::to_chars's fixed precision rounds exactly as "%.2f" does, so the bytes are the same
   std::string j;

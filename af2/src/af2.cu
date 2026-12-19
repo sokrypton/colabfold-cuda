@@ -1101,7 +1101,7 @@ static int foldMain(int argc, char** argv) {
       if (jobDropout.enabled && jobDropout.seed < 0) jobDropout.seed = dropout.seed;
       if (!FRAMES_DIR.empty() && !framesDirReady(FRAMES_DIR)) return 1;
       int seg = (int)M.segs.size();
-      M.load(input);
+      M.load(input); loadChainNames(input);   // (the job's chain ids, which the output files name chains by: structure.h)
       int code = foldInput("", jobOut, jobRecycles, false, false, std::chrono::steady_clock::now(), jobDropout);
       CK(cudaStreamSynchronize(STREAM));
       forgetEntries(M.unload(seg));
@@ -1118,7 +1118,7 @@ static int foldMain(int argc, char** argv) {
       usleep(1000);
     }
   }
-  M.load(argv[1]);
+  M.load(argv[1]); loadChainNames(argv[1]);   // (the job's chain ids, which the output files name chains by: structure.h)
   if (!oracle.empty()) M.load(oracle);
   int rc = foldInput(oracle, out, recycles, profile, false, t0, dropout);
   if (DETACH && rc == 0) { printf("af2: done\n"); fflush(stdout); fflush(stderr); fclose(stdout); }

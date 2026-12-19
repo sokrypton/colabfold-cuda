@@ -324,7 +324,7 @@ static int foldMain(int argc, char** argv) {
     try { lf::standalone::affinityFeaturise(inputs[which], "", affinityChain); }
     catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 1; }
   }
-  M.load(inputs[which]); DATA_DIR = inputs[which];
+  M.load(inputs[which]); DATA_DIR = inputs[which]; loadChainNames(DATA_DIR);   // (the job's chain ids, which the output files name chains by: structure.h)
   SHORT_PAIR_OWN = 0;     // (the room the ordinary paths are judged by: this input's own, measured at its first ask)
   // OpenDDE reads 1,280 rows a pass (its msa_depth, config/data.py), not AF3's 1,024 - its dialect's msaDepth
   msaCap = M.has("trunk.dialect.msaDepth") ? (int)M.meta("trunk.dialect.msaDepth") : 1024;

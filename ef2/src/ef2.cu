@@ -874,7 +874,7 @@ static int foldMain(int argc, char** argv) {
       if (jobDefaults && !jobPasses) j.passes = RUN_DEFAULT_PASSES;
       if (!FRAMES_DIR.empty() && !framesDirReady(FRAMES_DIR)) return 1;
       int seg = (int)M.segs.size();
-      M.load(input);
+      M.load(input); loadChainNames(input);   // (the job's chain ids, which the output files name chains by: structure.h)
       size_t inputBytes = 0;
       for (size_t i = seg; i < M.segs.size(); ++i) inputBytes += M.segs[i].deviceBytes;
       const size_t limit = residentRoom > inputBytes ? residentRoom - inputBytes : 1;
@@ -893,7 +893,7 @@ static int foldMain(int argc, char** argv) {
       usleep(1000);
     }
   }
-  M.load(argv[1]);
+  M.load(argv[1]); loadChainNames(argv[1]);   // (the job's chain ids, which the output files name chains by: structure.h)
   if (!oracle.empty()) M.load(oracle);
   printf("loaded in %.2f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count());
   int rc = foldInput(o, false);
