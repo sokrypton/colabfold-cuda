@@ -1,0 +1,173 @@
+"""Score a run (run.py) with FoldBench's own evaluation, unchanged: its evaluate.py (OpenStructure 2.8 and DockQ v2 on
+every sample against the ground truth) and task_score_summary.py (each target's top-ranked sample: success rate for an
+interface - DockQ >= 0.23, or ligand RMSD < 2 A with lDDT-PLI > 0.8 - and mean lDDT for a monomer).
+
+    <venv with biotite>/python bench/foldbench/score.py --run=<dir> --foldbench=<FoldBench clone> --truth=<ground truth dir>
+           --ost=<the FoldBench conda env's bin>
+
+Each sample is first given FoldBench's postprocessing (algorithms/Protenix/postprocess.py: occupancy 1, B-factor 0, an
+entity table of polymer and non-polymer), as every model on its leaderboard was. Writes <run>/eval/ (FoldBench's
+layout, the run as one algorithm), <run>/summary.csv, and <run>/coverage.csv: per task, how many of the subset's
+interfaces or chains have a score, and how many of the rest FoldBench cannot score even with the crystal as the
+prediction (its evaluate.py run on the crystal: <run>/eval-self/). FoldBench's summary drops an unscored one from the
+denominator; one a build fails to fold must count against it, one no prediction could be scored on must not.
+"""
+import argparse
+import csv
+import glob
+import json
+import os
+import subprocess
+import sys
+
+import biotite.structure.io.pdbx as pdbx
+
+TASKS = ["interface_protein_protein", "interface_antibody_antigen", "interface_protein_ligand", "interface_protein_peptide",
+         "interface_protein_dna", "interface_protein_rna", "monomer_protein", "monomer_dna", "monomer_rna"]
+NAME = "run"
+
+
+def postprocess(src, dst):
+    """FoldBench's PostProcess.process_file, as it is."""
+    cif = pdbx.CIFFile.read(src)
+    block = cif.block
+    site = block.get("atom_site")
+    n = len(site["group_PDB"])
+    site["occupancy"] = pdbx.CIFColumn(pdbx.CIFData(["1"] * n))
+    site["B_iso_or_equiv"] = pdbx.CIFColumn(pdbx.CIFData(["0"] * n))
+    kind = {}
+    for entity, group in zip(site["label_entity_id"].as_array().tolist(), site["group_PDB"].as_array().tolist()):
+        if entity not in kind:
+            kind[entity] = ("polymer" if group == "ATOM" else "non-polymer", group)
+        elif kind[entity][1] != group:
+            kind[entity] = ("polymer", group)
+    block["entity"] = pdbx.CIFCategory({"id": list(kind), "type": [kind[k][0] for k in kind]})
+    cif.write(dst)
+
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--run", required=True)
+ap.add_argument("--foldbench", required=True)
+ap.add_argument("--truth", required=True)
+ap.add_argument("--ost", required=True, help="the bin/ of FoldBench's conda environment (ost, its python)")
+args = ap.parse_args()
+run, fb = os.path.abspath(args.run), os.path.abspath(args.foldbench)
+ev = os.path.join(run, "eval")
+post = os.path.join(ev, "post")
+os.makedirs(post, exist_ok=True)
+os.makedirs(os.path.join(ev, NAME), exist_ok=True)
+
+targets = sorted(os.listdir(os.path.join(run, "pred")))
+refs = []
+for pdb_id in targets:
+    d = os.path.join(run, "pred", pdb_id)
+    ranks = os.path.join(d, f"{pdb_id}_ranking_scores.csv")
+    if not os.path.exists(ranks):
+        continue                                   # (not folded: counted as unscored)
+    rows = list(csv.DictReader(open(ranks)))
+    several = len({r["seed"] for r in rows}) > 1
+    for r in rows:
+        name = f"{pdb_id}_seed{r['seed']}_sample{r['sample']}.cif" if several else f"{pdb_id}_sample{r['sample']}.cif"
+        dst = os.path.join(post, f"{pdb_id}_seed{r['seed']}_sample{r['sample']}.cif")
+        if not os.path.exists(dst):
+            postprocess(os.path.join(d, name), dst)
+        refs.append({"pdb_id": pdb_id, "seed": r["seed"], "sample": r["sample"], "ranking_score": r["ranking_score"],
+                     "prediction_path": dst})
+with open(os.path.join(ev, NAME, "prediction_reference.csv"), "w", newline="") as f:
+    w = csv.DictWriter(f, fieldnames=["pdb_id", "seed", "sample", "ranking_score", "prediction_path"])
+    w.writeheader()
+    w.writerows(refs)
+
+# the run's targets: FoldBench's task files cut to the subset the run was given (run.json), so an unfolded target stays
+subset = set(open(json.load(open(os.path.join(run, "run.json")))["subset"]).read().split())
+tdir = os.path.join(ev, "targets")
+os.makedirs(tdir, exist_ok=True)
+present = []
+for task in TASKS:
+    rows = list(csv.DictReader(open(os.path.join(fb, "targets", f"{task}.csv"))))
+    keep = [r for r in rows if r["pdb_id"] in subset]
+    if not keep:
+        continue
+    present.append(task)
+    with open(os.path.join(tdir, f"{task}.csv"), "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(keep)
+
+env = {**os.environ, "PATH": args.ost + os.pathsep + os.environ["PATH"]}
+py = os.path.join(args.ost, "python")
+r = subprocess.run([py, "evaluate.py", "--targets_dir", tdir, "--evaluation_dir", ev, "--algorithm_name", NAME,
+                    "--ground_truth_dir", os.path.abspath(args.truth), "--targets", *present],
+                   cwd=fb, env=env, capture_output=True, text=True)
+open(os.path.join(ev, "evaluate.log"), "w").write(r.stdout + r.stderr)
+if r.returncode:
+    sys.exit(f"evaluate.py failed (exit {r.returncode}): see {ev}/evaluate.log")
+# a task none of whose targets folded leaves an empty raw table, which the summary cannot read: leave it out there
+# (coverage below reports it as 0 scored)
+raw_dir = os.path.join(ev, NAME, "raw")
+summed = [t for t in present if any(os.path.getsize(f) > 0 for f in glob.glob(os.path.join(raw_dir, f"{t}_*.csv")))]
+if not summed:
+    sys.exit("no task has a scored target")
+r = subprocess.run([py, "task_score_summary.py", "--evaluation_dir", ev, "--target_dir", tdir,
+                    "--output_path", os.path.join(run, "summary.csv"), "--algorithm_names", NAME,
+                    "--targets", *summed, "--metric_type", "rank"], cwd=fb, env=env, capture_output=True, text=True)
+open(os.path.join(ev, "summary.log"), "w").write(r.stdout + r.stderr)
+if r.returncode:
+    sys.exit(f"task_score_summary.py failed (exit {r.returncode}): see {ev}/summary.log")
+
+# coverage: each task's interfaces (or chains) with a score at their top-ranked sample, of those the subset asks for
+def key(x):
+    return (x["pdb_id"], x.get("interface_chain_id_1", x.get("native_chain_id_1", x.get("chain_id", ""))),
+            x.get("interface_chain_id_2", x.get("native_chain_id_2", x.get("chain_id", ""))))
+
+
+def scored_in(evdir, task):
+    """The (pdb_id, chain, chain) rows of a task that FoldBench's raw table scores in <evdir>."""
+    metric = "rmsd" if task == "interface_protein_ligand" else ("dockq_score" if task.startswith("interface") else "lddt")
+    tool = "dockqv2" if task in ("interface_protein_dna", "interface_protein_rna") else "ost"
+    raw = os.path.join(evdir, NAME, "raw", f"{task}_{tool}.csv")
+    if not os.path.exists(raw) or os.path.getsize(raw) == 0:
+        return set()
+    return {key(x) for x in csv.DictReader(open(raw)) if x.get(metric) not in (None, "", "nan", "None")}
+
+
+want = {t: {key(x) for x in csv.DictReader(open(os.path.join(tdir, f"{t}.csv")))} for t in present}
+scored = {t: want[t] & scored_in(ev, t) for t in present}
+
+# an unscored one FoldBench cannot score even with the crystal as the prediction (7uyn's modified DNA: DockQ v2 fails on
+# the crystal against itself) is no model's failure: the crystal, through the same evaluate.py, says which
+missing = {t: want[t] - scored[t] for t in present if want[t] - scored[t]}
+unscorable = {t: set() for t in present}
+if missing:
+    selfev = os.path.join(run, "eval-self")
+    os.makedirs(os.path.join(selfev, NAME), exist_ok=True)
+    os.makedirs(os.path.join(selfev, "targets"), exist_ok=True)
+    pdbs = sorted({k[0] for ks in missing.values() for k in ks})
+    with open(os.path.join(selfev, NAME, "prediction_reference.csv"), "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=["pdb_id", "seed", "sample", "ranking_score", "prediction_path"])
+        w.writeheader()
+        w.writerows({"pdb_id": p, "seed": 0, "sample": 0, "ranking_score": 1,
+                     "prediction_path": os.path.join(os.path.abspath(args.truth), f"{p}.cif")} for p in pdbs)
+    for t in missing:
+        rows = [x for x in csv.DictReader(open(os.path.join(tdir, f"{t}.csv"))) if key(x) in missing[t]]
+        with open(os.path.join(selfev, "targets", f"{t}.csv"), "w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=list(rows[0]))
+            w.writeheader()
+            w.writerows(rows)
+    r = subprocess.run([py, "evaluate.py", "--targets_dir", os.path.join(selfev, "targets"), "--evaluation_dir", selfev,
+                        "--algorithm_name", NAME, "--ground_truth_dir", os.path.abspath(args.truth),
+                        "--targets", *missing], cwd=fb, env=env, capture_output=True, text=True)
+    open(os.path.join(selfev, "evaluate.log"), "w").write(r.stdout + r.stderr)
+    for t in missing:
+        unscorable[t] = missing[t] - scored_in(selfev, t)
+
+cov = [{"task": t, "asked": len(want[t]), "scored": len(scored[t]), "unscorable": len(unscorable[t]),
+        "unscorable_ids": " ".join(sorted({f"{k[0]}:{k[1]}-{k[2]}" for k in unscorable[t]}))} for t in present]
+with open(os.path.join(run, "coverage.csv"), "w", newline="") as f:
+    w = csv.DictWriter(f, fieldnames=list(cov[0]))
+    w.writeheader()
+    w.writerows(cov)
+print(open(os.path.join(run, "summary.csv")).read())
+for c in cov:
+    print(f"{c['task']:28s} scored {c['scored']} of {c['asked']}"
+          + (f"  ({c['unscorable']} FoldBench cannot score, even the crystal: {c['unscorable_ids']})" if c["unscorable"] else ""))
