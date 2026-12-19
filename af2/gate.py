@@ -73,7 +73,17 @@ ORACLE_BOUND = {"f32": (1e-4, 1e-4, 1e-5), "fast": (2e-2, 5e-3, 2e-3)}
 # contraction (c57ef1b) moved its pair 3.5e-3 -> 5.0e-3, and f16 accumulation (ffaaf69) moved it back to 4.2e-3
 # while its atoms went 1.4e-2 -> 2.2e-2. Its block-0 pair (8.6e-4) is held to the common bound above; its
 # whole-pass pair and atoms to twice the largest draw seen (dev/af2.md, "Gate").
-ORACLE_BOUND_CASE = {("data-1brs", "fast"): (5e-2, 1e-2, 2e-3)}
+# 6MRR on its own crystal as the template, original coordinates (no --common-frame; featurised with
+# --template=fixtures/6mrr-crystal.pdb:A@0 --recycles=0 into af2/data-6mrr-template): the template's first residue has
+# no previous one, so its pre-omega is built from a Ca and a C both padded to (0, 0, 0) - an undefined angle whose
+# sine and cosine still reach the torsion projection beside its mask. GPU JAX gives roundoff values there; the
+# default path writes 0 (the float32 arm follows JAX's operation order, #65). Matching JAX on the default path
+# made it WORSE against DeepMind's AF2 (median CA RMSD 0.054 -> 0.061 A over eight cases, the gapped template
+# 0.176 -> 0.559 A; #65), so the gap is kept, and held here instead: it enters before the Evoformer, so block 0
+# carries all of it (A100, 2026-12-19: atoms 1.51e-2, pair 8.17e-3, block 0 8.17e-3; the float32 arm 5.8e-7,
+# 2.6e-7, 2.2e-7 with #65). Bounds are ~1.5x those draws; every other input keeps the common block-0 bound.
+ORACLE_BOUND_CASE = {("data-1brs", "fast"): (5e-2, 1e-2, 2e-3),
+                     ("data-6mrr-template", "fast"): (2e-2, 1.2e-2, 1.2e-2)}
 MULTIMER = "model_1_multimer_v3"
 # --defaults is job mode's (cpp standalone.cpp expands it from run_defaults.h): the served arm folds its expansion, as
 # written here - ColabFold 1.6.3's for model 1 - so the two disagreeing is a served fold off its cold one
