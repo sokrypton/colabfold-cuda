@@ -142,7 +142,7 @@ still accepts the output flags.
 | flag | default | effect |
 |---|---|---|
 | `--lm-mask-rate=P` | 0 | Mask each residue with probability P once before ESM-C. Chain boundaries stay intact. |
-| `--lm-dropout=P` | 0.3 | Drop elements of the language model pair representation independently each pass on released 6B models. |
+| `--lm-dropout=P` | 0.3 | Drop elements of the language model pair representation, as biohub's `fold()` does: a fresh mask each pass on released 6B models, one mask per fold on the experimental models (`ef2-fast-600m`). `0` turns it off. |
 | `--msa-max-depth=N` | checkpoint (1024) | Draw up to N alignment rows per pass, including the query. N must be positive. This applies after the featuriser's `--max-msa` limit. |
 | `--msa-column-mask-rate=P` | checkpoint (0.1) | Mask non-query rows in selected columns. The same columns are masked across passes. |
 

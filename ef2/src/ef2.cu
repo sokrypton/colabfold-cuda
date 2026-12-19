@@ -131,10 +131,6 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
       fprintf(stderr, "--msa-max-depth and --msa-column-mask-rate require a model with an MSA encoder\n");
       return 1;
     }
-    if (opts.lmDropout >= 0 && !parcaeRecycle()) {
-      fprintf(stderr, "--lm-dropout requires a released model with the language-model recycle\n");
-      return 1;
-    }
   }
   if (opts.lmDropout < 0) opts.lmDropout = EF2_FOLD_LM_DROPOUT;
   // --samples=N: N diffusion samples from the one trunk. Sample k is the sampler from seed + (k << 32), so sample 0 is
@@ -253,6 +249,9 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   //  z_init - 37.6 GB at 3,500 tokens - and so judged its paths by 50 GB of room where the same fold run alone had 88)
   const bool shortHere = shortPair((size_t)T * T, e.pair);
   const bool streamZ = !check && (split || (!parcae && shortHere));
+  // the experimental models' one language-model dropout of the fold (trunk.cuh, zInitLmDropout); set every fold, a
+  // served process's folds of either tier included
+  ZINIT_LM_DROPOUT = parcae || check ? 0.f : (float)opts.lmDropout; ZINIT_LM_SEED = seed;
   float* lmZ = streamZ ? nullptr : dalloc((size_t)T * T * e.pair);
   auto t0 = std::chrono::steady_clock::now();
   const bool towerCodes = towerResident("blocks/0/fc2/weights");   // (the tower held as int8 codes, as the blob stores it)
@@ -339,6 +338,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
     CK(cudaStreamSynchronize(STREAM));
   } else {
     zi = dalloc((size_t)T * T * C);
+    if (!parcae) zInitLmDropout(lmZ, (size_t)T * T * C, 0);
     zInit(T, C, sInputs, Si, parcae ? nullptr : lmZ, zi, check);
     if (hasMsaEncoder()) {            // the full ESMFold2: the alignment's encoder over z_init, which it replaces
       auto m0 = std::chrono::steady_clock::now();

@@ -336,6 +336,7 @@ inline float* shardedTrunkEf2(int T, int C, int loops, uint64_t seed, const Infe
     for (int i0 = lo; i0 < lo + rows; i0 += bi) {
       int b = std::min(bi, lo + rows - i0); size_t cells = (size_t)b * T;
       lmPairRows(zs.s, T, zs.P, i0, b, lm);
+      zInitLmDropout(lm, cells * zs.P, (size_t)i0 * T * zs.P);
       zInitAddRowsK<<<blocks(cells * C), 256, 0, STREAM>>>(base, zs.rows, zs.cols, relIdx(), BONDS,
                                                            F("featuriser/tokenBonds"), lm, T, C, (size_t)i0 * T, cells);
     }
