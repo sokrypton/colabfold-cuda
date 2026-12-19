@@ -2406,3 +2406,43 @@ On one resident server (`served_helico.py`: five jobs whose contact maps differ,
 is its cold fold to 0.000 A. 🔴 Its first run read 1-13 A on EVERY case, the first included, and was the test's fault:
 `--seed` went to the fold and not to the featuriser. A warm fold that differs from its cold one on job #1 is a
 configuration difference, not carried state.
+
+## Nucleo: Protenix v1 retrained for RNA (2026-12-16)
+
+`--model=nucleo1` is `nucleo_post_casp` v1.0.3 (Apache-2.0): Protenix v1.0.0's network at Protenix-2's widths, so a
+column on protenix2 (`cpp/featurise/variants.h`) and no new kernel. What differs, each read from its package:
+
+- **z_init from s_init** (`pairInitFromSingle`, as OpenDDE), **no MC dropout** on the recycled pair, and **every
+  polymer chain its own entity** (`entityKey chain`: a homodimer's copies are entities 0 and 1).
+- **Its MSA** (`familyMsa nucleo`, `protenix_pool.h`): Protenix's, but an RNA chain's alignment alone is read, and a
+  protein's paired rows go after its unpaired ones, only where nothing is paired across chains.
+- **N and DN are represented by C1'** (`nucleicUnknownRepC1`), and the summary adds **`ptm_rna`** (`rnaPtm`): the pTM
+  over the RNA tokens at US-align's RNA d0 (`ptm.h d0Rna`), one more `tmChainK` launch in the confidence head. A fold
+  split over several cards (`--gpus`) does not report it.
+- **The unconditioned model only.** Its RnaTemplateEmbedder returns zero with no template (`empty_returns_zero`) and
+  its ContactMapModule and ChemicalMappingHead are skipped with no map, so the blob carries none of them, no template
+  slot is built (`noTemplateEmbedder`: `template.passes 0`) and a template is refused. Conditioning (RNA templates,
+  contact and chemical maps) is a featuriser, three modules and an oracle of its own: not here.
+
+The blob is not published: converted from the checkpoint with the converter of LocalFold's JavaScript port (loaded
+`weights_only`, refusing a config without `empty_returns_zero` and any tensor it cannot place). Of 4,712 tensors
+(399.7 M values) 4,083 are read (368.1 M, 361 records) and 629 skipped by name (31.6 M: the three conditioning modules,
+the atom-template inputs and the distogram's bin edges), none unaccounted; float32 only, 1,013,276,471 bytes.
+
+Against Nucleo in PyTorch float32 on a GB10 (sm_121, CUDA 13.0), four cases - a 32-nt hairpin, the same with a 7-row
+alignment, an RNA homodimer with two Mg, a protein with an RNA - `--exact`, one pass, on the oracle's own noise: every
+trunk seam 6e-8 to 6e-7, the denoiser 2-5e-6, PAE / PDE 3-7e-7, pLDDT over real atoms 1-2e-7, and pTM, ipTM and
+ptm_rna the oracle's to six decimals. The trunk after 10 passes: single 1.5e-7, pair 5-6e-7. (The two cases with an
+alignment are compared on all rows in order: Protenix's draw of a random count of rows each pass is seeded by torch.)
+The default path (f16, the pair in bf16) reads the 10-pass pair 9-11e-2 off and folds the same structures:
+
+| 10 passes, 200 steps, 3 seeds | C1'/CA RMSD to PyTorch's (PyTorch seed to seed) | all-atom lDDT | ptm_rna (PyTorch) | stem pairs | ms (`--exact`; PyTorch) |
+|---|---:|---:|---:|---:|---:|
+| hairpin | 1.55 (1.78) | 0.944 (0.942) | 0.55-0.57 (0.56-0.59) | 14/14 | 679 (1480; 4325) |
+| hairpin, alignment | 1.14 (0.86) | 0.971 (0.988) | 0.54-0.57 (0.56-0.57) | 14/14 | 706 (1488; 4326) |
+| homodimer, Mg | 0.48 (0.51) | 0.977 (0.977) | 0.65 (0.66) | | 698 (1439; ~4300) |
+| protein with RNA | 9.02 (10.38) | 0.683 (0.694) | 0.50-0.53 (0.49-0.51) | | 685 (1504; ~4300) |
+
+(The noise is each side's own, so a fold is held to the other's spread, not to its atoms; the protein-RNA case is a
+low-confidence one, pLDDT 63, on both.) On one resident server, hairpin, homodimer, hairpin again at one seed: each
+its cold fold byte for byte. `cpp/featurise/nucleo1_test.py` holds the featuriser's five differences without weights.

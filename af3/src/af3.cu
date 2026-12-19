@@ -439,6 +439,8 @@ static int foldMain(int argc, char** argv) {
     }
     cmp("confidence PAE", c.pae, "oracle.confidence.stages.out.full_pae");
     cmp("confidence PDE", c.pde, "oracle.confidence.stages.out.full_pde");
+    // (the scores reduced from that head, beside the reference's own: pTM, ipTM and Nucleo's ptm_rna)
+    printf("  %-24s pTM %.6f  ipTM %.6f  pTM(RNA) %.6f\n", "confidence scores", c.ptm, c.iptm, c.ptmRna);
   }
 
   // OpenDDE's expander and refiner on the structural oracle's own residue-level inputs
@@ -1030,7 +1032,7 @@ static int foldMain(int argc, char** argv) {
           fprintf(stderr, "dealt confidence: sample %zu's outputs are not %zu / %zu long\n", k, nd, nn); lfExit(1);
         }
         char* b = hs.base + k * slot;
-        double hdr[3] = { ck.meanPlddt, ck.ptm, ck.iptm }; memcpy(b, hdr, sizeof hdr);
+        double hdr[4] = { ck.meanPlddt, ck.ptm, ck.iptm, ck.ptmRna }; memcpy(b, hdr, sizeof hdr);
         float* f = (float*)(b + 64);
         memcpy(f, ck.plddt.data(), nd * 4); memcpy(f + nd, ck.pae.data(), nn * 4);
         memcpy(f + nd + nn, ck.pde.data(), nn * 4); memcpy(f + nd + 2 * nn, ck.tmTerm.data(), nn * 4);
@@ -1039,8 +1041,8 @@ static int foldMain(int argc, char** argv) {
       if (mg::RANK == 0)
         for (size_t k = 0; k < cn; ++k) {
           const char* b = hs.base + k * slot; const float* f = (const float*)(b + 64);
-          ConfidenceOut ck; double hdr[3]; memcpy(hdr, b, sizeof hdr);
-          ck.meanPlddt = hdr[0]; ck.ptm = hdr[1]; ck.iptm = hdr[2];
+          ConfidenceOut ck; double hdr[4]; memcpy(hdr, b, sizeof hdr);
+          ck.meanPlddt = hdr[0]; ck.ptm = hdr[1]; ck.iptm = hdr[2]; ck.ptmRna = hdr[3];
           ck.plddt.assign(f, f + nd); ck.pae.assign(f + nd, f + nd + nn);
           ck.pde.assign(f + nd + nn, f + nd + 2 * nn); ck.tmTerm.assign(f + nd + 2 * nn, f + nd + 3 * nn);
           shardedConf.push_back(std::move(ck));
@@ -1253,7 +1255,7 @@ static int foldMain(int argc, char** argv) {
         auto order = writeStructure(dp->path, dp->xk, dp->ck.plddt.data());
         if (dp->path != "/dev/null")
           writeConfidences(dp->path, order, n, dense, dp->ck.plddt, dp->ck.pae, dp->ck.tmTerm, contact, dp->ck.ptm,
-                           dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered);
+                           dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered, dp->ck.ptmRna);
       }));
     }
     // (a writer that cannot write its file says which, and ends the job: colabfold-cuda#6)
@@ -1261,7 +1263,8 @@ static int foldMain(int argc, char** argv) {
     for (auto& dp : done) {          // (in sample order: the lines, the ranking and the best, as before)
       if (many) {
         // (ipTM only for a complex: one chain has none, and "nan" read as a fault)
-        char ip[32] = ""; if (dp->ck.iptm == dp->ck.iptm) snprintf(ip, sizeof ip, "  ipTM %.4f", dp->ck.iptm);
+        char ip[64] = ""; if (dp->ck.iptm == dp->ck.iptm) snprintf(ip, sizeof ip, "  ipTM %.4f", dp->ck.iptm);
+        if (dp->ck.ptmRna == dp->ck.ptmRna) snprintf(ip + strlen(ip), sizeof ip - strlen(ip), "  pTM(RNA) %.4f", dp->ck.ptmRna);
         printf("  seed %llu sample %d: mean pLDDT %.2f  pTM %.4f%s  ranking %.4f -> %s\n", (unsigned long long)dp->sd,
                dp->sk, dp->ck.meanPlddt, dp->ck.ptm, ip, dp->score, dp->path.c_str());
         char row[96]; snprintf(row, sizeof row, "%llu,%d,%.17g", (unsigned long long)dp->sd, dp->sk, dp->score);
@@ -1332,14 +1335,15 @@ static int foldMain(int argc, char** argv) {
     try { order = writeStructure(out, x, conf.plddt.data()); }   // per-atom pLDDT in the B-factor column
     catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
     if (out != "/dev/null") writeConfidences(out, order, t.n, dense, conf.plddt, conf.pae, conf.tmTerm, bestContact, conf.ptm,
-                                             conf.iptm, bestScore, conf.meanPlddt, bestSS.clash, bestSS.disordered);
+                                             conf.iptm, bestScore, conf.meanPlddt, bestSS.clash, bestSS.disordered, conf.ptmRna);
     if (many) printf("  best: seed %llu sample %d\n", (unsigned long long)bestSeed, best);
     if (STAGES) {
       double total = 0; for (auto& [k, v] : STAGE_MS) total += v;
       for (auto& [k, v] : STAGE_MS) printf("  %-16s %9.1f ms  %4.1f%%\n", k.c_str(), v, 100 * v / total);
     }
     {
-      char ip[32] = ""; if (conf.iptm == conf.iptm) snprintf(ip, sizeof ip, "  ipTM %.4f", conf.iptm);
+      char ip[64] = ""; if (conf.iptm == conf.iptm) snprintf(ip, sizeof ip, "  ipTM %.4f", conf.iptm);
+      if (conf.ptmRna == conf.ptmRna) snprintf(ip + strlen(ip), sizeof ip - strlen(ip), "  pTM(RNA) %.4f", conf.ptmRna);
       printf("mean pLDDT %.2f  pTM %.4f%s  -> %s\n", conf.meanPlddt, conf.ptm, ip, out.c_str());
     }
     printf("fold 1: trunk %.1f ms (%d passes%s), diffusion %.1f ms (%d steps x %d%s), confidence %.1f ms, total %.1f ms\n",

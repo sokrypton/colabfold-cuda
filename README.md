@@ -26,7 +26,7 @@ authors' documented speed options, and Anthropic's kit where it covers the model
 
 | Command | What it runs | Source and reference |
 |---|---|---|
-| `./cf-af3` | AlphaFold 3 and ten models built on it: Boltz-2, Chai-1, Protenix-2, IntelliFold-2, RoseTTAFold3, OpenDDE, OpenDDE-v2, OpenBind-0, Mol-1, Helico (contact-conditioned, from `cf-mfold`'s contacts). Proteins, DNA, RNA, ligands (CCD or SMILES), glycans, modified residues, covalent bonds, templates | [`af3/`](af3/README.md) |
+| `./cf-af3` | AlphaFold 3 and eleven models built on it: Boltz-2, Chai-1, Protenix-2, IntelliFold-2, RoseTTAFold3, OpenDDE, OpenDDE-v2, OpenBind-0, Mol-1, Helico (contact-conditioned, from `cf-mfold`'s contacts), Nucleo (for RNA; from a checkpoint you convert). Proteins, DNA, RNA, ligands (CCD or SMILES), glycans, modified residues, covalent bonds, templates | [`af3/`](af3/README.md) |
 | `./cf-af2` | AlphaFold 2: the five monomer models and the five multimer models | [`af2/`](af2/README.md) |
 | `./cf-ef2` | ESMFold2: a fold from the sequence alone, no alignment (fast models on ESM-C 600M and 300M, and the released models on ESM-C 6B, with their 2.1 releases) | [`ef2/`](ef2/README.md) |
 | `./cf-bioemu2` | BioEmu2: an ensemble of structures rather than one | [`bioemu2/`](bioemu2/README.md) |
@@ -196,6 +196,8 @@ research:
   (ai@aureka.com). Its converted weights carry that licence and a notice of what the conversion changed.
 - **BioEmu2** is Microsoft's (MIT), and **MSA Pairformer** its authors' (a modified MIT licence; its weights are not
   redistributed: you export them, see [`msap/README.md`](msap/README.md)).
+- **Nucleo** (`--model=nucleo1`, `nucleo_post_casp`) is Apache-2.0. af3-any-model publishes no blob of it yet: `cf-af3`
+  reads one converted from its checkpoint (`--weights=<dir>`).
 - **The other models** - Boltz-2, Chai-1, Protenix-2, IntelliFold-2, RoseTTAFold3, OpenDDE, OpenBind-0, Mol-1,
   ESMFold2 and the ESM-C and ESM2 language models, and Synthyra's ESMFold2 confidence head - keep the licence of
   their own release; check each one's repository or model card before use beyond research.
