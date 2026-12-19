@@ -10,7 +10,10 @@ entity table of polymer and non-polymer), as every model on its leaderboard was.
 layout, the run as one algorithm), <run>/summary.csv, and <run>/coverage.csv: per task, how many of the subset's
 interfaces or chains have a score, and how many of the rest FoldBench cannot score even with the crystal as the
 prediction (its evaluate.py run on the crystal: <run>/eval-self/). FoldBench's summary drops an unscored one from the
-denominator; one a build fails to fold must count against it, one no prediction could be scored on must not.
+denominator; one a build fails to fold must count against it, one no prediction could be scored on must not. The
+crystal stands in as an AF3-family model would write it: its selenomethionines (MSE) as methionine (MET), the residue
+every such model writes there (AlphaFold 3's and Protenix's featurisers both convert it) - OpenStructure's ligand scorer
+fails on the mismatch (8ork), so no AF3-family prediction can be scored on such an interface.
 """
 import argparse
 import csv
@@ -116,6 +119,35 @@ if r.returncode:
     sys.exit(f"task_score_summary.py failed (exit {r.returncode}): see {ev}/summary.log")
 
 # coverage: each task's interfaces (or chains) with a score at their top-ranked sample, of those the subset asks for
+def as_predicted(src, dst):
+    """The crystal src as an AF3-family model writes it, to dst: MSE as MET (Se as the S of SD), so the self-check asks
+    whether a perfect prediction in the model's own residues could be scored. False when src has no MSE (use src)."""
+    cif = pdbx.CIFFile.read(src)
+    a = cif.block["atom_site"]
+    comp = a["label_comp_id"].as_array()
+    mse = comp == "MSE"
+    if not mse.any():
+        return False
+    def put(col, fn):
+        if col in a:
+            v = a[col].as_array().astype(object)
+            v[mse] = [fn(x) for x in v[mse]]
+            a[col] = pdbx.CIFColumn(pdbx.CIFData(v.astype(str)))
+    put("label_comp_id", lambda x: "MET")
+    put("auth_comp_id", lambda x: "MET")
+    put("group_PDB", lambda x: "ATOM")
+    put("label_atom_id", lambda x: "SD" if x == "SE" else x)
+    put("auth_atom_id", lambda x: "SD" if x == "SE" else x)
+    put("type_symbol", lambda x: "S" if x.upper() == "SE" else x)
+    if "entity_poly_seq" in cif.block:
+        e = cif.block["entity_poly_seq"]
+        v = e["mon_id"].as_array().astype(object)
+        v[v == "MSE"] = "MET"
+        e["mon_id"] = pdbx.CIFColumn(pdbx.CIFData(v.astype(str)))
+    cif.write(dst)
+    return True
+
+
 def key(x):
     return (x["pdb_id"], x.get("interface_chain_id_1", x.get("native_chain_id_1", x.get("chain_id", ""))),
             x.get("interface_chain_id_2", x.get("native_chain_id_2", x.get("chain_id", ""))))
@@ -135,7 +167,8 @@ want = {t: {key(x) for x in csv.DictReader(open(os.path.join(tdir, f"{t}.csv")))
 scored = {t: want[t] & scored_in(ev, t) for t in present}
 
 # an unscored one FoldBench cannot score even with the crystal as the prediction (7uyn's modified DNA: DockQ v2 fails on
-# the crystal against itself) is no model's failure: the crystal, through the same evaluate.py, says which
+# the crystal against itself; 8ork's selenomethionines, which every AF3-family model writes as MET) is no model's
+# failure: the crystal, as such a model would write it (as_predicted), through the same evaluate.py, says which
 missing = {t: want[t] - scored[t] for t in present if want[t] - scored[t]}
 unscorable = {t: set() for t in present}
 if missing:
@@ -143,11 +176,15 @@ if missing:
     os.makedirs(os.path.join(selfev, NAME), exist_ok=True)
     os.makedirs(os.path.join(selfev, "targets"), exist_ok=True)
     pdbs = sorted({k[0] for ks in missing.values() for k in ks})
+    os.makedirs(os.path.join(selfev, "crystal"), exist_ok=True)
+    def stand_in(p):
+        src = os.path.join(os.path.abspath(args.truth), f"{p}.cif")
+        dst = os.path.join(selfev, "crystal", f"{p}.cif")
+        return dst if as_predicted(src, dst) else src
     with open(os.path.join(selfev, NAME, "prediction_reference.csv"), "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=["pdb_id", "seed", "sample", "ranking_score", "prediction_path"])
         w.writeheader()
-        w.writerows({"pdb_id": p, "seed": 0, "sample": 0, "ranking_score": 1,
-                     "prediction_path": os.path.join(os.path.abspath(args.truth), f"{p}.cif")} for p in pdbs)
+        w.writerows({"pdb_id": p, "seed": 0, "sample": 0, "ranking_score": 1, "prediction_path": stand_in(p)} for p in pdbs)
     for t in missing:
         rows = [x for x in csv.DictReader(open(os.path.join(tdir, f"{t}.csv"))) if key(x) in missing[t]]
         with open(os.path.join(selfev, "targets", f"{t}.csv"), "w", newline="") as f:
@@ -170,4 +207,4 @@ with open(os.path.join(run, "coverage.csv"), "w", newline="") as f:
 print(open(os.path.join(run, "summary.csv")).read())
 for c in cov:
     print(f"{c['task']:28s} scored {c['scored']} of {c['asked']}"
-          + (f"  ({c['unscorable']} FoldBench cannot score, even the crystal: {c['unscorable_ids']})" if c["unscorable"] else ""))
+          + (f"  ({c['unscorable']} unscorable, even the crystal as an AF3-family model writes it: {c['unscorable_ids']})" if c["unscorable"] else ""))

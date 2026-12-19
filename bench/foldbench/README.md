@@ -54,9 +54,14 @@ so MSA search is held constant rather than benchmarked.
 - `coverage.csv` counts, for each task, the interfaces (or chains) asked for and those scored.
 - FoldBench's summary drops an unscored interface from the denominator. A target a build fails to fold should count
   against it, so coverage is part of the result.
-- An interface FoldBench can't score even with the crystal itself as the prediction is reported separately as
-  unscorable; no model can be judged on it. In the subset that is 7uyn's two protein–DNA interfaces: DockQ v2 fails on
-  its modified DNA.
+- An interface FoldBench can't score even with the crystal as the prediction is reported separately as unscorable; no
+  model can be judged on it. The crystal stands in as an AF3-family model would write it: selenomethionine (MSE) as
+  methionine (MET), which is what AlphaFold 3's and Protenix's featurisers produce. In the 150-target subset five
+  interfaces are unscorable:
+  - 7uyn's two protein–DNA interfaces: DockQ v2 fails on its modified DNA, even on the crystal against itself.
+  - 8f60's two antibody–antigen interfaces: they fail on the crystal against itself too.
+  - 8ork's protein–ligand interface: OpenStructure's ligand scorer crashes when the crystal's 12 MSE residues meet a
+    model's MET. The crystal scores against itself, but not once written as a model would write it.
 
 ## Setup
 
@@ -94,6 +99,26 @@ python3 bench/foldbench/run.py --data=<fb>/data --subset=bench/foldbench/subset-
 
 `msa.py` sends the subset's protein sequences, all of them public PDB entries, to api.colabfold.com, one target at a
 time. The 150 targets take a few minutes. The searched inputs come to 656 MB, so they aren't checked in.
+
+## Baseline
+
+The default 150-target subset, with Protenix-2 at its own settings (10 recycles, 5 samples, 200 steps) and seed 42, on
+an A100 40 GB with colabfold-cuda#68. All 150 targets folded in 55.5 minutes; the largest, 8oqr at 2,455 tokens, took
+6.4 minutes.
+
+| Task | Score | Scored |
+|---|---|---|
+| protein–protein | 69.4% success (DockQ ≥ 0.23) | 36 of 36 |
+| antibody–antigen | 56.0% | 25 of 27 (8f60's 2 unscorable) |
+| protein–ligand | 71.0% success (LRMSD < 2 Å and lDDT-PLI > 0.8) | 31 of 32 (8ork's 1 unscorable) |
+| protein–peptide | 81.8% | 11 of 11 |
+| protein–DNA | 56.5% | 46 of 48 (7uyn's 2 unscorable) |
+| protein–RNA | 65.0% | 20 of 20 |
+| monomer protein | lDDT 0.90 | 31 of 31 |
+
+It is one seed, where FoldBench's leaderboard uses five, and its MSAs are this harness's own ColabFold search, not
+the ones FoldBench's AF3 run made on DeepMind's databases. So compare it with other runs of this harness, not with the
+leaderboard.
 
 ## First result
 
