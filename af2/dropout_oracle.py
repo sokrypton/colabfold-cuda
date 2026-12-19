@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from oracle import read_native, write_native
+from oracle import exclude_missing_torsions, read_native, write_native
 
 
 def common_frame(src, dest, x, t, length):
@@ -110,7 +110,8 @@ def main():
     import haiku as hk
     import jax
     import jax.numpy as jnp
-    from alphafold.model import config, modules, utils
+    from alphafold.model import all_atom, config, modules, utils
+    exclude_missing_torsions(all_atom)
     jax.config.update('jax_default_matmul_precision', 'highest')
     x = read_native(args.input)
     w = read_native(args.weights)

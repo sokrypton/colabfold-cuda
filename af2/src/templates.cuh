@@ -361,31 +361,11 @@ __device__ inline float dot3(const float* a, const float* b) { return a[0] * b[0
 __device__ inline void cross3(const float* a, const float* b, float* o) {
   o[0] = a[1] * b[2] - a[2] * b[1]; o[1] = a[2] * b[0] - a[0] * b[2]; o[2] = a[0] * b[1] - a[1] * b[0];
 }
-// The monomer projection reads even masked angles. At a start or gap the first
-// two points can both be zero. Match GPU JAX's float32 rotation and subtraction
-// order there: fusing products into the sums changes this degenerate frame.
-__device__ inline void paddedTorsion(const float* p, const float* q, float& sn, float& cs) {
-  auto dot = [](const float* a, const float* b) {
-    return __fmul_rn(a[0], b[0]) + __fmul_rn(a[1], b[1]) + __fmul_rn(a[2], b[2]);
-  };
-  float x[3], y[3], z[3];
-  float len = sqrtf(dot(p, p) + 1e-8f);
-  for (int k = 0; k < 3; ++k) x[k] = __fdividef(p[k], len);
-  float proj = dot(p, x);
-  for (int k = 0; k < 3; ++k) y[k] = __fmul_rn(proj, x[k]) - p[k];
-  len = sqrtf(dot(y, y) + 1e-8f);
-  for (int k = 0; k < 3; ++k) y[k] = __fdividef(y[k], len);
-  for (int k = 0; k < 3; ++k) {
-    int a = (k + 1) % 3, b = (k + 2) % 3;
-    z[k] = __fmul_rn(x[a], y[b]) - __fmul_rn(x[b], y[a]);
-  }
-  float s = dot(z, q) - dot(z, p), c = dot(y, q) - dot(y, p);
-  len = sqrtf(__fmul_rn(s, s) + __fmul_rn(c, c) + 1e-8f);
-  sn = __fdividef(s, len); cs = __fdividef(c, len);
-}
 // monomer: aatype(22) | torsion sin,cos(14) | alt torsion sin,cos(14) | torsion mask(7) = 57, and the row's
-// mask (the psi torsion's) - all_atom.atom37_to_torsion_angles, placeholder off (zero_init)
-template <bool Fast>
+// mask (the psi torsion's) - all_atom.atom37_to_torsion_angles, placeholder off (zero_init). A torsion missing an
+// atom (the first residue's pre-omega, the residue after a gap, an unresolved chi) is excluded: its sine and cosine
+// are 0 and its mask says so. Stock AF2 feeds the roundoff of a frame built from padded (0, 0, 0) atoms there;
+// af2/oracle.py excludes them too (exclude_missing_torsions), and the multimer embedder masks its chis the same way.
 __global__ void templateTorsionFeatK(const int* tAatype, const float* tPos, const float* tMask, const int* chiIdx,
                                      const float* chiMaskT, const float* chiPi, float* feat, float* rowMask, int L) {
   __shared__ float zp[9];
@@ -422,13 +402,7 @@ __global__ void templateTorsionFeatK(const int* tAatype, const float* tPos, cons
     double y = e1[0] * d[0] + e1[1] * d[1] + e1[2] * d[2], z = e2[0] * d[0] + e2[1] * d[1] + e2[2] * d[2];
     double nn = sqrt(z * z + y * y + 1e-8);
     float sn = (float)(z / nn), cs = (float)(y / nn);
-    if constexpr (Fast) {
-      if (t == 0 && i == 0) sn = cs = 0.f;
-    } else {
-      const float *a0 = atoms[t][0], *a1 = atoms[t][1];
-      if (!tm[t] && !a0[0] && !a0[1] && !a0[2] && !a1[0] && !a1[1] && !a1[2])
-        paddedTorsion(atoms[t][2], atoms[t][3], sn, cs);
-    }
+    if (!tm[t]) sn = cs = 0.f;
     if (t == 2) { sn = -sn; cs = -cs; }
     float alt = t >= 3 ? 1.f - 2.f * chiPi[a * 4 + t - 3] : 1.f;
     f[22 + t * 2] = sn; f[22 + t * 2 + 1] = cs;
@@ -464,7 +438,6 @@ inline void templateRows(int L, int T, bool multimer, float* rows, float* rowMas
   const std::string E = "evoformer/";
   int F = multimer ? 34 : 57;
   float* feat = scratch<float>("trow.feat", (size_t)T * L * F);
-  auto torsion = FAST ? templateTorsionFeatK<true> : templateTorsionFeatK<false>;
   for (int k = 0; k < T; ++k) {
     const int* aat = Idev("t/aatype") + (size_t)k * L;
     const float* pos = W("t/positions") + (size_t)k * L * 37 * 3; const float* msk = W("t/mask") + (size_t)k * L * 37;
@@ -472,7 +445,7 @@ inline void templateRows(int L, int T, bool multimer, float* rows, float* rowMas
       templateChiFeatK<<<blocks(L, 128), 128, 0, STREAM>>>(aat, pos, msk, symbolPtr(CHI_ATOM_INDICES), symbolPtr(CHI_ANGLES_MASK),
                                                            feat + (size_t)k * L * F, rowMask + (size_t)k * L, L);
     else
-      torsion<<<blocks(L, 128), 128, 0, STREAM>>>(aat, pos, msk, symbolPtr(CHI_ATOM_INDICES), symbolPtr(CHI_ANGLES_MASK),
+      templateTorsionFeatK<<<blocks(L, 128), 128, 0, STREAM>>>(aat, pos, msk, symbolPtr(CHI_ATOM_INDICES), symbolPtr(CHI_ANGLES_MASK),
                                                   symbolPtr(CHI_PI_PERIODIC), feat + (size_t)k * L * F, rowMask + (size_t)k * L, L);
   }
   float* hid = scratch<float>("trow.hid", (size_t)T * L * 256);
