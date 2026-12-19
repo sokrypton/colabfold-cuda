@@ -23,7 +23,7 @@ using F8 = __nv_fp8_e4m3;
 // Each is undone by the next GEMM's alpha (an f16 or bf16 output) or carried by the bias (an e4m3 one)
 constexpr float XN_SCALE = 16.f, MID_SCALE = 8.f;
 inline bool on() {
-  static const bool v = (fp8Tensor() || LF_FP8_EMULATE) && !proc().noFp8;     // (--no-fp8: the emulated forms too)
+  static const bool v = (fp8Tensor() || LF_FP8_EMULATE) && !proc().noFp8 && !proc().f32;     // (--no-fp8 and --f32: the emulated forms too)
   return v;
 }
 __global__ void absMaxHalfK(const half* __restrict__ w, size_t n, unsigned* __restrict__ out) {
