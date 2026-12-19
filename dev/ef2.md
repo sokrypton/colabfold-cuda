@@ -15,8 +15,9 @@ exactly the same input:
 It runs:
 - ESM-C 600M (36 blocks) and ESMFold2's language-model shim;
 - the inputs embedder, a sliding-window atom transformer with 3D RoPE;
-- z_init and the 24-block pair trunk, four passes;
-- the distogram, the diffusion module and its EDM sampler (11 steps);
+- z_init and the 24-block pair trunk, four passes. z_init's language-model term is dropped out once a fold (p 0.3, as
+  biohub's `fold()` sets it on this tier too: `_lm_dropout_context`, `force_lm_dropout_during_inference`);
+- the distogram, the diffusion module and its EDM sampler (200 steps, as `fold()`);
 - the confidence head: pLDDT, PAE, pTM and ipTM.
 
 The input is the page's own, built natively: `cpp/featurise/ef2-featurise` is `export_input.mjs` in C++ -
@@ -105,10 +106,10 @@ The same binary folds biohub's two released checkpoints, which the page does not
 
 What they add over the experimental tier:
 - the parcae recycle. z starts as truncated-normal noise. Each of four passes refines a dropped-out copy of the
-  language model's pair (p 0.25, at inference too) through a 4-block lm_encoder, injects it into a per-channel
+  language model's pair (p 0.3, a fresh mask each pass: `fold()`'s, over the checkpoints' 0.25) through a 4-block lm_encoder, injects it into a per-channel
   decay of z, and runs the trunk. Then a readout and a 2-block coda.
 - ESM-C 6B, kept resident as af3-any-model's int8 codes (6.4 GB) and expanded a layer at a time.
-- AF3's 64-bin distogram, its sampler constants (14 steps clipped at sigma 256), and a PAE LayerNorm in the
+- AF3's 64-bin distogram, its sampler constants (levels clipped at sigma 256; the checkpoint's 14 steps are only `model.forward`'s default), and a PAE LayerNorm in the
   confidence head.
 - the alignment's profile and mean deletion in s_inputs (`msaFeatures` in the bundle). With no alignment, the
   profile is one row of the query, as biohub's builder makes it. The experimental tier zeroes both
@@ -116,7 +117,7 @@ What they add over the experimental tier:
 - ESMFold2 only: 48 trunk blocks, and an MSA encoder (4 blocks, 128 channels) over z_init whose output replaces
   the injection. Each block is an outer product mean, `Wout(outer) / max(pair count, 1)` with the bias divided
   too; then, except on the last block, a pair-weighted averaging and a SwiGLU transition; then the pair-only
-  block. Neither its inputs nor z_init change between passes, so it runs once a fold (src/msa.cuh).
+  block. It runs every pass on that pass's own row draw, as biohub's does (src/msa.cuh; one 10% column mask a fold).
 
 The alignment follows biohub's `esm` builder (prepare_input.py, paired_msa.py):
 - a protein chain's rows come from its A3M, or from its sequence alone;
@@ -507,10 +508,12 @@ I tightened its bounds once to confirm it fails.
   holds a slow upload byte-identical to a fast one, and `test/cuda-derived-caches.test.js` requires every cache of
   device weights in this port's include graph to register a forget hook. The same warm-up also parked the ESM-C tower
   under its own upload when room was short ("cannot put a model.bin on the device"); it no longer parks at all.
-- **The reference is not float32 on CUDA.** The model autocasts three stages to bf16 there, and
-  `from_pretrained` discards `esmc_precision`, so ESM-C is always bf16. Casting after the load keeps
-  bf16-rounded weights. Measured against that, ESM-C read 6.8e-3, and it reads 9.2e-7 against a real
-  float32 reference.
+- **The reference is not float32 on CUDA.** The model autocasts three stages to bf16 there. The
+  experimental tier's `from_pretrained` discards `esmc_precision`, so its ESM-C is always bf16; casting after the
+  load keeps bf16-rounded weights. Measured against that, ESM-C read 6.8e-3, and it reads 9.2e-7 against a real
+  float32 reference. The released models' loader (esm 3.5.1, `EsmFold2Model.from_pretrained`) does use it, and its
+  default is `"fp8"`: ESM-C's weights e4m3 with a scale an output row, the LM ESMFold2 was trained on. This port's
+  6B tower is af3-any-model's int8 codes (e4m3 from those on an FP8 card), never compared against that.
 - **Half of q and k were never normalised.** A kernel launched 128-thread blocks over a grid sized
   for 256, the same class as native AF2's side-chain kernel. Block 0 of the inputs embedder read 0.14.
 - **A padding zeroed once is not zeroed for another size.** The unfused triangle zeroed its padded
