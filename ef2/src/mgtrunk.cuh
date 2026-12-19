@@ -460,7 +460,13 @@ __global__ void tmRowsAtK(const float* tm, const int* asym, double* rows, int T,
 // pooling, the PAE and the pTM rows come off each rank's rows and are all-gathered. Every rank returns the same
 // Confidence; rank 0's is written.
 // shareKept: the trunk's share stayed on the device through the sampler (parkShareEf2's answer)
-inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int Si, const float* xDevice, bool shareKept, bool pairScores) {
+// keepPair (--samples, ef2.cu): this rank's trunk share is the same on return, for the next sample's call. The blocks
+// must run on the share itself (the sharded triangle reads every rank's), so the residual's buffer holds the trunk's
+// rows instead of the residual - free where the share was parked, its pinned host copy untouched since - the residual is
+// rebuilt from them a chunk at a time where it is added back (the same kernels on the same chunks: the same bits), and
+// the share is put back from them at the end
+inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int Si, const float* xDevice, bool shareKept, bool pairScores,
+                                        bool keepPair = false) {
   using B16 = __nv_bfloat16;
   const int C = (int)dimOf("f/confidence/sToZ", 1), Cs = (int)dimOf("f/confidence/poolingOutput", 1);
   const size_t P = (size_t)T * T;
@@ -468,36 +474,47 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
   const int rows = sh::storedRows(T, mg::RANK);
   const size_t held = (size_t)rows * T;
   B16* zl = (B16*)EF2_ZS->local;
-  float* s = scratch<float>("cf.s", (size_t)T * Si);
-  layerNorm(sInputs, s, T, Si, F("confidence/sInputsNorm/scale"), F("confidence/sInputsNorm/offset"));
-  float* r = scratch<float>("cf.r", (size_t)T * C); float* c = scratch<float>("cf.c", (size_t)T * C);
-  float* l = scratch<float>("cf.l", (size_t)T * C); float* rr = scratch<float>("cf.rr", (size_t)T * C);
-  gemm(s, F("confidence/sToZ"), r, T, Si, C);
-  gemm(s, F("confidence/sToZTranspose"), c, T, Si, C);
-  gemm(s, F("confidence/sToZProdIn1"), l, T, Si, C);
-  gemm(s, F("confidence/sToZProdIn2"), rr, T, Si, C);
+  float* s = nullptr; float* r = nullptr; float* c = nullptr; float* l = nullptr; float* rr = nullptr;
+  auto singles = [&] {          // (again before keepPair's rebuild: cf.* may share a slot with the blocks')
+    s = scratch<float>("cf.s", (size_t)T * Si);
+    layerNorm(sInputs, s, T, Si, F("confidence/sInputsNorm/scale"), F("confidence/sInputsNorm/offset"));
+    r = scratch<float>("cf.r", (size_t)T * C); c = scratch<float>("cf.c", (size_t)T * C);
+    l = scratch<float>("cf.l", (size_t)T * C); rr = scratch<float>("cf.rr", (size_t)T * C);
+    gemm(s, F("confidence/sToZ"), r, T, Si, C);
+    gemm(s, F("confidence/sToZTranspose"), c, T, Si, C);
+    gemm(s, F("confidence/sToZProdIn1"), l, T, Si, C);
+    gemm(s, F("confidence/sToZProdIn2"), rr, T, Si, C);
+  };
+  singles();
   const int rb = (int)std::max<size_t>(1, ((size_t)64 << 20) / ((size_t)T * C * 4));   // token rows a chunk
   const size_t per = (size_t)rb * T;
   // the residual: the head's pair rows as its blocks take them (bf16) - on the device where the trunk's share stayed
   // through the sampler, else in the share's pinned host buffer, free again once the share is back (an f32 copy pinned
   // of its own was 2.1 s of a 3.3 s head at 4,940 tokens on 8, and 35 GB of host memory a rank at 16,549)
   B16* resid = shareKept ? dallocT<B16>(std::max<size_t>(held * C, 1)) : (B16*)EF2_SHARE_HOST.p;
-  {
-    float* zc = scratch<float>("cf.zc", per * C); float* xn = scratch<float>("cf.xn", per * C);
-    float* prodc = scratch<float>("cf.prodc", per * C);
-    for (int i0 = lo; i0 < lo + rows; i0 += rb) {
-      const int b = std::min(rb, lo + rows - i0); const size_t n = (size_t)b * T, q0 = (size_t)i0 * T, ql = (size_t)(i0 - lo) * T;
-      ef2FromBf16K<<<blocks(n * C), 256, 0, STREAM>>>(zl + ql * C, xn, n * C);
+  // (keepPair: resid holds the trunk's rows - copied there where the share was kept; the parked copy already is them)
+  if (keepPair && shareKept && held) CK(cudaMemcpyAsync(resid, zl, held * C * 2, cudaMemcpyDeviceToDevice, STREAM));
+  // the head's input rows [i0, i0 + b) into zc (f32) off the trunk's rows at src: normalised, the single and bond terms,
+  // the outer product and the distance embedding
+  auto buildRows = [&](const B16* src, size_t n, size_t q0, float* zc, float* xn, float* prodc) {
+      ef2FromBf16K<<<blocks(n * C), 256, 0, STREAM>>>(src, xn, n * C);
       layerNorm(xn, zc, n, C, F("confidence/zNorm/scale"), F("confidence/zNorm/offset"));
       confZRowsK<<<blocks(n * C), 256, 0, STREAM>>>(zc, relIdx(), BONDS, F("featuriser/tokenBonds"), r, c, q0, n, T, C);
       outerProductK<<<blocks(n * C), 256, 0, STREAM>>>(l, rr, prodc, q0, n, T, C);
       gemm(prodc, F("confidence/sToZProdOut"), zc, n, C, C, 1.f);
       distanceEmbedRowsK<<<blocks(n * 32), 256, 0, STREAM>>>(zc, xDevice, Idev("distogram_atom_idx"), F("confidence/boundaries"),
         (int)M.len("f/confidence/boundaries"), F("confidence/distanceEmbedding"), q0, n, T, C);
+  };
+  {
+    float* zc = scratch<float>("cf.zc", per * C); float* xn = scratch<float>("cf.xn", per * C);
+    float* prodc = scratch<float>("cf.prodc", per * C);
+    for (int i0 = lo; i0 < lo + rows; i0 += rb) {
+      const int b = std::min(rb, lo + rows - i0); const size_t n = (size_t)b * T, q0 = (size_t)i0 * T, ql = (size_t)(i0 - lo) * T;
+      buildRows(zl + ql * C, n, q0, zc, xn, prodc);
       ef2ToBf16K<<<blocks(n * C), 256, 0, STREAM>>>(zc, zl + ql * C, n * C);
     }
     releaseScratch({ "cf.zc", "cf.xn", "cf.prodc" });
-    if (held) CK(cudaMemcpyAsync(resid, zl, held * C * 2, cudaMemcpyDefault, STREAM));
+    if (held && !keepPair) CK(cudaMemcpyAsync(resid, zl, held * C * 2, cudaMemcpyDefault, STREAM));
   }
   const float* mask = nullptr;                                   // (every pair real)
   PAIR16 = true;
@@ -535,10 +552,17 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
     float* paeD = scratch<float>("cf.paeOutRows", per); float* tmD = scratch<float>("cf.tmRows1", per);
     float* tmI = scratch<float>("cf.tmInterfaceRows", per);
     B16* rh = shareKept ? nullptr : scratch<B16>("cf.residRows", per * C);
+    float* prodR = nullptr; B16* r16 = nullptr;
+    if (keepPair) { singles(); prodR = scratch<float>("cf.prodc", per * C); r16 = scratch<B16>("cf.resid16", per * C); }
     for (int i0 = lo; i0 < lo + rows; i0 += rb) {
       const int b = std::min(rb, lo + rows - i0); const size_t n = (size_t)b * T, ql = (size_t)(i0 - lo) * T;
       const B16* rs = resid + ql * C;
       if (rh) { CK(cudaMemcpyAsync(rh, rs, n * C * 2, cudaMemcpyHostToDevice, STREAM)); rs = rh; }
+      if (keepPair) {       // (rs: the trunk's rows - the residual as it would have been stored, built again, rounded, widened)
+        buildRows(rs, n, (size_t)i0 * T, zc, xn, prodR);
+        ef2ToBf16K<<<blocks(n * C), 256, 0, STREAM>>>(zc, r16, n * C);
+        rs = r16;
+      }
       ef2FromBf16K<<<blocks(n * C), 256, 0, STREAM>>>(rs, xn, n * C);
       ef2FromBf16K<<<blocks(n * C), 256, 0, STREAM>>>(zl + ql * C, zc, n * C);
       addK<<<blocks(n * C), 256, 0, STREAM>>>(zc, xn, n * C);
@@ -555,8 +579,10 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
       tmChainRowsK<<<(unsigned)b, 256, nc * sizeof(double), STREAM>>>(tmI, dChainOf, chainRows, T, nc, i0);
       CK(cudaMemcpy2DAsync(paeAll + (size_t)i0 * Tp, (size_t)Tp * 4, paeD, (size_t)T * 4, (size_t)T * 4, b, cudaMemcpyDeviceToDevice, STREAM));
     }
-    releaseScratch({ "cf.zc", "cf.xn", "cf.scoreRows", "cf.paeRows", "cf.paeOutRows", "cf.tmRows1", "cf.tmInterfaceRows", "cf.residRows" });
-    if (shareKept) CK(cudaFree(resid));
+    releaseScratch({ "cf.zc", "cf.xn", "cf.scoreRows", "cf.paeRows", "cf.paeOutRows", "cf.tmRows1", "cf.tmInterfaceRows", "cf.residRows",
+                     "cf.prodc", "cf.resid16" });
+    if (keepPair && held) CK(cudaMemcpyAsync(zl, resid, held * C * 2, cudaMemcpyDefault, STREAM));   // (the trunk's share again)
+    if (shareKept) { CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(resid)); }
   }
   mg::allGather(pooledS, (size_t)lo * C * 4, (size_t)rows * C * 4);
   mg::allGather(tmS, (size_t)lo * 16, (size_t)rows * 16);

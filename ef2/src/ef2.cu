@@ -586,33 +586,33 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   t0 = std::chrono::steady_clock::now();
   float* xd = upload(coords.data(), (size_t)A * 3);
   Confidence conf;
-  // Several samples: the head builds its pair IN PLACE over the trunk's (the f32 z, the bf16 z16Kept, the parked bf16
-  // pair in PARK_HOST, or this rank's share), so the trunk pair is copied to host memory before sample 0's call and put
-  // back before each later one, and every sample gets the same call. The copy is on the host so that sample 0's call
-  // sees the device exactly as a one-sample fold does: the head's precision paths are chosen by the room left
-  // (shortPair, roomFor). Each sample is written as it is scored; only the best one's confidences are kept.
+  // Several samples: every sample gets the same call, on the same trunk pair. The bf16 heads (z16Kept, the parked pair in
+  // PARK_HOST, a rank's share) take keepPair: they leave the trunk pair as it came and rebuild their residual from it,
+  // no copy. The f32 head works in place over z, so z is copied to (pinned) host memory before sample 0's call and put
+  // back before each later one - on the host so that sample 0's call sees the device exactly as a one-sample fold does:
+  // the head's precision paths are chosen by the room left (shortPair, roomFor). Each sample is written as it is
+  // scored; only the best one's confidences are kept.
   std::vector<int> asymH(T); CK(cudaMemcpy(asymH.data(), Idev("asym_id"), T * 4, cudaMemcpyDeviceToHost));
   bool chains = false; for (int t = 1; t < T; ++t) chains |= asymH[t] != asymH[0];
   auto rankScore = [&](const Confidence& c) { return chains ? 0.8 * c.iptm + 0.2 * c.ptm : c.ptm; };
-  void* pairAt = nullptr; size_t pairBytes = 0; bool pairOnHost = false;   // (where the head's input pair is, set below)
+  const bool keepPair = NSAMP > 1;
+  void* pairAt = nullptr; size_t pairBytes = 0;   // (the f32 head's z, to copy and put back)
   static LF_TLS void* snap = nullptr; static LF_TLS size_t snapHave = 0; static LF_TLS bool snapPinned = false;   // (a rank's, grown, kept for the process)
   auto snapshot = [&]() {
     if (NSAMP == 1 || !pairBytes) return;
     if (snapHave < pairBytes) {
       if (snap) { if (snapPinned) CK(lfFreeHost(snap)); else free(snap); }
-      // (pinned for the device copies' speed; a parked pair is copied host to host, which pinning does not help)
-      snapPinned = !pairOnHost && lfMallocHost((char**)&snap, pairBytes) == cudaSuccess;
+      snapPinned = lfMallocHost((char**)&snap, pairBytes) == cudaSuccess;   // (pinned for the copies' speed)
       if (!snapPinned) { cudaGetLastError(); snap = malloc(pairBytes); }
       if (!snap) { fprintf(stderr, "--samples: cannot hold a %.2f GB copy of the trunk pair in host memory\n", pairBytes / 1e9); lfExit(1); }
       snapHave = pairBytes;
     }
     CK(cudaStreamSynchronize(STREAM));
-    if (pairOnHost) memcpy(snap, pairAt, pairBytes);
-    else CK(cudaMemcpy(snap, pairAt, pairBytes, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(snap, pairAt, pairBytes, cudaMemcpyDeviceToHost));
   };
   auto restore = [&](int k) {
     CK(cudaStreamSynchronize(STREAM));
-    if (pairBytes) { if (pairOnHost) memcpy(pairAt, snap, pairBytes); else CK(cudaMemcpy(pairAt, snap, pairBytes, cudaMemcpyHostToDevice)); }
+    if (pairBytes) CK(cudaMemcpy(pairAt, snap, pairBytes, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(xd, moreCoords[k - 1].data(), (size_t)A * 12, cudaMemcpyHostToDevice));
   };
   int best = 0;
@@ -631,22 +631,22 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   };
   if (split) {                          // (several GPUs: the head sharded as the trunk is - mgtrunk.cuh - then the others leave)
     unparkShareEf2(T, C, shareKept);
-    pairAt = EF2_ZS->local; pairBytes = (size_t)sh::storedRows(T, mg::RANK) * T * C * 2;
-    snapshot();
-    scored(0, confidenceHeadSharded(T, A, sInputs, Si, xd, shareKept, opts.scores));
-    for (int k = 1; k < NSAMP; ++k) { restore(k); scored(k, confidenceHeadSharded(T, A, sInputs, Si, xd, shareKept, opts.scores)); }
+    for (int k = 0; k < NSAMP; ++k) {
+      if (k) restore(k);
+      scored(k, confidenceHeadSharded(T, A, sInputs, Si, xd, shareKept, opts.scores, keepPair));
+    }
     mg::release({ "" }, mg::FINAL);
     if (mg::RANK != 0) mg::leave();
     mg::finish();
     mg::WORLD = 1; SHORT_PAIR_SHARE = 1; EF2_QLO = EF2_QROWS = 0; EF2_ZS = nullptr; EF2_SPLIT = false;
   } else {
-    if (EF2_Z16) { pairAt = z16Kept ? (void*)z16Kept : PARK_HOST; pairBytes = (size_t)T * T * C * 2; pairOnHost = !z16Kept; }
-    else { pairAt = z; pairBytes = (size_t)T * T * C * 4; }
+    if (!EF2_Z16) { pairAt = z; pairBytes = (size_t)T * T * C * 4; }
     snapshot();
     for (int k = 0; k < NSAMP; ++k) {
       if (k) restore(k);
       if (EF2_Z16) releaseScratch();              // (the head reads the parked bf16 pair itself: zTrunk null)
-      scored(k, confidenceHead(T, A, EF2_Z16 ? nullptr : z, sInputs, Si, xd, false, true, z16Kept, !warm && opts.scores));   // (z is read by nothing after)
+      scored(k, confidenceHead(T, A, EF2_Z16 ? nullptr : z, sInputs, Si, xd, false, true, z16Kept, !warm && opts.scores,
+                               keepPair && EF2_Z16));   // (z is read by nothing after)
     }
   }
   if (NSAMP > 1) {
