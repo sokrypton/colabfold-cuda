@@ -65,7 +65,7 @@ __global__ void addK(T* x, const T* update, const unsigned char* keep, size_t n,
   auto m = *reinterpret_cast<const Four<unsigned char>*>(keep + k);
 #pragma unroll
   for (int j = 0; j < 4; ++j) if (m.v[j]) {
-    // Match XLA's separate multiply and add in --exact. Keep the fused
+    // Match XLA's separate multiply and add in --f32. Keep the fused
     // accumulation on the fast path. Half rounds the scaled update too.
     if constexpr (std::is_same_v<T, half>) {
       a.v[j] = __hadd(a.v[j], __hmul_rn(u.v[j], half(scale)));
