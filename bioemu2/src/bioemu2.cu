@@ -4,7 +4,7 @@
 // on the same input (bioemu2/oracle_input.py converts its dump).
 //
 //   cf-bioemu2 <input dir> --weights=<dir with bioemu2*.bin.zst> [--oracle=<dir>] [--out=fold.pdb]
-//       [--samples=5] [--steps=200] [--seed=N] [--exact] [--serve=<dir>] [--sampler=edm|edm_gd|edm_fk|edm_fkc] [--potentials=<yaml>]
+//       [--samples=5] [--steps=200] [--seed=N] [--serve=<dir>] [--sampler=edm|edm_gd|edm_fk|edm_fkc] [--potentials=<yaml>]
 // <input dir> is the native featuriser's (cpp/featurise bioemu2-featurise); its mode (structure, equilibrium, propagation) is the input's.
 // --sampler=edm_gd / edm_fk: BioEmu2's steered samplers (cpp/bioemu2/src/steer.h, held to LocalFold's shared/bioemu2/sampler.js to the bit on a
 // toy denoiser), every sample a particle through this denoiser, the potentials on the host; --sampler=edm_fkc the
@@ -523,16 +523,15 @@ static bool optsValid(Opts& o) {
 static int foldMain(int argc, char** argv) {
   if (argc < 2 || !strncmp(argv[1], "--", 2)) {
     fprintf(stderr, "usage: cf-bioemu2 <input dir> --weights=<dir> [--oracle=<dir>] [--out=fold.pdb] [--samples=5]"
-                    " [--steps=200] [--seed=N] [--step-scale=S] [--exact] [--serve=<dir>]\n");
+                    " [--steps=200] [--seed=N] [--step-scale=S] [--serve=<dir>]\n");
     return 1;
   }
   Opts o; o.dir = argv[1];
   std::string weights, serveDir;
   bool fast = false, waitInput = false, waitForever = false;
-  // the fast path is the default; --exact is the float32 path the oracles hold to 1e-6 (--fast is still accepted)
-  { bool ex = false, fa = false;
-    for (int i = 2; i < argc; ++i) { ex |= !strcmp(argv[i], "--exact"); fa |= !strcmp(argv[i], "--fast"); }
-    if (ex && fa) { fprintf(stderr, "Error: --fast and --exact are the two precisions: give one\n"); return 1; }
+  // one precision path; --f32 is the float32 reference path the oracles hold to 1e-6, for the gates
+  { bool ex = false;   // (--f32: the float32 reference path; processSettings refuses --exact and drops --fast)
+    for (int i = 2; i < argc; ++i) ex |= !strcmp(argv[i], "--f32");
     fast = !ex; }
   for (int i = 2; i < argc; ++i) {
     std::string a = argv[i];
@@ -540,7 +539,7 @@ static int foldMain(int argc, char** argv) {
     else if (a == "--wait-input") waitInput = true;              // start up while the input is still being exported
     else if (a == "--wait-input=0") waitInput = waitForever = true;   // ...with no timeout (the standalone mode)
     else if (!a.compare(0, 9, "--oracle=")) o.oracle = a.substr(9);
-    else if (a == "--fast" || a == "--exact") {}   // (above)
+    else if (a == "--f32") {}   // (above)
     else if (!a.compare(0, 8, "--serve=")) serveDir = a.substr(8);
     else if (!flagInto(a, o)) { fprintf(stderr, "Error: unknown flag %s (--help lists every flag)\n", argv[i]); return 1; }
   }
@@ -562,14 +561,7 @@ static int foldMain(int argc, char** argv) {
       Opts j = o; j.dir = input; j.out = "fold.pdb"; j.oracle.clear();
       for (auto& f : flags) {
         if (flagInto(f, j)) continue;
-        if (f == "--fast" || f == "--exact") {
-          if ((f == "--exact") == fast) {
-            fprintf(stderr, "%s: this server folds on the %s path - start one with%s --exact for this fold\n", f.c_str(),
-                    fast ? "fast" : "float32 (--exact)", fast ? "" : "out");
-            return 1;
-          }
-          continue;
-        }
+        if (int p = jobPrecisionFlag(f, !fast)) { if (p < 0) return 1; continue; }   // (--f32 as the server's; common.cuh)
         fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --seed, --steps, "
                         "--samples, --step-scale, --passes, --sampler, --potentials); the rest are the server's, given when "
                         "it starts\n", f.c_str());
@@ -601,7 +593,7 @@ static int foldMain(int argc, char** argv) {
 
 int main(int argc, char** argv) {
   // (the process's own flags, out of argv: af3/src/common.cuh) - FP8 off unless --fp8: on an L4, 16 equilibrium
-  // samples of 5CAJ paired with --exact moved a median 0.268 A (max 1.136) with it and 0.014 A without, for 0.5 s of a
+  // samples of 5CAJ paired with --exact (now --f32) moved a median 0.268 A (max 1.136) with it and 0.014 A without, for 0.5 s of a
   // 47 s job (dev/bioemu2.md, issue #19)
   processSettings(argc, argv, false);
   if (argc < 2 || !strncmp(argv[1], "--", 2) || !strcmp(argv[1], "-h")) return lf::standalone::main("bioemu2", argc, argv, foldMain);

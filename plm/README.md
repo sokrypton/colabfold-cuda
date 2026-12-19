@@ -62,8 +62,8 @@ fold's `--save-plm-embeddings` is `cf-plm`'s output.
 
 On a card with FP8 (compute capability 8.9 and up: L4, RTX, Hopper, Blackwell) the default runs ESM-C's
 int8 weights as e4m3 when there is room for the copy, as the folds do - a further approximation, not measured
-against the float models; `--no-fp8` or `--exact` keeps the int8 path. On a card without FP8 (A100, T4) the three
-modes are identical on int8 weights, and `--exact` chooses float32 arithmetic only with a float `--weights`. ESM2
+against the float models; `--no-fp8` or `--f32` keeps the int8 path. On a card without FP8 (A100, T4) the three
+modes are identical on int8 weights, and `--f32` chooses float32 arithmetic only with a float `--weights`. ESM2
 has no FP8 form and runs the same in every mode.
 
 ## During folding
@@ -80,8 +80,8 @@ structure encoder; 1.4 GB), fetched into `~/.cache/localfold/af3am-esm3` or `--w
 float weights, download `lm/esm3.bin.zst` (2.2 GB) into a directory of its own and pass `--weights=DIR`. Both were
 written by [`dev/tools/export_esm3.py`](../dev/tools/export_esm3.py) from the original checkpoints.
 The default uses BF16 backbone projections with FP32 accumulation when supported and memory permits, otherwise FP32.
-Structure tokenization stays in FP32. For float32 reference results, use `--exact` with the float weights: against biohub's own model on five 1UTN cases
-the largest relative L2 is 1.8e-6 (`--exact`, float weights), 2.6e-3 (the default, float) and 1.1e-2 (the default, int8).
+Structure tokenization stays in FP32. For float32 reference results, use `--f32` with the float weights: against biohub's own model on five 1UTN cases
+the largest relative L2 is 1.8e-6 (`--f32`, float weights), 2.6e-3 (the default, float) and 1.1e-2 (the default, int8).
 
 ```sh
 ./cf-plm --model=esm3-small --sequence="$SEQ" --out=seq

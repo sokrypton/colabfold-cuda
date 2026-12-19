@@ -95,7 +95,7 @@ def check(args, mode, root, x):
     assert x['meta/passes'] >= passes, 'prepare at least four passes (--recycles=3)'
     common = [f'--weights={args.weights}']
     if mode == 'exact':
-        common.append('--exact')
+        common.append('--f32')
     env = dict(os.environ, AF2_TEST_DUMP='1')
 
     def run(out, flags, environ):

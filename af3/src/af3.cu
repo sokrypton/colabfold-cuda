@@ -1,9 +1,9 @@
 // AlphaFold 3 in CUDA - the driver.
 //
-//   af3 <data-dir> --weights=<dir> --family=<model> [--exact] [--out=fold.pdb] ...
+//   af3 <data-dir> --weights=<dir> --family=<model> [--out=fold.pdb] ...
 //
-// Reads <data-dir>/model.{idx,bin} (cpp/featurise/af3-featurise) and folds it: the fast path by default, --exact the
-// float32 one; a seam the input carries an oracle for is checked on the way.
+// Reads <data-dir>/model.{idx,bin} (cpp/featurise/af3-featurise) and folds it on its one precision path (--f32, the
+// float32 reference, for the gates and oracles); a seam the input carries an oracle for is checked on the way.
 #include "../../cpp/featurise/standalone_api.h"
 #include "../../cpp/featurise/run_defaults.h"
 #include <dirent.h>
@@ -67,7 +67,7 @@ static void pairOntoRank0(Trunk& t) {
 // room it waits in host memory from the expander to the confidence head (structural.cuh), read by nothing between.
 // What the structural stage needs beyond what is in use here - its pair, the refiner triangle's b, the diffusion's
 // conditioning at the least the levers allow - measured as the smallest --memory a fold completes in, with this check
-// off, OpenDDE-v2 (512 channels) on CASP17, 2026-12-08. With the structural pair in f32 (the --exact path): 9yw4 (836
+// off, OpenDDE-v2 (512 channels) on CASP17, 2026-12-08. With the structural pair in f32 (the --f32 path): 9yw4 (836
 // residues, 1,620 structural tokens) 17-18 GB, 11ag (1,036, 2,072) 23-24 - ~7.0 bytes a channel a structural pair over
 // an 8.1 GB base, 7.5 here. With it in bf16 (the fast path, structural.cuh): 9yw4 15-16, 11ag 18-19, 9oef (1,446,
 // 2,776) 28-29, which runs out in the refiner's triangle - ~5.2 bytes, 5.5 here. It was 10.7 with the trunk's pairs on
@@ -117,7 +117,7 @@ static bool applyRunDefaults(const std::string& family, bool setR, bool setS, bo
 }
 
 static int foldMain(int argc, char** argv) {
-  if (argc < 2) { fprintf(stderr, "usage: af3 <data-dir> --weights=<dir> --family=<model> [--exact] [--out=fold.pdb]\n"); return 1; }
+  if (argc < 2) { fprintf(stderr, "usage: af3 <data-dir> --weights=<dir> --family=<model> [--out=fold.pdb]\n"); return 1; }
   // the big-input paths when 18x the f32 pair does not fit the room (common.cuh, shortPair)
   SHORT_PAIR_TIMES = 18;
   // a fixed amount kept spare beside a whole form, not a fraction of the card (common.cuh, MEM_RESERVE)
@@ -149,13 +149,13 @@ static int foldMain(int argc, char** argv) {
   double memoryGB = 0;
   std::string serveDir;     // --serve=DIR: stay up, the weights resident, folding each job dropped in DIR
   std::string affinityChain; // --affinity=<chain>: boltz2's affinity head for that ligand, after a second pass (Boltz's)
-  // the fast path is the default; --exact is the float32 path the oracles hold to 1e-6 (--fast, which names the default, is still accepted)
-  { bool ex = false, fa = false;
-    for (int i = 2; i < argc; ++i) { ex |= !strcmp(argv[i], "--exact"); fa |= !strcmp(argv[i], "--fast"); }
-    if (ex && fa) { fprintf(stderr, "--fast and --exact are the two precisions: give one\n"); return 1; }
-    if (!ex) fast = DIFF_HALF = ATOM_HALF = CONF_HALF = F32_TF32 = true; }
+  // one precision path; --f32 is the float32 reference the oracles hold to 1e-6, for the gates (processSettings:
+  // --fast and --exact are retired)
+  { bool f32 = false;
+    for (int i = 2; i < argc; ++i) f32 |= !strcmp(argv[i], "--f32");
+    if (!f32) fast = DIFF_HALF = ATOM_HALF = CONF_HALF = F32_TF32 = true; }
   for (int i = 2; i < argc; ++i) {
-    if (!strcmp(argv[i], "--fast") || !strcmp(argv[i], "--exact")) {}   // (above)
+    if (!strcmp(argv[i], "--f32")) {}   // (above)
     else if (!strcmp(argv[i], "--stages")) STAGES = true;
     else if (!strcmp(argv[i], "--fold")) {}    // (accepted: every fold folds - the worker, the gates and the standalone pass it)
     else if (!strcmp(argv[i], "--profile")) profile = true;
@@ -1461,13 +1461,7 @@ static int foldMain(int argc, char** argv) {
         else if (f == "--chai-second-order") CHAI_SECOND_ORDER = true;
         else if (!f.compare(0, 11, "--affinity=")) affinityChain = f.substr(11);
         else if (f == "--fold") {}
-        else if (f == "--fast" || f == "--exact") {
-          if ((f == "--exact") == fast) {
-            fprintf(stderr, "%s: this server folds on the %s path - start one with%s --exact for this fold\n", f.c_str(),
-                    fast ? "fast" : "float32 (--exact)", fast ? "" : "out");
-            return 1;
-          }
-        }
+        else if (int p = jobPrecisionFlag(f, !fast)) { if (p < 0) return 1; }   // (--f32 as the server's; common.cuh)
         else {
           fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --samples, --steps, "
                           "--recycles, --seed(s), the sampler's, --frames, --defaults, --af3-defaults, --msa-draw, --recycle-tolerance, --save-*, "

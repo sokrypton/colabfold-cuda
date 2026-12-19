@@ -125,7 +125,6 @@ Advanced options:
 |---|---|
 | `--inputs-window=N` | the atom inputs' attention window, in atoms (default 128, biohub's reading); `0` attends densely |
 | `--update=exponential`, `--schedule=geometric`, `--no-churn` | alternative sampler discretisations (the defaults are Euler, Karras and churn); no default changes |
-| `--exact` | float32 throughout - the path held to the reference at ~1e-6; slower. The default is the fast path: f16/bf16 storage on the tensor cores |
 | `--no-fp8` | no FP8 form on a card that has them (compute capability 8.9 on: an L4, an RTX, a Blackwell): FP8 is an approximation, and without it the fold is the one an A100 makes. A card without FP8 takes it and changes nothing |
 | `--mem` | prints the device memory in use at each phase, and the largest scratch buffers |
 | `--profile` | prints the trunk's busiest kernels and the start-up's times (needs CUPTI) |
@@ -206,7 +205,7 @@ gate's four cases the int8 trunks fold within 0.011 Å CA RMSD and 0.41 pLDDT of
 
 ## Accuracy
 
-With `--exact`, every stage agrees with biohub's float32 forward to about 1e-6 (relative), and the confidence head
+With `--f32`, every stage agrees with biohub's float32 forward to about 1e-6 (relative), and the confidence head
 with Synthyra's. The default fast path moves the trunk by 8.2e-4 and pTM in the fourth decimal (6MRR 0.751067 against
 0.750974). On the int8 weights 6MRR folds at 0.70 Å median over eight seeds (0.88 mean). Against deposited structures (the gate's cases, seed 1, on an A100):
 

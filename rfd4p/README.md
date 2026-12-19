@@ -178,7 +178,6 @@ rest of upstream's batch invariants.
 
 | flag | |
 |---|---|
-| `--exact` | float32 throughout; the default is TF32 and f16 on the tensor cores |
 | `--no-fp8` | on a card with FP8 tensor instructions (compute capability 8.9 on), the fast path without them |
 | `--mem` | print the device memory in use at each phase, and the largest scratch buffers |
 
@@ -219,7 +218,7 @@ not a worse one. `--weights=<dir>` reads such a directory (`rfd4p.bin.zst`, the 
 ## Accuracy
 
 Against LocalFold's CPU (JavaScript) reference, stage by stage on the float32 checkpoint, the trunk's worst stage is 5.80e-07 with
-`--exact` and 1.09e-03 on the default path. A design is a chain - consecutive CA-CA around 3.8 Å - and keeps its
+`--f32` and 1.09e-03 on the default path. A design is a chain - consecutive CA-CA around 3.8 Å - and keeps its
 motif; inverse folding holds the input backbone to 0.0005 Å. The sampler is chaotic, so a design reproduces at the
 same seed on the same GPU and lands on another member of the distribution on another card.
 

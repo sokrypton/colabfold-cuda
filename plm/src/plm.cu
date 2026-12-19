@@ -131,9 +131,9 @@ struct EsmcReplay {
 
 static const char* USAGE =
   "cf-plm --model=esm2-3b|esmc-300m|esmc-600m|esmc-6b (--sequence=SEQ | --fasta=FILE) [--out=PREFIX]\n"
-  "       [--layer=K[,K...]] [--weights=DIR | --weights-dir=DIR] [--exact] [--no-fp8]\n"
+  "       [--layer=K[,K...]] [--weights=DIR | --weights-dir=DIR] [--no-fp8]\n"
   "cf-plm --model=esm3-small (--sequence=SEQ | --input=FILE.json) [--out=PREFIX]\n"
-  "       [--weights=DIR | --weights-dir=DIR] [--exact]\n"
+  "       [--weights=DIR | --weights-dir=DIR]\n"
   "  --layer     state after K blocks (0 for the embedding, -1 for the final normalized state by default)\n"
   "              Give --layer once. Indices must be distinct after resolving negative values.\n"
   "              One layer writes PREFIX_embeddings.npy. A list runs through the deepest requested layer\n"
@@ -146,7 +146,7 @@ static const char* USAGE =
 static int run(int argc, char** argv) {
   processSettings(argc, argv);
   bool graph = false;
-  bool exact = false, fast = false;
+  bool exact = false;   // --f32: the float32 reference path (processSettings refuses --exact and drops --fast)
   std::string model, input, sequence, fasta, bundle, home, out = "plm", layerArg;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
@@ -162,8 +162,7 @@ static int run(int argc, char** argv) {
     else if (!a.find("--weights-dir=")) home = a.substr(14);
     else if (!a.find("--out=")) out = a.substr(6);
     else if (a == "--graph") graph = true;
-    else if (a == "--exact") exact = true;
-    else if (a == "--fast") fast = true;
+    else if (a == "--f32") exact = true;
     else throw std::runtime_error("unknown option: " + a + "\n" + USAGE);
   }
   const bool esm2Model = model == "esm2-3b";
@@ -171,15 +170,14 @@ static int run(int argc, char** argv) {
   if (graph && (esm2Model || fasta.empty())) throw std::runtime_error("--graph requires ESM-C and --fasta");
   if (!home.empty() && !bundle.empty()) throw std::runtime_error("--weights= names the weights, --weights-dir= where they are fetched: give one");
   if (model == "esm3-small") {
-    if (!fasta.empty() || !layerArg.empty() || sequence.empty() == input.empty() || (fast && exact) || out.empty())
+    if (!fasta.empty() || !layerArg.empty() || sequence.empty() == input.empty() || out.empty())
       throw std::runtime_error(std::string("ESM3 requires one sequence or JSON input and exports the final layer only\n") + USAGE);
     // af3-any-model's int8 ESM3 (lm/esm3.int8.bin.zst), fetched; --weights= names another (the float lm/esm3.bin.zst)
     if (bundle.empty()) bundle = lf::fetch::blob(home.empty() ? lf::fetch::home() : home, "esm3");
     return esm3forward::embeddings(sequence, input, bundle, out, !exact);
   }
   if (!input.empty()) throw std::runtime_error("--input requires esm3-small");
-  if ((!esm2Model && !small && !medium && model != "esmc-6b") || sequence.empty() == fasta.empty() || out.empty() ||
-      (fast && exact))
+  if ((!esm2Model && !small && !medium && model != "esmc-6b") || sequence.empty() == fasta.empty() || out.empty())
     throw std::runtime_error(std::string("--model and one of --sequence or --fasta are required\n") + USAGE);
   if (!bundle.empty() && lf::isFloat32Export(bundle))
     throw std::runtime_error("--weights=" + bundle + " is a float32 export: cf-plm reads af3-any-model's checkpoint");

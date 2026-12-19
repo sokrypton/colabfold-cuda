@@ -9,7 +9,7 @@ The input is ef2-featurise's export, alignment included, given to the model as i
   - no random draw before the sampler: the recycle's pair starts at ZERO (biohub draws a truncated normal), the
     language model's per-pass dropout is off, every alignment row is kept and no column is masked - the native port
     under --oracle does the same (trunk.cuh foldingTrunk's `deterministic`, msa.cuh msaEncode's)
-so an export with at most msaMaxDepth (1024) rows is compared stage by stage: cf-ef2 <dir> --exact --oracle=<out>.
+so an export with at most msaMaxDepth (1024) rows is compared stage by stage: cf-ef2 <dir> --f32 --oracle=<out>.
 
 Seams (o/...): lm_hidden, lm_z, s_inputs, z_init_1, z_init_2, rel_pos, token_bonds, and per pass k
 loop<k>/lmenc (the LM encoder's refined pair), loop<k>/msa (the MSA encoder's pair), loop<k>/inject (their sum, into

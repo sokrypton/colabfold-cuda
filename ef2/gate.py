@@ -5,7 +5,7 @@
              signature (CA RMSD, mean pLDDT, pTM) is held to gate-baseline.json.
   oracles  - every ef2/data-*/ that carries an oracle-f32att/ (oracle.py --float32-attention:
              biohub's forward with its bf16 atom attention neutralised, Synthyra's confidence head),
-             run in float32 (--exact: an oracle check there holds the atom attention in float32 too) and in --fast:
+             run in float32 (--f32: an oracle check there holds the atom attention in float32 too) and in --fast:
              the last trunk pass, the first denoiser call and the per-atom pLDDT held to it - 1e-5 in float32 (they
              are 1e-7..1e-6), 5e-3 in --fast.
              The data directories are gitignored and built by hand (export_input.mjs + oracle.py).
@@ -141,7 +141,7 @@ def oracle_cases():
 
 def run_oracle(data, fast):
     cmd = [os.path.join(REPO, "cf-ef2"), data, f"--weights={os.path.join(HERE, 'weights')}",
-           f"--oracle={data}/oracle-f32att", f"--out={TMP}/oracle.pdb"] + ([] if fast else ["--exact"])
+           f"--oracle={data}/oracle-f32att", f"--out={TMP}/oracle.pdb"] + ([] if fast else ["--f32"])
     p = subprocess.run(cmd, capture_output=True, text=True)
     text = p.stdout + p.stderr
     got = {}

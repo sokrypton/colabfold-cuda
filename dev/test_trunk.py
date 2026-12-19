@@ -21,7 +21,7 @@ def main():
     if args.port != "af2":
         cli += ["--steps=2", "--seed=1"]
     single = "single_inputs" if args.port == "ef2" else "single_embeddings"
-    for flags in (["--exact"], ["--no-fp8"], []):
+    for flags in (["--f32"], ["--no-fp8"], []):
         with TemporaryDirectory() as tmp:
             work = Path(tmp)
             for name, flag in [("full", "--save-embeddings"), ("only", "--embeddings-only")]:

@@ -93,7 +93,7 @@ Monomer models 3–5 have no template embedder and refuse template inputs.
 
 `--use-dropout` enables ColabFold's `eval_dropout` for monomer models 1–5. It is off by default,
 including with `--defaults`. Models 1 and 2 can use zero to four templates. AlphaFold-Multimer
-rejects this option. Both the usual fast path and `--exact` support it.
+rejects this option. Both the usual fast path and `--f32` support it.
 
 For five samples per template-enabled model, supply the same query sequence, alignment and templates
 on each call. Here `query.a3m` starts with a FASTA header and the full query on the next line.
@@ -125,7 +125,7 @@ A server `--seed=N` then applies only to jobs requesting dropout. A job can over
 without changing the default for subsequent jobs.
 
 For numerical comparisons, use identical prepared features, weights and masks.
-`--exact` keeps the recycled state in float32. ColabFold 1.5.5 normally rounds it to float16
+`--f32` keeps the recycled state in float32. ColabFold 1.5.5 normally rounds it to float16
 between passes, and its default inference precision differs from the native fast path.
 See the [dropout tests](../dev/af2-dropout.md) for a reproducible mask comparison.
 
@@ -148,7 +148,6 @@ Advanced options:
 
 | flag | |
 |---|---|
-| `--exact` | float32 throughout - the path held to the reference at ~1e-6; slower. The default is the fast path: f16/bf16 storage on the tensor cores |
 | `--no-fp8` | no FP8 form on a card that has them (compute capability 8.9 on: an L4, an RTX, a Blackwell): FP8 is an approximation, and without it the fold is the one an A100 makes. A card without FP8 takes it and changes nothing |
 | `--mem` | prints the device memory in use at each phase, and the largest scratch buffers |
 | `--profile` | prints the GPU's busiest kernels (needs CUPTI, the CUDA toolkit's `extras/CUPTI/lib64`) |
@@ -207,7 +206,7 @@ downloads them without folding (it takes `--weights-dir` too).
 
 ## Accuracy
 
-With `--exact`, the atoms agree with the float32 JAX reference to 2e-5 or better (most cases ~1e-6). On the default
+With `--f32`, the atoms agree with the float32 JAX reference to 2e-5 or better (most cases ~1e-6). On the default
 fast path they are within 4e-4 to 5.5e-3, and pLDDT within 0.01. Against deposited structures, on the published
 weights (the gate's cases and baseline):
 

@@ -988,10 +988,9 @@ static int foldMain(int argc, char** argv) {
   if (argc < 2) { fprintf(stderr, "usage: af2 <input dir> --weights=<dir> [--oracle=<dir>] [--out=fold.pdb] [--recycles=N] [--use-dropout [--seed=N]]\n"); return 1; }
   DropoutOptions dropout;
   std::string weights, bundleDir, oracle, out = "fold.pdb", warmShape, serveDir; int recycles = -1; bool profile = false, waitInput = false, waitForever = false;
-  // the fast path is the default; --exact is the float32 path the oracles hold to 1e-6 (--fast, which names the default, is still accepted)
-  { bool ex = false, fa = false;
-    for (int i = 2; i < argc; ++i) { ex |= !strcmp(argv[i], "--exact"); fa |= !strcmp(argv[i], "--fast"); }
-    if (ex && fa) { fprintf(stderr, "--fast and --exact are the two precisions: give one\n"); return 1; }
+  // one precision path; --f32 is the float32 reference path the oracles hold to 1e-6, for the gates
+  { bool ex = false;   // (--f32: the float32 reference path; processSettings refuses --exact and drops --fast)
+    for (int i = 2; i < argc; ++i) ex |= !strcmp(argv[i], "--f32");
     FAST = !ex; }
   for (int i = 2; i < argc; ++i) {
     if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;   // af3-any-model's checkpoint, or a float32 export
@@ -1004,7 +1003,7 @@ static int foldMain(int argc, char** argv) {
     else if (!strcmp(argv[i], "--use-dropout")) dropout.enabled = true;
     else if (!strncmp(argv[i], "--seed=", 7)) { if (!dropout.setSeed(argv[i] + 7)) return 1; }
     else if (!strcmp(argv[i], "--profile")) profile = true;
-    else if (!strcmp(argv[i], "--fast") || !strcmp(argv[i], "--exact")) {}   // (above)
+    else if (!strcmp(argv[i], "--f32")) {}   // (above)
     else if (!strncmp(argv[i], "--tolerance=", 12)) TOLERANCE = atof(argv[i] + 12);
     else if (!strncmp(argv[i], "--frames=", 9)) FRAMES_DIR = argv[i] + 9;
     else if (!strcmp(argv[i], "--raw-confidences")) RAW_CONFIDENCES = true;
@@ -1091,13 +1090,7 @@ static int foldMain(int argc, char** argv) {
         else if (f == "--raw-confidences") RAW_CONFIDENCES = true;
         else if (f == "--relax") RELAX = true;
         else if (f == "--save-distogram") saveDistogram = true;
-        else if (f == "--fast" || f == "--exact") {
-          if ((f == "--exact") == FAST) {
-            fprintf(stderr, "%s: this server folds on the %s path - start one with%s --exact for this fold\n", f.c_str(),
-                    FAST ? "fast" : "float32 (--exact)", FAST ? "" : "out");
-            return 1;
-          }
-        }
+        else if (int p = jobPrecisionFlag(f, !FAST)) { if (p < 0) return 1; }   // (--f32 as the server's; common.cuh)
         else {
           fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --recycles, "
                           "--tolerance, --use-dropout, --seed, --frames, --raw-confidences, --relax, --save-distogram); the rest are the server's, given when it starts\n", f.c_str());

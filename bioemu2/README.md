@@ -57,7 +57,6 @@ Advanced options:
 
 | flag | |
 |---|---|
-| `--exact` | float32 throughout, slower. The default is the fast path (f16/bf16 on the tensor cores, float32 accumulation) |
 | `--fp8` | on a card with FP8 tensor instructions (compute capability 8.9 on), the trunk's FP8 forms. Off by default: about 1% of a job, and every sample is conditioned on the one trunk, so its error moves the whole ensemble - an L4's 5CAJ samples shifted a median 0.27 A (max 1.14) against float32 with it, 0.014 A without (issue #19). `--no-fp8` is the default and still accepted |
 | `--step-scale=S` | the sampler's step scale (default: the mode's) |
 | `--mem` | device memory in use at each phase, and the largest scratch buffers |

@@ -11,7 +11,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bundle", type=Path)
     parser.add_argument("--family", default="af3")
-    parser.add_argument("--exact", action="store_true")
+    parser.add_argument("--f32", action="store_true")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     with TemporaryDirectory() as tmp:
@@ -25,7 +25,7 @@ def main():
         subprocess.run([root / "cpp/featurise/af3-featurise", "features", "--no-weights", family, source],
                        cwd=work, check=True)
         base = [root / "cf-af3", "features", f"--weights={args.bundle.resolve()}",
-                family, *(["--exact"] if args.exact else []), "--no-fp8", "--recycles=1", "--steps=2", "--seed=1"]
+                family, *(["--f32"] if args.f32 else []), "--no-fp8", "--recycles=1", "--steps=2", "--seed=1"]
         for name, flag in [("full", "--save-embeddings"), ("only", "--embeddings-only")]:
             run = subprocess.run([*base, flag, f"--out={name}.pdb"], cwd=work, stdout=subprocess.PIPE, check=True)
             if name == "only":
@@ -45,7 +45,7 @@ def main():
             suffix = f"_{kind}_embeddings.npy"
             original, selected = work / ("only" + suffix), work / ("fp32" + suffix)
             assert original.stat().st_size == selected.stat().st_size
-            if args.exact:
+            if args.f32:
                 assert filecmp.cmp(original, selected, shallow=False)
             elif used_bf16 and kind == "pair":
                 assert not filecmp.cmp(original, selected, shallow=False), "pair stayed at BF16"

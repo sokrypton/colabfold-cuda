@@ -17,7 +17,7 @@
 //
 // The fast path (f16 activations into tensor-core GEMMs with f32 accumulation, the pair bf16 - "FAST" below; --fast is
 // accepted, as every port takes it) is the default: 3.2e-3 from the float32 reference on 5CAJ's contacts, where the reference's own bfloat16 is 5.3e-3 from it
-// (1B70). --exact runs every activation float32 - every stage within 2.6e-6 - the arm the oracle checks the port with.
+// (1B70). --f32 runs every activation float32 - every stage within 2.6e-6 - the arm the oracle checks the port with.
 #include "../../ef2/src/shim.cuh"   // (trunk.cuh's streamed z_init reads it; unused here)
 #include "../../ef2/src/msa.cuh"
 #include <chrono>
@@ -748,7 +748,6 @@ static const char* USAGE =
   "  --batch=N                variants a pass for --conservation and --jacobian (default: what fits, up to 16)\n"
   "\n"
   "PRECISION AND DIAGNOSTICS\n"
-  "  --exact                  every activation float32, ~4x slower (the default stores f16, the pair bf16)\n"
   "  --no-fp8                 on a card with FP8 tensor instructions (compute capability 8.9 on), the fast path without them\n"
   "  --mem                    device memory in use at each phase, and the largest scratch buffers\n"
   "  --stages                 each stage's time\n"
@@ -758,7 +757,7 @@ static const char* USAGE =
 
 int main(int argc, char** argv) {
   processSettings(argc, argv);     // (the process's own flags, out of argv: af3/src/common.cuh)
-  FAST = true;                    // (the f16 path is the port; --exact is the reference arm)
+  FAST = true;                    // (the f16 path is the port; --f32 is the reference arm)
   std::string weights, oracle, a3m, out, breaksArg; int maxDepth = 512; bool embeddings = false, contactsOnly = false;
   float cov = 0.7f, qid = 0.15f;
   bool conservation = false, jacobianAll = false, jacobianFull = false; std::string jacobian; int batchArg = 0;       // (the authors' notebook's defaults: coverage 70%, query identity 15%)
@@ -781,16 +780,13 @@ int main(int argc, char** argv) {
     else if (!strncmp(argv[i], "--jacobian=", 11)) jacobian = argv[i] + 11;
     else if (!strcmp(argv[i], "--jacobian-full")) jacobianFull = true;
     else if (!strncmp(argv[i], "--batch=", 8)) batchArg = atoi(argv[i] + 8);
-    else if (!strcmp(argv[i], "--exact")) FAST = false;   // (as every port names it)
-    else if (!strcmp(argv[i], "--fast")) {}               // (the default, accepted as every port accepts it)
+    else if (!strcmp(argv[i], "--f32")) FAST = false;   // (the float32 reference path, for --check; processSettings
+                                                        //  refuses --exact and drops --fast, as every port's)
     else if (!strcmp(argv[i], "--check")) checking = true;
     else { fprintf(stderr, "Error: unknown flag %s\n\n%s", argv[i], USAGE); return 1; }
   }
-  if (!FAST && std::find(argv + 1, argv + argc, std::string("--fast")) != argv + argc) {
-    fprintf(stderr, "--fast and --exact are the two precisions: give one\n"); return 1;
-  }
   if ((conservation || !jacobian.empty()) && (!FAST || contactsOnly || checking)) {
-    fprintf(stderr, "--conservation and --jacobian run the fast path's whole pass once (not --exact, --contacts-only, --check)\n");
+    fprintf(stderr, "--conservation and --jacobian run the default path's whole pass once (not --f32, --contacts-only, --check)\n");
     return 1;
   }
   for (char c : jacobian) if (msapToken(c) >= 20 || c != toupper(c) || !msapToken(c) && c != 'A') { fprintf(stderr, "--jacobian=%s: amino acids ARNDCEQGHILKMFPSTWYV\n", jacobian.c_str()); return 1; }

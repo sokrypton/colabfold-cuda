@@ -2051,7 +2051,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 // Whether a pairformer stack can hold its pair in bf16 (PAIR16): every update it would run has a bf16 form - the
 // 128-channel fused triangle (or, where that does not fit, the streaming one from FUSED_WIDE_MIN_TOKENS), the fused
 // grid attention and the fused transition - and nothing takes the big-input or parallel paths (the f32 pair's arm on
-// the fast path removed in 40aeaf6: --exact is the f32 path)
+// the fast path removed in 40aeaf6: --f32 is the float32 path)
 inline bool pairBf16Ok(int n, int C, const std::string& B0) {
   // the wider tracks (256, 384, 512): their streaming triangle, the unfused one, the 256-channel and unfused
   // transitions and the unfused grid attention all take a bf16 pair - their big-input forms too (the blocked

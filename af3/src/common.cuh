@@ -112,6 +112,26 @@ inline const ProcessSettings& proc() { return processSettingsHeld(); }
 // Every other port leaves --fp8 in argv, where its parser refuses it by name.
 // The weights flags' old spellings (--bundle=, --int8=, --fold-bundle=, --esmc-bundle=, --esm-bundle=) are rewritten to
 // --weights=, --esmc-weights= and --esm-weights= here too, so no port's parser lists them (cpp/featurise/weights_dir.h).
+// One precision path a port: --fast named it, and is dropped with a note; --exact, the float32 path, is retired as a
+// user's flag. The gates and oracles keep that path as --f32, which no --help lists: a reference to test against, not a
+// mode to fold in. Taken here for the command line, and by jobPrecisionFlag for a served job's.
+inline const char* EXACT_RETIRED =
+    "--exact is retired: every port folds on one precision path (16-bit storage, float32 accumulation). The float32 "
+    "reference path the gates and oracles compare against is --f32\n";
+inline void noteFastRetired() {
+  static bool said = false;
+  if (!said) fprintf(stderr, "--fast is retired (it named the default, the one precision path) and is ignored\n");
+  said = true;
+}
+// A served job's precision flag, against its server's path (f32: started with --f32): 0 not one, 1 taken (it changes
+// nothing), -1 refused (said why). A job cannot switch the path: the weights and every buffer are laid out for it.
+inline int jobPrecisionFlag(const std::string& f, bool f32) {
+  if (f == "--fast") { noteFastRetired(); return 1; }
+  if (f == "--exact") { fprintf(stderr, "%s", EXACT_RETIRED); return -1; }
+  if (f != "--f32") return 0;
+  if (!f32) { fprintf(stderr, "--f32: this server folds on the default path - start one with --f32 for this fold\n"); return -1; }
+  return 1;
+}
 inline void processSettings(int& argc, char** argv, bool fp8ByDefault = true) {
   lf::canonicalWeightsArgs(argc, argv);
   ProcessSettings& s = processSettingsHeld();
@@ -121,6 +141,8 @@ inline void processSettings(int& argc, char** argv, bool fp8ByDefault = true) {
     if (!strcmp(argv[i], "--no-fp8")) s.noFp8 = true;
     else if (!fp8ByDefault && !strcmp(argv[i], "--fp8")) s.noFp8 = false;
     else if (!strcmp(argv[i], "--mem")) s.mem = true;
+    else if (!strcmp(argv[i], "--fast")) noteFastRetired();
+    else if (!strcmp(argv[i], "--exact")) { fprintf(stderr, "%s", EXACT_RETIRED); lfExit(1); }
     else argv[kept++] = argv[i];
   }
   argc = kept;

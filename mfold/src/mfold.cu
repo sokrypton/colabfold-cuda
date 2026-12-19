@@ -48,7 +48,6 @@ static const char* USAGE =
     "  --weights=<dir>   the exported weights (default weights/mfold/ beside the binary)\n"
     "\n"
     "PRECISION AND DIAGNOSTICS\n"
-    "  --exact           float32 throughout, for the oracle arm (the default: tensor cores in the projections)\n"
     "  --mem             the device memory each stage holds\n"
     "\n"
     "The weights are not in the checkout. Export them once:\n"
@@ -297,8 +296,8 @@ int main(int argc, char** argv) {
     else if (!strncmp(argv[i], "--ids=", 6)) idsArg = argv[i] + 6;
     else if (!strncmp(argv[i], "--probe=", 8)) probe = argv[i] + 8;
     else if (!strncmp(argv[i], "--batch=", 8)) batch = argv[i] + 8;
-    else if (!strcmp(argv[i], "--exact")) FAST = false;
-    else if (!strcmp(argv[i], "--fast")) {}
+    else if (!strcmp(argv[i], "--f32")) FAST = false;   // (the float32 reference path, for the oracle arm; processSettings
+                                                        //  refuses --exact and drops --fast, as every port's)
     else { fprintf(stderr, "Error: unknown flag %s\n\n%s", argv[i], USAGE); return 1; }
   }
   if (!probe.empty()) {      // (--probe=<ids.txt>: an explicit prompt, lp1 and lp2 written out - the oracle arm)

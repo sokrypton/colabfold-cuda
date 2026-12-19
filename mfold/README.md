@@ -64,7 +64,6 @@ ring, is refused.
 | `--seed=<N>` | 0 | the realisations' seed |
 | `--top=<N>` | all | keep only the N highest-scoring pairs in `contacts.json` |
 | `--weights=<dir>` | `weights/mfold/` beside the binary | the exported weights |
-| `--exact` | off | float32 throughout; the default uses tensor cores in the projections |
 | `--probe=<file>` | | an explicit prompt (`ids …` and `pos …` lines): writes `<out>-lp1.npy` and `<out>-lp2.npy` |
 | `--ids=<a,b,c>` | | one causal pass over explicit tokens, the last row's top logits printed |
 

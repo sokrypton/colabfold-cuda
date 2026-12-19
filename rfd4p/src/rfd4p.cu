@@ -46,7 +46,7 @@ struct Opts {
   std::string refold;
   int seed = 0;      // a later design draws its own noise from seed + design
   int designs = 1;   // generate this many times, so a WARM one can be timed
-  bool fast = true;  // TF32 and f16 on the tensor cores (the default); --exact: float32 throughout
+  bool fast = true;  // TF32 and f16 on the tensor cores (the one path); --f32: float32 throughout, the reference
 };
 
 int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t);
@@ -898,10 +898,9 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
 int foldMain(int argc, char** argv) {
   Opts o;
   o.dir = argv[1];
-  // the fast path is the default; --exact is the float32 path the stage oracles hold to 1e-5 (--fast, which names the default, is still accepted)
-  { bool ex = false, fa = false;
-    for (int i = 2; i < argc; ++i) { ex |= !strcmp(argv[i], "--exact"); fa |= !strcmp(argv[i], "--fast"); }
-    if (ex && fa) { fprintf(stderr, "--fast and --exact are the two precisions: give one\n"); return 1; }
+  // one precision path; --f32 is the float32 reference path the stage oracles hold to 1e-5, for the gates
+  { bool ex = false;   // (--f32: the float32 reference path; processSettings refuses --exact and drops --fast)
+    for (int i = 2; i < argc; ++i) ex |= !strcmp(argv[i], "--f32");
     o.fast = !ex; }
   for (int i = 2; i < argc; ++i) {
     std::string f = argv[i];
@@ -916,7 +915,7 @@ int foldMain(int argc, char** argv) {
     else if (!f.compare(0, 7, "--seed=")) o.seed = atoi(f.c_str() + 7);
     else if (!f.compare(0, 6, "--out=")) o.out = value("out");
     else if (!f.compare(0, 10, "--designs=")) o.designs = atoi(f.c_str() + 10);
-    else if (f == "--fast" || f == "--exact") {}   // (above)
+    else if (f == "--f32") {}   // (above)
     else if (!f.compare(0, 14, "--dump-sample=")) o.dumpSample = f.substr(14);
     else if (!f.compare(0, 10, "--metrics=")) o.metrics = f.substr(10);
     else if (f == "--refold") o.refold = "af3";
@@ -1059,7 +1058,6 @@ int main(int argc, char** argv) {
       "  --config=<config.json>  the checkpoint's config.json (the one beside the weights by default)\n"
       "\n"
       "PRECISION AND DIAGNOSTICS\n"
-      "  --exact                 float32 throughout, slower; the default is TF32 and f16 on the tensor cores\n"
       "  --no-fp8                on a card with FP8 tensor instructions (compute capability 8.9 on), the fast path without them\n"
       "  --mem                   device memory in use at each phase, and the largest scratch buffers\n"
       "\n"

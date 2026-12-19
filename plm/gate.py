@@ -19,7 +19,7 @@ def main():
     seq = json.loads((ROOT / "fixtures/bioemu2/6mrr.json").read_text())["sequences"][0]["protein"]["sequence"]
     fold = MODELS[args.model]
     port = "cf-af3" if fold == "chai1" else "cf-ef2"
-    for flags in (["--exact"], ["--no-fp8"], []):
+    for flags in (["--f32"], ["--no-fp8"], []):
         with TemporaryDirectory() as tmp:
             work = Path(tmp)
             common = [f"--sequence={seq}", f"--weights-dir={args.weights_dir.resolve()}", *flags]

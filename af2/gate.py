@@ -275,7 +275,7 @@ def oracle_cases():
 def run_oracle(data, passes, weights, fast, per_pass=False):
     os.makedirs(TMP, exist_ok=True)
     cmd = [os.path.join(REPO, "cf-af2"), data, f"--weights={weights}", f"--oracle={data}/oracle",
-           f"--recycles={passes - 1}", f"--out={TMP}/oracle.pdb"] + ([] if fast else ["--exact"])
+           f"--recycles={passes - 1}", f"--out={TMP}/oracle.pdb"] + ([] if fast else ["--f32"])
     p = subprocess.run(cmd, capture_output=True, text=True)
     text = p.stdout + p.stderr
     if per_pass and not p.returncode:

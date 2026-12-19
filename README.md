@@ -150,8 +150,9 @@ binaries were last timed on 2026-11-30; the references in November 2026.
 
 ### Precision
 
-Every binary has the same two paths. The default stores in f16/bf16 on the tensor cores and accumulates in
-float32; `--exact` is float32 throughout, the path each port's gate holds to its float32 reference at about 1e-6. On a
+Every binary folds on one precision path: it stores in f16/bf16 on the tensor cores and accumulates in float32.
+(`--exact` and `--fast` are retired: `--exact` is refused, `--fast` ignored. Each port's gates check it against a
+float32 path, `--f32`, held to its float32 reference at about 1e-6; that is a test arm, not a mode to fold in.) On a
 card with FP8 tensor instructions (compute capability 8.9 and up: L4, RTX, Blackwell; not Hopper, where these forms
 measured slower) the default also takes FP8 forms of the largest matrix products, an approximation `--no-fp8` turns
 off; without them a fold is the one an A100 makes. What differs is the weights and that FP8 default:
@@ -161,7 +162,7 @@ off; without them a fold is the one an A100 makes. What differs is the weights a
 | `cf-af3` | int8, decoded on the device | yes |
 | `cf-af2` | int8 | yes |
 | `cf-ef2` | int8 trunk and ESM-C tower | yes |
-| `cf-plm` | int8 towers (`--exact` is float32 arithmetic only on float weights) | yes |
+| `cf-plm` | int8 towers | yes |
 | `cf-rfd4p` | int8; its fast path is TF32 and f16 | yes |
 | `cf-bioemu2` | int8 | no: `--fp8` asks (every sample shares one trunk, so its error moves the whole ensemble) |
 | `cf-msap` | float32, exported by you; its fast path keeps the pair in bf16 | yes |

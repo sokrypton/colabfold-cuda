@@ -24,7 +24,7 @@ def main():
         for invalid in (["--model=esmc-300m", "--sequence=ACD"], ["--model=esm2-3b", "--fasta=test.fa"]):
             result = subprocess.run([exe, "--graph", *invalid], cwd=work, capture_output=True)
             assert result.returncode and b"--graph requires" in result.stderr
-        for flags in ([], ["--no-fp8"], ["--exact"]):
+        for flags in ([], ["--no-fp8"], ["--f32"]):
             for layer in (0, 12, -1):
                 cmd = [*cli, *flags, f"--layer={layer}", "--fasta=test.fa"]
                 subprocess.run([*cmd, "--out=eager"], cwd=work, check=True)
