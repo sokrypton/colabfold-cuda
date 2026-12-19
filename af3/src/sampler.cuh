@@ -666,7 +666,7 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
                              const std::vector<float>& plddt, const std::vector<float>& pae,
                              const std::vector<float>& tmTerm, const std::vector<float>& contact,
                              double ptm, double iptm, double ranking, double meanPlddt,
-                             bool hasClash, double fractionDisordered) {
+                             bool hasClash, double fractionDisordered, double ptmRna = NAN) {
   std::string stem = pdbPath.size() > 4 && (pdbPath.substr(pdbPath.size() - 4) == ".pdb" ||
                                             pdbPath.substr(pdbPath.size() - 4) == ".cif")
     ? pdbPath.substr(0, pdbPath.size() - 4) : pdbPath;
@@ -788,6 +788,7 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
     fprintf(f, "],\n");
     if (std::isfinite(iptm)) fprintf(f, "  \"iptm\": %.2f,\n", iptm);
     fprintf(f, "  \"ptm\": %.2f,\n  \"ranking_score\": %.2f,\n", ptm, ranking);
+    if (std::isfinite(ptmRna)) fprintf(f, "  \"ptm_rna\": %.2f,\n", ptmRna);   // (Nucleo's: pTM over the RNA tokens)
     fprintf(f, "  \"fraction_disordered\": %.2f,\n  \"has_clash\": %.1f,\n  \"mean_plddt\": %.2f\n}\n",
             fractionDisordered, hasClash ? 1.0 : 0.0, meanPlddt);
   }

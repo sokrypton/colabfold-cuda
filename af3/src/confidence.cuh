@@ -461,8 +461,9 @@ inline void boltz2ReembedRows(float* base, float* single, const void* trunkRows,
   }
 }
 // tmTerm: AlphaFold 3's INTERFACE TM term (tmChainK) - what the chain-level scores are reduced from (writeConfidences);
-// ptm and iptm are reduced, in the head, from the global one
-struct ConfidenceOut { std::vector<float> plddt, pae, pde, tmTerm; double meanPlddt, ptm, iptm; };
+// ptm and iptm are reduced, in the head, from the global one. ptmRna: Nucleo's pTM over the RNA tokens (NaN: not this
+// model's, or no RNA)
+struct ConfidenceOut { std::vector<float> plddt, pae, pde, tmTerm; double meanPlddt, ptm, iptm, ptmRna = NAN; };
 
 // tmChainK's inputs for tokens of chain `chainOfToken` (any id; < 0 or masked: none): the dense chain index of every
 // token and, a chain pair, the bins' weights at d0 of the pair's tokens - the chain's own on the diagonal, the two
@@ -767,6 +768,30 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     co = chainTmTables(M.i("batch.asymId"), hostSeqMask(seqMask, n, seqBuf), n, dCentresBuf, NB, "conf.others", true);
     tmOthers = scratch<float>("conf.tmOthers", pairs);
   }
+  // Nucleo's ptm_rna (sample_confidence.py, calculate_ptm with the RNA tokens and d0 "rna"): the RNA tokens as one
+  // chain, the bins' weights at US-align's RNA d0 of their count
+  ChainTm cr; float* tmRna = nullptr; std::vector<char> rna;
+  if (M.flag("trunk.dialect.rnaPtm")) {
+    std::vector<float> seqBuf;
+    const float* seq = hostSeqMask(seqMask, n, seqBuf);
+    const int* isRna = M.i("batch.isRna");
+    rna.resize(n);
+    std::vector<int> of(n);
+    int count = 0;
+    for (int i = 0; i < n; ++i) { rna[i] = isRna[i] && seq[i] > 0; of[i] = rna[i] ? 0 : -1; count += rna[i]; }
+    if (count) {
+      const double dr = ptm::d0Rna(count);
+      std::vector<float> tab(NB);
+      for (int b = 0; b < NB; ++b) tab[b] = (float)(1 / (1 + (double)dCentresBuf[b] * dCentresBuf[b] / (dr * dr)));
+      cr.nc = 1;
+      cr.chainOf = scratch<int>("conf.rna.chainOf", n);
+      cr.tables = scratch<float>("conf.rna.tables", NB);
+      CK(cudaMemcpyAsync(cr.chainOf, of.data(), n * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+      CK(cudaMemcpyAsync(cr.tables, tab.data(), NB * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+      CK(cudaStreamSynchronize(STREAM));   // (of, tab are this block's)
+      tmRna = scratch<float>("conf.tmRna", pairs);
+    }
+  }
   if (chunked) {
     // the PDE: AF3 symmetrises AFTER the projection (expectation of l_ij + l_ji), protenix2 and boltz2 before it
     // (LN(z + z^T) W). Chunked, AF3's form is taken through linearity, W LN(z_ij) + W LN(z_ji) = W (LN(z_ij) +
@@ -804,6 +829,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
       expectationK<<<blocks(cnt), 256, 0, STREAM>>>(logits, pae + r0, pairMask + r0, cnt, NB, dCentres, 0, 1.f, tmTerm + r0, dPerBin);
       tmChainK<<<blocks(cnt), 256, 0, STREAM>>>(logits, tmChain + r0, cnt, r0, n, NB, ct.chainOf, ct.nc, ct.tables);
       if (tmOthers) tmChainK<<<blocks(cnt), 256, 0, STREAM>>>(logits, tmOthers + r0, cnt, r0, n, NB, co.chainOf, co.nc, co.tables);
+      if (tmRna) tmChainK<<<blocks(cnt), 256, 0, STREAM>>>(logits, tmRna + r0, cnt, r0, n, NB, cr.chainOf, cr.nc, cr.tables);
     }
   } else {
     const float* src = pair;
@@ -819,6 +845,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     expectationK<<<blocks(pairs), 256, 0, STREAM>>>(logits, pae, pairMask, pairs, NB, dCentres, 0, 1.f, tmTerm, dPerBin);
     tmChainK<<<blocks(pairs), 256, 0, STREAM>>>(logits, tmChain, pairs, 0, n, NB, ct.chainOf, ct.nc, ct.tables);
     if (tmOthers) tmChainK<<<blocks(pairs), 256, 0, STREAM>>>(logits, tmOthers, pairs, 0, n, NB, co.chainOf, co.nc, co.tables);
+    if (tmRna) tmChainK<<<blocks(pairs), 256, 0, STREAM>>>(logits, tmRna, pairs, 0, n, NB, cr.chainOf, cr.nc, cr.tables);
   }
   // pTM and ipTM off the PAE logits: per pair the expected TM term, then the best anchor's
   // mean over the pairs it selects (ipTM: other chains only). shared/heads/tm-score.js.
@@ -834,6 +861,18 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   finishConfidencePlddt(out, n, dense);
   confidenceTm(out, tmHost, std::move(chainHost), seqMask, n);
   if (tmOthers) { ConfidenceOut own; confidenceTm(own, download(tmOthers, pairs), {}, seqMask, n); out.iptm = own.iptm; }
+  if (tmRna) {     // the best RNA anchor's mean over the RNA tokens (0 where no RNA token has a frame, as Nucleo's)
+    const std::vector<float> term = download(tmRna, pairs);
+    const std::vector<char> frame = tokenFrameMask(n);
+    out.ptmRna = 0;
+    bool any = false;
+    for (int i = 0; i < n; ++i) {
+      if (!rna[i] || !frame[i]) continue;
+      double tot = 0; int cnt = 0;
+      for (int j = 0; j < n; ++j) if (rna[j]) { tot += term[(size_t)i * n + j]; ++cnt; }
+      out.ptmRna = any ? std::max(out.ptmRna, tot / cnt) : tot / cnt; any = true;
+    }
+  }
   return out;
 }
 
