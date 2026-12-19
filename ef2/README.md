@@ -108,6 +108,7 @@ never fetched from the network behind it. Folds are the same either way.
 | `--out=<path>` | `fold.pdb` | the structure; the other outputs are named after it |
 | `--save-embeddings`, `--embeddings-only` | | save the [embeddings](#output) with the fold or stop after the trunk (one GPU, without frames, server or oracle) |
 | `--seed=N` | a `--job`'s first `modelSeeds`, else 0 | the sampler's noise |
+| `--samples=N` | 1 | N diffusion samples (1 to 64) from the one trunk (biohub's `num_diffusion_samples`). Sample k is the sampler from `seed + (k << 32)`, so sample 0 is the one-sample fold, byte for byte. Each is scored by the whole confidence head and written as `<out>_sample<k>` with its two JSONs; `--out` is the best by pTM, or 0.8 ipTM + 0.2 pTM for a complex. Every storage of the trunk pair works (on the card, parked in host memory, row-split): it is copied to host memory once and put back before each sample's head, which costs one copy of the pair in host RAM. Not with `--frames`, `--oracle` or `--embeddings-only` |
 | `--steps=N` | 200 | scheduled sampler steps, of which the levels above sigma 256 are dropped: 200 runs 134 - what biohub's own `ESMFold2Processor.fold` runs. The checkpoint's `inference_num_steps` (14, 10 run; 68 in 2.1) is only its `model.forward` default, and tears per-atom tokens apart; `--steps=64` (44 run) is the cheaper floor for those |
 | `--passes=N` | the checkpoint's (its recycles + 1, else 4) | trunk passes |
 | `--defaults` | | biohub's own `ESMFold2Processor.fold` settings where unset: 21 passes (its `num_loops` 20). Its 200 steps, its language-model dropout of 0.3 (over the checkpoints' 0.25, a fresh mask each pass) and its MSA handling (a fresh 1,024-row draw every pass, one 10% column mask for the fold) are already the defaults. On the CASP17 12er (5 seeds) 21 passes did not help, mean lDDT 0.82 against 0.84 at 4 - measured before the per-pass draw and the 0.3 |
@@ -116,7 +117,7 @@ never fetched from the network behind it. Folds are the same either way.
 | `--save-plm-embeddings` | | save [per-residue ESM-C states](../plm/README.md#during-folding) for a single local job |
 | `--gpus=N\|all` | 1 | the trunk across several GPUs, one process a GPU - not with `--batch` or `--frames` |
 | `--weights-dir=<dir>` | `~/.cache/localfold` | where the weights are kept, and downloaded to when absent |
-| `--batch=<file>`, `--serve=<dir>`, `--server=<dir>` | | many folds on one warm process ([Many folds](../README.md#many-folds)). A line or a served job may set its own `--seed`, `--steps`, `--passes`, `--defaults`, `--msa-draw`, sampler flags, `--inputs-window`, `--frames` and the inference options below. Each output is byte-identical to folding that line alone |
+| `--batch=<file>`, `--serve=<dir>`, `--server=<dir>` | | many folds on one warm process ([Many folds](../README.md#many-folds)). A line or a served job may set its own `--seed`, `--samples`, `--steps`, `--passes`, `--defaults`, `--msa-draw`, sampler flags, `--inputs-window`, `--frames` and the inference options below. Each output is byte-identical to folding that line alone |
 
 Advanced options:
 
@@ -157,6 +158,7 @@ For `--out=fold.pdb`:
 | `fold.pdb` | the structure with per-atom pLDDT in the B-factor field |
 | `fold_confidences.json` | per-token pLDDT (0–100), the PAE matrix, contact probabilities and token chain/residue ids in AlphaFold 3's layout |
 | `fold_summary_confidences.json` | pTM, ipTM (complexes), mean pLDDT |
+| `fold_sample<k>.pdb` + its two JSONs | with `--samples=N`, each sample; `fold.pdb` is the best of them |
 | `fold_single_inputs.npy`, `fold_pair_embeddings.npy` | input embedder single (T, Si) and final trunk pair (T, T, C) in FP32 |
 
 ### Optional NumPy arrays
