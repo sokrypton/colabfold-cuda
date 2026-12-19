@@ -899,7 +899,7 @@ int foldMain(int argc, char** argv) {
   Opts o;
   o.dir = argv[1];
   // one precision path; --f32 is the float32 reference path the stage oracles hold to 1e-5, for the gates
-  { bool ex = false;   // (--f32: the float32 reference path; processSettings refuses --exact and drops --fast)
+  { bool ex = false;   // (--f32: the float32 reference path; processSettings turns --exact into it and drops --fast)
     for (int i = 2; i < argc; ++i) ex |= !strcmp(argv[i], "--f32");
     o.fast = !ex; }
   for (int i = 2; i < argc; ++i) {

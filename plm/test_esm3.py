@@ -111,9 +111,6 @@ def check(bundle, refs, work, int8, require_bf16):
     for flags in ([root, cli[-1]], [cli[-1], "--fasta=x.fa"], [cli[-1], "--layer=1"]):
         result = subprocess.run([*args, *flags], cwd=work, capture_output=True)
         assert result.returncode == 1 and b"cf-plm:" in result.stderr
-    # --exact is retired (af3/src/common.cuh processSettings): refused by name, before anything runs
-    result = subprocess.run([*args, cli[-1], "--exact"], cwd=work, capture_output=True)
-    assert result.returncode == 1 and b"--exact is retired" in result.stderr
     if int8:
         # the cache as cf-plm's fetch leaves it (fetch.h: the int8 blob and its .source), so nothing is downloaded
         (cache / blob.name).symlink_to(blob.resolve())

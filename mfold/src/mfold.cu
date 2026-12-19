@@ -297,7 +297,7 @@ int main(int argc, char** argv) {
     else if (!strncmp(argv[i], "--probe=", 8)) probe = argv[i] + 8;
     else if (!strncmp(argv[i], "--batch=", 8)) batch = argv[i] + 8;
     else if (!strcmp(argv[i], "--f32")) FAST = false;   // (the float32 reference path, for the oracle arm; processSettings
-                                                        //  refuses --exact and drops --fast, as every port's)
+                                                        //  turns --exact into --f32 and drops --fast)
     else { fprintf(stderr, "Error: unknown flag %s\n\n%s", argv[i], USAGE); return 1; }
   }
   if (!probe.empty()) {      // (--probe=<ids.txt>: an explicit prompt, lp1 and lp2 written out - the oracle arm)

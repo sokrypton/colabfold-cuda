@@ -146,7 +146,7 @@ static const char* USAGE =
 static int run(int argc, char** argv) {
   processSettings(argc, argv);
   bool graph = false;
-  bool exact = false;   // --f32: the float32 reference path (processSettings refuses --exact and drops --fast)
+  bool exact = false;   // --f32: the float32 reference path (processSettings turns --exact into it and drops --fast)
   std::string model, input, sequence, fasta, bundle, home, out = "plm", layerArg;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];

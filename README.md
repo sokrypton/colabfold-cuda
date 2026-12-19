@@ -151,8 +151,8 @@ binaries were last timed on 2026-11-30; the references in November 2026.
 ### Precision
 
 Every binary folds on one precision path: it stores in f16/bf16 on the tensor cores and accumulates in float32.
-(`--exact` and `--fast` are retired: `--exact` is refused, `--fast` ignored. Each port's gates check it against a
-float32 path, `--f32`, held to its float32 reference at about 1e-6; that is a test arm, not a mode to fold in.) On a
+(`--fast` is retired and ignored. Each port's gates check it against a
+float32 path, `--f32` (`--exact`, its old name, still works), held to its float32 reference at about 1e-6; that is a test arm, not a mode to fold in.) On a
 card with FP8 tensor instructions (compute capability 8.9 and up: L4, RTX, Blackwell; not Hopper, where these forms
 measured slower) the default also takes FP8 forms of the largest matrix products, an approximation `--no-fp8` turns
 off; without them a fold is the one an A100 makes. What differs is the weights and that FP8 default:

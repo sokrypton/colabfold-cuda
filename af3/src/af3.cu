@@ -150,7 +150,7 @@ static int foldMain(int argc, char** argv) {
   std::string serveDir;     // --serve=DIR: stay up, the weights resident, folding each job dropped in DIR
   std::string affinityChain; // --affinity=<chain>: boltz2's affinity head for that ligand, after a second pass (Boltz's)
   // one precision path; --f32 is the float32 reference the oracles hold to 1e-6, for the gates (processSettings:
-  // --fast and --exact are retired)
+  // --fast is retired; --exact is --f32's old name)
   { bool f32 = false;
     for (int i = 2; i < argc; ++i) f32 |= !strcmp(argv[i], "--f32");
     if (!f32) fast = DIFF_HALF = ATOM_HALF = CONF_HALF = F32_TF32 = true; }

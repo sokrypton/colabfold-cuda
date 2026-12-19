@@ -530,7 +530,7 @@ static int foldMain(int argc, char** argv) {
   std::string weights, serveDir;
   bool fast = false, waitInput = false, waitForever = false;
   // one precision path; --f32 is the float32 reference path the oracles hold to 1e-6, for the gates
-  { bool ex = false;   // (--f32: the float32 reference path; processSettings refuses --exact and drops --fast)
+  { bool ex = false;   // (--f32: the float32 reference path; processSettings turns --exact into it and drops --fast)
     for (int i = 2; i < argc; ++i) ex |= !strcmp(argv[i], "--f32");
     fast = !ex; }
   for (int i = 2; i < argc; ++i) {

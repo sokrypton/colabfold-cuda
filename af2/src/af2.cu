@@ -989,7 +989,7 @@ static int foldMain(int argc, char** argv) {
   DropoutOptions dropout;
   std::string weights, bundleDir, oracle, out = "fold.pdb", warmShape, serveDir; int recycles = -1; bool profile = false, waitInput = false, waitForever = false;
   // one precision path; --f32 is the float32 reference path the oracles hold to 1e-6, for the gates
-  { bool ex = false;   // (--f32: the float32 reference path; processSettings refuses --exact and drops --fast)
+  { bool ex = false;   // (--f32: the float32 reference path; processSettings turns --exact into it and drops --fast)
     for (int i = 2; i < argc; ++i) ex |= !strcmp(argv[i], "--f32");
     FAST = !ex; }
   for (int i = 2; i < argc; ++i) {

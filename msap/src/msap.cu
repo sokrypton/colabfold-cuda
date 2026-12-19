@@ -781,7 +781,7 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--jacobian-full")) jacobianFull = true;
     else if (!strncmp(argv[i], "--batch=", 8)) batchArg = atoi(argv[i] + 8);
     else if (!strcmp(argv[i], "--f32")) FAST = false;   // (the float32 reference path, for --check; processSettings
-                                                        //  refuses --exact and drops --fast, as every port's)
+                                                        //  turns --exact into --f32 and drops --fast)
     else if (!strcmp(argv[i], "--check")) checking = true;
     else { fprintf(stderr, "Error: unknown flag %s\n\n%s", argv[i], USAGE); return 1; }
   }
