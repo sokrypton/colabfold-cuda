@@ -13,6 +13,9 @@
              its own cold fold: what a fresh process cannot see (state one job leaves the next).
   batch    - the fold cases again as one --batch, with a line that cannot be read among them: each held to its
              own cold fold, the broken line reported by its number and skipped, the batch exiting 1 (served.py).
+  samples  - --samples=N on a chain and a complex: sample 0 byte for byte the one-sample fold (PDB and both JSONs),
+             --out the best sample, sample 1 the same at N = 2 and 3; then N = 3 on a resident server and in a
+             --batch, each held to its cold N = 3 fold (served.py).
 
     python3 ef2/gate.py                 # both arms against the baseline
     python3 ef2/gate.py --write         # re-record the fold baseline
@@ -181,6 +184,57 @@ def served_arm():
     return len(problems)
 
 
+SAMPLES_CASES = ("6mrr", "1brs-complex")
+
+
+def samples_arm():
+    """--samples=N against the one-sample fold: what a sample must keep whatever N is, and whatever process folds it."""
+    sys.path.insert(0, os.path.dirname(HERE))
+    from served import batch_arm as batch, served, split, weights
+    os.makedirs(TMP, exist_ok=True)
+    problems = []
+    side = lambda pdb: [pdb, pdb[:-4] + "_confidences.json", pdb[:-4] + "_summary_confidences.json"]
+    same = lambda a, b: all(os.path.exists(x) and os.path.exists(y) and open(x, "rb").read() == open(y, "rb").read()
+                            for x, y in zip(side(a), side(b)))
+    sample = lambda pdb, k: pdb[:-4] + f"_sample{k}.pdb"
+    cases = [c for c in fold_cases() if c[0] in SAMPLES_CASES]
+    cold3 = {}
+    for name, inputs, _ in cases:
+        outs = {}
+        for n in (1, 2, 3):
+            pdb = os.path.join(TMP, f"{name}-samples{n}.pdb")
+            p = subprocess.run([os.path.join(REPO, "cf-ef2"), f"--out={pdb}", *inputs, f"--samples={n}"],
+                               capture_output=True, text=True)
+            outs[n] = (pdb, p.stdout + p.stderr, p.returncode)
+        bad = [f"--samples={n} exit {c}: {t.strip()[-200:]}" for n, (_, t, c) in outs.items() if c]
+        if not bad:
+            one, three, two = outs[1][0], outs[3][0], outs[2][0]
+            best = re.search(r"best: sample (\d+)", outs[3][1])
+            for what, ok in (("sample 0 is the one-sample fold", same(one, sample(three, 0))),
+                             ("--out is the best sample", bool(best) and same(three, sample(three, int(best.group(1))))),
+                             ("sample 1 the same at N = 2 and 3", same(sample(two, 1), sample(three, 1))),
+                             ("the samples differ", not same(sample(three, 0), sample(three, 1)))):
+                if not ok: bad.append(what)
+            cold3[name] = three
+        print(f"{name + ' samples':24s} " + ("ok" if not bad else "FAILED: " + "; ".join(bad)), flush=True)
+        problems += [f"{name}: {b}" for b in bad]
+    if cold3:
+        trunk, tower = weights("ef2-fast-600m")
+        server = [os.path.join(REPO, "cf-ef2"), "-", f"--weights={trunk}", f"--esmc-weights={tower}", "--warm=96,800"]
+        jobs = []
+        for name, inputs, _ in cases:
+            if name not in cold3: continue
+            featurise, fold = split(inputs)
+            jobs.append((name + "-samples3", [os.path.join(REPO, "cpp", "featurise", "ef2-featurise"), "{dir}",
+                                              f"--weights={trunk}", *featurise], [*fold, "--samples=3"], cold3[name]))
+        print("--samples=3 served on one ef2-fast-600m server:", flush=True)
+        problems += served("ef2", server, jobs, TMP)
+        problems += ["batch"] * batch("ef2", [(n + "-samples3", [*i, "--samples=3"], cold3[n])
+                                              for n, i, _ in cases if n in cold3], TMP)
+    print(f"{'samples':24s} " + ("ok" if not problems else f"{len(problems)} problem(s)"), flush=True)
+    return len(problems)
+
+
 def main():
     write = "--write" in sys.argv
     only = next((a.split("=", 1)[1].split(",") for a in sys.argv if a.startswith("--only=")), None)
@@ -229,6 +283,8 @@ def main():
         failed += served_arm()
     if not only or "batch" in only:
         failed += batch_arm()
+    if not only or "samples" in only:
+        failed += samples_arm()
     if write:
         json.dump(base, open(BASELINE, "w"), indent=1, sort_keys=True)
         print(f"wrote {BASELINE}")
