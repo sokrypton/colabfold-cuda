@@ -480,8 +480,11 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   float positionScale = (float)M.meta("meta/position_scale");
   int L = t.L; size_t pairs = (size_t)L * L;
   t.msa = dalloc((size_t)(t.N + t.T) * L * 256); t.extra = dalloc((size_t)t.E * L * 64);
-  // (the pair in bf16 where every update takes it - evoformer.cuh, AF2_P16; not under an oracle, which reads it f32)
-  AF2_P16 = oracle.empty() && af2Pair16Ok(L);
+  // (the pair in bf16 where every update takes it - evoformer.cuh, AF2_P16; under an oracle too: its checks read a
+  // float32 copy, pair32 below, so the default path they hold is the one a fold runs. AF2_TEST_PAIR32 takes the
+  // float32-pair route a card without the bf16 forms runs - a T4, a card short of room - for af2/gate.py's
+  // fast-pair32 arm)
+  AF2_P16 = af2Pair16Ok(L) && !getenv("AF2_TEST_PAIR32");
   t.pair = AF2_P16 ? reinterpret_cast<float*>(dallocT<__nv_bfloat16>(pairs * 128)) : dalloc(pairs * 128);
   t.pairMask = dalloc(pairs);
   // on a card short of room the recycled pair is the pair itself, re-embedded in place (embed): no second
@@ -534,6 +537,20 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   auto tf = std::chrono::steady_clock::now();
   // everything after the embedder: the same launches on the same buffers every pass, so from pass 1
   // on it is captured once as a CUDA graph and replayed (a pass is ~6000 launches)
+  // an oracle check's float32 view of the pair (AF2_P16: a converted copy) and of the main stack's MSA (MSA16)
+  auto pair32 = [&](const float* p) -> const float* {
+    if (!AF2_P16 || p != t.pair) return p;
+    float* f = scratch<float>("oracle.pair32", pairs * 128);
+    pairBf16ToF32K<<<blocks((pairs * 128 + 3) / 4), 256, 0, STREAM>>>(reinterpret_cast<const __nv_bfloat16*>(p), f, pairs * 128);
+    return f;
+  };
+  auto msa32 = [&](size_t n) -> const float* {
+    if (!MSA16) return t.msa;
+    float* f = scratch<float>("oracle.msa32", n);
+    if (MSA16_HALF) msa16ToF32K<<<blocks(n), 256, 0, STREAM>>>(reinterpret_cast<const half*>(t.msa16), f, n);
+    else pairBf16ToF32K<<<blocks((n + 3) / 4), 256, 0, STREAM>>>(reinterpret_cast<const __nv_bfloat16*>(t.msa16), f, n);
+    return f;
+  };
   auto rest = [&](bool check, int pass) {
     memReport("embedded");
     if (multimer) templateEmbedding(t.pair, t.pairMask, L, t.pairOnes);
@@ -548,13 +565,13 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     if (check) {
       printf("pass 0 against the reference:\n");
       checkOracle("embed msa", t.msa, (size_t)t.N * L * 256, "o/embed/msa");
-      checkOracle("embed pair", t.pair, pairs * 128, "o/embed/pair");
+      checkOracle("embed pair", pair32(t.pair), pairs * 128, "o/embed/pair");
     }
     for (int b = 0; b < extraBlocks; ++b) {
       evoformerBlock(t, true, b, extra.block(b));
-      if (check && b == 0) checkOracle("extra block 0 pair", t.pair, pairs * 128, "o/extra1/pair");
+      if (check && b == 0) checkOracle("extra block 0 pair", pair32(t.pair), pairs * 128, "o/extra1/pair");
     }
-    if (check) checkOracle("extra stack pair", t.pair, pairs * 128, "o/extra/pair");
+    if (check) checkOracle("extra stack pair", pair32(t.pair), pairs * 128, "o/extra/pair");
     memReport("extra stack");
     // the main stack's MSA in bf16 through its blocks (MSA16, evoformer.cuh)
     {
@@ -566,7 +583,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
 #else
       MSA16_HALF = !bf16Kernels();
 #endif
-      MSA16 = FAST && !check && (t.msaOnes || MSA16_HALF || (!AF2_TIGHT && fitsSmem(oln::SMEM))) &&
+      MSA16 = FAST && (t.msaOnes || MSA16_HALF || (!AF2_TIGHT && fitsSmem(oln::SMEM))) &&
               (MSA16_HALF || !flashRegStaged()) &&
               dimW(q, 2) * dimW(q, 3) == 256 && dimW(q, 3) == 32 && dimW(qc, 3) == 32;
       if (MSA16) {
@@ -579,8 +596,8 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     for (int b = 0; b < mainBlocks; ++b) {
       evoformerBlock(t, false, b, main.block(b));
       if (check && b == 0) {
-        checkOracle("evoformer block 0 msa", t.msa, (size_t)t.N * L * 256, "o/evo1/msa");
-        checkOracle("evoformer block 0 pair", t.pair, pairs * 128, "o/evo1/pair");
+        checkOracle("evoformer block 0 msa", msa32((size_t)t.N * L * 256), (size_t)t.N * L * 256, "o/evo1/msa");
+        checkOracle("evoformer block 0 pair", pair32(t.pair), pairs * 128, "o/evo1/pair");
       }
     }
     if (MSA16) {
@@ -595,7 +612,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     linearB(t.msa, "evoformer/single_activations", -1, single, L, 256, 384);
     if (check) {
       checkOracle("evoformer msa first row", t.msa, (size_t)L * 256, "o/full/msa_first_row");
-      checkOracle("evoformer pair", t.pair, pairs * 128, "o/full/pair");
+      checkOracle("evoformer pair", pair32(t.pair), pairs * 128, "o/full/pair");
       checkOracle("single", single, (size_t)L * 384, "o/full/single");
     }
     // Recycled coordinates require the structure module on earlier passes.
@@ -620,7 +637,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       std::string o = "o/pass" + std::to_string(pass) + "/";
       if (!oracle.empty() && M.has(o + "final_atom_positions")) {
         printf("pass %d:\n", pass);
-        checkOracle("pair", t.pair, pairs * 128, o + "pair");
+        checkOracle("pair", pair32(t.pair), pairs * 128, o + "pair");
         checkOracle("atom37 positions", so.pos37, (size_t)L * 37 * 3, o + "final_atom_positions");
       }
     }
@@ -646,7 +663,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       checkOracle("pLDDT logits", plddtLogits, (size_t)L * 50, "o/full/plddt_logits");
       checkOracle("PAE logits", paeLogits, pairs * 64, "o/full/pae_logits");
       float* dh = scratch<float>("head.dgramHalf", pairs * 64); float* dg = scratch<float>("head.dgram", pairs * 64);
-      linearB(t.pair, "distogram_head/half_logits", -1, dh, pairs, 128, 64);
+      linearB(pairOut, "distogram_head/half_logits", -1, dh, pairs, 128, 64);
       symmetriseK<<<blocks(pairs * 64), 256, 0, STREAM>>>(dh, dg, L, 64);
       checkOracle("distogram logits", dg, pairs * 64, "o/full/distogram_logits");
     }

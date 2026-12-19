@@ -61,9 +61,21 @@ TOL_RMSD, TOL_RMSD_REL, TOL_PLDDT, TOL_PTM = 0.05, 0.01, 0.5, 0.01
 # (atoms, the Evoformer's pair after the stack, its pair after block 0), relRMS against the reference after one
 # pass. Block 0 is the seam a kernel change reaches before 47 more blocks can amplify it, so it is held to the same
 # bound on every input. Measured on an A100 (2026-11-16): float32 atoms 3e-7..2e-5, pair 2.6e-7..1.2e-5 (the
-# template torsions), block 0 2.5e-7..2.6e-6; --fast on the three determined inputs atoms 1.7e-3..2.4e-3, pair
-# 6.5e-4..1.4e-3, block 0 5.7e-4..1.1e-3.
-ORACLE_BOUND = {"f32": (1e-4, 1e-4, 1e-5), "fast": (2e-2, 5e-3, 2e-3)}
+# template torsions), block 0 2.5e-7..2.6e-6.
+# The default path is held twice, because --oracle runs the path a fold runs (bf16 pair, bf16 main-stack MSA):
+#   fast         as this card folds: on an Ampere or later card the pair is bf16 from the embedder to the end of the
+#                stacks. Its error is bf16 storage's, not a kernel's: ~25 pair updates to block 0, each one rounding
+#                (~1.1e-3), give ~5.5e-3. A100 (2026-12-19), the determined inputs (6MRR, 5CAJ, 6MRR on its crystal):
+#                atoms 8.6e-3..4.2e-2, pair 1.6e-2..1.8e-2, block 0 6.1e-3..6.7e-3. That is the reference's own
+#                bf16 noise: its use_bfloat16 run against its float32 run gives atoms 7.1e-3..1.9e-2, pair
+#                9.9e-3..1.0e-2, block 0 4.3e-3..1.2e-2 on the same inputs.
+#   fast-pair32  the float32-pair route (AF2_TEST_PAIR32) a card without the bf16 forms runs - a T4, a card short of
+#                room - and the seam a kernel change reaches first, so its block 0 keeps the strict bound: atoms
+#                7.6e-3..4.1e-2 (the bf16 MSA's, mostly on the template rows), pair 1.5e-3..4.7e-3, block 0
+#                9.1e-4..1.3e-3.
+# (Before, --oracle turned both bf16 forms off, and the one default arm saw atoms 1e-3..6e-3 - a path no fold ran.)
+# Bounds are ~1.5x the largest draw.
+ORACLE_BOUND = {"f32": (1e-4, 1e-4, 1e-5), "fast": (6e-2, 3e-2, 1e-2), "fast-pair32": (6e-2, 8e-3, 2e-3)}
 # 1BRS from its two sequences alone is UNDETERMINED (pLDDT 36, 17-19 A from the crystal), and the reference itself
 # is unstable there: one bf16 rounding of the pair before the Evoformer, everything else float32, GROWS to 2.8e-3
 # on its pair and 1.6e-2 on its atoms (the three determined inputs damp the same rounding to 3e-4..7e-4 and
@@ -72,8 +84,9 @@ ORACLE_BOUND = {"f32": (1e-4, 1e-4, 1e-5), "fast": (2e-2, 5e-3, 2e-3)}
 # draw from that noise, not a measure of the arithmetic: a same-precision change of cuBLAS tile for the triangle
 # contraction (c57ef1b) moved its pair 3.5e-3 -> 5.0e-3, and f16 accumulation (ffaaf69) moved it back to 4.2e-3
 # while its atoms went 1.4e-2 -> 2.2e-2. Its block-0 pair (8.6e-4) is held to the common bound above; its
-# whole-pass pair and atoms to twice the largest draw seen (dev/af2.md, "Gate").
-ORACLE_BOUND_CASE = {("data-1brs", "fast"): (5e-2, 1e-2, 2e-3)}
+# whole-pass pair and atoms to twice the largest draw seen (dev/af2.md, "Gate"): A100 (2026-12-19) fast 0.21 / 3.5e-2,
+# fast-pair32 7.4e-2 / 1.6e-2 (the reference's bf16 run: 8.0e-2 / 3.1e-2).
+ORACLE_BOUND_CASE = {("data-1brs", "fast"): (5e-1, 7e-2, 1e-2), ("data-1brs", "fast-pair32"): (1.5e-1, 3e-2, 2e-3)}
 MULTIMER = "model_1_multimer_v3"
 # --defaults is job mode's (cpp standalone.cpp expands it from run_defaults.h): the served arm folds its expansion, as
 # written here - ColabFold 1.6.3's for model 1 - so the two disagreeing is a served fold off its cold one
@@ -262,11 +275,12 @@ def oracle_cases():
     return out
 
 
-def run_oracle(data, passes, weights, fast, per_pass=False):
+def run_oracle(data, passes, weights, fast, per_pass=False, pair32=False):
     os.makedirs(TMP, exist_ok=True)
     cmd = [os.path.join(REPO, "cf-af2"), data, f"--weights={weights}", f"--oracle={data}/oracle",
            f"--recycles={passes - 1}", f"--out={TMP}/oracle.pdb"] + ([] if fast else ["--exact"])
-    p = subprocess.run(cmd, capture_output=True, text=True)
+    env = dict(os.environ, AF2_TEST_PAIR32="1") if pair32 else None
+    p = subprocess.run(cmd, capture_output=True, text=True, env=env)
     text = p.stdout + p.stderr
     if per_pass and not p.returncode:
         # oracle.py --passes exports a pair and coordinates at every pass, without block-0 taps.
@@ -332,17 +346,17 @@ def main():
             failed += 1
         for name, data, passes, per_pass in cases:
             weights = os.path.join(HERE, "weights-" + read_model(data))
-            for arm, fast in (("f32", False), ("fast", True)):
-                worst, error = run_oracle(data, passes, weights, fast, per_pass)
+            for arm, fast, pair32 in (("f32", False, False), ("fast", True, False), ("fast-pair32", True, True)):
+                worst, error = run_oracle(data, passes, weights, fast, per_pass, pair32)
                 if error:
                     print(f"{name + ' ' + arm:24s} FAILED: {error}"); failed += 1; continue
                 (atoms, pair, block0) = worst
                 atomBound, pairBound, block0Bound = ORACLE_BOUND_CASE.get((name, arm), ORACLE_BOUND[arm])
                 ok = atoms <= atomBound and pair <= pairBound and (per_pass or block0 <= block0Bound)
-                block = "block 0 n/a" if per_pass else f"block 0 {block0:.2e} (bound {block0Bound:.0e})"
+                block = "block 0 n/a" if per_pass else f"block 0 {block0:.2e} (bound {block0Bound:.1e})"
                 failed += not ok
-                print(f"{name + ' ' + arm:24s} atoms {atoms:.2e} (bound {atomBound:.0e})  pair {pair:.2e} (bound "
-                      f"{pairBound:.0e})  {block}  "
+                print(f"{name + ' ' + arm:24s} atoms {atoms:.2e} (bound {atomBound:.1e})  pair {pair:.2e} (bound "
+                      f"{pairBound:.1e})  {block}  "
                       f"{passes} pass{'es' if passes > 1 else ''}  {'ok' if ok else 'FAILED'}", flush=True)
     if not only or "refusals" in only:
         for name, flags, want in refusal_cases():
