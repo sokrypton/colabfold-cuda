@@ -26,10 +26,29 @@ inline const half* kMajor(const half* w, int K, int N) {
   if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& [k, p] : made) CK(cudaFreeAsync(p, STREAM)); made.clear(); }); hooked = true; }
   auto it = made.find(w);
   if (it != made.end()) return it->second;
+  // (a call can come inside the trunk's graph capture: a pass that is captured is not always the first to meet the weight
+  // - under a card short of room its blocks' sizes change pass to pass, and the path with them (9g2g, 536 tokens, boltz2
+  // under --memory=14: "operation not permitted when stream is capturing"). There the copy is made outside the graph:
+  // on a stream of its own, waited for, with the thread's capture mode relaxed for the allocation and the waits.
+  // The weight it reads was written before the capture began)
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  CK(cudaStreamIsCapturing(STREAM, &cap));
+  const bool capturing = cap != cudaStreamCaptureStatusNone;
+  static LF_TLS cudaStream_t side = nullptr;
+  cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+  if (capturing) {
+    CK(cudaThreadExchangeStreamCaptureMode(&mode));
+    if (!side) CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
+  }
   std::vector<half> h((size_t)K * N), t((size_t)K * N);
-  CK(cudaMemcpy(h.data(), w, h.size() * 2, cudaMemcpyDeviceToHost));
+  if (capturing) { CK(cudaMemcpyAsync(h.data(), w, h.size() * 2, cudaMemcpyDeviceToHost, side)); CK(cudaStreamSynchronize(side)); }
+  else CK(cudaMemcpy(h.data(), w, h.size() * 2, cudaMemcpyDeviceToHost));
   for (int k = 0; k < K; ++k) for (int n = 0; n < N; ++n) t[(size_t)n * K + k] = h[(size_t)k * N + n];
-  half* d; CK(cudaMalloc(&d, t.size() * 2)); CK(cudaMemcpy(d, t.data(), t.size() * 2, cudaMemcpyHostToDevice));
+  half* d; CK(cudaMalloc(&d, t.size() * 2));
+  if (capturing) {
+    CK(cudaMemcpyAsync(d, t.data(), t.size() * 2, cudaMemcpyHostToDevice, side)); CK(cudaStreamSynchronize(side));
+    CK(cudaThreadExchangeStreamCaptureMode(&mode));   // (the thread's own mode back)
+  } else CK(cudaMemcpy(d, t.data(), t.size() * 2, cudaMemcpyHostToDevice));
   made[w] = d;
   return d;
 }
