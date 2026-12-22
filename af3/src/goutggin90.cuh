@@ -2422,9 +2422,11 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
         p.mo8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_GIN.out, { (uint64_t)gin90::NQ * 2, (uint64_t)n, (uint64_t)n },
                            { (uint64_t)gin90::NQ * 2, (uint64_t)n * gin90::NQ * 2 }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
       // (#333: with the column's 4x4 PV8T flash certain to read it - the runR guard redoes the group if not - the bias is kept in
-      // the tile's own order, [h][key][query], coalesced; else the swap flips back to the stock [h][query][key])
+      // the tile's own order, [h][key][query], coalesced; else the swap flips back to the stock [h][query][key].
+      // Only when swapBias is false: with swapBias=true (Boltz-2) the stock flip already produces the coalesced tile order;
+      // also include s8New4/s8Q4 off-grid 4x4 PV8T lengths so their bias writes are coalesced too.)
       const int qt = (n + 63) / 64;
-      const bool biasT = want8t && fl90::biasTEnv() && ((n >= 769 && (qt == 13 || (n >= 961 && (qt % 4) != 1))) || fl90::flS8_400(n) || (fl90::flS8_4x4_600() && n >= 577 && n <= 640)) && fl90::v8onlySafe(p.vs);
+      const bool biasT = want8t && fl90::biasTEnv() && !FUSE_GIN.swapBias && ((n >= 769 && (qt == 13 || (n >= 961 && (qt % 4) != 1))) || fl90::s8New4(n) || fl90::s8Q4(n) || fl90::flS8_400(n) || (fl90::flS8_4x4_600() && n >= 577 && n <= 640)) && fl90::v8onlySafe(p.vs);
       p.tt = true;
       static const bool tto = !(getenv("AF3_GG_TTO") && !atoi(getenv("AF3_GG_TTO")));
       p.tto = tto;

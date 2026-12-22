@@ -710,9 +710,12 @@ template <> struct PVAcc<true> {
     for (int et = 0; et < 4; ++et) { m |= (o[2 * et + side] & 0x7c007c00u) + 0x04000400u; }
     return (m & 0x80008000u) != 0u;
   }
-  // a side's four output words (packOut's) and its '|1' sum, added (LF_FL_PVOVF)
+  // a side's four output words (packOut's) and its '|1' sum, abs-maxed with NaN propagation (LF_FL_PVOVF):
+  // avoids false-positive pv-redo when finite outputs + large l[side] exceed FP16 max in __hadd2
   FL90_DEVI uint32_t sideSum(const uint32_t* r, int side) const {
-    return asU32(__hadd2(__hadd2(__hadd2(asH2(r[0]), asH2(r[1])), __hadd2(asH2(r[2]), asH2(r[3]))), asH2(l[side])));
+    const __half2 m0 = __hmax2_nan(__habs2(asH2(r[0])), __habs2(asH2(r[1])));
+    const __half2 m1 = __hmax2_nan(__habs2(asH2(r[2])), __habs2(asH2(r[3])));
+    return asU32(__hmax2_nan(__hmax2_nan(m0, m1), __habs2(asH2(l[side]))));
   }
   FL90_DEVI void fence() { fenceH8(o); fenceH2(l); }
   FL90_DEVI void scale(float c0, float c1) {
@@ -6464,7 +6467,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
           constexpr bool IS_FIRST = decltype(firstTag)::value;
           constexpr int N = decltype(widthTag)::value;
           if constexpr (EXP_FMA == 24 && PV_HACC) {
-            softmaxPV192s<IS_FIRST, N>(s, S, as, ps, ts, bFoldS, ovfBadS, startBaseS, startStepS, p.use195 ? 8.5f : 4.5f);
+            softmaxPV192s<IS_FIRST, N>(s, S, as, ps, ts, bFoldS, ovfBadS, startBaseS, startStepS, (p.use195 && p.pv8Th >= 4.5f) ? 8.5f : 4.5f);
             return;
           }
           constexpr bool shift6 = (EXP_FMA == 2 || EXP_FMA == 3);
@@ -6599,7 +6602,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
         return;
       }
       if constexpr (EXP_FMA == 24 && PV_HACC) {
-        softmaxPV192s<IS_FIRST, N>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS, p.use195 ? 8.5f : 4.5f);
+        softmaxPV192s<IS_FIRST, N>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS, (p.use195 && p.pv8Th >= 4.5f) ? 8.5f : 4.5f);
         return;
       }
       constexpr bool shift6 = (EXP_FMA == 2 || EXP_FMA == 3);
@@ -6959,7 +6962,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x3K(const __grid_constant
       constexpr bool IS_FIRST = decltype(firstTag)::value;
       constexpr int N = decltype(widthTag)::value;
       if constexpr (EXP_FMA == 24) {
-        softmaxPV192s<IS_FIRST, N>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS, p.use195 ? 8.5f : 4.5f);
+        softmaxPV192s<IS_FIRST, N>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS, (p.use195 && p.pv8Th >= 4.5f) ? 8.5f : 4.5f);
         return;
       }
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
@@ -7964,7 +7967,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         return;
       }
       if constexpr (EF == 24) {
-        softmaxPV192s<IS_FIRST, N>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS, p.use195 ? 8.5f : 4.5f);
+        softmaxPV192s<IS_FIRST, N>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS, (p.use195 && p.pv8Th >= 4.5f) ? 8.5f : 4.5f);
         return;
       }
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
