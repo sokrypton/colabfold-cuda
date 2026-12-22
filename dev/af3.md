@@ -5977,3 +5977,20 @@ mean, median and maximum 0.03193, 0.02802 and 0.07058 Å, mean
 pLDDT 94.74875 on both builds. This checks equivalence to the
 parent. AF3 has no LF_E8_SAT instrumentation here. The C++ pin
 and AF3, AF2 and EF2 gates passed.
+
+## 16-bit head-major packed Q (`SW64`, port of NEON `a5331177`)
+
+Ported 16-bit head-major packed Q (`SW64` TMA store in `tout90` /
+`goutggin90`, `SW64` TMA load in `fl90::streamRows16_4x4K`) onto
+C214 (`1e4f3921`). Gated by `fl90::q16PackedOn(n)` (`AF3_Q16_PACKED`,
+default `1281`, `0` disables) with consumer-eligibility preflight
+(`!PV_HACC_OFF && !PV_HACC_HOLD`, `n <= flFastMax(false)`, and opt-out
+when `AF3_FL_4X3`, `AF3_FL_4X4`, `AF3_FL_PER`, `AF3_FL_S16_4X2`,
+`AF3_FL_LB`, `AF3_FL_PV_HACC`, or `AF3_FL_S16_EF` is set). Under
+default `--approx=2`, `blk32kOn()` requires `n >= 1300`.
+
+H100 SXM 80GB 700W, OB0 R10 (`--family=openbind0 --recycles=10 --samples=5 --steps=200 --seed=1 --approx=2 --no-fp8`),
+same binary toggled `AF3_Q16_PACKED=0` vs `1089`, symmetric ABBA (`stock1 → q16pk1 → q16pk2 → stock2`), warm mean of Calls 2–3:
+
+- **1,400 tokens (16-bit):** trunk `7697.90 → 7675.05 ms` (**`-22.85 ms`**), total `9418.48 → 9397.28 ms` (**`-21.20 ms`**, `-0.23%`), `0/6` `.cif` files differ (`cmp -s`).
+- **1,400 tokens (8-bit sanity):** untouched (`!useFp8` gated), `0/6` `.cif` files differ.

@@ -5093,20 +5093,21 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           const uint32_t qDst = su(smem) + O_Q;
           for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
             if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
+            const int qC0 = p.qHp ? 0 : h * D, qR0 = row0 + h * p.qHp;
             barExpect(qFull, (!P8 && isPair) ? (uint32_t)(3 * Q_TILE) : (uint32_t)Q_TRIPLE);
-            tma3(qDst,              &p.mq8, qFull, h * D, q0,          row0);
-            tma3(qDst + Q_TILE,     &p.mq8, qFull, h * D, q0 + BQ,     row0);
+            tma3(qDst,              &p.mq8, qFull, qC0, q0,          qR0);
+            tma3(qDst + Q_TILE,     &p.mq8, qFull, qC0, q0 + BQ,     qR0);
             if constexpr (P8) {
               if (isPair) {
-                tma3(qDst + 2 * Q_TILE, &p.mq8, qFull, h * D, q0,      row0 + 4);
-                tma3(qDst + 3 * Q_TILE, &p.mq8, qFull, h * D, q0 + BQ, row0 + 4);
+                tma3(qDst + 2 * Q_TILE, &p.mq8, qFull, qC0, q0,      qR0 + 4);
+                tma3(qDst + 3 * Q_TILE, &p.mq8, qFull, qC0, q0 + BQ, qR0 + 4);
               } else {
-                tma3(qDst + 2 * Q_TILE, &p.mq8, qFull, h * D, q0 + 2 * BQ, row0);
-                tma3(qDst + 3 * Q_TILE, &p.mq8, qFull, h * D, q0 + 3 * BQ, row0);
+                tma3(qDst + 2 * Q_TILE, &p.mq8, qFull, qC0, q0 + 2 * BQ, qR0);
+                tma3(qDst + 3 * Q_TILE, &p.mq8, qFull, qC0, q0 + 3 * BQ, qR0);
               }
             } else {
-              tma3(qDst + 2 * Q_TILE, &p.mq8, qFull, h * D, q0 + 2 * BQ, row0);
-              if (!isPair) tma3(qDst + 3 * Q_TILE, &p.mq8, qFull, h * D, q0 + 3 * BQ, row0);
+              tma3(qDst + 2 * Q_TILE, &p.mq8, qFull, qC0, q0 + 2 * BQ, qR0);
+              if (!isPair) tma3(qDst + 3 * Q_TILE, &p.mq8, qFull, qC0, q0 + 3 * BQ, qR0);
             }
           }
         }
@@ -5119,20 +5120,21 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       const uint32_t qDst = su(smem) + O_Q;
       for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
         if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
+        const int qC0 = p.qHp ? 0 : h * D, qR0 = row0 + h * p.qHp;
         barExpect(qFull, (!P8 && isPair) ? (uint32_t)(3 * Q_TILE) : (uint32_t)Q_TRIPLE);
-        tma3(qDst,          &p.mq8, qFull, h * D, q0,      row0);
-        tma3(qDst + Q_TILE, &p.mq8, qFull, h * D, q0 + BQ, row0);
+        tma3(qDst,          &p.mq8, qFull, qC0, q0,      qR0);
+        tma3(qDst + Q_TILE, &p.mq8, qFull, qC0, q0 + BQ, qR0);
         if constexpr (P8) {
           if (isPair) {
-            tma3(qDst + 2 * Q_TILE, &p.mq8, qFull, h * D, q0,      row0 + 4);
-            tma3(qDst + 3 * Q_TILE, &p.mq8, qFull, h * D, q0 + BQ, row0 + 4);
+            tma3(qDst + 2 * Q_TILE, &p.mq8, qFull, qC0, q0,      qR0 + 4);
+            tma3(qDst + 3 * Q_TILE, &p.mq8, qFull, qC0, q0 + BQ, qR0 + 4);
           } else {
-            tma3(qDst + 2 * Q_TILE, &p.mq8, qFull, h * D, q0 + 2 * BQ, row0);
-            tma3(qDst + 3 * Q_TILE, &p.mq8, qFull, h * D, q0 + 3 * BQ, row0);
+            tma3(qDst + 2 * Q_TILE, &p.mq8, qFull, qC0, q0 + 2 * BQ, qR0);
+            tma3(qDst + 3 * Q_TILE, &p.mq8, qFull, qC0, q0 + 3 * BQ, qR0);
           }
         } else {
-          tma3(qDst + 2 * Q_TILE, &p.mq8, qFull, h * D, q0 + 2 * BQ, row0);
-          if (!isPair) tma3(qDst + 3 * Q_TILE, &p.mq8, qFull, h * D, q0 + 3 * BQ, row0);
+          tma3(qDst + 2 * Q_TILE, &p.mq8, qFull, qC0, q0 + 2 * BQ, qR0);
+          if (!isPair) tma3(qDst + 3 * Q_TILE, &p.mq8, qFull, qC0, q0 + 3 * BQ, qR0);
         }
         const uint32_t stgBytes = P8 ? (isPair ? (uint32_t)(2 * BIAS_B + 8 * KV_ROW) : (uint32_t)(4 * BIAS_B + 4 * KV_ROW))
                                      : (isPair ? (uint32_t)(STG - BIAS_B) : (uint32_t)STG);
@@ -8960,9 +8962,19 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W,
                             dims, strides, {32, 64, rr4},
                             use4x2 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_NONE, qL2pS16);
-            if (qCompact && useBlk32k)
-              p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 128, { 128, (uint64_t)n, r },
-                              { 256, (uint64_t)n * 256 }, {32, 64, rr4}, CU_TENSOR_MAP_SWIZZLE_64B, qL2pS16);
+            p.qHp = 0;
+            if (qCompact && useBlk32k) {
+              if (qPacked) {
+                const CUtensorMapL2promotion qL2Pk16 = l2pEnum(flQL2pEnv >= 0 ? flQL2pEnv : 0);
+                p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * (size_t)n * 32u,
+                                { 32, (uint64_t)n, (uint64_t)3 * n + r }, { 64, (uint64_t)n * 64u },
+                                { 32, 64, rr4 }, CU_TENSOR_MAP_SWIZZLE_64B, qL2Pk16);
+                p.qHp = n;
+              } else {
+                p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 128, { 128, (uint64_t)n, r },
+                                { 256, (uint64_t)n * 256 }, { 32, 64, rr4 }, CU_TENSOR_MAP_SWIZZLE_64B, qL2pS16);
+              }
+            }
           }
           if (use4x2) {
             if (fabsf(vScale - pl16.vScale()) > 1e-12f) {
@@ -8992,6 +9004,10 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                                      lfmath::allowApprox2();
             const bool use4x4_16 = (((fl4x4Env > 0 || (fl4x4Env < 0 && fl4x3Env < 0 && ((qt1 % 4) != 1 || avoid4x3L64))) &&
                                      fl4x3Env <= 0 && pvHaccMode16 >= 1 && n >= 961 && n <= flFastMax(false)) || useP8_600);
+            if (qPacked && (!use4x4_16 || !p.qHp)) {
+              fprintf(stderr, "flash90: 16b packed Q (AF3_Q16_PACKED) not taken at %d tokens (use4x4=%d qHp=%d)\n", n, (int)use4x4_16, p.qHp);
+              lfExit(1);
+            }
             if (use4x4_16) {
               PV_HACC_USED = true;
               const int nTri = (4 - (qt1 % 4)) % 4;
