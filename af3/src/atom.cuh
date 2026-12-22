@@ -1595,18 +1595,24 @@ inline EncoderOut atomEncoder(const std::string& E, const std::string& refPrefix
   return o;
 }
 
-// target_feat: [aatype one-hot 31 | profile 31 | deletion mean | atom features 384]
+// target_feat: [aatype one-hot 31 | profile 31 | deletion mean | atom features 384], 447 columns - and under
+// targetDnClass (Protenix-2, Mol-1, OpenDDE) 449: on a DNA token the unknown's (class 30) restype and profile entries
+// MOVE to two trailing columns, 447 and 448, which the walk's joined DN rows read (af3_weights.h withDnRows;
+// af3-any-model's model.hf3_dn_columns). `isDna` is null for the 447.
 __global__ void targetFeatK(const int* aatype, const float* profile, const float* delMean, const float* atom,
-                            float* out, int tokens) {
-  int width = 31 * 2 + 1 + 384;
+                            const int* isDna, float* out, int tokens) {
+  const int width = 31 * 2 + 1 + 384 + (isDna ? 2 : 0);
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)tokens * width) return;
   int token = (int)(t / width), c = (int)(t % width);
+  const bool dna = isDna && isDna[token];
   float v;
-  if (c < 31) v = aatype[token] == c ? 1.f : 0.f;
-  else if (c < 62) v = profile[token * 31 + (c - 31)];
+  if (c < 31) v = aatype[token] == c && !(dna && c == 30) ? 1.f : 0.f;
+  else if (c < 62) v = dna && c == 61 ? 0.f : profile[token * 31 + (c - 31)];
   else if (c == 62) v = delMean[token];
-  else v = atom[(size_t)token * 384 + (c - 63)];
+  else if (c < 447) v = atom[(size_t)token * 384 + (c - 63)];
+  else if (c == 447) v = dna && aatype[token] == 30 ? 1.f : 0.f;
+  else v = dna ? profile[token * 31 + 30] : 0.f;
   out[t] = v;
 }
 // boltz2's target_feat: the atom encoder's 384 columns PLUS six bias-free projections (restype,
@@ -1733,9 +1739,16 @@ inline float* buildTargetFeat(const std::string& plmOut = {}) {
       M.has("batch.method") ? (int)M.meta("batch.method") : 1, tokens, C);
     return tf;
   }
+  // (the width the trunk's projections were read at: 447, or 449 with the DNA unknown's rows joined on)
+  const bool dn = M.flag("trunk.dialect.targetDnClass");
+  const int F = 447 + (dn ? 2 : 0);
+  if ((int)M.meta("trunk.embedder.targetFeatWidth") != F) {
+    fprintf(stderr, "target_feat is %d columns and the trunk reads %d\n", F, (int)M.meta("trunk.embedder.targetFeatWidth")); lfExit(1);
+  }
+  if (dn && !M.has("batch.isDna")) { fprintf(stderr, "a 449-wide target_feat reads batch.isDna, which this input does not carry\n"); lfExit(1); }
   EncoderOut e = atomEncoder("targetFeat.encoder", "targetFeat.reference", nullptr, nullptr, nullptr);
-  float* tf = scratch<float>("targetFeat", (size_t)tokens * 447);
-  targetFeatK<<<blocks((size_t)tokens * 447), 256, 0, STREAM>>>(Idev("batch.aatype"), Fdev("batch.profile"),
-    Fdev("batch.deletionMean"), e.tokenAct, tf, tokens);
+  float* tf = scratch<float>("targetFeat", (size_t)tokens * F);
+  targetFeatK<<<blocks((size_t)tokens * F), 256, 0, STREAM>>>(Idev("batch.aatype"), Fdev("batch.profile"),
+    Fdev("batch.deletionMean"), e.tokenAct, dn ? Idev("batch.isDna") : nullptr, tf, tokens);
   return tf;
 }
