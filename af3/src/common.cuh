@@ -314,8 +314,13 @@ inline cudaError_t take(void** p, size_t bytes) {
   return cudaSuccess;
 }
 }  // namespace pages
+// Buffers whose padding rows zeroOnce (diffusion.cuh) has zeroed, by address and size. An address names
+// CONTENTS only until it is given back - the next buffer handed out there, in this job or the next one a
+// resident server folds, holds whatever its last owner wrote - so a give-back forgets it.
+inline LF_TLS std::map<void*, size_t> ZEROED;
 // a scratch buffer given back, whichever way it was made
 inline void scratchFree(void* p) {
+  ZEROED.erase(p);
   if (pages::BUFS.count(p)) pages::giveBack(p); else { CK(cudaFreeAsync(p, STREAM)); ++MEM_GEN; }
 }
 // 🔴 inside a capture, the answer the eager pass last got: a captured pass must choose what its eager pass chose, and

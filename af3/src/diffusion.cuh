@@ -369,12 +369,16 @@ layerNormPlainK(const float* __restrict__ in, TO* __restrict__ out, size_t rows,
 // row count rounded up to 16 (a fixed rule, not a timed one: the kernel picked must not depend on a
 // run's timing, or neither would the output). The padding rows compute values nobody reads.
 inline size_t padRows16(size_t M) { return (M + 15) / 16 * 16; }
-// a scratch buffer's padding rows zeroed when first seen (finite values in, finite out)
+// a scratch buffer's padding rows zeroed when first seen (finite values in, finite out). Seen means seen
+// since its address was last handed out: scratchFree forgets one address, and any give-back of scratch -
+// every phase of every fold ends in one - forgets them all, since a buffer not freed through scratchFree
+// (a shared slot, a stage's own) may come back at a remembered address holding another stage's data.
 inline void zeroOnce(void* p, size_t bytes) {
-  static LF_TLS std::map<void*, size_t> seen;
-  auto it = seen.find(p);
-  if (it != seen.end() && it->second >= bytes) return;
-  CK(cudaMemsetAsync(p, 0, bytes, STREAM)); seen[p] = bytes;
+  static LF_TLS uint64_t gen = 0;
+  if (gen != SCRATCH_RELEASES) { ZEROED.clear(); gen = SCRATCH_RELEASES; }
+  auto it = ZEROED.find(p);
+  if (it != ZEROED.end() && it->second >= bytes) return;
+  CK(cudaMemsetAsync(p, 0, bytes, STREAM)); ZEROED[p] = bytes;
 }
 template <class TO>
 __global__ void __launch_bounds__(256, 6)
