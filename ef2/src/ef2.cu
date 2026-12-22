@@ -135,6 +135,15 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
       return 1;
     }
   }
+  // an alignment handed to a model that reads none - the experimental tier (ef2-fast-600m/300m): no MSA encoder and its
+  // profile and deletion features off (meta/msaFeatures 0) - is refused, not dropped. The featuriser refuses it when
+  // --weights names the checkpoint; this is the export made without (Synthyra's own fold() rejects ProteinInput.msa)
+  if (!warm && !hasMsaEncoder() && M.has("meta/msaFeatures") && M.meta("meta/msaFeatures") == 0 &&
+      M.has("meta/msa_depth") && (int)M.meta("meta/msa_depth") > 1) {
+    fprintf(stderr, "this model folds from the sequence alone (it reads no alignment), and the input carries %d alignment rows\n",
+            (int)M.meta("meta/msa_depth"));
+    return 1;
+  }
   opts.lmDropout = opts.resolvedLmDropout(
       parcaeRecycle(), M.has("meta/lmDropout") ? M.meta("meta/lmDropout") : 0.0, EF2_FOLD_LM_DROPOUT);
   // --samples=N: N diffusion samples from the one trunk. Sample k is the sampler from seed + (k << 32), so sample 0 is

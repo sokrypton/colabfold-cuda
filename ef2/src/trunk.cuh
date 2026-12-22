@@ -86,10 +86,12 @@ __global__ void zInitAddRowsK(TZ* z, const float* rows, const float* cols, RelId
 // forms): half the bytes of the f32 z the trunk and every reader after it held - 25 GB at 4,940 tokens, where ESMFold2
 // ran out in the trunk's triangle. The recycle's arithmetic stays f32 a chunk of rows at a time; set by ef2.cu
 inline bool EF2_Z16 = false;
-// the experimental models' language-model dropout: biohub's fold() sets lm_dropout 0.3 on them too
-// (processor.py's _lm_dropout_context, force_lm_dropout_during_inference) and EsmFold2ExperimentalModel drops out
-// lm_z ONCE, before adding it to z_init (experimental.py) - so one mask a fold, the same every pass. p 0 (the
-// default, an oracle check, the released models - whose recycle drops out its own injection) leaves lm as it is.
+// the experimental models' language-model dropout, when --lm-dropout asks for one: EsmFold2ExperimentalModel drops out
+// lm_z ONCE, before adding it to z_init (experimental.py) - so one mask a fold, the same every pass. Their stock is 0:
+// these checkpoints are Synthyra's (ESMFold2-600/-300), whose config has lm_dropout 0.0 and
+// force_lm_dropout_during_inference false and whose FastPLMs fold() takes no lm_dropout (biohub's esm fold() would
+// force 0.3, but it is not these checkpoints' pipeline). p 0 (the default there, an oracle check, the released models
+// - whose recycle drops out its own injection) leaves lm as it is.
 // Drawn by the element's place in the whole pair, so the whole, streamed and sharded z_init drop the same elements
 inline float ZINIT_LM_DROPOUT = 0.f;
 inline uint64_t ZINIT_LM_SEED = 0;
@@ -873,10 +875,12 @@ inline void trunkBlocks(float* pair, const float* mask, int L, int C, const std:
   if (p16Out) ef2FromBf16K<<<blocks((n & 3) == 0 ? (n >> 2) : n), 256, 0, STREAM>>>(p16, pair, n);
 }
 
-// the language model's per-pass dropout: biohub's own ESMFold2Processor.fold (esm 3.4.1 and 3.5.0) sets lm_dropout 0.3
-// on every model (processor.py _lm_dropout_context): on a released one lm_encoder.lm_dropout, a fresh mask each pass, over the
-// checkpoints' 0.25 (meta/lmDropout), which only a bare model.forward reads; on the experimental tier one mask a fold
-// over z_init's language-model term (zInitLmDropout). This port folds as fold() does (2026-12-03; the tier 2026-12-19)
+// the language model's per-pass dropout on the released models: biohub's own ESMFold2Processor.fold (esm 3.4.1 and
+// 3.5.0) sets lm_dropout 0.3 (processor.py _lm_dropout_context): lm_encoder.lm_dropout, a fresh mask each pass, over the
+// checkpoints' 0.25 (meta/lmDropout), which only a bare model.forward reads. This port folds as that fold() does
+// (2026-12-03). NOT the experimental tier's default: ef2-fast-600m/300m are Synthyra's checkpoints, folded by FastPLMs
+// with its config's lm_dropout 0.0 (inference.cuh resolvedLmDropout reads meta/lmDropout there); --lm-dropout=P still
+// asks for one mask a fold over z_init's language-model term (zInitLmDropout)
 constexpr float EF2_FOLD_LM_DROPOUT = 0.3f;
 // a pass's own z_init where the full ESMFold2's MSA encoder draws a fresh subsample every pass (ef2.cu sets it when
 // the alignment is deeper than msaMaxDepth): (re)builds z_init into its argument and encodes that pass's rows over it
