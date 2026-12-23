@@ -24,6 +24,7 @@
 #include <cmath>
 #include <limits>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -81,9 +82,26 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
   std::vector<char> inTruth(P.n);
   for (int t : keep) { cropPos.insert({ent[t], P.molTok[t]}); cropMol.insert({ent[t], P.sym[t]}); }
   for (int t = 0; t < P.n; ++t) inTruth[t] = cropPos.count({ent[t], P.molTok[t]}) && (!spatial || cropMol.count({ent[t], P.sym[t]}));
-  auto gtCentre = [&](int t) { const int a = P.centre[t]; return std::array<double, 3>{P.xt[a * 3], P.xt[a * 3 + 1], P.xt[a * 3 + 2]}; };
-  auto gtRes = [&](int t) { return inTruth[t] && P.centre[t] >= 0 && P.gm[P.centre[t]] > 0; };
-  auto pdCentre = [&](int k) { const int a = P.centre[keep[k]] - keep[k] * D + k * D; return std::array<double, 3>{xp[a * 3], xp[a * 3 + 1], xp[a * 3 + 2]}; };
+  // Validate the whole-entry slot before mapping it into the crop. A slot in
+  // another token can still be in bounds in either coordinate array.
+  auto hasCentre = [&](int t) {
+    return (size_t)t < P.centre.size() && P.centre[t] >= 0 && D > 0 && P.centre[t] / D == t;
+  };
+  using Point = std::array<double, 3>;
+  std::vector<std::optional<Point>> gtCentre(P.n), pdCentre(m);
+  // A valid slot with gm == 0 still participates with its original zero weight.
+  std::vector<char> resolved(P.n);
+  for (int t = 0; t < P.n; ++t) if (inTruth[t] && hasCentre(t)) {
+    const size_t a = P.centre[t];
+    if (a >= P.gm.size() || a >= P.xt.size() / 3) continue;
+    gtCentre[t] = Point{P.xt[3 * a], P.xt[3 * a + 1], P.xt[3 * a + 2]};
+    resolved[t] = P.gm[a] > 0;
+  }
+  for (int k = 0; k < m; ++k) if (hasCentre(keep[k])) {
+    const size_t a = (size_t)k * D + P.centre[keep[k]] % D;
+    if (a < xp.size() / 3) pdCentre[k] = Point{xp[3 * a], xp[3 * a + 1], xp[3 * a + 2]};
+  }
+  auto gtRes = [&](int t) { return resolved[t] != 0; };
   // ---- the anchor
   std::set<std::pair<int, int>> combos;
   for (int t = 0; t < P.n; ++t) if (gtRes(t)) combos.insert({ent[t], P.sym[t]});
@@ -124,10 +142,10 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
     std::map<int, int> gtAt; for (int t = 0; t < P.n; ++t) if (ent[t] == anchor.ent && P.sym[t] == anchor.sym && idx.count(P.molTok[t])) gtAt[P.molTok[t]] = t;
     for (int k : toks) {
       auto it = gtAt.find(P.molTok[keep[k]]);
-      if (it == gtAt.end()) continue;
-      a.push_back(gtCentre(it->second)); b.push_back(pdCentre(k)); w.push_back(gtRes(it->second) ? 1 : 0);
+      if (it == gtAt.end() || !gtCentre[it->second] || !pdCentre[k]) continue;
+      a.push_back(*gtCentre[it->second]); b.push_back(*pdCentre[k]); w.push_back(gtRes(it->second) ? 1 : 0);
     }
-    cands.push_back(fit(a, b, w));
+    if (!a.empty()) cands.push_back(fit(a, b, w));
   }
   if (cands.empty()) cands.push_back(Rigid{});
   // ---- the greedy matching under each candidate
@@ -143,7 +161,7 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
       // the predicted copies with the most resolved truth (over every truth copy, at their positions) first
       std::vector<std::pair<int, int>> order;
       for (auto& [s, ks] : pdSyms) {
-        std::set<int> idx; for (int k : ks) idx.insert(P.molTok[keep[k]]);
+        std::set<int> idx; for (int k : ks) if (pdCentre[k]) idx.insert(P.molTok[keep[k]]);
         int r = 0; for (auto& [gs, ts] : gtSyms) for (int t : ts) r += idx.count(P.molTok[t]) && gtRes(t);
         order.push_back({r, s});
       }
@@ -151,15 +169,16 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
       std::set<int> used;
       for (auto& [r_, s] : order) {
         const auto& ks = pdSyms[s];
-        std::set<int> idx; for (int k : ks) idx.insert(P.molTok[keep[k]]);
-        std::map<int, std::array<double, 3>> pdAt; for (int k : ks) pdAt[P.molTok[keep[k]]] = pdCentre(k);
+        std::map<int, Point> pdAt;
+        for (int k : ks) if (pdCentre[k]) pdAt[P.molTok[keep[k]]] = *pdCentre[k];
         double bd = BIG; int bs = -1; bool first = true;
         for (auto& [gs, ts] : gtSyms) {
           // the truth copy's centroid over its resolved centres at these positions, and the prediction's over the same
           double gc[3] = {0, 0, 0}, pc[3] = {0, 0, 0}, cnt = 0;
           for (int t : ts) {
-            if (!idx.count(P.molTok[t]) || !gtRes(t)) continue;
-            auto g = applyRigid(T, gtCentre(t)); auto p = pdAt[P.molTok[t]];
+            auto it = pdAt.find(P.molTok[t]);
+            if (it == pdAt.end() || !gtRes(t)) continue;
+            auto g = applyRigid(T, *gtCentre[t]); const auto& p = it->second;
             for (int q = 0; q < 3; ++q) { gc[q] += g[q]; pc[q] += p[q]; }
             cnt += 1;
           }
@@ -188,7 +207,9 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
   Rigid A;
   {
     std::vector<std::array<double, 3>> a, b; std::vector<double> w;
-    for (int k = 0; k < m; ++k) if (P.centre[keep[k]] >= 0) { a.push_back(pdCentre(k)); b.push_back(gtCentre(toGt[k])); w.push_back(gtRes(toGt[k]) ? 1 : 0); }
+    for (int k = 0; k < m; ++k) if (pdCentre[k] && gtCentre[toGt[k]]) {
+      a.push_back(*pdCentre[k]); b.push_back(*gtCentre[toGt[k]]); w.push_back(gtRes(toGt[k]) ? 1 : 0);
+    }
     A = fit(a, b, w);
   }
   // ---- each component's naming: the automorphism nearest the aligned prediction over the resolved atoms

@@ -18,6 +18,7 @@
 #include <map>
 #include <set>
 #include <stdexcept>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -102,6 +103,14 @@ inline std::vector<int> crop(const Entry& E,
     std::vector<int> cand;
     for (int s : a) { bool hit = false; for (int t : b) hit = hit || dist(tok[s].c, tok[t].c) < cut; if (hit) cand.push_back(s); }
     for (int t : b) { bool hit = false; for (int s : a) hit = hit || dist(tok[s].c, tok[t].c) < cut; if (hit) cand.push_back(t); }
+    // The atoms establishing the interface need not be the resolved centres.
+    if (cand.empty()) {
+      double nearest = dist(tok[a.front()].c, tok[b.front()].c);
+      for (int s : a) for (int t : b) nearest = std::min(nearest, dist(tok[s].c, tok[t].c));
+      throw std::runtime_error("No centre pair < 20 A for interface " + std::to_string(f.first) + "-" + std::to_string(f.second)
+                               + " (resolved centres " + std::to_string(a.size()) + "/" + std::to_string(b.size())
+                               + ", nearest " + std::to_string(nearest) + " A)");
+    }
     return pickFrom(cand);
   };
   int query;
