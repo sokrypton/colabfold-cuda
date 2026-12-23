@@ -27,9 +27,8 @@
 //     moves a resolved atom, the one with the smallest RMSD (sqrt(mean + 1e-8), the permuted truth's mask) - the first
 //     on a tie, the namings in torch.unique's (lexicographic) order
 //
-// A molecule here is a chain (asym): Protenix's mol_id joins covalently bonded chains (a glycan on its protein) into
-// one, which PermInput cannot say. entity_mol_id is the entity. The namings are P.perms, which must already exclude a
-// naming that moves an atom bonded to another component (Featurizer.get_atom_permutation_list's fixed atoms).
+// Score by chain (asym), but require the match to preserve whole covalently linked components. Pin externally
+// bonded atoms in the naming step too, including for old perms.txt files and partners lost to the token crop.
 #pragma once
 #include <algorithm>
 #include <array>
@@ -39,7 +38,9 @@
 #include <map>
 #include <random>
 #include <set>
+#include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 #include "of3perm.h"
 
@@ -98,6 +99,72 @@ inline double alignedRmsd(const std::vector<V3>& pd, const std::vector<V3>& gt, 
   return std::sqrt(s / sw + eps);
 }
 
+// Chain matching copies slot s at position molTok. Both ends must agree at those exact slots, including the
+// residue and atom names, even for masked atoms or positions outside the crop. Chain ids themselves can change.
+struct BondGraph {
+  using Site = std::tuple<int, int, int, int, std::string>;  // entity, position, residue, slot, name
+  using Links = std::set<std::pair<Site, Site>>;            // all directed links to one partner
+  std::map<int, std::map<int, Links>> adj;
+  std::map<int, std::multiset<Links>> signature;
+  std::set<int> pinned;
+
+  explicit BondGraph(const of3::PermInput& P) {
+    auto site = [&](int i) {
+      const int t = i / P.dense;
+      return Site{P.ent[t], P.molTok[t], P.ri[t], i % P.dense, P.name[i]};
+    };
+    for (auto [i, j] : P.bonds) {
+      if (P.dense <= 0 || i < 0 || j < 0 || (size_t)i >= P.name.size() || (size_t)j >= P.name.size() ||
+          P.name[i].empty() || P.name[j].empty()) throw std::invalid_argument("invalid covalent bond endpoint");
+      pinned.insert(i); pinned.insert(j);
+      const int a = P.asym[i / P.dense], b = P.asym[j / P.dense];
+      adj[a][b].insert({site(i), site(j)});
+      adj[b][a].insert({site(j), site(i)});
+    }
+    for (const auto& [a, neighbours] : adj)
+      for (const auto& edge : neighbours) signature[a].insert(edge.second);
+  }
+
+  // Compare unassigned partners by their sites, assigned partners also by their actual chain mapping.
+  bool compatible(int a, int g, const std::map<int, int>& matched) const {
+    const auto src = adj.find(a), dst = adj.find(g);
+    if (src == adj.end()) return dst == adj.end();
+    if (dst == adj.end() || signature.at(a) != signature.at(g)) return false;
+    auto sameLinks = [&](int b, int h) {
+      const auto x = src->second.find(b), y = dst->second.find(h);
+      if (x == src->second.end()) return y == dst->second.end();
+      return y != dst->second.end() && x->second == y->second;
+    };
+    if (!sameLinks(a, g)) return false;
+    for (const auto& [b, h] : matched) if (!sameLinks(b, h)) return false;
+    return true;
+  }
+
+  // Complete only the touched components, including chains missing from the crop. An injective mapping
+  // preserving every edge and degree maps whole components onto whole components. A greedy dead end rejects
+  // just this anchor candidate; hidden partners are never scored or copied into the crop.
+  bool preserves(std::map<int, int> matched) const {
+    std::set<int> used;
+    std::vector<int> todo;
+    for (auto [a, g] : matched) {
+      if (!used.insert(g).second || !compatible(a, g, matched)) return false;
+      if (adj.count(a)) todo.push_back(a);
+    }
+    for (size_t i = 0; i < todo.size(); ++i) {
+      const int a = todo[i], g = matched.at(a);
+      for (const auto& [b, links] : adj.at(a)) {
+        if (matched.count(b)) continue;
+        for (const auto& [h, other] : adj.at(g)) {
+          if (used.count(h) || links != other || !compatible(b, h, matched)) continue;
+          matched[b] = h; used.insert(h); todo.push_back(b); break;
+        }
+        if (!matched.count(b)) return false;
+      }
+    }
+    return true;
+  }
+};
+
 struct Report {
   bool symmetric = false, failed = false, permuted = false, reverted = false;
   int anchorPred = -1;                 // the predicted anchor molecule (asym)
@@ -116,6 +183,7 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
                            std::vector<double>& xtOut, std::vector<double>& gmOut, const std::function<int(int)>& choice,
                            bool spatial, std::string* reportText = nullptr) {
   Report R;
+  const BondGraph bonds(P);
   const int m = (int)keep.size(), D = P.dense;
   // ---- the crop's atoms (crop slot), each with its truth token's slot offset; tokens by centre
   auto gtAt = [&](int t, int s) { const size_t i = (size_t)t * D + s; return V3{P.xt[i * 3], P.xt[i * 3 + 1], P.xt[i * 3 + 2]}; };
@@ -193,6 +261,7 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
       double bestRmsd = std::numeric_limits<double>::infinity(); bool have = false;
       std::map<int, V3> aligned;   // label token -> aligned centre
       for (int ga : labelEntAsyms.at(anchorEnt)) {
+        if (!bonds.compatible(pa, ga, {})) continue;
         const auto gt = sel(ga, pa);
         std::vector<V3> a, b; std::vector<double> w;
         for (size_t i = 0; i < gt.size(); ++i) if (gtResolved(gt[i])) {
@@ -208,7 +277,9 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
         std::vector<int> free; for (auto& [g, e] : entOfAsym) if (g != ga) free.push_back(g);
         for (int a2 : todo) {
           std::vector<int> cands;
-          for (int g : labelEntAsyms.at(pdEntOf[a2])) if (std::count(free.begin(), free.end(), g)) cands.push_back(g);
+          for (int g : labelEntAsyms.at(pdEntOf[a2]))
+            if (std::count(free.begin(), free.end(), g) && bonds.compatible(a2, g, matched)) cands.push_back(g);
+          if (cands.empty()) break;
           double bestErr = std::numeric_limits<double>::infinity(); int bg = -1;
           for (int g : cands) {
             const auto gt = sel(g, a2);
@@ -223,9 +294,10 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
             const double delta = std::sqrt(s);
             if (delta < bestErr) { bestErr = delta; bg = g; }
           }
-          if (bg < 0) { if (cands.empty()) throw std::runtime_error("no copy left"); bg = cands[0]; }
+          if (bg < 0) bg = cands[0];
           matched[a2] = bg; free.erase(std::find(free.begin(), free.end(), bg));
         }
+        if (matched.size() != pdEntOf.size() || (!P.bonds.empty() && !bonds.preserves(matched))) continue;
         double total = 0;
         for (auto& [a2, g] : matched) {
           const auto gt = sel(g, a2);
@@ -263,10 +335,13 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
   }
   R.match = best;
   // ---- the atoms (AtomPermutation): residues by reference space, in the crop's order
+  // For bonded inputs use the same file keys as the bond resolver. Keep the legacy unbonded path unchanged.
+  const auto& chainKey = P.bonds.empty() || P.keyAsym.empty() ? P.asym : P.keyAsym;
+  auto component = [&](int t) { return std::make_pair(chainKey[t], P.ri[t]); };
   std::vector<std::pair<size_t, size_t>> res;
   for (size_t i = 0; i < A; ++i) {
     const int t = keep[atoms[i].k];
-    if (i == 0 || std::make_pair(P.asym[t], P.ri[t]) != std::make_pair(P.asym[keep[atoms[i - 1].k]], P.ri[keep[atoms[i - 1].k]])) res.push_back({i, i + 1});
+    if (i == 0 || component(t) != component(keep[atoms[i - 1].k])) res.push_back({i, i + 1});
     else res.back().second = i + 1;
   }
   struct Sym { size_t lo, hi; std::vector<std::vector<int>> perms; };   // perms[0] the identity
@@ -276,20 +351,24 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
     int resolved = 0; for (size_t i = lo; i < hi; ++i) resolved += gm[i] > 0;
     if (resolved < 3) continue;
     const int t0 = keep[atoms[lo].k];
-    auto pit = P.perms.find({P.asym[t0], P.ri[t0]});
-    if (pit == P.perms.end()) continue;
+    auto pit = P.perms.find(component(t0));
+    if (pit == P.perms.end() || pit->second.empty()) continue;
     std::map<std::string, int> idx;
     for (size_t i = lo; i < hi; ++i) idx[P.name[(size_t)keep[atoms[i].k] * D + atoms[i].s]] = (int)(i - lo);
     std::set<std::vector<int>> uniq;
     const auto& base = pit->second[0];
     for (const auto& nm : pit->second) {
+      if (nm.size() != base.size()) continue;
       std::vector<int> p(n); for (int i = 0; i < n; ++i) p[i] = i;
       bool ok = true;
       for (size_t q = 0; q < base.size() && ok; ++q) {
         auto a = idx.find(base[q]);
         if (a == idx.end()) continue;
         auto b = idx.find(nm[q]);
-        if (b == idx.end()) ok = false; else p[a->second] = b->second;
+        if (b == idx.end()) { ok = false; break; }
+        const Atom& atom = atoms[lo + a->second];
+        if (a->second != b->second && bonds.pinned.count(keep[atom.k] * D + atom.s)) { ok = false; break; }
+        p[a->second] = b->second;
       }
       if (!ok) continue;
       std::vector<char> hit(n, 0); for (int v : p) hit[v] = 1;

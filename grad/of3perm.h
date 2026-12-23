@@ -42,6 +42,7 @@ struct PermInput {
   std::vector<double> xt, gm;
   // a component's symmetric namings (perms.txt): (asym, residue) -> namings, the first the identity's order
   std::map<std::pair<int, int>, std::vector<std::vector<std::string>>> perms;
+  std::vector<std::array<int, 2>> bonds{};  // Protenix / Mol-1: external covalent edges, whole-entry atom slots
 };
 
 // R, t minimising sum w |R a_i + t - b_i|^2 (weightedAlign's quaternion method), applied to points

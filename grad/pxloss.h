@@ -2,10 +2,11 @@
 // bonds, and the PAE loss over its token frames.
 //
 // The bonds: make_of3_example.py's bonds.txt, one line a bond, `chain residue name chain residue name` in the truth
-// file's keys (the batch's asymId, residueIndex and the slot's atom name) - the entry's struct_conn covalent bonds
+// file's keys (the job's chain, residueIndex and the atom's own name) - the entry's struct_conn covalent bonds
 // (covale*, disulf, modres; no metalc) between a ligand that is not an ion and a polymer, the asymmetric ones gone
 // (protenix/data/utils.py get_ligand_polymer_bond_mask, filter.py remove_asymmetric_polymer_ligand_bonds). Resolved
-// to atom slots of the featurised layout; a bond that names no slot refuses.
+// to atom slots of the featurised layout; a bond that names no slot refuses. Optional "#perm " lines in the same
+// keys constrain symmetry only. Older readers skip them, and ordinary rows still serve both purposes.
 //
 // The loss (protenix/model/loss.py BondLoss.sparse_forward): per sample the mean, over the bonds whose two atoms are
 // resolved, of (|x_i - x_j| - |x^_i - x^_j|)^2, weighted by the noise level's (t^2 + sd^2) / (t sd)^2; no bond, 0.
@@ -30,7 +31,8 @@ using Bonds = std::vector<std::array<int, 2>>;   // (atom slot, atom slot): toke
 
 // names: the batch's refAtomNameChars (four chars a slot, 32 subtracted, 0 none); exists: predDenseAtomMask
 template <class F, class I>
-inline Bonds resolve(const std::string& path, int n, int dense, const F* exists, const I* names, const I* asym, const I* ri) {
+inline Bonds resolve(const std::string& path, int n, int dense, const F* exists, const I* names, const I* asym, const I* ri,
+                     Bonds* permutation = nullptr) {
   std::map<std::tuple<int, int, std::string>, int> slot;
   for (int t = 0; t < n; ++t)
     for (int k = 0; k < dense; ++k) {
@@ -42,17 +44,29 @@ inline Bonds resolve(const std::string& path, int n, int dense, const F* exists,
   std::ifstream f(path);
   if (!f) { fprintf(stderr, "cannot read %s\n", path.c_str()); exit(1); }
   Bonds out;
+  if (permutation) permutation->clear();
   for (std::string line; std::getline(f, line);) {
     std::istringstream ls(line);
+    ls >> std::ws;
+    const bool permOnly = ls.peek() == '#';
+    if (permOnly) {
+      std::string tag;
+      if (!permutation || !(ls >> tag) || tag != "#perm") continue;
+    }
     int c1, r1, c2, r2; std::string a1, a2;
-    if (!(ls >> c1 >> r1 >> a1 >> c2 >> r2 >> a2)) continue;
+    if (!(ls >> c1 >> r1 >> a1 >> c2 >> r2 >> a2)) {
+      if (!permOnly) continue;
+      fprintf(stderr, "%s: malformed permutation bond: %s\n", path.c_str(), line.c_str());
+      exit(1);
+    }
     const auto p = slot.find({c1, r1, a1}), q = slot.find({c2, r2, a2});
     if (p == slot.end() || q == slot.end()) {
       fprintf(stderr, "%s: the bond %d %d %s - %d %d %s names an atom the featurised input does not have\n", path.c_str(), c1, r1,
               a1.c_str(), c2, r2, a2.c_str());
       exit(1);
     }
-    out.push_back({p->second, q->second});
+    if (permutation) permutation->push_back({p->second, q->second});
+    if (!permOnly) out.push_back({p->second, q->second});
   }
   return out;
 }

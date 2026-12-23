@@ -345,7 +345,10 @@ static Example loadExample(const std::string& line, bool padded, bool qblock, bo
       e.chiral.push_back(q); e.chiralAngle.push_back(ang[k]);
     }
   }
-  if (!e.bondsPath.empty()) e.atomBonds = px::resolve(e.bondsPath, n, e.dense, e.predMask.data(), e.idNames.data(), e.keyAsym.data(), e.ri.data());
+  // Resolve by file identity before cropping. Protenix / Mol-1 pass full.perm to the matcher even when the
+  // token crop removes a partner. Only the loss uses the two-ended subset of atomBonds.
+  if (!e.bondsPath.empty())
+    e.atomBonds = px::resolve(e.bondsPath, n, e.dense, e.predMask.data(), e.idNames.data(), e.keyAsym.data(), e.ri.data(), &e.perm.bonds);
   // what the truth's permutation reads (of3perm.h): the whole entry's molecules, centres, names and symmetric namings
   {
     of3::PermInput& P = e.perm;
@@ -765,6 +768,7 @@ static std::vector<int> cropTokens(const Example& e, const of3::Layout& L, int b
 // entry numbers it, so a chain-cropped truth's copies still align position by position
 static of3::PermInput subsetPerm(const of3::PermInput& P, const std::vector<int>& keep) {
   of3::PermInput o; o.n = (int)keep.size(); o.dense = P.dense; o.perms = P.perms;
+  o.bonds = px::subset(P.bonds, P.n, P.dense, keep);
   for (int t : keep) {
     o.ent.push_back(P.ent[t]); o.sym.push_back(P.sym[t]); o.asym.push_back(P.asym[t]); o.molTok.push_back(P.molTok[t]);
     if (!P.keyAsym.empty()) o.keyAsym.push_back(P.keyAsym[t]);

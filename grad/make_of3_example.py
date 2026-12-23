@@ -20,7 +20,9 @@ atoms with occupancy above zero (OpenFold3's resolved mask); b the deposited B-f
 The covalent bonds: _struct_conn's covale*, disulf and modres (no metalc) between atoms the truth keeps, the asymmetric
 inter-chain ones dropped (AF3 SI 5.1) - those with a ligand side into the job's bondedAtomPairs (the input's token
 bonds), and a non-ion ligand's to a polymer into <out dir>/bonds.txt, `chain residue name chain residue name` in the
-truth's keys (Protenix's bond loss, grad/pxloss.h; `bonds=` on the example line).
+truth's keys (Protenix's bond loss, grad/pxloss.h; `bonds=` on the example line). For protenix2 and mol1 the other
+explicit inter-component links between retained atoms are recorded as `#perm` comments for symmetry alone, including
+links excluded from the input and loss by the asymmetry filter.
 
 --distillation=monomer|rna|afdb: the file is a PREDICTED model of one chain (an mmCIF or a PDB file) - one whole line
 of that set, no resolution, the truth's B-factor column the model's own - its pLDDT, which RF3 masks its monomer
@@ -584,15 +586,24 @@ def main():
         k = min(len(copies[(key, e1)]), len(copies[(key, e2)]))
         (pc, pr, pa, pn), (lc, *_) = (b[1], b[0]) if not polymer(c1) else (b[0], b[1])
         if len(partners[((ents[pc - 1], pr, pn, pa), ents[lc - 1])]) != k: asymmetric.add(b)
+    # Symmetry must preserve the deposited attachments even when a link is not a training target.
+    external = [b for b in bonds if b[0][:2] != b[1][:2]] if a.family in ("protenix2", "mol1") else []
     bonds = [b for b in bonds if b not in asymmetric]
     # (into the job, where a ligand is a side - AF3 reads token bonds there alone; and the bond loss's file: a ligand that
     # is not an ion to a polymer, Protenix's get_ligand_polymer_bond_mask)
     pairs = [[[jids[c - 1], r_, nm] for c, r_, nm, _ in b] for b in bonds if not (polymer(b[0][0]) and polymer(b[1][0]))]
+    fixed = {}
     with open(os.path.join(a.out, "bonds.txt"), "w") as f:
+        scored = set()
         for b in bonds:
             (c1, r1, a1, _), (c2, r2, a2, _) = b
             if polymer(c1) != polymer(c2) and not ions[(c1 if not polymer(c1) else c2) - 1]:
                 f.write(f"{c1} {r1} {a1} {c2} {r2} {a2}\n")
+                scored.add(b)
+        for b in external:
+            for c, r_, nm, _ in b: fixed.setdefault((c, r_), set()).add(nm)
+            if b not in scored:
+                f.write("#perm " + " ".join(f"{c} {r_} {nm}" for c, r_, nm, _ in b) + "\n")
     print(f"{len(bonds)} covalent bonds ({len(asymmetric)} asymmetric left out), {len(pairs)} into the job")
     job = {"name": os.path.basename(a.cif).split(".")[0], "modelSeeds": [1], "sequences": sequences,
            "dialect": "alphafold3", "version": 2}
@@ -627,6 +638,11 @@ def main():
     with open(os.path.join(a.out, "perms.txt"), "w") as f:
         for chain, res, code in components:
             p = perm_of.get(code)
+            # Filter per instance, leaving the CCD cache intact for other copies of the same component.
+            pins = fixed.get((chain, res))
+            if p and pins:
+                slots = [i for i, nm in enumerate(p[0]) if nm in pins]
+                p = [x for x in p if all(x[i] == p[0][i] for i in slots)]
             if p and rf3 and polymer(chain) and "OXT" in p[0]:   # (RF3's residues have no OXT for their O to swap with)
                 p = [x for x in p if x.index("OXT") == p[0].index("OXT")]
             if p and len(p) > 1: f.write(f"{chain} {res} " + " | ".join(",".join(x) for x in p) + "\n")
