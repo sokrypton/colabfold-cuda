@@ -31,6 +31,8 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <chrono>
+#include <cmath>
+#include <set>
 
 // 🔴 OUTSIDE THE ANONYMOUS NAMESPACE. Declared inside it this is `<unnamed>::rfd4p`, which
 // shadows the real namespace and makes every `rfd4p::Dims` in the file fail to resolve.
@@ -62,6 +64,12 @@ std::string oracleBinary(const std::string& oracle) {
 }
 
 int run(const Opts& o) {
+  // The encoder check and generation both return before the trunk check.
+  if ((!o.encOracle.empty() && (o.enc.empty() || !o.gen.empty() || !o.oracle.empty())) ||
+      (!o.genOracle.empty() && o.gen.empty()) || (!o.oracle.empty() && !o.gen.empty())) {
+    fprintf(stderr, "use --oracle alone, --enc-oracle with --encoder, or --gen-oracle with --generate\n");
+    return 1;
+  }
   if (!o.weights.empty()) M.load(o.weights);
   M.load(o.dir);
   if (!o.oracle.empty()) M.load(o.oracle);
@@ -147,17 +155,44 @@ int run(const Opts& o) {
     return o.fast ? 5e-3 : 1e-5;
   };
   const double bound = o.fast ? 5e-3 : 1e-5;
-  int bad = 0;
+  int bad = 0, checked = 0;
   double worst = 0;
   std::string worstAt;
+  std::set<std::string> pending;
   std::function<void(const char*, const float*, size_t)> tap;
   if (!o.oracle.empty() || !o.encOracle.empty()) {
+    // Require the outputs of the active path. Intermediate snapshots may be absent.
+    if (!o.encOracle.empty()) {
+      pending = {"e/mean", "e/zLatent"};
+    } else {
+      pending = {"o/bbCa", "o/localLatents", "o/logits", "o/s", "o/z"};
+      if (hasW(rfd4p::wn("nn.insertion_q_proj.weight"))) pending.insert("o/insertion");
+      else if (M.has("o/insertion")) {
+        fprintf(stderr, "oracle expects o/insertion but the checkpoint has no insertion head\n");
+        return 1;
+      }
+      if (M.has("in/caNm") && M.has("in/zLatent")) pending.insert({"d/logits", "d/coors", "d/presence"});
+    }
     tap = [&](const char* name, const float* p, size_t count) {
-      double r = checkOracle(name, p, count, name);
-      if (r >= 0 && r > worst) { worst = r; worstAt = name; }
+      if (!pending.erase(name) && !M.has(name)) return;
+      const double r = checkOracle(name, p, count, name);
+      if (!std::isfinite(r) || r < 0) {
+        if (std::isfinite(worst)) { worst = NAN; worstAt = name; }
+        ++bad;
+        return;
+      }
+      ++checked;
+      if (worstAt.empty() || r > worst) { worst = r; worstAt = name; }
       if (r > boundFor(name)) ++bad;
     };
   }
+  auto finishChecks = [&] {
+    for (const auto& name : pending) {
+      fprintf(stderr, "missing oracle stage %s\n", name.c_str());
+      ++bad;
+    }
+    if (!checked) { fprintf(stderr, "no valid oracle comparisons\n"); if (!bad) ++bad; }
+  };
 
   // The autoencoder ENCODER, when the input directory carries its tensors: clean all-atom
   // coordinates into the local latents a partial-diffusion or inverse-folding run starts from.
@@ -188,6 +223,7 @@ int run(const Opts& o) {
                   zLat, offsets, o.encOracle.empty() ? nullptr : tap);
     CK(cudaStreamSynchronize(STREAM));
     if (!o.encOracle.empty()) {
+      finishChecks();
       printf("encoder: %s, worst %.3e at %s\n", bad ? "FAILED" : "ok", worst, worstAt.c_str());
       return bad ? 1 : 0;
     }
@@ -237,7 +273,8 @@ int run(const Opts& o) {
   CK(cudaStreamSynchronize(STREAM));
 
   if (!o.oracle.empty()) {
-    printf("worst stage %s at relRMS %.2e; %d stage%s past their bound (trunk %.0e, decoder %.0e)\n",
+    finishChecks();
+    printf("worst stage %s at relRMS %.2e; %d stage%s failed (trunk %.0e, decoder %.0e)\n",
            worstAt.empty() ? "(none)" : worstAt.c_str(), worst, bad, bad == 1 ? "" : "s", bound,
            boundFor("d/"));
   }
@@ -461,7 +498,7 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
         // defect, and the number that says so is the STRUCTURE: a finished 60-step generation is
         // 0.020 A of CA from the exact arm, worst atom 0.034 - far inside the seed-to-seed spread.
         // The gate measures that directly beside this.
-        if (r > (o.fast ? 5e-2 : 1e-5)) ++bad;
+        if (!std::isfinite(r) || r < 0 || r > (o.fast ? 5e-2 : 1e-5)) ++bad;
       }
       printf("  the trajectory %s the reference's over %d steps\n",
              bad ? "DIVERGES from" : "matches", steps);

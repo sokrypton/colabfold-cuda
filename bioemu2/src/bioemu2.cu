@@ -12,6 +12,7 @@
 // steering tables (featurised with --steering). --potentials replaces the default potentials, as the vendor's flag.
 //   cf-bioemu2 --job=<job.json> --out=<pdb> [...]  (any first argument that is a flag): the weights fetched, the
 // input featurised in this process while the device starts, the fold (cpp/featurise/standalone.h)
+#include <cmath>
 #include "fasttrunk.cuh"
 #include "sampler.cuh"
 #include "../../cpp/bioemu2/src/potentials_yaml.h"
@@ -288,11 +289,21 @@ __global__ void contactProbsK(const float* logits, float* out, size_t pairs, int
 }
 
 static bool FAST_PATH = false;
+// Direct reads bypass checkOracle. Never upload across an entry boundary; references
+// used only on real atoms can be either trimmed or padded.
+static const float* oracleTensor(const std::string& key, size_t padded, size_t real = 0) {
+  if (!M.has(key) || real > padded || (M.len(key) != padded && (!real || M.len(key) != real))) {
+    fprintf(stderr, "missing or wrong-length oracle tensor %s\n", key.c_str());
+    lfExit(1);
+  }
+  return M.f(key);
+}
 // a denoiser output against the oracle's over the REAL atoms: a padding atom's coordinates are undefined on both sides
 static double checkRealAtoms(const char* label, const float* d, const std::string& oracle) {
   const size_t n = (size_t)M.meta("meta/real_atoms") * 3;
+  const float* ref = oracleTensor(oracle, (size_t)M.meta("meta/atoms") * 3, n);
   std::vector<float> h = download(d, n);
-  double r = relRms(h.data(), M.f(oracle), n);
+  double r = relRms(h.data(), ref, n);
   printf("  %-30s relRMS %.3e\n", label, r);
   return r;
 }
@@ -316,8 +327,7 @@ static int foldInput(const Opts& given) {
   std::map<std::string, double> worst;
   auto tap = [&](const char* name, const float* d, size_t n) {
     if (!check) return;
-    double r = checkOracle(name, d, n, std::string("o/") + name);
-    if (r >= 0) worst[name] = r;
+    worst[name] = checkOracle(name, d, n, std::string("o/") + name);
   };
   const int Si = 455, Cs = 384, C = 256;
   size_t Pn = (size_t)T * T;
@@ -379,23 +389,25 @@ static int foldInput(const Opts& given) {
   }
   CK(cudaStreamSynchronize(STREAM));
   printf("static context %.1f ms\n", ms(t0));
-  if (check && M.has("o/denoise0.x")) {
+  if (check && (M.has("o/denoise0.x") || M.has("o/vjp0.x") || M.has("o/denoise_dyn.x"))) {
     // each recorded level, from OUR trunk and context, then from the reference's own (the denoiser alone)
-    float* den = dalloc((size_t)N * 3);
+    const size_t xyz = (size_t)N * 3;
+    float* den = dalloc(xyz);
     auto levels = [&](const Denoiser& dn, const char* tag) {
       for (int k = 0; M.has("o/denoise" + std::to_string(k) + ".x"); ++k) {
         std::string key = "o/denoise" + std::to_string(k);
-        float* x = upload(M.f(key + ".x"), (size_t)N * 3);
+        float* x = upload(oracleTensor(key + ".x", xyz), xyz);
         denoise(dn, x, (float)M.meta(key + ".sigma"), den);
-        char label[64]; snprintf(label, sizeof label, "denoise sigma %g (%s)", M.meta(key + ".sigma"), tag);
+        char label[96]; snprintf(label, sizeof label, "denoise%d sigma %g (%s)", k, M.meta(key + ".sigma"), tag);
         double r = checkRealAtoms(label, den, key + ".out");
         worst[label] = r;
         CK(cudaFree(x));
       }
     };
     levels(d, "own trunk");
-    float* so = upload(M.f("o/pass" + std::to_string(o.passes) + ".single"), (size_t)T * Cs);
-    float* zo = upload(M.f("o/pass" + std::to_string(o.passes) + ".pair"), Pn * C);
+    const std::string pass = "o/pass" + std::to_string(o.passes);
+    float* so = upload(oracleTensor(pass + ".single", (size_t)T * Cs), (size_t)T * Cs);
+    float* zo = upload(oracleTensor(pass + ".pair", Pn * C), Pn * C);
     Denoiser dr = staticContext(so, zo, sInputs, Si, nullptr);
     levels(dr, "reference trunk");
     // the denoiser's vector-Jacobian product (src/vjp.cuh) against jax.grad of w . D(x, sigma), from the reference's
@@ -406,8 +418,9 @@ static int foldInput(const Opts& given) {
     for (int k = 0; M.has("o/vjp" + std::to_string(k) + ".x"); ++k) {
       const std::string key = "o/vjp" + std::to_string(k);
       const double sg = M.meta(key + ".sigma");
-      float* x = upload(M.f(key + ".x"), (size_t)N * 3);
-      float* w = upload(M.f(key + ".w"), (size_t)N * 3);
+      const float* wh = oracleTensor(key + ".w", xyz);
+      float* x = upload(oracleTensor(key + ".x", xyz), xyz);
+      float* w = upload(wh, xyz);
       auto t0 = std::chrono::steady_clock::now();
       be2vjp::VjpResult v = be2vjp::denoiseVjp(drv, x, sg, w);
       const double took = ms(t0);
@@ -416,7 +429,7 @@ static int foldInput(const Opts& given) {
       const size_t real = (size_t)M.meta("meta/real_atoms") * 3;
       const double cs = 256.0 / (sg * sg + 256.0);
       std::vector<double> mine(real), want(real);
-      const float* wh = M.f(key + ".w"); const float* gh = M.f(key + ".gx");
+      const float* gh = oracleTensor(key + ".gx", xyz, real);
       double num = 0, den2 = 0;
       for (size_t i = 0; i < real; ++i) {
         mine[i] = v.gx[i] - cs * wh[i]; want[i] = gh[i] - cs * wh[i];
@@ -426,12 +439,13 @@ static int foldInput(const Opts& given) {
       const double rf = relRms(v.den.data(), plain.data(), real);
       const double gsWant = M.meta(key + ".gs"), rs = fabs(v.gs - gsWant) / std::max(fabs(gsWant), 1e-12);
       char label[96];
-      snprintf(label, sizeof label, "vjp sigma %g, d/dx (network)", sg);
+      snprintf(label, sizeof label, "vjp%d sigma %g, d/dx (network)", k, sg);
       printf("  %-30s relRMS %.3e\n", label, rx);
       worst[label] = rx;
-      snprintf(label, sizeof label, "vjp sigma %g, d/dsigma", sg);
+      snprintf(label, sizeof label, "vjp%d sigma %g, d/dsigma", k, sg);
       printf("  %-30s relRMS %.3e   (%.6e against %.6e)\n", label, rs, v.gs, gsWant);
       worst[label] = rs;
+      if (!std::isfinite(rf)) worst[key + ".forward"] = rf;
       printf("    (the tape's D against this port's denoise: relRMS %.3e; the forward and backward %.1f ms, %.2f GB held)\n",
              rf, took, v.bytes / 1e9);
       CK(cudaFree(x)); CK(cudaFree(w));
@@ -439,15 +453,26 @@ static int foldInput(const Opts& given) {
     if (FAST_PATH) freeDenoiser(dre);
     be2vjp::ARENA.release();
     if (M.has("o/denoise_dyn.x")) {
-      float* cc = upload(M.f("o/denoise_dyn.coords_cond"), (size_t)N * 3);
+      float* cc = upload(oracleTensor("o/denoise_dyn.coords_cond", xyz), xyz);
       setDynamics(dr, (float)M.meta("o/denoise_dyn.dt"), cc);
-      float* x = upload(M.f("o/denoise_dyn.x"), (size_t)N * 3);
+      float* x = upload(oracleTensor("o/denoise_dyn.x", xyz), xyz);
       denoise(dr, x, (float)M.meta("o/denoise_dyn.sigma"), den);
       double r = checkRealAtoms("denoise, propagation (reference trunk)", den, "o/denoise_dyn.out");
       worst["denoise_dyn"] = r;
       CK(cudaFree(x)); CK(cudaFree(cc));
     }
     freeDenoiser(dr); CK(cudaFree(so)); CK(cudaFree(zo)); CK(cudaFree(den));
+  }
+  if (check) {
+    // Validate every result before taking a maximum: max(0, NaN) hides a failed check.
+    bool invalid = worst.empty();
+    for (const auto& [k, v] : worst) {
+      if (!std::isfinite(v) || v < 0) {
+        fprintf(stderr, "invalid oracle result for %s: %.3e\n", k.c_str(), v);
+        invalid = true;
+      }
+    }
+    if (invalid) { fprintf(stderr, "oracle check failed\n"); lfExit(1); }
     double w = 0; for (auto& [k, v] : worst) w = std::max(w, v);
     printf("worst stage relRMS %.3e\n", w);
   }

@@ -25,6 +25,7 @@ A baseline is this machine's: a fold does not reproduce to the digit on another 
 """
 import glob
 import json
+import math
 import os
 import re
 import subprocess
@@ -78,6 +79,64 @@ def oracle_cases():
     return out
 
 
+def expected_stages(odir):
+    """Only tensors the native port compares. A level's .x selects the whole check."""
+    expected = set()
+    with open(os.path.join(odir, "model.idx")) as f:
+        for row in f:
+            fields = row.split()
+            if len(fields) < 2 or fields[0] != "t" or not fields[1].startswith("o/"):
+                continue
+            name = fields[1][2:]
+            if (name in {"s_inputs", "s_init", "z_init", "distogram", "ctx.z", "ctx.q0", "ctx.p"} or
+                    re.fullmatch(r"pass\d+\.(single|pair)", name)):
+                expected.add(name)
+            elif re.fullmatch(r"denoise\d+\.x", name):
+                expected.update((name[:-2] + " (own trunk)", name[:-2] + " (reference trunk)"))
+            elif name == "denoise_dyn.x":
+                expected.add("denoise, propagation (reference trunk)")
+            elif re.fullmatch(r"vjp\d+\.x", name):
+                expected.update((name[:-2] + ", d/dx (network)", name[:-2] + ", d/dsigma"))
+    return expected
+
+
+def oracle_results(text, expected, fast):
+    got = {}
+    for line in text.splitlines():
+        if re.search(r"\(no oracle |length \d+ against the oracle's |"
+                     r"missing or wrong-length oracle tensor|model has no o/", line, re.I):
+            return None, line.strip()
+        if not line[:1].isspace() or " relRMS " not in line:
+            continue
+        label, _, value = line.lstrip().partition(" relRMS ")
+        label = label.rstrip()
+        # The tape's forward comparison is a diagnostic, repeated once per VJP, not a dump key.
+        forward = label.startswith("(the tape's D against this port's denoise:")
+        try:
+            v = float(value.partition(";")[0] if forward else value.split()[0])
+        except (ValueError, IndexError):
+            return None, f"invalid oracle line: {line.strip()}"
+        if not math.isfinite(v) or v < 0:
+            return None, f"{label}: invalid relRMS {v}"
+        if forward:
+            if v > ORACLE_BOUND["fast" if fast else "f32"]:
+                return None, line.strip()
+            continue
+        # The index identifies a level even when two sigmas print identically with %g.
+        stage = re.sub(r"^(denoise\d+|vjp\d+) sigma [^ ,]+", r"\1", label)
+        if stage in got:
+            return None, f"duplicate oracle stage: {stage}"
+        got[stage] = v
+    missing, extra = expected - got.keys(), got.keys() - expected
+    if missing:
+        return None, "missing oracle stages: " + ", ".join(sorted(missing))
+    if extra:
+        return None, "unexpected oracle stages: " + ", ".join(sorted(extra))
+    if not got or all(k.startswith("vjp") for k in got):
+        return None, "no ordinary oracle stages"
+    return got, None
+
+
 def run_oracle(name, job, dump, export, flags, weights, fast):
     data, odir = os.path.join(TMP, "in-" + name), os.path.join(TMP, "oracle-" + name)
     if not os.path.exists(os.path.join(odir, "model.idx")):
@@ -88,11 +147,14 @@ def run_oracle(name, job, dump, export, flags, weights, fast):
     cmd = [os.path.join(REPO, "cf-bioemu2"), data, f"--weights={weights}", f"--oracle={odir}", "--samples=0",
            *flags] + ([] if fast else ["--f32"])
     p = subprocess.run(cmd, capture_output=True, text=True)
-    text = p.stdout + p.stderr
-    got = {m.group(1).strip(): float(m.group(2)) for m in re.finditer(r"^\s+(\S.*?)\s+relRMS ([\d.e+-]+|nan)", text, re.M)}
-    if p.returncode or not got:
-        return None, text.strip().splitlines()[-1] if text.strip() else f"exit {p.returncode}"
-    return got, None
+    text = p.stdout + "\n" + p.stderr
+    got, error = oracle_results(text, expected_stages(odir), fast)
+    if p.returncode:
+        reason = text.strip().splitlines()[-1] if text.strip() else "no output"
+        if error and error != reason:
+            reason += f" ({error})"
+        return None, f"exit {p.returncode}: {reason}"
+    return got, error
 
 
 def ca(pdb, chain=None):
@@ -204,14 +266,14 @@ def main():
                     print(f"{name + ' ' + arm:24s} FAILED: {error}"); failed += 1; continue
                 vjp = {k: v for k, v in got.items() if k.startswith("vjp")}
                 got = {k: v for k, v in got.items() if not k.startswith("vjp")}
-                worst = max(got.values())
-                ok = worst == worst and worst <= ORACLE_BOUND[arm]
+                ok = all(math.isfinite(v) and 0 <= v <= ORACLE_BOUND[arm] for v in got.values())
+                worst_at = max(got, key=got.get)
                 failed += not ok
-                print(f"{name + ' ' + arm:24s} {len(got)} stages, worst {worst:.2e} ({max(got, key=got.get)})"
+                print(f"{name + ' ' + arm:24s} {len(got)} stages, worst {got[worst_at]:.2e} ({worst_at})"
                       f"  (bound {ORACLE_BOUND[arm]:.0e})  {'ok' if ok else 'FAILED'}", flush=True)
                 for k, v in vjp.items():
                     bound = VJP_BOUND["d/dx" if "d/dx" in k else "d/dsigma"]
-                    good = v == v and v <= bound
+                    good = math.isfinite(v) and 0 <= v <= bound
                     failed += not good
                     print(f"{'':24s} {k}: {v:.2e} (bound {bound:.0e})  {'ok' if good else 'FAILED'}", flush=True)
     if not only or "folds" in only or any(c in only for c in ("6mrr", "6mrr-equilibrium", "6mrr-gol-sep", "rna-dna", "propagation")):
