@@ -25,6 +25,7 @@
 #include "../../cpp/rfd4p/src/metrics.h"
 #include "../../cpp/rfd4p/src/oracle.h"
 #include "../../cpp/featurise/fetch.h"
+#include "../../cpp/featurise/run_flags.h"
 #include "bundle.cuh"
 #include <fstream>
 #include <sys/file.h>
@@ -912,7 +913,11 @@ int foldMain(int argc, char** argv) {
     else if (!f.compare(0, 13, "--enc-oracle=")) o.encOracle = f.substr(13);
     else if (!f.compare(0, 10, "--encoder=")) o.enc = f.substr(10);
     else if (!f.compare(0, 6, "--job=")) o.job = f.substr(6);
-    else if (!f.compare(0, 7, "--seed=")) o.seed = atoi(f.c_str() + 7);
+    else if (!f.compare(0, 7, "--seed=")) {   // (strict, cpp/featurise/run_flags.h; an int, as the featuriser's)
+      uint64_t seed = 0;
+      if (!lf::seedFlag(f.c_str() + 7, seed, INT32_MAX)) return 1;
+      o.seed = (int)seed;
+    }
     else if (!f.compare(0, 6, "--out=")) o.out = value("out");
     else if (!f.compare(0, 10, "--designs=")) o.designs = atoi(f.c_str() + 10);
     else if (f == "--f32") {}   // (above)

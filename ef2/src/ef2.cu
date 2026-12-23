@@ -6,6 +6,7 @@
 //                                                                              lm/esmc*.bin.zst, read as published)
 //   ef2 <input dir> --weights=<dir> [--oracle=<dir>] ...   (a float32 export in model.idx/model.bin, for the oracles)
 #include "../../cpp/featurise/standalone_api.h"
+#include "../../cpp/featurise/run_flags.h"
 #include "inference.cuh"
 #include "run_policy.h"
 #include "../../plm/export.cuh"
@@ -695,12 +696,8 @@ static bool inputsWindowFlag(const char* f) {
   INPUTS_HALF_WINDOW = w > 0 ? w / 2 : 1 << 30;
   return true;
 }
-// --samples=N, 1 <= N <= 64
-static bool samplesFlag(const char* v, int& n) {
-  char* end = nullptr; const long k = strtol(v, &end, 10);
-  if (!*v || *end || k < 1 || k > 64) { fprintf(stderr, "--samples=N takes 1 <= N <= 64\n"); return false; }
-  n = (int)k; return true;
-}
+// --samples=N, 1 <= N <= 64, and --seed=N: read strictly (cpp/featurise/run_flags.h)
+static bool samplesFlag(const char* v, int& n) { return lf::samplesFlag(v, n, 64); }
 static int foldMain(int argc, char** argv) {
   if (argc < 2) { fprintf(stderr, "usage: ef2 <input dir> --weights=<dir> [--oracle=<dir>] [--out=fold.pdb]\n"); return 1; }
   InferenceOptions options;
@@ -727,7 +724,7 @@ static int foldMain(int argc, char** argv) {
     else if (!strcmp(argv[i], "--profile")) profile = true;
     else if (!strcmp(argv[i], "--detach-output")) DETACH = true;
     else if (!strncmp(argv[i], "--frames=", 9)) FRAMES_DIR = argv[i] + 9;   // stream the trunk's contacts and the sampler's frames
-    else if (!strncmp(argv[i], "--seed=", 7)) { seed = strtoull(argv[i] + 7, nullptr, 10); seedGiven = true; }
+    else if (!strncmp(argv[i], "--seed=", 7)) { if (!lf::seedFlag(argv[i] + 7, seed)) return 1; seedGiven = true; }
     else if (!strncmp(argv[i], "--steps=", 8)) { sampler.steps = atoi(argv[i] + 8); stepsGiven = true; }
     else if (!strncmp(argv[i], "--samples=", 10)) { if (!samplesFlag(argv[i] + 10, samples)) return 1; }
     else if (!strcmp(argv[i], "--defaults")) defaults = true;         // biohub's fold(): 21 passes (RUN_DEFAULT_PASSES)
@@ -860,7 +857,7 @@ static int foldMain(int argc, char** argv) {
       bool jobDefaults = false, jobPasses = false;
       for (auto& f : flags) {
         if (!f.compare(0, 6, "--out=")) j.out = f.substr(6);
-        else if (!f.compare(0, 7, "--seed=")) { j.seed = strtoull(f.c_str() + 7, nullptr, 10); j.seedGiven = true; }
+        else if (!f.compare(0, 7, "--seed=")) { if (!lf::seedFlag(f.c_str() + 7, j.seed)) return 1; j.seedGiven = true; }
         else if (!f.compare(0, 8, "--steps=")) { j.sampler.steps = atoi(f.c_str() + 8); j.stepsGiven = true; }
         else if (!f.compare(0, 10, "--samples=")) { if (!samplesFlag(f.c_str() + 10, j.samples)) return 1; }
         else if (f == "--defaults") jobDefaults = true;

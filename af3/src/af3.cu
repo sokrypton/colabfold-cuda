@@ -6,7 +6,7 @@
 // float32 reference, for the gates and oracles); a seam the input carries an oracle for is checked on the way.
 #include "../../cpp/featurise/standalone_api.h"
 #include "../../cpp/featurise/run_defaults.h"
-#include <charconv>
+#include "../../cpp/featurise/run_flags.h"
 #include <dirent.h>
 #include <future>
 // lnRowsToShared's vector loads down to 2-wide rows (AF3's 128-channel pair: K = 4) only where an SM's shared memory seats
@@ -25,37 +25,10 @@
 #include "../../cpp/featurise/af3_weights.h"   // the weight walk: the bundle read as published, no map
 #include "profile.cuh"
 
-static bool samplesFlag(const char* arg, int& count) {
-  const char* end = arg + strlen(arg);
-  auto r = std::from_chars(arg, end, count);
-  if (r.ec == std::errc{} && r.ptr == end && count > 0) return true;
-  fprintf(stderr, "--samples requires a positive integer\n");
-  return false;
-}
-
-static bool seedFlag(const char* arg, uint64_t& seed) {
-  const char* end = arg + strlen(arg);
-  auto r = std::from_chars(arg, end, seed);
-  if (r.ec == std::errc{} && r.ptr == end) return true;
-  fprintf(stderr, "--seed requires an unsigned integer\n");
-  return false;
-}
-
-static bool seedsFlag(const char* arg, std::vector<uint64_t>& seeds) {
-  seeds.clear();
-  const char* end = arg + strlen(arg);
-  for (;;) {
-    uint64_t seed;
-    auto r = std::from_chars(arg, end, seed);
-    if (r.ec != std::errc{} || (r.ptr != end && *r.ptr != ',')) {
-      fprintf(stderr, "--seeds requires a comma-separated list of unsigned integers\n");
-      return false;
-    }
-    seeds.push_back(seed);
-    if (r.ptr == end) return true;
-    arg = r.ptr + 1;
-  }
-}
+// --samples, --seed and --seeds: read strictly, as every port reads them (cpp/featurise/run_flags.h)
+using lf::samplesFlag;
+using lf::seedFlag;
+using lf::seedsFlag;
 
 // Whether the fold's pair stays bf16 PAST the trunk too (af3.cu's TRUNK_PAIR16): on a card short of room, where
 // every reader after the trunk takes bf16 rows - the distogram's contacts, the streamed diffusion preparation and the

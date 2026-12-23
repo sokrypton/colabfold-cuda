@@ -22,6 +22,7 @@
 #include <random>
 
 #include "../../af3/src/common.cuh"
+#include "../../cpp/featurise/run_flags.h"
 #include "qwen3.cuh"
 
 static const char* USAGE =
@@ -290,7 +291,7 @@ int main(int argc, char** argv) {
     else if (!strncmp(argv[i], "--out=", 6)) out = argv[i] + 6;
     else if (!strncmp(argv[i], "--name=", 7)) name = argv[i] + 7;
     else if (!strncmp(argv[i], "--ensemble=", 11)) ensemble = atoi(argv[i] + 11);
-    else if (!strncmp(argv[i], "--seed=", 7)) seed = strtoull(argv[i] + 7, nullptr, 10);
+    else if (!strncmp(argv[i], "--seed=", 7)) { if (!lf::seedFlag(argv[i] + 7, seed)) return 1; }
     else if (!strncmp(argv[i], "--top=", 6)) top = atoi(argv[i] + 6);
     else if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;
     else if (!strncmp(argv[i], "--ids=", 6)) idsArg = argv[i] + 6;

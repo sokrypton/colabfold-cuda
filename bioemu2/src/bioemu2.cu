@@ -17,6 +17,7 @@
 #include "../../cpp/bioemu2/src/potentials_yaml.h"
 #include "vjp.cuh"
 #include "../../cpp/featurise/standalone_api.h"
+#include "../../cpp/featurise/run_flags.h"
 #include "../../cpp/structure.h"
 #include <thread>
 #include <chrono>
@@ -490,12 +491,18 @@ static int foldInput(const Opts& given) {
   return 0;
 }
 
-// a fold's own settings, as a cold fold and a served job both take them
-static bool flagInto(const std::string& f, Opts& o) {
+// a fold's own settings, as a cold fold and a served job both take them: 1 taken, 0 not one of them, -1 refused (its
+// sentence printed). --seed and --samples are read strictly (cpp/featurise/run_flags.h); --samples=0 is the stage
+// check alone (--oracle, gate.py), sampling nothing
+static int flagInto(const std::string& f, Opts& o) {
   if (!f.compare(0, 6, "--out=")) o.out = f.substr(6);
-  else if (!f.compare(0, 7, "--seed=")) { o.seed = strtoull(f.c_str() + 7, nullptr, 10); o.seedGiven = true; }
+  else if (!f.compare(0, 7, "--seed=")) { if (!lf::seedFlag(f.c_str() + 7, o.seed)) return -1; o.seedGiven = true; }
   else if (!f.compare(0, 8, "--steps=")) o.steps = atoi(f.c_str() + 8);
-  else if (!f.compare(0, 10, "--samples=")) { o.samples = atoi(f.c_str() + 10); o.samplesGiven = true; }
+  else if (!f.compare(0, 10, "--samples=")) {
+    if (f == "--samples=0") o.samples = 0;
+    else if (!lf::samplesFlag(f.c_str() + 10, o.samples)) return -1;
+    o.samplesGiven = true;
+  }
   else if (f == "--defaults") o.defaults = true;    // the vendor's `bioemu2` CLI where unset (optsValid)
   else if (!f.compare(0, 13, "--step-scale=")) o.stepScale = atof(f.c_str() + 13);
   else if (!f.compare(0, 9, "--passes=")) o.passes = atoi(f.c_str() + 9);
@@ -504,8 +511,8 @@ static bool flagInto(const std::string& f, Opts& o) {
   // (the worker's protocol asks every port to stream what it has: BioEmu2 has no intermediate result, so nothing is
   // written there - said, not dropped)
   else if (!f.compare(0, 9, "--frames=")) printf("bioemu2: --frames streams nothing - a sample is written when it is done\n");
-  else return false;
-  return true;
+  else return 0;
+  return 1;
 }
 // what a fold's settings may be, refused by name
 // --defaults: the vendor's own CLI (bioemu2 cli.py: --num-samples 8, sampler edm, each sampler's 200 steps, and
@@ -541,7 +548,8 @@ static int foldMain(int argc, char** argv) {
     else if (!a.compare(0, 9, "--oracle=")) o.oracle = a.substr(9);
     else if (a == "--f32") {}   // (above)
     else if (!a.compare(0, 8, "--serve=")) serveDir = a.substr(8);
-    else if (!flagInto(a, o)) { fprintf(stderr, "Error: unknown flag %s (--help lists every flag)\n", argv[i]); return 1; }
+    else if (int r = flagInto(a, o)) { if (r < 0) return 1; }
+    else { fprintf(stderr, "Error: unknown flag %s (--help lists every flag)\n", argv[i]); return 1; }
   }
   if (weights.empty()) { fprintf(stderr, "--weights=<dir holding bioemu2*.bin.zst>\n"); return 1; }
   if (!optsValid(o)) return 1;
@@ -560,7 +568,7 @@ static int foldMain(int argc, char** argv) {
       // 🔴 A FLAG flagInto DOES NOT KNOW IS REFUSED BY NAME: this loop dropped it, and the fold ran without it
       Opts j = o; j.dir = input; j.out = "fold.pdb"; j.oracle.clear();
       for (auto& f : flags) {
-        if (flagInto(f, j)) continue;
+        if (int r = flagInto(f, j)) { if (r < 0) return 1; continue; }
         if (int p = jobPrecisionFlag(f, !fast)) { if (p < 0) return 1; continue; }   // (--f32 as the server's; common.cuh)
         fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --seed, --steps, "
                         "--samples, --step-scale, --passes, --sampler, --potentials); the rest are the server's, given when "
