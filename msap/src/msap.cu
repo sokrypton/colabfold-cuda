@@ -539,8 +539,9 @@ inline void lmHead(const float* mq, int L, float* logits) {
   layerNorm(mq, x, L, 464, F("msap/lm/initNormScale"), F("msap/lm/initNormOffset"));
   gemm(x, F("msap/lm/dense"), h, L, 464, 928);
   lmGateK<<<blocks((size_t)L * 464), 256, 0, STREAM>>>(h, F("msap/lm/denseBias"), x, L);
-  layerNorm(x, x, L, 464, F("msap/lm/preLogitNormScale"), F("msap/lm/preLogitNormOffset"));
-  gemm(x, F("msap/lm/logits"), logits, L, 464, 26);
+  // lmGateK is the last read of h's 928-wide rows on this stream. Reuse h at stride 464 to keep x read-only.
+  layerNorm(x, h, L, 464, F("msap/lm/preLogitNormScale"), F("msap/lm/preLogitNormOffset"));
+  gemm(h, F("msap/lm/logits"), logits, L, 464, 26);
   addRowBiasK<<<blocks((size_t)L * 26), 256, 0, STREAM>>>(logits, F("msap/lm/logitsBias"), L, 26);
 }
 
