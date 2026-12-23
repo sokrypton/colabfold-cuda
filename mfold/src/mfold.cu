@@ -140,50 +140,84 @@ static std::vector<int> readSequence(const std::string& s) {
   std::vector<int> aa;
   for (char ch : s) {
     if (isspace((unsigned char)ch)) continue;
-    const char* p = strchr(mfold::AA_ORDER, toupper((unsigned char)ch));
+    const char* p = ch ? strchr(mfold::AA_ORDER, toupper((unsigned char)ch)) : nullptr;
     aa.push_back(p ? (int)(p - mfold::AA_ORDER) : -1);
   }
   return aa;
 }
 
-// every record of a FASTA: (name, sequence), the name the header's first word
+static std::string fastaName(const std::string& line) {
+  std::string h = line.substr(1);
+  return h.substr(0, h.find_first_of(" \t\r\n\v\f"));
+}
+
+// Every batch name becomes a directory. Check them all before the first fold.
 static std::vector<std::pair<std::string, std::string>> readFastaAll(const std::string& path) {
-  FILE* f = fopen(path.c_str(), "r");
+  std::ifstream f(path);
   if (!f) { fprintf(stderr, "Error: cannot read %s\n", path.c_str()); lfExit(1); }
   std::vector<std::pair<std::string, std::string>> out;
-  char line[8192];
-  while (fgets(line, sizeof line, f)) {
-    std::string t(line);
-    while (!t.empty() && isspace((unsigned char)t.back())) t.pop_back();
-    if (t.empty()) continue;
-    if (t[0] == '>') {
-      std::string h = t.substr(1);
-      out.push_back({h.substr(0, h.find(' ')), ""});
-    } else if (!out.empty()) out.back().second += t;
+  std::map<std::string, size_t> first;
+  for (std::string line; std::getline(f, line);) {
+    if (line.empty()) continue;
+    if (line[0] == '>') {
+      std::string name = fastaName(line);
+      size_t record = out.size() + 1;
+      if (name.empty() || name == "." || name == ".." || name.find_first_of("/\\") != std::string::npos ||
+          name.find('\0') != std::string::npos) {
+        fprintf(stderr, "Error: --batch record %zu: unsafe or empty directory name '%s'\n", record, name.c_str());
+        lfExit(1);
+      }
+      auto [it, inserted] = first.emplace(name, record);
+      if (!inserted) {
+        fprintf(stderr, "Error: --batch record %zu: duplicate name '%s' (record %zu)\n", record, name.c_str(), it->second);
+        lfExit(1);
+      }
+      out.push_back({name, ""});
+    } else if (!out.empty()) out.back().second += line;
   }
-  fclose(f);
+  if (f.bad() || out.empty()) { fprintf(stderr, "Error: cannot read FASTA records from %s\n", path.c_str()); lfExit(1); }
   return out;
 }
 
 static std::string readFasta(const std::string& path, std::string& name) {
-  FILE* f = fopen(path.c_str(), "r");
+  std::ifstream f(path);
   if (!f) { fprintf(stderr, "Error: cannot read %s\n", path.c_str()); lfExit(1); }
   std::string seq;
-  char line[4096];
   bool started = false;
-  while (fgets(line, sizeof line, f)) {
+  for (std::string line; std::getline(f, line);) {
+    if (line.empty()) continue;
     if (line[0] == '>') {
       if (started) break;
       started = true;
-      std::string h(line + 1);
-      while (!h.empty() && isspace((unsigned char)h.back())) h.pop_back();
-      if (name.empty() && !h.empty()) name = h.substr(0, h.find(' '));
+      if (name.empty()) name = fastaName(line);
       continue;
     }
     seq += line;
   }
-  fclose(f);
+  if (f.bad()) { fprintf(stderr, "Error: cannot read %s\n", path.c_str()); lfExit(1); }
   return seq;
+}
+
+static std::string jsonEscape(const std::string& s) {
+  std::string out;
+  for (unsigned char ch : s) {
+    switch (ch) {
+      case '"':  out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\b': out += "\\b"; break;
+      case '\f': out += "\\f"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (ch < 0x20) {
+          char buf[7];
+          snprintf(buf, sizeof buf, "\\u%04X", (unsigned)ch);
+          out += buf;
+        } else out += ch;
+    }
+  }
+  return out;
 }
 
 // One protein: the prefill, the batched step, the accumulation over realisations, and the two files. Every
@@ -248,12 +282,13 @@ static int foldOne(const mfold::Config& c, const std::vector<int>& aa, const std
   });
   if (top > 0 && (size_t)top < pairs.size()) pairs.resize(top);
 
-  std::string cmd = "mkdir -p '" + out + "'";
-  if (system(cmd.c_str())) { fprintf(stderr, "Error: cannot create %s\n", out.c_str()); return 1; }
+  std::error_code ec;
+  std::filesystem::create_directories(out, ec);
+  if (ec) { fprintf(stderr, "Error: cannot create %s: %s\n", out.c_str(), ec.message().c_str()); return 1; }
   FILE* f = fopen((out + "/contacts.json").c_str(), "w");
   if (!f) { fprintf(stderr, "Error: cannot write %s/contacts.json\n", out.c_str()); return 1; }
   fprintf(f, "{\"entry_id\": \"%s\", \"n_residues\": %d, \"min_seq_separation\": %d, \"method\": \"pairwise\",\n",
-          name.c_str(), L, MIN_SEP);
+          jsonEscape(name).c_str(), L, MIN_SEP);
   fprintf(f, " \"n_ensemble\": %d, \"pairs\": [", ensemble);
   for (size_t k = 0; k < pairs.size(); ++k)
     fprintf(f, "%s[%d, %d]", k ? ", " : "", pairs[k].first + 1, pairs[k].second + 1);
@@ -277,10 +312,56 @@ static std::string defaultWeights() {
   return first.rfind("t f/mfold/", 0) == 0 && access((dir + "/mfold/model.idx").c_str(), R_OK) != 0 ? dir : dir + "/mfold";
 }
 
+// Both diagnostic paths use the supplied ids as embedding rows, and pos also selects logits columns.
+static bool readTokens(const char* ids, const char* probe, const mfold::Config& c,
+                       std::vector<int>& want, std::vector<int>& pos) {
+  auto append = [&](const std::string& text, const char* field, std::vector<int>& dest) {
+    const char* end = text.data() + text.size();
+    unsigned v = 0;
+    auto r = std::from_chars(text.data(), end, v);
+    if (r.ec != std::errc{} || r.ptr != end || c.vocab <= 0 || v >= (unsigned)c.vocab) {
+      fprintf(stderr, "Error: %s: expected a token in [0, %d), got '%s'\n", field, c.vocab, text.c_str());
+      return false;
+    }
+    if (c.ctx <= 0 || want.size() + pos.size() >= (size_t)c.ctx) {
+      fprintf(stderr, "Error: %s: too many tokens for context %d\n", field, c.ctx);
+      return false;
+    }
+    dest.push_back((int)v);
+    return true;
+  };
+  if (probe) {
+    std::ifstream f(probe);
+    if (!f) { fprintf(stderr, "Error: --probe: cannot read %s\n", probe); return false; }
+    std::string word;
+    bool positions = false;
+    if (f >> word && word == "ids") {
+      while (f >> word) {
+        if (word == "pos" && !positions) { positions = true; continue; }
+        if (!append(word, positions ? "--probe pos" : "--probe ids", positions ? pos : want)) return false;
+      }
+    }
+    if (f.bad() || want.empty() || pos.empty()) {
+      fprintf(stderr, "Error: --probe needs non-empty 'ids ...' then 'pos ...'\n");
+      return false;
+    }
+  } else {
+    std::string list(ids);
+    for (size_t i = 0; ; ) {
+      size_t j = list.find(',', i);
+      if (!append(list.substr(i, j - i), "--ids", want)) return false;
+      if (j == std::string::npos) break;
+      i = j + 1;
+    }
+  }
+  return true;
+}
+
 int main(int argc, char** argv) {
   processSettings(argc, argv);
   FAST = true;
-  std::string seqArg, fasta, out = "mfold-out", name, weights, idsArg, probe, batch;
+  std::string seqArg, fasta, out = "mfold-out", name, weights, batch;
+  const char *idsArg = nullptr, *probe = nullptr;
   int ensemble = 1, top = 0;
   uint64_t seed = 0;
   for (int i = 1; i < argc; ++i)
@@ -289,8 +370,10 @@ int main(int argc, char** argv) {
     if (!strncmp(argv[i], "--seq=", 6)) seqArg = argv[i] + 6;
     else if (!strncmp(argv[i], "--fasta=", 8)) fasta = argv[i] + 8;
     else if (!strncmp(argv[i], "--out=", 6)) out = argv[i] + 6;
-    else if (!strncmp(argv[i], "--name=", 7)) name = argv[i] + 7;
-    else if (!strncmp(argv[i], "--ensemble=", 11)) ensemble = atoi(argv[i] + 11);
+    else if (!strncmp(argv[i], "--name=", 7)) {
+      name = argv[i] + 7;      // single-record metadata only, never a directory
+      if (name.empty()) { fprintf(stderr, "Error: --name cannot be empty\n"); return 1; }
+    } else if (!strncmp(argv[i], "--ensemble=", 11)) ensemble = atoi(argv[i] + 11);
     else if (!strncmp(argv[i], "--seed=", 7)) { if (!lf::seedFlag(argv[i] + 7, seed)) return 1; }
     else if (!strncmp(argv[i], "--top=", 6)) top = atoi(argv[i] + 6);
     else if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;
@@ -301,23 +384,19 @@ int main(int argc, char** argv) {
                                                         //  turns --exact into --f32 and drops --fast)
     else { fprintf(stderr, "Error: unknown flag %s\n\n%s", argv[i], USAGE); return 1; }
   }
-  if (!probe.empty()) {      // (--probe=<ids.txt>: an explicit prompt, lp1 and lp2 written out - the oracle arm)
-    std::vector<int> want, pos;
-    { FILE* f = fopen(probe.c_str(), "r");
-      if (!f) { fprintf(stderr, "Error: cannot read %s\n", probe.c_str()); return 1; }
-      char tag[32]; int v; std::vector<int>* into = nullptr;
-      while (fscanf(f, "%31s", tag) == 1) {
-        if (!strcmp(tag, "ids")) { into = &want; continue; }
-        if (!strcmp(tag, "pos")) { into = &pos; continue; }
-        if (into && sscanf(tag, "%d", &v) == 1) into->push_back(v);
-      }
-      fclose(f); }
+  std::vector<int> want, pos;
+  mfold::Config cc{};
+  if (probe || idsArg) {
+    if (probe && idsArg) { fprintf(stderr, "Error: choose --probe or --ids\n"); return 1; }
     if (weights.empty()) weights = defaultWeights();
     M.load(weights);
+    cc = mfold::readConfig();
+    if (!readTokens(idsArg, probe, cc, want, pos)) return 1;
     CB(cublasCreate(&H)); CB(cublasSetStream(H, STREAM));
     CB(cublasSetMathMode(H, FAST ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));
     M.upload(0);
-    mfold::Config cc = mfold::readConfig();
+  }
+  if (probe) {      // (--probe=<ids.txt>: an explicit prompt, lp1 and lp2 written out - the oracle arm)
     int Pp = (int)want.size(), Lp = (int)pos.size(), cr = Pp + Lp;
     printf("probe: prefix %d tokens, %d positions\n", Pp, Lp);
     float* K = dallocT<float>((size_t)cc.layers * cr * cc.kvHeads * cc.headDim);
@@ -345,18 +424,7 @@ int main(int argc, char** argv) {
     printf("probe: wrote %s-lp1.npy and %s-lp2.npy\n", out.c_str(), out.c_str());
     return 0;
   }
-  if (!idsArg.empty()) {      // (--ids=1,2,3: the model alone, no prompt and no readout - the oracle arm's input)
-    std::vector<int> want;
-    for (size_t i = 0, j; i < idsArg.size(); i = j + 1) {
-      j = idsArg.find(',', i); if (j == std::string::npos) j = idsArg.size();
-      want.push_back(atoi(idsArg.substr(i, j - i).c_str()));
-    }
-    if (weights.empty()) weights = defaultWeights();
-    M.load(weights);
-    CB(cublasCreate(&H)); CB(cublasSetStream(H, STREAM));
-    CB(cublasSetMathMode(H, FAST ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));
-    M.upload(0);
-    mfold::Config cc = mfold::readConfig();
+  if (idsArg) {      // (--ids=1,2,3: the model alone, no prompt and no readout - the oracle arm's input)
     int R = (int)want.size();
     float* K = dallocT<float>((size_t)cc.layers * R * cc.kvHeads * cc.headDim);
     float* V = dallocT<float>((size_t)cc.layers * R * cc.kvHeads * cc.headDim);
@@ -369,11 +437,14 @@ int main(int argc, char** argv) {
     CK(cudaStreamSynchronize(STREAM));
     std::vector<float> h = download(lg + (size_t)(R - 1) * cc.vocab, cc.vocab);
     std::vector<int> ord(cc.vocab); for (int i = 0; i < cc.vocab; ++i) ord[i] = i;
-    std::partial_sort(ord.begin(), ord.begin() + 8, ord.end(), [&](int a2, int b2) { return h[a2] > h[b2]; });
-    printf("logits[last] top8:");
-    for (int i = 0; i < 8; ++i) printf(" %d:%.4f", ord[i], h[ord[i]]);
+    int count = std::min(8, cc.vocab);
+    std::partial_sort(ord.begin(), ord.begin() + count, ord.end(), [&](int a2, int b2) { return h[a2] > h[b2]; });
+    printf("logits[last] top%d:", count);
+    for (int i = 0; i < count; ++i) printf(" %d:%.4f", ord[i], h[ord[i]]);
     double sum = 0; for (float v : h) sum += v;
-    printf("\n  sum %.4f  logit[0] %.4f  logit[143] %.4f  logit[2844] %.4f\n", sum, h[0], h[143], h[2844]);
+    printf("\n  sum %.4f", sum);
+    for (int i : {0, 143, 2844}) if (i < cc.vocab) printf("  logit[%d] %.4f", i, h[i]);
+    printf("\n");
     return 0;
   }
   if (seqArg.empty() && fasta.empty() && batch.empty()) { fputs(USAGE, stderr); return 1; }
@@ -385,6 +456,8 @@ int main(int argc, char** argv) {
   if (L > RING) { fprintf(stderr, "Error: %d residues is past contacts-v1's %d-index ring\n", L, RING); return 1; }
   if (name.empty()) name = "sequence";
 
+  std::vector<std::pair<std::string, std::string>> records;
+  if (!batch.empty()) records = readFastaAll(batch);
   if (weights.empty()) weights = defaultWeights();
   if (access((weights + "/model.idx").c_str(), R_OK) != 0) {
     fprintf(stderr, "Error: no MarinFold weights in %s: export them first with\n"
@@ -405,7 +478,7 @@ int main(int argc, char** argv) {
   if (!batch.empty()) {      // every record in one process: the weights are read once, not once a protein
     double total = 0;
     int n = 0;
-    for (auto& rec : readFastaAll(batch)) {
+    for (auto& rec : records) {
       std::vector<int> ba = readSequence(rec.second);
       int bl = (int)ba.size();
       if (bl < MIN_SEP + 1 || bl > RING || 2 * bl + 9 > c.ctx) {
