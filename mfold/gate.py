@@ -24,9 +24,11 @@ here must not move: the contacts this binary predicts for these four sequences.
 place or two down the ranking, so a moved number on a different GPU is a question, not a failure.
 """
 import argparse
+import ast
 import json
 import math
 import os
+import struct
 import subprocess
 import sys
 import tempfile
@@ -43,7 +45,8 @@ TOL = 0.02      # (the attention's order of summation moves a borderline pair be
 
 
 def cases():
-    return [json.loads(line) for line in open(CASES)]
+    with open(CASES) as f:
+        return [json.loads(line) for line in f]
 
 
 def run(seq, out, weights, extra=()):
@@ -61,22 +64,49 @@ def precision(pairs, truth, L, cut):
     return sum(1 for i, j in top if (i - 1, j - 1) in want) / max(1, len(top))
 
 
-def contacts_arm(only, weights, tmp):
+def fold(c, out, weights):
+    r = run(c["sequence"], out, weights)
+    if r.returncode != 0:
+        sys.exit("%s: cf-mfold exited %d (%s)" % (out, r.returncode, (r.stderr or r.stdout).strip()[-200:]))
+
+
+def read_pairs(path, L):
+    """Without --top every eligible pair must occur exactly once, highest score first."""
+    with open(path) as f:
+        d = json.load(f)
+    if not isinstance(d, dict) or type(d.get("n_residues")) is not int or d["n_residues"] != L:
+        raise ValueError("expected %d residues" % L)
+    pairs, scores = d.get("pairs"), d.get("score")
+    n = (L - 6) * (L - 5) // 2
+    if not isinstance(pairs, list) or len(pairs) != n or not isinstance(scores, list) or len(scores) != n:
+        raise ValueError("expected %d pairs and scores" % n)
+    seen = set()
+    previous = math.inf
+    for pair, score in zip(pairs, scores):
+        if not isinstance(pair, list) or len(pair) != 2:
+            raise ValueError("invalid pair")
+        i, j = pair
+        if type(i) is not int or type(j) is not int or not (1 <= i < j <= L and j - i >= 6) or (i, j) in seen:
+            raise ValueError("invalid or duplicate pair %s" % pair)
+        seen.add((i, j))
+        if type(score) not in (int, float) or not math.isfinite(score) or score > previous:
+            raise ValueError("expected finite, non-increasing scores")
+        previous = score
+    return pairs
+
+
+def contacts_arm(selected, weights, tmp):
     rows, bad = {}, []
-    for c in cases():
-        if only and only not in ("contacts", c["case"]):
-            continue
+    for c in selected:
         out = os.path.join(tmp, c["case"])
-        r = run(c["sequence"], out, weights)
-        path = os.path.join(out, "contacts.json")
-        if not os.path.exists(path):
-            bad.append("%s: no contacts.json (%s)" % (c["case"], (r.stderr or r.stdout).strip()[-200:]))
+        fold(c, out, weights)
+        try:
+            if c["L"] != len(c["sequence"]):
+                raise ValueError("case length does not match sequence")
+            pairs = read_pairs(os.path.join(out, "contacts.json"), c["L"])
+        except (OSError, ValueError, OverflowError) as e:
+            bad.append("%s: contacts.json: %s" % (c["case"], e))
             continue
-        d = json.load(open(path))
-        if d["n_residues"] != c["L"]:
-            bad.append("%s: %d residues, not %d" % (c["case"], d["n_residues"], c["L"]))
-            continue
-        pairs = [tuple(p) for p in d["pairs"]]
         sig = {}
         for truth, name in ((c["contacts_full"], "full"), (c["contacts_native"], "native")):
             for cut, label in ((max(1, c["L"] // 5), "L5"), (max(1, c["L"] // 2), "L2"), (c["L"], "L")):
@@ -91,25 +121,39 @@ def contacts_arm(only, weights, tmp):
     return rows, bad
 
 
-def repeat_arm(only, weights, tmp):
-    if only and only != "repeat":
-        return []
-    c = cases()[0]
-    a, b = os.path.join(tmp, "rep-a"), os.path.join(tmp, "rep-b")
-    run(c["sequence"], a, weights)
-    run(c["sequence"], b, weights)
-    try:
-        x, y = open(os.path.join(a, "score.npy"), "rb").read(), open(os.path.join(b, "score.npy"), "rb").read()
-    except OSError as e:
-        return ["repeat: %s" % e]
+def read_scores(path, L):
+    """Check openNpy's v1, little-endian float32 matrix before comparing the whole file."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if len(data) < 10 or data[:8] != b"\x93NUMPY\x01\x00":
+        raise ValueError("invalid NPY signature")
+    end = 10 + int.from_bytes(data[8:10], "little")
+    if end % 16 or len(data) != end + 4 * L * L or data[end - 1:end] != b"\n":
+        raise ValueError("invalid NPY header or payload length")
+    header = ast.literal_eval(data[10:end].decode("ascii"))
+    if (header != {"descr": "<f4", "fortran_order": False, "shape": (L, L)}
+            or header["fortran_order"] is not False or any(type(n) is not int for n in header["shape"])):
+        raise ValueError("expected a %d x %d float32 matrix" % (L, L))
+    if any(not math.isfinite(x) for x, in struct.iter_unpack("<f", data[end:])):
+        raise ValueError("non-finite score")
+    return data
+
+
+def repeat_arm(c, weights, tmp):
+    scores = []
+    for tag in ("rep-a", "rep-b"):
+        out = os.path.join(tmp, tag)
+        fold(c, out, weights)
+        try:
+            scores.append(read_scores(os.path.join(out, "score.npy"), len(c["sequence"])))
+        except (OSError, ValueError, SyntaxError, TypeError) as e:
+            return ["repeat: %s/score.npy: %s" % (tag, e)]
+    x, y = scores
     print("  %s folded twice: %s" % (c["case"], "identical" if x == y else "DIFFERENT"))
     return [] if x == y else ["repeat: two folds of %s differ" % c["case"]]
 
 
-def refusals_arm(only, weights, tmp):
-    if only and only != "refusals":
-        return []
-    seq = cases()[0]["sequence"]
+def refusals_arm(seq, weights, tmp):
     want = [("MKFLV", "too short", ["too short"]),
             ("A" * 2001, "past the ring", ["ring"]),
             (seq, "unknown flag", ["unknown flag"], ["--nonsense"]),
@@ -128,44 +172,94 @@ def refusals_arm(only, weights, tmp):
     return bad
 
 
+def read_baseline(path):
+    try:
+        with open(path) as f:
+            base = json.load(f)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(base, dict):
+        raise ValueError("expected a mapping of cases")
+    for case, record in base.items():
+        for key in ("full_L5", "full_L2", "full_L", "native_L5", "native_L2", "native_L"):
+            v = record.get(key) if isinstance(record, dict) else None
+            if type(v) not in (int, float) or not 0 <= v <= 1 or not math.isfinite(v):
+                raise ValueError("invalid baseline for %s %s" % (case, key))
+    return base
+
+
+def write_baseline(path, base):
+    tmp = tempfile.NamedTemporaryFile("w", dir=os.path.dirname(path), delete=False)
+    try:
+        with tmp:
+            json.dump(base, tmp, indent=1, sort_keys=True, allow_nan=False)
+            tmp.flush()
+        os.replace(tmp.name, path)
+    except BaseException:
+        os.unlink(tmp.name)
+        raise
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--write", action="store_true", help="re-record this machine's baseline")
-    p.add_argument("--only", default="", help="one arm (contacts, repeat, refusals) or one case")
+    p.add_argument("--only", help="one arm (contacts, repeat, refusals) or one case")
     p.add_argument("--weights", default="", help="the exported weights (default weights/mfold/ beside the binary)")
     p.add_argument("--tmp", default="/tmp/mfold-gate")
     a = p.parse_args()
+    data = cases()
+    selected = [c for c in data if a.only in (None, "contacts", c["case"])]
+    if a.only not in (None, "contacts", "repeat", "refusals") and not selected:
+        sys.exit("unknown --only=%s" % a.only)
+    if not data:
+        sys.exit("no cases in %s" % CASES)
     if not os.path.exists(BINARY):
         sys.exit("no %s: build it first with `bash build.sh mfold`" % BINARY)
-    os.makedirs(a.tmp, exist_ok=True)
     path = gate_baseline.cuda_baseline(HERE, write=a.write)
-    base = json.load(open(path)) if os.path.exists(path) else {}
+    try:
+        base = read_baseline(path)
+    except (OSError, ValueError) as e:
+        sys.exit("%s: %s" % (path, e))
 
-    print("contacts")
-    rows, bad = contacts_arm(a.only, a.weights, a.tmp)
-    print("repeat")
-    bad += repeat_arm(a.only, a.weights, a.tmp)
-    print("refusals")
-    bad += refusals_arm(a.only, a.weights, a.tmp)
+    os.makedirs(a.tmp, exist_ok=True)
+    tmp = tempfile.mkdtemp(dir=a.tmp)
+    print("outputs: %s" % tmp)
+    if selected:
+        print("contacts")
+    rows, bad = contacts_arm(selected, a.weights, tmp)
+    ran = len(rows)
+    if a.only in (None, "repeat"):
+        print("repeat")
+        bad += repeat_arm(data[0], a.weights, tmp)
+        ran += 1
+    if a.only in (None, "refusals"):
+        print("refusals")
+        bad += refusals_arm(data[0]["sequence"], a.weights, tmp)
+        ran += 1
+    if not ran and not bad:
+        sys.exit("no checks ran")
 
-    if a.write:
-        base.update(rows)
-        json.dump(base, open(path, "w"), indent=1, sort_keys=True)
-        print("wrote %s" % path)
-    else:
+    if not a.write:
         for case, sig in rows.items():
-            was = base.get(case)
-            if not was:
+            if case not in base:
                 print("  (%s has no baseline: --write records it)" % case)
                 continue
             for k, v in sig.items():
-                if math.isnan(v) or abs(v - was.get(k, v)) > TOL:
-                    bad.append("%s %s: %.4f, baseline %.4f" % (case, k, v, was.get(k, float("nan"))))
+                was = base[case][k]
+                if not math.isfinite(v) or abs(v - was) > TOL:
+                    bad.append("%s %s: %.4f, baseline %.4f" % (case, k, v, was))
     if bad:
         print("\nFAILED")
         for b in bad:
             print("  " + b)
         sys.exit(1)
+    if a.write and rows:
+        base.update(rows)
+        try:
+            write_baseline(path, base)
+        except (OSError, ValueError) as e:
+            sys.exit("cannot write %s: %s" % (path, e))
+        print("wrote %s" % path)
     print("\nok")
 
 
