@@ -13,6 +13,7 @@ TOL_RMS / TOL_MAX angstroms. A fold that carried state reads angstroms; one that
       server  the server's argv before --serve (binary, "-", the worker's flags)
       cases   [(name, featurise argv with "{dir}" for the input directory, fold flags, the cold fold's PDB)]
 """
+import json
 import math
 import os
 import shlex
@@ -102,14 +103,42 @@ def check_outputs(port, flags, cold, out):
         except OSError as e:
             problems.append(f"{suffix}: {e}")
 
+    def expected_seeds():
+        seeds, job = None, None
+        for f in flags:
+            if f.startswith("--seeds="):
+                seeds = [int(s) for s in f.split("=", 1)[1].split(",") if s.strip()]
+            elif f.startswith("--seed="):
+                seeds = [int(f.split("=", 1)[1])]
+            elif f.startswith("--job="):
+                job = f.split("=", 1)[1]
+        if port != "af3":
+            return [None]
+        if seeds is not None:
+            return seeds or [42]
+        if job and job.lower().endswith(".json"):
+            path = job if os.path.isabs(job) else os.path.join(REPO, job)
+            try:
+                with open(path) as f:
+                    data = json.load(f)
+                if isinstance(data, list) and data:
+                    data = data[0]
+                raw = data.get("modelSeeds") if isinstance(data, dict) else None
+                if isinstance(raw, list) and raw:
+                    return [int(s) for s in raw]
+            except (OSError, ValueError, TypeError) as e:
+                problems.append(f"--job={job}: {e}")
+        return [42]
+
     detail = structure(".pdb")
     options = dict(f.split("=", 1) for f in flags if f.startswith("--") and "=" in f)
     samples = int(options.get("--samples", 1))
+    seeds = expected_seeds()
     # BioEmu2's gate compares the first sample only, written directly to --out.
-    if port != "bioemu2" and samples > 1:
-        seeds = options.get("--seeds", "").split(",")
+    # AF3 writes numbered files when seeds > 1 OR samples > 1 (af3/src/af3.cu); EF2 when samples > 1.
+    if port != "bioemu2" and (len(seeds) > 1 or samples > 1):
         for seed in seeds:
-            prefix = f"_seed{int(seed)}" if len(seeds) > 1 else ""
+            prefix = f"_seed{seed}" if len(seeds) > 1 else ""
             for k in range(samples):
                 stem = f"{prefix}_sample{k}"
                 structure(stem + ".pdb")
@@ -147,7 +176,7 @@ def served(port, server, cases, tmp):
                 return [f"the {port} server exited: {open(log.name).read()[-400:]}"]
             time.sleep(0.05)
         order = list(cases) + [cases[0]]                  # ...and the first again, after everything else
-        for k, (name, _, fold, cold) in enumerate(order):
+        for k, (name, featurise, fold, cold) in enumerate(order):
             out = os.path.join(root, f"{name}-{k}.pdb")
             job = os.path.join(jobs, f"{k:03d}")
             with open(job + ".tmp", "w") as f:
@@ -166,7 +195,7 @@ def served(port, server, cases, tmp):
                 problems.append(f"{name} (served #{k + 1}): exit {code}: {said.strip()[-300:]}")
                 print(f"  served #{k + 1:<2d} {name:24s} FAILED", flush=True)
                 continue
-            detail, errors = check_outputs(port, [*server[1:], *fold], cold, out)
+            detail, errors = check_outputs(port, [*server[1:], *featurise, *fold], cold, out)
             print(f"  served #{k + 1:<2d} {name:24s} against its cold fold: "
                   + (f"FAILED: {errors[0]}" if errors else f"{detail}  ok"), flush=True)
             if errors:
