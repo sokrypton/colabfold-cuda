@@ -7,6 +7,7 @@ A chip with no file of its own yet is held to its generation's (an M5 Pro to the
 kernels in the same order - only the fit check reads the memory size), else to the M2's, and says so; `--write` records
 its own.
 """
+import ctypes
 import os
 import re
 import subprocess
@@ -39,14 +40,39 @@ def baseline(here, write=False):
     return os.path.join(here, "gate-baseline.m2.json")
 
 
-def gpu():
-    """'a100-sxm4-40gb', 'gh200-480gb', 'rtx-pro-6000-...' - the first CUDA device's name, from nvidia-smi."""
+def _cuda_name():
+    """Let the driver apply CUDA_DEVICE_ORDER and CUDA_VISIBLE_DEVICES before looking up ordinal 0."""
     try:
-        name = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader", "-i", "0"],
-                              capture_output=True, text=True).stdout
-    except OSError:
-        name = ""
+        driver = ctypes.CDLL("libcuda.so.1")
+        device, name = ctypes.c_int(), ctypes.create_string_buffer(256)
+        if driver.cuInit(0) or driver.cuDeviceGet(ctypes.byref(device), 0):
+            return ""  # CUDA found no usable device. A management index cannot override that.
+        if driver.cuDeviceGetName(name, len(name), device):
+            return ""
+        return name.value.decode("ascii")
+    except (OSError, AttributeError):
+        return None  # driver API unavailable
+
+
+def gpu():
+    """'a100-sxm4-40gb', 'gh200-480gb', 'rtx-pro-6000-...' - the first visible CUDA device's name."""
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    first = visible.split(",", 1)[0].strip() if visible is not None else "0"
+    if not re.fullmatch(r"[0-9]+|(?:GPU|MIG)-[A-Za-z0-9-]+(?:/[0-9]+/[0-9]+)?", first):
+        raise RuntimeError(f"no usable first device in CUDA_VISIBLE_DEVICES={visible!r}")
+    name = _cuda_name() if visible is not None or "CUDA_DEVICE_ORDER" in os.environ else None
+    if name is None:
+        # Without CUDA we can only pass the requested index or UUID through to nvidia-smi.
+        try:
+            p = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader", "-i", first],
+                               capture_output=True, text=True)
+            names = p.stdout.strip().splitlines()
+            name = names[0] if not p.returncode and len(names) == 1 else ""
+        except OSError:
+            name = ""
     slug = re.sub(r"[^a-z0-9]+", "-", name.strip().lower().replace("nvidia", "")).strip("-")
+    if visible is not None and slug in ("", "unknown", "n-a", "no-devices-were-found"):
+        raise RuntimeError(f"cannot identify CUDA device 0 with CUDA_VISIBLE_DEVICES={visible!r}")
     return slug or "unknown"
 
 
@@ -56,10 +82,11 @@ def cuda_baseline(here, write=False):
     somewhere else on another card's arithmetic - AF3's kitchen sink, pLDDT 69.52 on the A100 and 68.20 on a GH200 from
     byte-identical input - so a card held to another's numbers fails for being a different card."""
     shared = os.path.join(here, "gate-baseline.json")
-    if gpu().startswith("a100"):
+    card = gpu()
+    if card.startswith("a100"):
         return shared
-    own = os.path.join(here, f"gate-baseline.{gpu()}.json")
+    own = os.path.join(here, f"gate-baseline.{card}.json")
     if write or os.path.exists(own):
         return own
-    print(f"(no gate baseline for this GPU ({gpu()}): held to the A100's - --write records its own)")
+    print(f"(no gate baseline for this GPU ({card}): held to the A100's - --write records its own)")
     return shared
