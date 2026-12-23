@@ -5781,8 +5781,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         const uint32_t vMin = (startBaseBs + (uint32_t)s * startStepS - 3u * VD_RDN - 3u * VD_DN) & 0x3fffffffu;
         const uint64_t vdMin = (2ull << 62) | (32ull << 32) | (uint64_t)vMin;
         acc.fence();
-        if constexpr (LAST == 48 && ROW_HEADS) {
-          // GROUP 2 (ASTRA / fable): the exps of two 16-key groups, one fence, their two PVs; then the next two
+        if constexpr ((LAST == 48 && ROW_HEADS) || LAST == 64) {
+          // GROUP 2 (ASTRA / fable, extended to LAST == 64): the exps of two 16-key groups, one fence, their two PVs; then the next two
 #pragma unroll
           for (int g2 = 0; g2 < N / 16; g2 += 2) {
 #pragma unroll
