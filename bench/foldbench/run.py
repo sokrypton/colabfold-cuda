@@ -56,10 +56,12 @@ def folded_ok(t):
 
 def record(pdb_id, code, seconds):
     status[pdb_id] = {"pdb_id": pdb_id, "exit": code, "seconds": seconds, "tokens": tokens[pdb_id]}
+    target_set = set(targets)
     with open(status_path + ".part", "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=["pdb_id", "exit", "seconds", "tokens"])
         w.writeheader()
-        w.writerows(status[t] for t in targets if t in status)
+        w.writerows(status[t] for t in dict.fromkeys(targets) if t in status)
+        w.writerows(r for t, r in status.items() if t not in target_set)
     os.replace(status_path + ".part", status_path)
 
 
