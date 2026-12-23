@@ -6,8 +6,9 @@ the input names (FoldBench's five), or only --seeds.
            [--binary=./cf-af3] [-- <more cf-af3 flags>]
 
 Writes <run>/pred/<pdb_id>/<pdb_id>.cif and its samples and JSONs, <run>/pred/<pdb_id>/fold.log, and
-<run>/status.csv (a row a target: exit status, seconds, tokens). A target already folded (its .cif written) is skipped,
-so a run resumes; a failed one is tried again. <run>/run.json records the command, the binary's git commit and the GPU.
+<run>/status.csv (a row a target: exit status, seconds, tokens). A run skips successful folds and retries the rest.
+The status is "running" until the fold finishes, "timeout" on timeout and "empty" for exit 0 without a non-empty .cif.
+<run>/run.json records the command, the binary's git commit and the GPU.
 """
 import argparse
 import csv
@@ -42,12 +43,37 @@ tokens = {r["pdb_id"]: int(r["tokens"]) for r in csv.DictReader(open(os.path.joi
 status_path = os.path.join(args.run, "status.csv")
 status = {r["pdb_id"]: r for r in csv.DictReader(open(status_path))} if os.path.exists(status_path) else {}
 targets = [t for t in open(args.subset).read().split() if t]
+
+
+def has_output(out):
+    return os.path.isfile(out) and os.path.getsize(out) > 0
+
+
+def folded_ok(t):
+    out = os.path.join(args.run, "pred", t, f"{t}.cif")
+    return has_output(out) and (t not in status or str(status[t]["exit"]) == "0")
+
+
+def record(pdb_id, code, seconds):
+    status[pdb_id] = {"pdb_id": pdb_id, "exit": code, "seconds": seconds, "tokens": tokens[pdb_id]}
+    with open(status_path + ".part", "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=["pdb_id", "exit", "seconds", "tokens"])
+        w.writeheader()
+        w.writerows(status[t] for t in targets if t in status)
+    os.replace(status_path + ".part", status_path)
+
+
 for n, pdb_id in enumerate(targets, 1):
     out_dir = os.path.join(args.run, "pred", pdb_id)
     out = os.path.join(out_dir, f"{pdb_id}.cif")
-    if os.path.exists(out):
+    if folded_ok(pdb_id):
         continue
     os.makedirs(out_dir, exist_ok=True)
+    # A fold can write both files before failing. Neither may stand in for the next attempt.
+    record(pdb_id, "running", "")
+    for path in (out, os.path.join(out_dir, f"{pdb_id}_ranking_scores.csv")):
+        if os.path.isfile(path):
+            os.remove(path)
     cmd = [binary, f"--model={args.model}", f"--job={os.path.join(args.data, 'inputs', pdb_id + '.json')}",
            "--defaults", f"--out={out}"] + ([f"--seeds={args.seeds}"] if args.seeds else []) + extra
     t0 = time.time()
@@ -58,15 +84,12 @@ for n, pdb_id in enumerate(targets, 1):
         code, log = "timeout", (e.stdout or b"").decode(errors="replace") + (e.stderr or b"").decode(errors="replace")
     secs = time.time() - t0
     open(os.path.join(out_dir, "fold.log"), "w").write(" ".join(cmd) + "\n\n" + log)
-    status[pdb_id] = {"pdb_id": pdb_id, "exit": code, "seconds": f"{secs:.1f}", "tokens": tokens[pdb_id]}
+    if code == 0 and not has_output(out):
+        code = "empty"
     last = log.strip().splitlines()[-1] if log.strip() else ""
     print(f"[{n}/{len(targets)}] {pdb_id} ({tokens[pdb_id]} tokens): exit {code} in {secs:.0f} s"
           + ("" if code == 0 else f"  {last[:200]}"), flush=True)
-    with open(status_path + ".part", "w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=["pdb_id", "exit", "seconds", "tokens"])
-        w.writeheader()
-        w.writerows(status[t] for t in targets if t in status)
-    os.replace(status_path + ".part", status_path)
-done = sum(1 for t in targets if os.path.exists(os.path.join(args.run, "pred", t, f"{t}.cif")))
+    record(pdb_id, code, f"{secs:.1f}")
+done = sum(1 for t in targets if folded_ok(t))
 print(f"{done} of {len(targets)} targets folded")
 sys.exit(0 if done == len(targets) else 1)

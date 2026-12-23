@@ -17,8 +17,8 @@ fails on the mismatch (8ork), so no AF3-family prediction can be scored on such 
 """
 import argparse
 import csv
-import glob
 import json
+import math
 import os
 import subprocess
 import sys
@@ -27,6 +27,7 @@ import biotite.structure.io.pdbx as pdbx
 
 TASKS = ["interface_protein_protein", "interface_antibody_antigen", "interface_protein_ligand", "interface_protein_peptide",
          "interface_protein_dna", "interface_protein_rna", "monomer_protein", "monomer_dna", "monomer_rna"]
+DOCKQ_TASKS = ("interface_protein_dna", "interface_protein_rna")
 NAME = "run"
 
 
@@ -60,7 +61,17 @@ post = os.path.join(ev, "post")
 os.makedirs(post, exist_ok=True)
 os.makedirs(os.path.join(ev, NAME), exist_ok=True)
 
-targets = sorted(os.listdir(os.path.join(run, "pred")))
+# A failed fold may already have written its ranking table. Archives can lack status rows or keep only samples.
+status_path = os.path.join(run, "status.csv")
+failed = set()
+if os.path.exists(status_path):
+    for r in csv.DictReader(open(status_path)):
+        t = r["pdb_id"]
+        out = os.path.join(run, "pred", t, f"{t}.cif")
+        empty = os.path.exists(out) and (not os.path.isfile(out) or os.path.getsize(out) == 0)
+        if r["exit"] != "0" or empty:
+            failed.add(t)
+targets = sorted(set(os.listdir(os.path.join(run, "pred"))) - failed)
 refs = []
 for pdb_id in targets:
     d = os.path.join(run, "pred", pdb_id)
@@ -97,6 +108,8 @@ for task in TASKS:
         w.writeheader()
         w.writerows(keep)
 
+if not present:
+    sys.exit("no task has a scored target")
 env = {**os.environ, "PATH": args.ost + os.pathsep + os.environ["PATH"]}
 py = os.path.join(args.ost, "python")
 r = subprocess.run([py, "evaluate.py", "--targets_dir", tdir, "--evaluation_dir", ev, "--algorithm_name", NAME,
@@ -105,18 +118,6 @@ r = subprocess.run([py, "evaluate.py", "--targets_dir", tdir, "--evaluation_dir"
 open(os.path.join(ev, "evaluate.log"), "w").write(r.stdout + r.stderr)
 if r.returncode:
     sys.exit(f"evaluate.py failed (exit {r.returncode}): see {ev}/evaluate.log")
-# a task none of whose targets folded leaves an empty raw table, which the summary cannot read: leave it out there
-# (coverage below reports it as 0 scored)
-raw_dir = os.path.join(ev, NAME, "raw")
-summed = [t for t in present if any(os.path.getsize(f) > 0 for f in glob.glob(os.path.join(raw_dir, f"{t}_*.csv")))]
-if not summed:
-    sys.exit("no task has a scored target")
-r = subprocess.run([py, "task_score_summary.py", "--evaluation_dir", ev, "--target_dir", tdir,
-                    "--output_path", os.path.join(run, "summary.csv"), "--algorithm_names", NAME,
-                    "--targets", *summed, "--metric_type", "rank"], cwd=fb, env=env, capture_output=True, text=True)
-open(os.path.join(ev, "summary.log"), "w").write(r.stdout + r.stderr)
-if r.returncode:
-    sys.exit(f"task_score_summary.py failed (exit {r.returncode}): see {ev}/summary.log")
 
 # coverage: each task's interfaces (or chains) with a score at their top-ranked sample, of those the subset asks for
 def as_predicted(src, dst):
@@ -153,18 +154,58 @@ def key(x):
             x.get("interface_chain_id_2", x.get("native_chain_id_2", x.get("chain_id", ""))))
 
 
+def raw_table(evdir, task):
+    tool = "dockqv2" if task in DOCKQ_TASKS else "ost"
+    return os.path.join(evdir, NAME, "raw", f"{task}_{tool}.csv")
+
+
+def raw_rows(path):
+    if not os.path.isfile(path):
+        return
+    with open(path, newline="") as f:
+        rows = csv.DictReader(f)
+        if "pdb_id" in (rows.fieldnames or []):
+            yield from rows
+
+
+def finite(value):
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError):
+        return False
+
+
 def scored_in(evdir, task):
     """The (pdb_id, chain, chain) rows of a task that FoldBench's raw table scores in <evdir>."""
-    metric = "rmsd" if task == "interface_protein_ligand" else ("dockq_score" if task.startswith("interface") else "lddt")
-    tool = "dockqv2" if task in ("interface_protein_dna", "interface_protein_rna") else "ost"
-    raw = os.path.join(evdir, NAME, "raw", f"{task}_{tool}.csv")
-    if not os.path.exists(raw) or os.path.getsize(raw) == 0:
-        return set()
-    return {key(x) for x in csv.DictReader(open(raw)) if x.get(metric) not in (None, "", "nan", "None")}
+    rows = raw_rows(raw_table(evdir, task))
+    if task == "interface_protein_ligand":
+        # FoldBench writes lddt-pli. Both measurements must come from the same sample.
+        return {key(x) for x in rows if finite(x.get("rmsd")) and finite(x.get("lddt-pli", x.get("lddt_pli")))}
+    metric = "dockq_score" if task.startswith("interface") else "lddt"
+    return {key(x) for x in rows if finite(x.get(metric))}
 
 
 want = {t: {key(x) for x in csv.DictReader(open(os.path.join(tdir, f"{t}.csv")))} for t in present}
 scored = {t: want[t] & scored_in(ev, t) for t in present}
+
+# FoldBench cannot summarize an empty table. For DNA and RNA it also reads lDDT from OST before DockQ v2.
+summed = []
+for t in present:
+    if not scored[t]:
+        continue
+    if t in DOCKQ_TASKS:
+        ost = os.path.join(ev, NAME, "raw", f"{t}_ost.csv")
+        if not any(x.get("lddt") is not None and key(x) in want[t] for x in raw_rows(ost)):
+            continue
+    summed.append(t)
+if not summed:
+    sys.exit("no task has a scored target")
+r = subprocess.run([py, "task_score_summary.py", "--evaluation_dir", ev, "--target_dir", tdir,
+                    "--output_path", os.path.join(run, "summary.csv"), "--algorithm_names", NAME,
+                    "--targets", *summed, "--metric_type", "rank"], cwd=fb, env=env, capture_output=True, text=True)
+open(os.path.join(ev, "summary.log"), "w").write(r.stdout + r.stderr)
+if r.returncode:
+    sys.exit(f"task_score_summary.py failed (exit {r.returncode}): see {ev}/summary.log")
 
 # an unscored one FoldBench cannot score even with the crystal as the prediction (7uyn's modified DNA: DockQ v2 fails on
 # the crystal against itself; 8ork's selenomethionines, which every AF3-family model writes as MET) is no model's
@@ -191,10 +232,20 @@ if missing:
             w = csv.DictWriter(f, fieldnames=list(rows[0]))
             w.writeheader()
             w.writerows(rows)
+    # A table left by an earlier self-check cannot confirm that this one ran.
+    expected = [raw_table(selfev, t) for t in missing]
+    for path in expected:
+        if os.path.isfile(path):
+            os.remove(path)
     r = subprocess.run([py, "evaluate.py", "--targets_dir", os.path.join(selfev, "targets"), "--evaluation_dir", selfev,
                         "--algorithm_name", NAME, "--ground_truth_dir", os.path.abspath(args.truth),
                         "--targets", *missing], cwd=fb, env=env, capture_output=True, text=True)
     open(os.path.join(selfev, "evaluate.log"), "w").write(r.stdout + r.stderr)
+    if r.returncode:
+        sys.exit(f"self evaluate.py failed (exit {r.returncode}): see {selfev}/evaluate.log")
+    for path in expected:
+        if not os.path.isfile(path):
+            sys.exit(f"self evaluate.py did not write {path}: see {selfev}/evaluate.log")
     for t in missing:
         unscorable[t] = missing[t] - scored_in(selfev, t)
 

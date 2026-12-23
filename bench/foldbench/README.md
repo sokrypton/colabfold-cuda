@@ -1,8 +1,8 @@
 # FoldBench
 
 [FoldBench](https://github.com/BEAM-Labs/FoldBench) is 1,522 low-homology PDB assemblies, from 2023-01-13 on, in nine
-tasks: protein monomers and protein–protein, antibody–antigen, protein–peptide, protein–ligand, protein–DNA and
-protein–RNA interfaces. This harness folds a subset of it with one of this port's models. It then scores the folds with
+tasks: protein, DNA and RNA monomers, plus protein–protein, antibody–antigen, protein–peptide, protein–ligand,
+protein–DNA and protein–RNA interfaces. This harness folds a subset with one of this port's models and scores it with
 FoldBench's own evaluation, without changes: OpenStructure 2.8 and DockQ v2 against the ground truth, each target's
 top-ranked sample, `--metric_type rank`. The result can be compared across branches, GPUs and models.
 
@@ -31,7 +31,8 @@ so MSA search is held constant rather than benchmarked.
 - The default subset draws each task's targets evenly across its token-count quartiles, with a fixed seed: 30
   monomers, 30 protein–ligand, 25 protein–protein, 20 antibody–antigen, 20 protein–DNA, 15 protein–RNA and 10
   protein–peptide. It has 72 to 2,455 tokens, median 401.
-- `--scale=0.2 --within=subset.txt` gives the smoke subset. `--scale=0` gives the whole benchmark.
+- `--scale=0.2 --within=subset.txt` gives the smoke subset. Both checked-in subsets draw from the same seven tasks.
+- `--scale=0` gives all 1,493 unique targets in those seven tasks, excluding the 14 DNA and 15 RNA monomers.
 - A target drawn for one task is scored on every task that names it.
 
 **3. Alignments: `msa.py`.**
