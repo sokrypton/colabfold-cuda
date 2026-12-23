@@ -15,9 +15,9 @@
 
 namespace grad {
 
-__global__ void axpyK(real* y, const real* x, real a, size_t n) {
+__global__ void stepK(real* y, const real* w, const real* v, real h, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t < n) y[t] += a * x[t];
+  if (t < n) y[t] = w[t] + h * v[t];
 }
 
 inline void randn(curandGenerator_t g, float* p, size_t n) { curandGenerateNormal(g, p, n, 0.f, 1.f); }
@@ -26,6 +26,10 @@ inline void randn(curandGenerator_t g, double* p, size_t n) { curandGenerateNorm
 __global__ void scaleByAbsK(real* v, const real* w, double invRms, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) v[t] *= (real)(fabs((double)w[t]) * invRms);
+}
+__global__ void zeroSubspaceK(real* v, const real* w, size_t n) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t < n && w[t] != 0) v[t] = 0;
 }
 struct Checked { std::string name; real* w; const real* g; size_t n; };
 struct Output { const real* out; const real* ct; size_t n; real* plus = nullptr; };
@@ -58,13 +62,13 @@ struct GradCheck {
   void add(Param& p) { add(p.name, p.w, p.g, p.n); }
   void output(const real* out, const real* ct, size_t n) { outputs.push_back({out, ct, n}); }
   // h * the directional derivative, by central difference at step h
-  double central(const std::function<void()>& forward, Checked& t, const real* v, double h) {
-    axpyK<<<blocks(t.n), 256, 0, STREAM>>>(t.w, v, (real)h, t.n);
+  double central(const std::function<void()>& forward, Checked& t, const real* w, const real* v, double h) {
+    stepK<<<blocks(t.n), 256, 0, STREAM>>>(t.w, w, v, (real)h, t.n);
     forward();
     for (auto& o : outputs) GK(cudaMemcpyAsync(o.plus, o.out, o.n * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));
-    axpyK<<<blocks(t.n), 256, 0, STREAM>>>(t.w, v, (real)(-2 * h), t.n);
+    stepK<<<blocks(t.n), 256, 0, STREAM>>>(t.w, w, v, (real)-h, t.n);
     forward();
-    axpyK<<<blocks(t.n), 256, 0, STREAM>>>(t.w, v, (real)h, t.n);
+    GK(cudaMemcpyAsync(t.w, w, t.n * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));
     static double* acc = nullptr;
     if (!acc) GK(cudaMalloc(&acc, 8));
     GK(cudaMemsetAsync(acc, 0, 8, STREAM));
@@ -80,11 +84,17 @@ struct GradCheck {
     curandGenerator_t gen;
     curandCreateGenerator(&gen, CURAND_RNG_PSEUDO_DEFAULT);
     curandSetPseudoRandomGeneratorSeed(gen, seed);
-    struct Row { std::string name; double an, fd; };
+    struct Row {
+      std::string name; double an, fd;
+      double error(double floor) const {
+        if (!std::isfinite(an) || !std::isfinite(fd)) return INFINITY;
+        const double den = std::max({std::fabs(an), std::fabs(fd), floor});
+        return den == 0 ? 0 : std::fabs(an - fd) / den;
+      }
+    };
     std::vector<Row> rows;
     double scale = 0;
-    // Up to `tries` directions a tensor, the first within the bar kept: a ReLU whose input sits within h of its
-    // kink spoils ONE direction's difference, where a wrong gradient is wrong along every direction.
+    // Try several directions: crossing a ReLU kink can spoil a single central difference.
     // Each tensor its own directions (seeded by its index): a retry on one tensor must not move every later
     // tensor's, or a last-place rounding change anywhere reshuffles the whole check.
     size_t index = 0;
@@ -92,50 +102,72 @@ struct GradCheck {
       curandSetPseudoRandomGeneratorSeed(gen, seed + 1000003ull * index++);
       curandSetGeneratorOffset(gen, 0);
       size_t n2 = (t.n + 1) & ~(size_t)1;
-      real* v; GK(cudaMalloc(&v, n2 * sizeof(real)));
+      // Restore exactly: rounded in-place steps can turn a zero into a tiny nonzero.
+      real* v; GK(cudaMalloc(&v, (n2 + t.n) * sizeof(real)));
+      real* w = v + n2;
+      GK(cudaMemcpyAsync(w, t.w, t.n * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));
       double rms = std::sqrt(dot(t.w, t.w, t.n) / t.n);
       double h = rel * (rms > 0 ? rms : 1.0);
-      Row best{t.name, 0, 0};
+      Row best{t.name, NAN, NAN};
       double bestE = INFINITY;
-      bool any = false;
-      // One direction at step hk, |w|-scaled or not, keeping the best (a NaN is kept until something beats it). The
-      // row is reported per step h, so the 1e-3 * scale floor below compares like with like.
-      auto trial = [&](bool scaled, double hk, const char* tag) {
-        randn(gen, v, n2);
-        if (scaled) scaleByAbsK<<<blocks(t.n), 256, 0, STREAM>>>(v, t.w, 1 / rms, t.n);
+      // Report every probe per step h so the scale floor compares like with like.
+      auto probe = [&](double hk, const char* tag) {
         double an = hk * dot(t.g, v, t.n);
-        double d1 = central(forward, t, v, hk), d2 = central(forward, t, v, 2 * hk) / 2;
+        double d1 = central(forward, t, w, v, hk), d2 = central(forward, t, w, v, 2 * hk) / 2;
         double fd = (4 * d1 - d2) / 3;
-        double e = std::fabs(an - fd) / std::max({std::fabs(an), std::fabs(fd), 1e-300});
-        if (!any || e < bestE || std::isnan(bestE)) { bestE = e; best = {t.name + tag, an * h / hk, fd * h / hk}; }
-        any = true;
+        return Row{t.name + tag, an * (h / hk), fd * (h / hk)};
       };
-      for (int k = 0; k < tries && !(bestE <= bar); ++k) trial(false, h, "");
+      // Only a finite discrepancy is retryable. A later direction must never hide a non-finite probe.
+      auto trials = [&](bool scaled, double hk, const char* tag) {
+        for (int k = 0; k < tries; ++k) {
+          randn(gen, v, n2);
+          if (scaled) scaleByAbsK<<<blocks(t.n), 256, 0, STREAM>>>(v, w, 1 / rms, t.n);
+          Row r = probe(hk, tag);
+          const double e = r.error(1e-300);
+          if (!std::isfinite(e)) { best = r; return false; }
+          if (e < bestE) { bestE = e; best = r; }
+          if (e <= bar) return false;
+        }
+        return tries > 0;
+      };
+      bool retry = trials(false, h, "");
       // ...and then directions scaled by |w|: a weight with near-dead columns (protenix2's aggregation projection has
       // 130 output channels whose largest entry is 3e-3 of the tensor's rms) holds ReLU inputs that a step sized to the
       // tensor's rms crosses in EVERY random direction; stepped in proportion to itself, each entry stays on its side.
-      // A wrong gradient is wrong along these directions as well.
-      for (int k = 0; k < tries && !(bestE <= bar) && rms > 0; ++k) trial(true, h, " (|w|-scaled)");
+      // Scaling drops every exact zero. Check the last failed direction restricted to those entries first.
+      if (retry && rms > 0) {
+        zeroSubspaceK<<<blocks(t.n), 256, 0, STREAM>>>(v, w, t.n);
+        bool allowScaled = true;
+        if (dot(v, v, t.n) > 0) {
+          Row zero = probe(h, " (w=0)");
+          const double e = zero.error(0);
+          if (verbose) printf("  %s: best unscaled %.2e, zero subspace %.2e\n", t.name.c_str(), bestE, e);
+          if (!std::isfinite(e)) { best = zero; retry = false; }
+          allowScaled = e <= bar;  // otherwise keep the unscaled evidence and still allow an unscaled 10h
+        }
+        if (retry && allowScaled) retry = trials(true, h, " (|w|-scaled)");
+      }
       // ...and last a step ten times longer: a tensor whose whole effect on the outputs is ~1e-9 (a conditioning
       // bias deep in the denoiser) has a difference whose rounding noise is a FIXED amount while its signal shrinks
       // with h, so every direction at h sits at ~1e-4. Richardson leaves O(h^4), which 10x cannot lift to the bar,
       // and a wrong gradient is wrong at every step.
-      for (int k = 0; k < tries && !(bestE <= bar); ++k) trial(false, 10 * h, " (10h)");
+      if (retry) trials(false, 10 * h, " (10h)");
       GK(cudaFree(v));
       rows.push_back(best);
-      scale = std::max(scale, std::max(std::fabs(best.an), std::fabs(best.fd)));
+      if (std::isfinite(best.an) && std::isfinite(best.fd))
+        scale = std::max(scale, std::max(std::fabs(best.an), std::fabs(best.fd)));
     }
     curandDestroyGenerator(gen);
     for (auto& o : outputs) { GK(cudaFree(o.plus)); o.plus = nullptr; }
     int failed = 0;
     double worst = 0; std::string worstName;
     for (auto& r : rows) {
-      double den = std::max({std::fabs(r.an), std::fabs(r.fd), 1e-3 * scale});
-      double e = std::fabs(r.an - r.fd) / den;
-      if (!(e <= bar)) ++failed;
-      if (!(e <= worst)) { worst = std::isnan(e) ? INFINITY : e; worstName = r.name; }
-      if (verbose || !(e <= bar))
-        printf("  %-64s analytic %+.6e  difference %+.6e  %.2e%s\n", r.name.c_str(), r.an, r.fd, e, e <= bar ? "" : "  <-- ABOVE BAR");
+      const double e = r.error(1e-3 * scale);
+      const bool ok = std::isfinite(e) && e <= bar;
+      if (!ok) ++failed;
+      if (e > worst) { worst = e; worstName = r.name; }
+      if (verbose || !ok)
+        printf("  %-64s analytic %+.6e  difference %+.6e  %.2e%s\n", r.name.c_str(), r.an, r.fd, e, ok ? "" : "  <-- ABOVE BAR");
     }
     printf("  gradcheck: %zu tensors, worst %.2e (%s), %d above %.0e\n", rows.size(), worst, worstName.c_str(), failed, bar);
     return failed;

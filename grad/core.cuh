@@ -722,10 +722,23 @@ __global__ void axpyR(real* y, const real* x, real a, size_t n) {     // y += a 
 
 // ---------------------------------------------------------------- comparisons for the gates
 template <class A, class B> inline double relRms(const std::vector<A>& a, const std::vector<B>& b) {
+  if (a.size() != b.size()) return NAN;
   double num = 0, den = 0;
-  for (size_t i = 0; i < a.size(); ++i) { double d = (double)a[i] - b[i]; num += d * d; den += (double)b[i] * b[i]; }
-  if (!(den > 0)) return num > 0 ? INFINITY : 0;
-  return std::sqrt(num / den);
+  bool different = false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    const double x = a[i], y = b[i];
+    if (!std::isfinite(x) || !std::isfinite(y)) {
+      fprintf(stderr, "relRms: non-finite input at %zu (%g, %g)\n", i, x, y);
+      return NAN;
+    }
+    const double d = x - y;
+    different |= x != y;  // a nonzero difference can square to zero
+    num += d * d; den += y * y;
+  }
+  if (!std::isfinite(num) || !std::isfinite(den)) return NAN;
+  if (den == 0) return different ? INFINITY : 0.0;
+  const double ratio = num / den;
+  return std::isfinite(ratio) ? std::sqrt(ratio) : NAN;
 }
 inline std::vector<real> host(const real* d, size_t n) {
   std::vector<real> h(n);
