@@ -948,7 +948,8 @@ inline ConfidenceOut confidenceSharded(const mg::Shared& trunkZ, int lo, int row
   ChainTm ct;
   {
     std::vector<float> seqBuf;
-    ct = chainTmTables(M.i("batch.asymId"), hostSeqMask(seqMask, n, seqBuf), n, centres.data(), NB, "conf");
+    ct = chainTmTables(M.i(M.has("batch.outputAsymId") ? "batch.outputAsymId" : "batch.asymId"),
+                       hostSeqMask(seqMask, n, seqBuf), n, centres.data(), NB, "conf");
   }
   const size_t rowsPer = std::max<size_t>(1, std::min(std::max<size_t>(hp, 1), CHUNK / C));
   float* ln = scratch<float>("conf.ln", rowsPer * C);
