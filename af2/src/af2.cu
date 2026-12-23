@@ -644,7 +644,31 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     }
     if (check) {
       checkOracle("pLDDT logits", plddtLogits, (size_t)L * 50, "o/full/plddt_logits");
-      checkOracle("PAE logits", paeLogits, pairs * 64, "o/full/pae_logits");
+      if (!AF2_TIGHT) {
+        checkOracle("PAE logits", paeLogits, pairs * 64, "o/full/pae_logits");
+      } else {
+        // Same check as checkOracle, but the tight path never holds the full PAE logits.
+        const std::string key = "o/full/pae_logits";
+        if (!M.has(key)) {
+          printf("  %-28s (no oracle %s)\n", "PAE logits", key.c_str());
+        } else if (M.len(key) != pairs * 64) {
+          printf("  %-28s LENGTH %zu against the oracle's %zu\n", "PAE logits", pairs * 64, M.len(key));
+        } else {
+          const float* ref = M.f(key);
+          double num = 0, den = 0;
+          paeChunked(pairOut, L, [&](const float* logits, size_t r0, size_t rows) {
+            auto h = download(logits, rows * 64);
+            const float* b = ref + r0 * 64;
+            for (size_t i = 0; i < h.size(); ++i) {
+              double e = (double)h[i] - b[i];
+              num += e * e;
+              den += (double)b[i] * b[i];
+            }
+          });
+          double r = std::sqrt(num / std::max(den, 1e-300));
+          printf("  %-28s relRMS %.3e\n", "PAE logits", r);
+        }
+      }
       float* dh = scratch<float>("head.dgramHalf", pairs * 64); float* dg = scratch<float>("head.dgram", pairs * 64);
       linearB(t.pair, "distogram_head/half_logits", -1, dh, pairs, 128, 64);
       symmetriseK<<<blocks(pairs * 64), 256, 0, STREAM>>>(dh, dg, L, 64);
