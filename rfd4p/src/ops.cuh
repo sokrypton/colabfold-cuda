@@ -308,6 +308,14 @@ __device__ __forceinline__ void updateThenLn(TZ* __restrict__ z, TO* __restrict_
       x.z += update(c0 + 2);
       x.w += update(c0 + 3);
       store4(z + row * C + c0, x);
+      // RAW triIn reads the rounded z. Only its statistics need the store's half rounding.
+      if constexpr (std::is_same_v<TZ, __half>) {
+        if (statsOut) {
+          const float2 lo = __half22float2(__floats2half2_rn(x.x, x.y));
+          const float2 hi = __half22float2(__floats2half2_rn(x.z, x.w));
+          x = make_float4(lo.x, lo.y, hi.x, hi.y);
+        }
+      }
     }
     v[q * 4] = x.x; v[q * 4 + 1] = x.y; v[q * 4 + 2] = x.z; v[q * 4 + 3] = x.w;
     sum += x.x + x.y + x.z + x.w;

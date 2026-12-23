@@ -275,8 +275,9 @@ triOutK(const half* __restrict__ prod, const float* __restrict__ cnScale,
         out2.y = *reinterpret_cast<const uint32_t*>(&h23);
         *reinterpret_cast<uint2*>(z + row_[i] * cZ + c) = out2;
         if constexpr (!OUT_NORM) {
-          rowSum[i] += v0 + v1 + v2 + v3;
-          rowSq[i] += v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
+          const float2 r01 = __half22float2(h01), r23 = __half22float2(h23);
+          rowSum[i] += r01.x + r01.y + r23.x + r23.y;
+          rowSq[i] += r01.x * r01.x + r01.y * r01.y + r23.x * r23.x + r23.y * r23.y;
         }
       } else {
         if constexpr (!OUT_NORM) {
