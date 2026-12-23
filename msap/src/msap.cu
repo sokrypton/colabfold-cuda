@@ -759,8 +759,8 @@ int main(int argc, char** argv) {
   processSettings(argc, argv);     // (the process's own flags, out of argv: af3/src/common.cuh)
   FAST = true;                    // (the f16 path is the port; --f32 is the reference arm)
   std::string weights, oracle, a3m, out, breaksArg; int maxDepth = 512; bool embeddings = false, contactsOnly = false;
-  float cov = 0.7f, qid = 0.15f;
-  bool conservation = false, jacobianAll = false, jacobianFull = false; std::string jacobian; int batchArg = 0;       // (the authors' notebook's defaults: coverage 70%, query identity 15%)
+  RowPercent cov("70"), qid("15");   // the authors' notebook's defaults
+  bool conservation = false, jacobianAll = false, jacobianFull = false; std::string jacobian; int batchArg = 0;
   for (int i = 1; i < argc; ++i) if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) { fputs(USAGE, stdout); return 0; }
   for (int i = 1; i < argc; ++i) {
     if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;
@@ -772,8 +772,8 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--embeddings")) embeddings = true;
     else if (!strcmp(argv[i], "--contacts-only")) contactsOnly = true;
     else if (!strcmp(argv[i], "--stages")) STAGE.on = true;
-    else if (!strncmp(argv[i], "--cov=", 6)) cov = (float)atof(argv[i] + 6) / 100.f;
-    else if (!strncmp(argv[i], "--qid=", 6)) qid = (float)atof(argv[i] + 6) / 100.f;
+    else if (!strncmp(argv[i], "--cov=", 6)) cov = RowPercent(argv[i] + 6);
+    else if (!strncmp(argv[i], "--qid=", 6)) qid = RowPercent(argv[i] + 6);
     else if (!strcmp(argv[i], "--no-query-bias")) QUERY_BIAS = false;
     else if (!strcmp(argv[i], "--conservation")) conservation = true;
     else if (!strcmp(argv[i], "--jacobian")) jacobian = "ARNDCEQGHILKMFPSTWYV", jacobianAll = true;
@@ -840,8 +840,8 @@ int main(int argc, char** argv) {
     std::vector<int> rows = greedyRows(al.rows, kept, maxDepth);
     S = (int)rows.size();
     for (int k : rows) { subsample.push_back(al.rows[k]); for (char c : al.rows[k]) tokens.push_back(msapToken(c)); }
-    printf("msap: %zu rows, %zu past coverage %.0f%% and query identity %.0f%%, %d chosen\n", al.rows.size(), kept.size(), cov * 100,
-           qid * 100, S);
+    printf("msap: %zu rows, %zu past coverage %s%% and query identity %s%%, %d chosen\n", al.rows.size(), kept.size(), cov.text,
+           qid.text, S);
   }
   for (int b : breaks) if (b <= 0 || b >= L) { fprintf(stderr, "a chain break at %d is outside 1..%d\n", b, L - 1); return 1; }
   const int C = 256, Cm = 464;

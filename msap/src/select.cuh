@@ -2,11 +2,12 @@
 //
 // The reference (MSA_Pairformer.dataset.MSA) removes insertions (lowercase, '.', '*'), keeps the query first, then
 // subsamples with hhfilter -id 90 -diff N -cov 70 -qid 30 -qsc -20 and greedily to N by the mean Hamming distance
-// to the rows already chosen. Here the hhfilter stage is msa-tools' (github.com/sokrypton/msa-tools) filter -
-// coverage and identity to the query (filterRows, hhfilter's -cov -qid) - and the greedy stage is the reference's own (msap.cu:
-// greedyRows, on the device).
+// to the rows already chosen. Here filterRows adapts msa-tools' coverage and query identity filter
+// (github.com/sokrypton/msa-tools) with inclusive thresholds. The greedy stage is the reference's own
+// (msap.cu, greedyRows on the device).
 #pragma once
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -61,15 +62,43 @@ inline Alignment readA3m(const std::string& path) {
   return a;
 }
 
+// Borrow the decimal digits from argv or a literal for exact comparisons at the cutoff.
+struct RowPercent {
+  const char* text;
+  int64_t whole = 0;
+  const char* fraction;
+
+  explicit RowPercent(const char* value) : text(value) {
+    const char* start = *value == '+' ? value + 1 : value;
+    const char* p = start;
+    while (*p >= '0' && *p <= '9' && whole <= 100) whole = 10 * whole + (*p++ - '0');
+    fraction = *p == '.' ? p + 1 : p;
+    const size_t n = strspn(fraction, "0123456789");
+    if ((p == start && !n) || fraction[n] || whole > 100 || (whole == 100 && strspn(fraction, "0") != n)) {
+      fprintf(stderr, "--cov and --qid take decimal percentages from 0 to 100, got '%s'\n", value);
+      lfExit(1);
+    }
+  }
+
+  bool accepts(int count, int total) const {
+    int64_t margin = 100LL * count - whole * total;
+    // Extend the cross product one digit at a time. Only a margin in [0, total) can still change sign,
+    // so the intermediate stays bounded even for a long decimal.
+    for (const char* p = fraction; *p && margin >= 0 && margin < total; ++p)
+      margin = 10 * margin - int64_t(*p - '0') * total;
+    return margin >= 0;
+  }
+};
+
 // The rows the greedy stage chooses from: coverage of the query's columns and identity to the query over the row's own
-// residues (a query gap a difference) - hhfilter's -cov and -qid, the query always first. The authors' notebook
+// residues (a query gap a difference), the query always first. The authors' notebook
 // (MSA_Pairformer_with_MMseqs2.ipynb) defaults to 70 and 15, the README's example to 70 and 30. hhfilter's -id 90 and
 // -diff are left out: measured with the reference model on 5CAJ, 1TIM and 5K9P (Cb contacts, top-L long range against
 // the crystal) the reference's subsample reads 0.885 / 0.891 / 0.853 and this one with the greedy stage after it
-// 0.858 / 0.895 / 0.813 at qid 15 and 30 alike, where the alignment's first 512 rows read 0.724 / 0.781 / 0.240 - the
+// 0.858 / 0.895 / 0.813 before exact thresholding, where the alignment's first 512 rows read 0.724 / 0.781 / 0.240 - the
 // greedy stage does the selecting, and a redundancy cut before it is quadratic in the depth (10,836 rows of 1TIM's
 // 16,469 kept, 134 s in numpy)
-inline std::vector<int> filterRows(const std::vector<std::string>& rows, float cov, float qid) {
+inline std::vector<int> filterRows(const std::vector<std::string>& rows, RowPercent cov, RowPercent qid) {
   const int n = (int)rows.size(), L = (int)rows[0].size();
   const std::string& q = rows[0];
   std::vector<int> keep{0};
@@ -80,8 +109,7 @@ inline std::vector<int> filterRows(const std::vector<std::string>& rows, float c
       if (s[i] == '-') continue;
       ++nongap; same += s[i] == q[i];
     }
-    // (identity over the row's own residues, a query gap counting as a difference: hhfilter's -qid)
-    if (nongap < cov * L || same < qid * std::max(nongap, 1)) continue;
+    if (!cov.accepts(nongap, L) || !qid.accepts(same, std::max(nongap, 1))) continue;
     keep.push_back(k);
   }
   return keep;
