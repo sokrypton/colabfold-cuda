@@ -710,9 +710,40 @@ struct StageTimes {
 };
 inline StageTimes STAGE;
 
-// every stage against the oracle's (--check), or none - a comparison downloads the whole tensor
+// Unlike the shared, optional check(), --check requires each reference the pass asks for.
+struct OracleChecks {
+  int compared = 0, skipped = 0, failed = 0;
+
+  bool reference(const std::string& key, size_t n) {
+    if (!M.has(key)) fprintf(stderr, "--check: missing %s\n", key.c_str());
+    else if (M.at(key).kind != 't') fprintf(stderr, "--check: expected a float tensor for %s\n", key.c_str());
+    else if (M.len(key) != n) fprintf(stderr, "--check: %s LENGTH %zu, expected %zu\n", key.c_str(), M.len(key), n);
+    else return true;
+    ++failed;
+    return false;
+  }
+
+  void compare(const char* label, const float* d, size_t n, const std::string& key) {
+    if (!reference(key, n)) return;
+    auto h = download(d, n);
+    double error = relRms(h.data(), M.f(key), n);
+    ++compared;
+    printf("  %-24s relRMS %.3e  %s\n", label, error, key.c_str());
+    if (!std::isfinite(error)) {
+      fprintf(stderr, "--check: non-finite relRMS for %s\n", key.c_str());
+      ++failed;
+    }
+  }
+
+  bool finish() const {
+    printf("--check: compared=%d skipped=%d failed=%d\n", compared, skipped, failed);
+    if (!compared) fprintf(stderr, "--check: zero comparisons\n");
+    return compared > 0 && failed == 0;
+  }
+};
+
 inline bool checking = false;
-#define CHECK(...) do { if (checking) check(__VA_ARGS__); } while (0)
+#define CHECK(...) do { if (checking) checks.compare(__VA_ARGS__); } while (0)
 
 static const char* USAGE =
   "cf-msap - MSA Pairformer, natively: an alignment in, residue contacts out.\n"
@@ -791,6 +822,7 @@ int main(int argc, char** argv) {
   }
   for (char c : jacobian) if (msapToken(c) >= 20 || c != toupper(c) || !msapToken(c) && c != 'A') { fprintf(stderr, "--jacobian=%s: amino acids ARNDCEQGHILKMFPSTWYV\n", jacobian.c_str()); return 1; }
   if (contactsOnly && (embeddings || checking)) { fprintf(stderr, "--contacts-only writes neither embeddings nor every stage\n"); return 1; }
+  if (checking && oracle.empty()) { fprintf(stderr, "--check requires --oracle=<dump dir>\n"); return 1; }
   if (a3m.empty() == oracle.empty() || (!a3m.empty() && out.empty()) || maxDepth < 1) { fputs(USAGE, stderr); return 1; }
   if (weights.empty()) {              // beside the binary, as cuda/<port>/weights
     char self[4096]; ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
@@ -829,6 +861,10 @@ int main(int argc, char** argv) {
   auto t0 = std::chrono::steady_clock::now();
   if (!oracle.empty()) {
     S = (int)M.meta("o/meta/depth"); L = (int)M.meta("o/meta/length");
+    if (checking && (S < 1 || L < 1 || M.len("o/tokens") != (size_t)S * L)) {
+      fprintf(stderr, "--check: invalid o/tokens length for %d x %d\n", S, L);
+      return 1;
+    }
     tokens.assign(M.i("o/tokens"), M.i("o/tokens") + (size_t)S * L);
     for (size_t k = 0; k < M.len("o/chainBreaks"); ++k) if (M.i("o/chainBreaks")[k] >= 0) breaks.push_back(M.i("o/chainBreaks")[k]);
   } else {
@@ -850,7 +886,20 @@ int main(int argc, char** argv) {
   constexpr int MSAP_FUSED_MIN = 80;
   PAIR_BF16 = FAST && C == 256 && L >= MSAP_FUSED_MIN && fused256Fits() && bf16Mma();
   const int depth = (int)M.meta("meta/depth"), cbLayer = (int)M.meta("meta/contactLayer"), cfLayer = (int)M.meta("meta/confindContactLayer");
+  if (checking && (cbLayer < 0 || cbLayer >= depth || cfLayer < 0 || cfLayer >= depth)) {
+    fprintf(stderr, "--check: contact layers %d and %d must both be within the %d-layer pass\n", cbLayer, cfLayer, depth);
+    return 1;
+  }
   size_t R = (size_t)S * L, P = (size_t)L * L;
+  OracleChecks checks;
+  if (checking && PAIR_BF16) {
+    for (const char* key : {"o/layer0/afterOpm", "o/layer0/afterTriOut",
+                            "o/layer0/afterTriIn", "o/layer0/afterPairTransition"}) {
+      checks.reference(key, P * C);
+      printf("--check: skipped %s (fused BF16 pair block, use --f32 to compare)\n", key);
+      ++checks.skipped;
+    }
+  }
   printf("msap: %d rows x %d columns, %zu chains, %d layers%s (input %.0f ms)\n", S, L, breaks.size() + 1, depth,
          FAST ? (PAIR_BF16 ? " (fast, bf16 pair)" : " (fast)") : "",
          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
@@ -903,7 +952,11 @@ int main(int argc, char** argv) {
       if (shortPair(P, C)) releaseScratch({ "msah.", "msa.", "opm.", "ftr.", "tr.", "gemmh." });
       PAIR16 = PAIR_BF16; STAGE.begin("pair block"); trunkBlock(z, pmask, L, C, "msap/blocks", l); STAGE.end(); PAIR16 = false;
     }
-    if (M.has(Lo + "pair")) { CHECK(("l" + std::to_string(l) + " pair").c_str(), pairF32(z, P * C), P * C, Lo + "pair"); CHECK(("l" + std::to_string(l) + " msa").c_str(), m, R * Cm, Lo + "msa"); }
+    // dump_msap.py --layers selects whole layers. Either output commits the oracle to both.
+    if (checking && (M.has(Lo + "pair") || M.has(Lo + "msa"))) {
+      CHECK(("l" + std::to_string(l) + " pair").c_str(), pairF32(z, P * C), P * C, Lo + "pair");
+      CHECK(("l" + std::to_string(l) + " msa").c_str(), m, R * Cm, Lo + "msa");
+    }
     if (l == cbLayer) { contacts(z, L, "msap/cbContact/", cb); CHECK("cb contacts", cb, P, "o/cbContacts"); }
     if (l == cfLayer) { contacts(z, L, "msap/confindContact/", cf); CHECK("confind contacts", cf, P, "o/confindContacts"); }
   }
@@ -921,6 +974,7 @@ int main(int argc, char** argv) {
   memReport("the pass");     // (--mem: af3/src/common.cuh)
   STAGE.report();
   }
+  if (checking && !checks.finish()) return 1;
   // ---- the variant passes
   std::vector<float> consOut, jacContacts, jacFull; int K = (int)jacobian.size();
   if (conservation || K) {
