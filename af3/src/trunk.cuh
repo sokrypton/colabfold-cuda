@@ -156,7 +156,8 @@ __global__ void outerSumRowsK(const float* left, const float* right, const float
 template <class PT = float>
 __global__ void relativeEncodingK(const int* residueIndex, const int* tokenIndex, const int* asymId,
                                   const int* entityId, const int* symId, const float* Wpos, float* pair,
-                                  int n, int C, int maxIdx, int maxChain, size_t t0 = 0, size_t tEnd = 0) {
+                                  int n, int C, int maxIdx, int maxChain, size_t t0 = 0, size_t tEnd = 0,
+                                  bool residueGate = false) {
   // [t0, tEnd): the elements this launch covers (a sharded pair's held rows); tEnd 0, all of them
   size_t end = tEnd ? tEnd : (size_t)n * n * C;
   if ((C & 3) == 0 && (t0 & 3) == 0 && (end & 3) == 0) {
@@ -168,7 +169,8 @@ __global__ void relativeEncodingK(const int* residueIndex, const int* tokenIndex
     auto clamp = [](int v, int hi) { return v < 0 ? 0 : (v > hi ? hi : v); };
     bool sameChain = asymId[i] == asymId[j], sameEntity = entityId[i] == entityId[j];
     int offset = clamp(residueIndex[i] - residueIndex[j] + maxIdx, 2 * maxIdx);
-    int c0 = sameChain ? offset : 2 * maxIdx + 1;
+    // (helixfold3, relposSameResidue: the position block gated on an equal residue index in ANY chain)
+    int c0 = (residueGate ? residueIndex[i] == residueIndex[j] : sameChain) ? offset : 2 * maxIdx + 1;
     bool sameResidue = sameChain && residueIndex[i] == residueIndex[j];
     int tokenOffset = clamp(tokenIndex[i] - tokenIndex[j] + maxIdx, 2 * maxIdx);
     int c1 = positionBins + (sameResidue ? tokenOffset : 2 * maxIdx + 1);
@@ -193,7 +195,7 @@ __global__ void relativeEncodingK(const int* residueIndex, const int* tokenIndex
   auto clamp = [](int v, int hi) { return v < 0 ? 0 : (v > hi ? hi : v); };
   bool sameChain = asymId[i] == asymId[j], sameEntity = entityId[i] == entityId[j];
   int offset = clamp(residueIndex[i] - residueIndex[j] + maxIdx, 2 * maxIdx);
-  int c0 = sameChain ? offset : 2 * maxIdx + 1;
+  int c0 = (residueGate ? residueIndex[i] == residueIndex[j] : sameChain) ? offset : 2 * maxIdx + 1;
   bool sameResidue = sameChain && residueIndex[i] == residueIndex[j];
   int tokenOffset = clamp(tokenIndex[i] - tokenIndex[j] + maxIdx, 2 * maxIdx);
   int c1 = positionBins + (sameResidue ? tokenOffset : 2 * maxIdx + 1);
@@ -1040,7 +1042,7 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
   else WITH_PT(t.p16, relativeEncodingK<PT><<<blocks((C & 3) == 0 ? (hp * (C >> 2)) : (hp * C)), 256, 0, STREAM>>>(
     Idev("batch.features.residueIndex"), Idev("batch.features.tokenIndex"), Idev("batch.features.asymId"),
     Idev("batch.features.entityId"), Idev("batch.features.symId"), W(E + "positionActivations"),
-    base, n, C, 32, 2, hf * C, (hf + hp) * C));
+    base, n, C, 32, 2, hf * C, (hf + hp) * C, M.flag("trunk.dialect.relposSameResidue")));
   if (M.has("batch.bondMatrix")) {
     // bond_embedding: bias-free, one input column (the token-pair contact); zero for a polymer
     // without links
@@ -1210,6 +1212,13 @@ __global__ void addScaledK(float* y, const float* x, float s, size_t n) {
   }
   if (i < n) y[i] += s * x[i];
 }
+// the pair mask times same-chain (helixfold3's template stack, colabfold-jax TEMPLATE_STACK_MULTICHAIN_MASK)
+__global__ void sameChainMaskK(const float* __restrict__ pairMask, const int* __restrict__ asymId, float* out, int n) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (size_t)n * n) return;
+  int i = (int)(t / n), j = (int)(t % n);
+  out[t] = asymId[i] == asymId[j] ? pairMask[t] : 0.f;
+}
 template <class T>
 void templateEmbedding(Trunk& t, float* out) {
   int n = t.n, Cq = t.C;
@@ -1287,6 +1296,21 @@ void templateEmbedding(Trunk& t, float* out) {
   float* oh = scratch<float>("tmpl.onehot", (size_t)n * 31);
   float* rc = scratch<float>("tmpl.rc", 2 * (size_t)n * Ct); float* row = rc, *col = rc + (size_t)n * Ct;
   int nb = 0; while (M.has(P + "blocks." + std::to_string(nb) + ".pairTransition.transition1")) ++nb;
+  // helixfold3 masks its template pairformer by same chain as well as padding (its TemplateEmbedder's multichain_mask):
+  // nothing to do on one chain; on several the stack runs under that mask, which is never all ones
+  const float* stackMask = t.pairMask;
+  const bool allOnes = MASK_ALL_ONES;
+  if (M.flag("trunk.dialect.templateMultichainMask")) {
+    const int* asym = M.i("batch.features.asymId");
+    bool chains = false;
+    for (int i = 1; i < n && !chains; ++i) chains = asym[i] != asym[0];
+    if (chains) {
+      if (sharded(t)) { fprintf(stderr, "a same-chain template mask runs on one GPU only\n"); lfExit(1); }
+      float* m = scratch<float>("tmpl.chainMask", allPairs);
+      sameChainMaskK<<<blocks(allPairs), 256, 0, STREAM>>>(t.pairMask, Idev("batch.features.asymId"), m, n);
+      stackMask = m; MASK_ALL_ONES = false;
+    }
+  }
   for (int k = 0; k < passes; ++k) {
     std::string S = "template." + std::to_string(k) + ".";
     float repeat = (float)M.meta(S + "repeat");
@@ -1333,7 +1357,7 @@ void templateEmbedding(Trunk& t, float* out) {
         parallelPairUpdates<T>(act, t.pairMask, n, Ct, B, t.swap, t.divide, factor, { PairUpdate::TriOut, PairUpdate::TriIn,
           PairUpdate::GridRow, PairUpdate::GridCol, PairUpdate::Transition });
       else if (sharded(t)) sh::pairUpdates<T>(*actS, actTS, "sh.tzT" + std::to_string(Ct), t.pairMask, n, Ct, B, t.swap, t.divide, factor);
-      else { TIGHT_STACK = tight; pairUpdates<T>(act, t.pairMask, n, Ct, B, t.swap, t.divide, factor, tight); TIGHT_STACK = false; }
+      else { TIGHT_STACK = tight; pairUpdates<T>(act, stackMask, n, Ct, B, t.swap, t.divide, factor, tight); TIGHT_STACK = false; }
     }
     if (outer) addK<<<blocks(pairs * Ct), 256, 0, STREAM>>>(act, before, pairs * Ct);
     // in place: act is the pass's own and is written afresh by the next (one warp a row, each lane
@@ -1366,6 +1390,7 @@ void templateEmbedding(Trunk& t, float* out) {
       unparkShare(t); out = t.pair;
     }
   }
+  MASK_ALL_ONES = allOnes;
   // divided by every slot (not the real ones), relu, projected (parked: already, and from f16)
   if (summed16) linearIntoPair<half>(summed16, out, t.p16 && out == t.pair, 0, pairs, Ct, Cq, P + "outputLinear");
   else {

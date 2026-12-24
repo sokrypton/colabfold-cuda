@@ -435,6 +435,7 @@ struct AtomStep {
   Gather queriesToKeys;
   const float *qMask, *kMask;
   bool keyMasked, noResidual;
+  bool slotRope = false;      // helixfold3's diffusion atom stacks: q and k rotated by their slots
 };
 // [a | b] as one (C, 2W) matrix, both stored (in, out)
 inline std::string pairedWeight(const std::string& a, const std::string& b, int C, int Wd) {
@@ -517,11 +518,23 @@ inline void addSigmoidGated(float* x, const TY* y, const float* gate, size_t n, 
 }
 // One subset's attention, q (+bias) and the gate read out of qg [rows][2W], k and v gathered directly
 // out of kvAtomAll [qRows][2W]; writes the gated attention [rows][W]. One warp a query, lanes over keys.
+// helixfold3's rotary frequency, theta_i = 10000^(-2i/D) in float32 (the token transformer's and the atom slots')
+__device__ __forceinline__ float ropeTheta(int i, int D) {
+  return 1.f / (float)pow(10000.0, (double)(float)(2 * i) / (double)(float)D);
+}
+// rotate x[i], x[i + D/2] by pos * theta_i (the cosine in double: --use_fast_math's is approximate)
+__device__ __forceinline__ void ropePair(float* x, int i, int D, int pos) {
+  float angle = (float)pos * ropeTheta(i, D), c = (float)cos((double)angle), s = (float)sin((double)angle);
+  float a = x[i], b = x[i + D / 2];
+  x[i] = a * c - b * s; x[i + D / 2] = b * c + a * s;
+}
 template <class T>
 __global__ void atomAttentionFusedK(const T* qg, const float* qBias, const T* kvAtomAll, const int* q2kIdx,
                                     const float* q2kMask, size_t q1, const float* qMask, const float* kMask,
                                     const float* pairLogits, T* out, int queries, int keys, int heads, int D,
-                                    bool keyMasked, int subsets, float outScale = 1.f) {
+                                    bool keyMasked, int subsets, float outScale = 1.f, int ropeBase = -1) {
+  // ropeBase >= 0: helixfold3's diffusion atom attention rotates q by the query's slot in its block and k by the key's
+  // in its window clipped at the chain's start (colabfold-jax SEQ_INDEX_ROPE), ropeBase the first subset's index
   int s = blockIdx.x, ss = s % subsets, sample = s / subsets, h = blockIdx.y, warp = threadIdx.x / 32, lane = threadIdx.x & 31;
   int nw = blockDim.x / 32, Wd = heads * D, W2 = 2 * Wd;
   extern __shared__ float sm[];
@@ -535,12 +548,22 @@ __global__ void atomAttentionFusedK(const T* qg, const float* qBias, const T* kv
     Vs[key * (D + 1) + e] = live ? toF(kvAtomAll[row * W2 + Wd + h * D + e]) : 0.f;
   }
   __syncthreads();
+  if (ropeBase >= 0) {
+    int start = min((ropeBase + ss) * queries - (keys - queries) / 2, 0);
+    for (int t = threadIdx.x; t < keys * (D / 2); t += blockDim.x)
+      ropePair(Ks + (t / (D / 2)) * (D + 1), t % (D / 2), D, t / (D / 2) + start);
+    __syncthreads();
+  }
   float scale = 1.f / sqrtf((float)D);
   for (int qi = warp; qi < queries; qi += nw) {
     size_t qrow = (size_t)s * queries + qi;
     float* Qw = Q + warp * D;
     for (int e = lane; e < D; e += 32) Qw[e] = toF(qg[qrow * W2 + h * D + e]) + (qBias ? qBias[h * D + e] : 0.f);
     __syncwarp();
+    if (ropeBase >= 0) {
+      for (int i = lane; i < D / 2; i += 32) ropePair(Qw, i, D, qi);
+      __syncwarp();
+    }
     float* Pw = P + warp * keys;
     float mx = -INFINITY;
     for (int key = lane; key < keys; key += 32) {
@@ -833,19 +856,20 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
   int warps = 8;
   size_t smem = ((size_t)sh.keys * (D + 1) * 2 + (size_t)warps * sh.keys + (size_t)warps * D) * 4;
   dim3 grid((unsigned)nS, heads);
+  const int ropeBase = st.slotRope ? (part ? ATOM_S0 : 0) : -1;
   if constexpr (std::is_same_v<T, half>) {
-    if (D == 32 && sh.keys == 128 && sh.queries == 32)
+    if (D == 32 && sh.keys == 128 && sh.queries == 32 && !st.slotRope)
       atomAttentionMMA<32, 128><<<grid, 64, 0, STREAM>>>(
         qg, qBias, kvAtomAll, st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, q1,
         qMask, kMask, pairLogits, gathered, sh.queries, heads, st.keyMasked, 1.f / sqrtf((float)D), subs, outScale);
     else
       atomAttentionFusedK<T><<<grid, warps * 32, smem, STREAM>>>(
         qg, qBias, kvAtomAll, st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, q1,
-        qMask, kMask, pairLogits, gathered, sh.queries, sh.keys, heads, D, st.keyMasked, subs, outScale);
+        qMask, kMask, pairLogits, gathered, sh.queries, sh.keys, heads, D, st.keyMasked, subs, outScale, ropeBase);
   } else {
     atomAttentionFusedK<T><<<grid, warps * 32, smem, STREAM>>>(
       qg, qBias, kvAtomAll, st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, q1,
-      qMask, kMask, pairLogits, gathered, sh.queries, sh.keys, heads, D, st.keyMasked, subs, outScale);
+      qMask, kMask, pairLogits, gathered, sh.queries, sh.keys, heads, D, st.keyMasked, subs, outScale, ropeBase);
   }
   T* attention = gathered;
   if (hasTr2) {
@@ -898,7 +922,9 @@ __global__ void atomPairK(const float* __restrict__ row, const float* __restrict
                           const float* __restrict__ Woff, const float* __restrict__ Wdist, const float* __restrict__ Wvalid,
                           TokenPairRows trunkPair, const int* __restrict__ tqIdx, const float* __restrict__ tqMask,
                           const int* __restrict__ tkIdx, const float* __restrict__ tkMask,
-                          float* __restrict__ pair, int subsets, int queries, int keys, int Cp, int tokens, bool maskPadded) {
+                          float* __restrict__ pair, int subsets, int queries, int keys, int Cp, int tokens, bool maskPadded,
+                          bool perAxis = false) {
+  // (perAxis: helixfold3's inverse distances, 1/(1 + d^2) per axis through a (3, Cp) projection - PER_AXIS_INV_SQ_DIST)
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((Cp & 3) == 0) {
     size_t cp4 = (size_t)(Cp >> 2), total4 = (size_t)subsets * queries * keys * cp4;
@@ -914,10 +940,17 @@ __global__ void atomPairK(const float* __restrict__ row, const float* __restrict
       float sq = d0 * d0 + d1 * d1 + d2 * d2, denom = 1.f + sq;
       float4 wo0 = *(const float4*)(Woff + c), wo1 = *(const float4*)(Woff + Cp + c), wo2 = *(const float4*)(Woff + 2 * Cp + c);
       float4 wd = *(const float4*)(Wdist + c), wv = *(const float4*)(Wvalid + c);
-      v.x += ((d0 * wo0.x + d1 * wo1.x + d2 * wo2.x) + wd.x / denom) + wv.x;
-      v.y += ((d0 * wo0.y + d1 * wo1.y + d2 * wo2.y) + wd.y / denom) + wv.y;
-      v.z += ((d0 * wo0.z + d1 * wo1.z + d2 * wo2.z) + wd.z / denom) + wv.z;
-      v.w += ((d0 * wo0.w + d1 * wo1.w + d2 * wo2.w) + wd.w / denom) + wv.w;
+      float4 dist = make_float4(wd.x / denom, wd.y / denom, wd.z / denom, wd.w / denom);
+      if (perAxis) {
+        float4 w1 = *(const float4*)(Wdist + Cp + c), w2 = *(const float4*)(Wdist + 2 * Cp + c);
+        float a0 = 1.f / (1.f + d0 * d0), a1 = 1.f / (1.f + d1 * d1), a2 = 1.f / (1.f + d2 * d2);
+        dist = make_float4((a0 * wd.x + a1 * w1.x) + a2 * w2.x, (a0 * wd.y + a1 * w1.y) + a2 * w2.y,
+                           (a0 * wd.z + a1 * w1.z) + a2 * w2.z, (a0 * wd.w + a1 * w1.w) + a2 * w2.w);
+      }
+      v.x += ((d0 * wo0.x + d1 * wo1.x + d2 * wo2.x) + dist.x) + wv.x;
+      v.y += ((d0 * wo0.y + d1 * wo1.y + d2 * wo2.y) + dist.y) + wv.y;
+      v.z += ((d0 * wo0.z + d1 * wo1.z + d2 * wo2.z) + dist.z) + wv.z;
+      v.w += ((d0 * wo0.w + d1 * wo1.w + d2 * wo2.w) + dist.w) + wv.w;
     }
     if (trunkPair.world && tqMask[qi] != 0 && tkMask[ki] != 0) {
       float4 tp = *(const float4*)(trunkPair.at(tqIdx[qi], tkIdx[ki], tokens, Cp) + c);
@@ -936,7 +969,8 @@ __global__ void atomPairK(const float* __restrict__ row, const float* __restrict
   float d0 = qPos[qi * 3] - kPos[ki * 3], d1 = qPos[qi * 3 + 1] - kPos[ki * 3 + 1], d2 = qPos[qi * 3 + 2] - kPos[ki * 3 + 2];
   float sq = d0 * d0 + d1 * d1 + d2 * d2;
   float off = d0 * Woff[c] + d1 * Woff[Cp + c] + d2 * Woff[2 * Cp + c];
-  if (valid) v += (off + Wdist[c] / (1.f + sq)) + Wvalid[c];
+  if (valid) v += (off + (perAxis ? (Wdist[c] / (1.f + d0 * d0) + Wdist[Cp + c] / (1.f + d1 * d1)) + Wdist[2 * Cp + c] / (1.f + d2 * d2)
+                                  : Wdist[c] / (1.f + sq))) + Wvalid[c];
   if (trunkPair.world && tqMask[qi] != 0 && tkMask[ki] != 0) v += trunkPair.at(tqIdx[qi], tkIdx[ki], tokens, Cp)[c];
   pair[t] = v;
 }
@@ -1279,6 +1313,7 @@ struct EncoderOut {
   std::vector<AtomBlockCache> blocks;
   int C, heads, D, perToken;
   bool keyMasked, noResidual;
+  bool slotRope = false;
 };
 
 // trunkSingle [tokens][Cs] and trunkPair [tokens^2][Cz] may be null (target_feat).
@@ -1382,7 +1417,7 @@ inline EncoderOut prepareEncoder(const std::string& E, const std::string& refPre
       W(E + ".embedPairOffsets"), W(E + ".embedPairDistances"), W(E + ".embedPairOffsetsValid"),
       ENC_TP_ROWS.world ? ENC_TP_ROWS : wholeTokenPair(tp),
       tq.idx, tq.mask, tk.idx, tk.mask, o.pair, sh.subsets, sh.queries, sh.keys, Cp, sh.tokens,
-      M.flag("trunk.dialect.maskPaddedKeys"));
+      M.flag("trunk.dialect.maskPaddedKeys"), lenW(E + ".embedPairDistances") == (size_t)3 * Cp);
   float* h1 = scratch<float>("enc.h1", pairRows * Cp); float* h2 = scratch<float>("enc.h2", pairRows * Cp);
   if (chai) {                 // chai's pair MLP: two layers, no relu on its input
     linear<float, float>(o.pair, h2, pairRows, Cp, Cp, E + ".pairMlp1");
@@ -1406,6 +1441,8 @@ inline EncoderOut prepareEncoder(const std::string& E, const std::string& refPre
   }
   o.keyMasked = M.flag(E + ".blocks.0.keyMaskedAtomAttention");
   o.noResidual = M.flag(E + ".blocks.0.diffusionNoResidual");
+  // (helixfold3 rotates its DIFFUSION atom stacks' q and k by their slots; its input embedder's are not)
+  o.slotRope = M.flag("trunk.dialect.seqIndexRope") && E == "diffusion.encoder";
   packAtomPairLogitsMMA(logits, o.qMask, o.kMask, sh.subsets, o.heads, o.D, sh.queries, sh.keys, o.keyMasked);
   for (int b = 0; b < nblocks; ++b)
     o.blocks.push_back(prepareAtomBlock(E + ".blocks." + std::to_string(b), o.qCond, qRows, C, logits[b]));
@@ -1559,7 +1596,7 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
     for (int k = 0; k < NS; ++k)
       CK(cudaMemcpyAsync(act + k * q1 * C, o.qStart, q1 * C * 4, cudaMemcpyDeviceToDevice, STREAM));
   }
-  AtomStep st{ gatherOf("batch.queriesToKeys"), o.qMask, o.kMask, o.keyMasked, o.noResidual };
+  AtomStep st{ gatherOf("batch.queriesToKeys"), o.qMask, o.kMask, o.keyMasked, o.noResidual, o.slotRope };
   for (size_t b = 0; b < o.blocks.size(); ++b) {
     bool last = b + 1 == o.blocks.size();
     const float* prevGate = b > 0 ? o.blocks[b - 1].tg : nullptr;

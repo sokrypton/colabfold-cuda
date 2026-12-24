@@ -2472,6 +2472,7 @@ the prefilter off, as cf-af3 has none. The same input as a job with the mmCIF in
 hold under `--f32` (1.871, 2.056), so they are sampling, not precision.
 
 ## HelixFold3: the featuriser, held to colabfold-jax; the network not yet ported (2026-12-24)
+## HelixFold3: featuriser and network, held to colabfold-jax (2026-12-24)
 
 HelixFold3 (Baidu PaddleHelix, the 2025-07-14 weights: af3-any-model `helixfold3/helixfold3.int8.bin.zst`, 357 MB,
 sha256 9e0dd81a...d67d) is **non-commercial**: its code and weights are licensed for non-commercial use only, under
@@ -2503,27 +2504,74 @@ maps to):
 | a 16-nt DNA chain | every field identical |
 | 6MRR + GOL (74 tokens) | identical but the glycerol's 18 ref_pos values: the same conformer (every intra-token distance 0 A apart) in another pose - AlphaFold 3's own ligand conformer, which this featuriser does not reproduce for `alphafold3` either |
 
-What its featuriser does beyond that is **refused by name** (af3_export.h): a template (HelixFold3TemplateEmbedding's
-features), a modified residue or base (its kept leaving atoms, `modified_restype='hf3'`), an `X` (the CCD UNK), a
-SMILES ligand (`shared_smiles_ligand_names`), a free standard residue as a ligand (`free_residue_one_token`), and
-chains out of `hf3_chain_order` (protein, RNA, DNA; identical protein/RNA chains together).
+| 5CAJ chain A, its crystal as a template (`--template=fixtures/5caj-crystal.pdb:A`) | every field identical, template_aatype, atom positions and masks included |
 
-**The network is not ported**, and `cf-af3 --model=helixfold3` is refused in the weight walk (af3_weights.h
-`trunkWeights`) rather than folded with AlphaFold 3's network over HelixFold3's blob. What it needs, from colabfold-jax's
-`model_config.py` (helixfold3 true, alphafold3 false) and the name-gated branches:
+**Templates.** HelixFold3 runs AF2's template pipeline, whose prefilter DROPS a hit that is a near-duplicate of the query
+- a self-template - unless the template is a `coordinate_target`. A native `--template` (an uploaded structure) is that:
+it bypasses the policy, so the jax batch for the template case is dumped with `coordinateTarget: true`. Its 108 channels
+(templates.h `hf3Rows`, from `HelixFold3TemplateEmbedding._features`): the 39-bin CB distogram (strict bounds, not masked
+by the CB mask), the frame mask, the unit vector in the residue's backbone frame, the CB mask, then the restype one-hots
+varying j and i; an unknown residue is ALA for the geometry. 🔴 **THE ONE MISMATCH WAS THE ORACLE'S, NOT THE PORT'S**:
+z_after_template read 3.4e-3 until the jax batch was built from the PDB with its alternate locations kept - the dumper
+had run gemmi's `remove_alternative_conformations` (which keeps the first altloc) where the featuriser and AF3's parser
+take the highest occupancy, and residues 166 and 247 sat 0.07 A apart. 228 dgram entries and 4,555 unit vectors moved;
+with the altlocs kept every column is exact (largest difference 1.2e-7) and the seam reads 7.7e-7.
 
-- trunk: the triangle multiplications' biases (projection, gate, gating_linear, output_projection - in the MSA stack,
-  pairformer, confidence pairformer and template pairformer), `TRIMUL_BIAS`; `TRI_ATT_BIAS` and `OPM_LR_BIAS` (rf3's
-  paths read them); MSA attention value width 32 (8 heads); `MSA_STACK_OUTER_RESIDUAL`; `RELPOS_SAME_RESIDUE_INDEX`;
-  `TRANSPOSED_COLUMN_PAIR_BIAS` (`swapTransposedBias`); `BF16_TRI_ATT_PAIR_BIAS`; `TARGET_DN_CLASS` (449-wide target_feat)
-  and `HF3_DN_CLASS` (`evoformer/hf3_dn_msa`); `DISTOGRAM_BIAS`; 10 recycling passes; 4,096 MSA rows;
-- templates: HelixFold3TemplateEmbedding (a_proj 108x64, u/v/z projections, its pairformer at tri hidden 128 and
-  transition 512), `TEMPLATE_STACK_OUTER_RESIDUAL`, `TEMPLATE_STACK_MULTICHAIN_MASK`, `TEMPLATE_MEAN_OVER_ALL_SLOTS`;
-- diffusion: affine LayerNorms (the conditioning, noise and output norms), `DIFFUSION_PROJECTED_RELPOS` (relpe_projection
-  139x128), `PER_AXIS_INV_SQ_DIST` (the (3,16) pair-distance embeddings), the trained Fourier embedding, `PADDED_SINGLE_COND`
-  (833), `SEQ_INDEX_ROPE` in the diffusion transformer and slot RoPE in its atom attention (none in CUDA today),
-  `KEY_MASKED_ATOM_ATTENTION`, `SAMPLER_GAMMA_TOKEN_CUTOFF` 1400;
-- confidence: `_helixfold3_embed` - an atom encoder/decoder (3 blocks, 4x32 heads) re-encoding the sampled atoms (a random
-  rotation and translation, `HF3_CONF_AUGMENT` pins it), per-atom pLDDT and resolved logits (`hf3_plddt_logits` 128->50),
-  biased PAE/PDE heads, `PRE_SYMMETRISED_PDE`, PAE bins to 32 A, frame-mask-weighted pTM/ipTM, and its ranking
-  (0.8 ipTM + 0.2 pTM - has_clash).
+**Still refused by name** (af3_export.h): a modified residue or base (its kept leaving atoms, `modified_restype='hf3'`),
+an `X` (the CCD UNK), a SMILES ligand (`shared_smiles_ligand_names`), a free standard residue as a ligand
+(`free_residue_one_token`), and chains out of `hf3_chain_order` (protein, RNA, DNA; identical protein/RNA chains together).
+
+**The network** (`cf-af3 --model=helixfold3`; the weight walk is af3_weights.h's, the `helixfold3` dialect columns in
+variants.h). Beyond AlphaFold 3's: the triangle multiplications', triangle attentions' and outer product mean's biases;
+MSA attention value width 32; the outer residuals of the MSA and template stacks; `RELPOS_SAME_RESIDUE_INDEX`
+(trunk.cuh `relposSameResidue`); the transposed column pair bias; `BF16_TRI_ATT_PAIR_BIAS` (pairtrack.cuh
+`bf16TriAttBias`: the triangle attention's pair bias rounded to bfloat16, as HelixFold3's Paddle code does); the 449-wide
+target_feat and the DN-class MSA row; the distogram bias; the template stack's multichain mask; in the diffusion module
+affine LayerNorms, the projected relative position (139x128), per-axis inverse squared distances, the trained Fourier
+embedding, the padded 833-wide single conditioning, `SEQ_INDEX_ROPE` in the diffusion transformer (diffusion.cuh
+`ropeQkK`, token RoPE by residue index) and slot RoPE in its atom attention (atom.cuh `ropeTheta`/`ropePair`), and the
+sampler's gamma token cutoff (1400); and the confidence head `_helixfold3_embed` (confidence.cuh `hf3ConfidenceEmbed`,
+`hf3ConfidencePlddt`): the sampled atoms centred, randomly rotated and translated (`HF3_CONF_AUGMENT` pins it for the
+oracle; a fold draws it from the sample's seed), masked and /16, re-encoded by a 3-block atom encoder (4x32 heads) with
+the token centre atom CA or C1', the concatenation normed and projected into the pair with biases and a 45-bin
+distogram; per-atom pLDDT from a decoder over the encoder's skips (50 bins); biased PAE and PDE heads with
+`max_error_bin` **32** (`confidence.maxErrorBin`; AlphaFold 3's is 31, and the 31 read PAE 3.1e-2 against the oracle);
+pTM and ipTM weighted by BOTH tokens' frame masks, ipTM 0 without an interface; and scores.cuh's ranking
+0.8 ipTM + 0.2 pTM - has_clash (the chain-pair clash test, a clash costing 1, no disorder term). The written structure
+keeps an OXT only at a chain's last residue and an OP3 only at its first (pdb.h `hf3WrittenAtoms` over the template.pdb,
+`helixfold3_written_atoms`). `--defaults`: 10 passes (config num_recycle 9), 5 samples, 200 steps; 4,096 MSA rows.
+
+**Parity** (`cf-af3 <dir> --exact` on the oracle entries injected from colabfold-jax e8f9a43's dumps, float32, relRMS):
+
+| seam | 6MRR from sequence | 5CAJ self-template |
+|---|---:|---:|
+| target_feat | 1.27e-7 | 1.16e-7 |
+| z_after_prev | 6.7e-8 | 7.0e-8 |
+| z_init | 6.0e-8 | 6.3e-8 |
+| z_after_template | 7.6e-8 (empty slots) | 7.7e-7 |
+| z_after_msa | 1.09e-5 | |
+| trunk_in_single | 1.5e-7 | |
+| trunk_out_pair | 1.37e-3 | |
+| trunk_out_single | 4.74e-5 | |
+| one denoise step (sigma 16) | 8.11e-6 | |
+| confidence pLDDT | 9.9e-7 (1.6e-6 over real atoms) | |
+| confidence PAE / PDE | 4.1e-4 / 5.1e-4 | |
+
+The trunk pair's 1.4e-3 is the order of the bfloat16 rounding of the triangle attention's bias (a value on a rounding
+boundary falls the other way under another summation order); this is not proven bit by bit. The PAE and PDE inherit it.
+
+**End to end**, CA RMSD to the crystal, one sample a seed, seeds 1-5:
+
+| | colabfold-jax | `cf-af3 --model=helixfold3 --defaults --samples=1` | the same, `--exact` |
+|---|---|---|---|
+| 6MRR from sequence | 2.561 / 2.289 / 2.640 / 1.856 / 1.843 Å, pLDDT 68.4-70.2, pTM 0.71-0.74 | 2.636 / 2.233 / 1.885 / 2.485 / 1.895 Å, pLDDT 67.0-69.4, pTM 0.70-0.73 | |
+| 5CAJ self-template | 0.140 / 0.194 / 0.158 / 0.198 / 0.184 Å, pLDDT 97.7, pTM 0.99 | 0.459 / 0.451 / 0.416 / 0.489 / 0.436 Å, pLDDT 97.7, pTM 0.990 | 0.243 / 0.176 / 0.206 / 0.257 / 0.219 Å |
+
+6MRR sits in colabfold-jax's spread. The self-template on the default (f16, bfloat16 pair) path sits 0.25 A above it,
+which is that path's cost - AlphaFold 3's own `af3-5caj-template` gate case is 0.489 A on it - and `--exact` brings it
+to 0.18-0.26 A against jax's 0.14-0.20, overlapping. The gate cases (af3/gate.py, 4 passes, one sample):
+`helixfold3-6mrr` 1.350 A, pLDDT 70.84, pTM 0.7408; `helixfold3-5caj-template` 0.427 A, pLDDT 97.53, pTM 0.9896.
+
+Not verified: a multi-chain input against the oracle (relposSameResidue across chains, the template multichain mask,
+the chain-pair clash and the frame-weighted ipTM), nucleic acids and ligands through the network, and the gamma
+cutoff, which only acts past 1,400 tokens.

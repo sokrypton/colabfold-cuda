@@ -59,6 +59,7 @@ inline bool pairStays16(int n, int C, bool fast, bool keep16) {
   size_t pairs = (size_t)n * n;
   Trunk probe{}; probe.n = n; probe.C = C;
   return fast && DIFF_HALF && CONF_HALF && pair16Eligible(probe) && !M.flag("trunk.dialect.structuralTokens") &&
+         !M.flag("confidence.hf3") &&     // (helixfold3's confidence encoder reads the raw trunk pair, in f32)
          hasW("diffusion.encoder.embedTrunkPairCond") && (int)M.meta("confidence.pairChannels") == C &&
          (keep16 || (shortPair(pairs, C) &&
                      shortPair(pairs, (int)M.meta("diffusion.conditioning.pairChannels"))));
@@ -446,7 +447,15 @@ static int foldMain(int argc, char** argv) {
     std::vector<float> seq(M.f(I + "seqMask"), M.f(I + "seqMask") + n), pm((size_t)n * n);
     for (int i = 0; i < n; ++i) for (int j = 0; j < n; ++j) pm[(size_t)i * n + j] = seq[i] * seq[j];
     float* seqm = upload(seq.data(), n); float* pairm = upload(pm.data(), pm.size());
+    std::vector<float> aug;
+    if (M.has(I + "positions")) {           // (helixfold3's head: the structure itself, under the oracle's augmentation)
+      HF3_CONF_POSITIONS = M.f(I + "positions");
+      aug.assign(M.f(I + "augmentRotation"), M.f(I + "augmentRotation") + 9);
+      aug.insert(aug.end(), M.f(I + "augmentTranslation"), M.f(I + "augmentTranslation") + 3);
+      HF3_CONF_AUGMENT = aug.data();
+    }
     ConfidenceOut c = confidenceHead(pair, single, tf, beta, seqm, pairm, n);
+    HF3_CONF_POSITIONS = nullptr; HF3_CONF_AUGMENT = nullptr;
     auto cmp = [&](const char* label, const std::vector<float>& mine, const std::string& o) {
       if (!M.has(o) || M.len(o) != mine.size()) { printf("  %-24s (no oracle)\n", label); return; }
       printf("  %-24s relRMS %.3e\n", label, relRms(mine.data(), M.f(o), mine.size()));
@@ -1052,7 +1061,9 @@ static int foldMain(int argc, char** argv) {
           beta[r * 3 + c3] = pbM[r] ? xk[(size_t)pbI[r] * 3 + c3] : 0.f;
         float* dBeta = scratch<float>("conf.beta", beta.size());
         CK(cudaMemcpyAsync(dBeta, beta.data(), beta.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+        HF3_CONF_POSITIONS = xk; HF3_CONF_SEED = runs[c0 + k].first * 1000003ull + (uint64_t)runs[c0 + k].second;
         ConfidenceOut ck = confidenceHead(const_cast<float*>(head), t.single, t.targetFeat, dBeta, t.seqMask, t.pairMask, t.n, false);
+        HF3_CONF_POSITIONS = nullptr;
         if (ck.plddt.size() != nd || ck.pae.size() != nn || ck.pde.size() != nn || ck.tmTerm.size() != nn) {
           fprintf(stderr, "dealt confidence: sample %zu's outputs are not %zu / %zu long\n", k, nd, nn); lfExit(1);
         }
@@ -1182,6 +1193,8 @@ static int foldMain(int argc, char** argv) {
       float* dBeta = scratch<float>("conf.beta", beta.size());
       CK(cudaMemcpyAsync(dBeta, beta.data(), beta.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
       ConfidenceOut ck;
+      // (helixfold3's head reads the sample's atoms, rotated by a draw of the sample's own)
+      HF3_CONF_POSITIONS = xk.data(); HF3_CONF_SEED = sd * 1000003ull + (uint64_t)sk;
       if (structural) {
         // OpenDDE's head on the RESIDUES (native OpenDDE v1's pair_output_space "residue": select_pair_output_branch hands
         // the confidence head the trunk's residue single and pair from before the structural expansion, the residue
@@ -1265,6 +1278,7 @@ static int foldMain(int argc, char** argv) {
         releaseConcatCopies(); memReport("confidence");
         }
       }
+      HF3_CONF_POSITIONS = nullptr;
       confMs += ms(s1, clock());
       auto d = std::make_unique<SampleDone>();
       d->ck = std::move(ck); d->xk = std::move(xk); d->sd = sd; d->sk = sk; d->k = k;

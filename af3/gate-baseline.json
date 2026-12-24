@@ -78,6 +78,16 @@
   "ptm": "0.7423",
   "rmsd": 1.109
  },
+ "helixfold3-5caj-template": {
+  "plddt": 97.53,
+  "ptm": "0.9896",
+  "rmsd": 0.427
+ },
+ "helixfold3-6mrr": {
+  "plddt": 70.84,
+  "ptm": "0.7408",
+  "rmsd": 1.35
+ },
  "intellifold2-6mrr": {
   "plddt": 85.41,
   "ptm": "0.7018",

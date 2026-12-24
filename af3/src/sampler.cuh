@@ -448,6 +448,12 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     steps = (int)levels.size() - 1;
   }
   if (!opt.churn) gamma0 = 0;
+  // helixfold3 samples without churn above 1400 real tokens (colabfold-jax SAMPLER_GAMMA_TOKEN_CUTOFF)
+  if (M.has("trunk.dialect.samplerGammaTokenCutoff")) {
+    const float* sm = M.f("batch.seqMask"); size_t real = 0;
+    for (size_t i = 0; i < M.len("batch.seqMask"); ++i) real += sm[i] > 0;
+    if ((double)real > M.meta("trunk.dialect.samplerGammaTokenCutoff")) gamma0 = 0;
+  }
   std::vector<float> rot((size_t)steps * ns * 12), tHats(steps);
   for (int k = 0; k < ns; ++k) {
     Normal normal(seeds[k]);
