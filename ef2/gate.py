@@ -24,6 +24,7 @@
 
 A baseline is this machine's: a fold does not reproduce to the digit on another GPU.
 """
+from decimal import Decimal
 import json
 import os
 import re
@@ -256,13 +257,17 @@ def main():
             if "error" in got:
                 verdict, failed = "FAILED: " + got["error"], failed + 1
             elif want and not write:
-                ok = abs(got["plddt"] - want["plddt"]) <= TOL_PLDDT
+                # Round each difference to the precision printed by the fold or scorer.
+                ok = round(abs(got["plddt"] - want["plddt"]), 2) <= TOL_PLDDT
                 if want.get("ptm") is not None:
-                    ok = ok and abs(float(got["ptm"]) - float(want["ptm"])) <= TOL_PTM
+                    ok = ok and round(abs(float(got["ptm"]) - float(want["ptm"])), 4) <= TOL_PTM
                 if want.get("rmsd") is not None:
-                    ok = ok and got["rmsd"] is not None and abs(got["rmsd"] - want["rmsd"]) <= max(TOL_RMSD, TOL_RMSD_REL * want["rmsd"])
+                    # Evaluate the percentage in decimal, without rounding its threshold to the printed grid.
+                    rmsd_tol = max(TOL_RMSD, float(Decimal(str(TOL_RMSD_REL)) * Decimal(str(want["rmsd"]))))
+                    ok = (ok and got["rmsd"] is not None and
+                          round(abs(got["rmsd"] - want["rmsd"]), 3) <= rmsd_tol)
                 for cls in ("ligand", "nucleic"):        # bond rms may move 0.01 A
-                    if cls in want: ok = ok and cls in got and abs(got[cls] - want[cls]) <= 0.01
+                    if cls in want: ok = ok and cls in got and round(abs(got[cls] - want[cls]), 3) <= 0.01
                 if "covalent" in want: ok = ok and got.get("covalent", 99) < 2.2     # bonded, not merely near
                 verdict = ("ok" if ok else "MOVED") + f" (baseline {json.dumps(want)})"
                 failed += not ok
