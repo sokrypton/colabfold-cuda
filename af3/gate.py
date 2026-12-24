@@ -72,7 +72,7 @@ def cases():
     crystal_5caj = os.path.join(FIX, "5caj-crystal.pdb")
     crystal_1brs = os.path.join(FIX, "1brs-crystal.pdb")
     out = []
-    for model in ["af3", "protenix2", "boltz2", "intellifold2", "rosettafold3", "openbind0", "opendde", "opendde_v2", "mol1"]:
+    for model in ["af3", "protenix2", "boltz2", "intellifold2", "rosettafold3", "openbind0", "openfold3", "opendde", "opendde_v2", "mol1"]:
         out.append((f"{model}-6mrr", model, [f"--sequence={SEQ_6MRR}"], [],
                     [os.path.join(FIX, "6mrr-crystal.pdb")]))
     # the paths a plain protein never reaches: a ligand and an atomised modified residue, and a DNA
@@ -98,6 +98,11 @@ def cases():
     # the MSA stack at depth (1024 of its 7907 rows, AF3's num_msa)
     out.append(("af3-5caj-msa", "af3", [f"--sequence={seq}", f"--a3m={a3m}"], [], [crystal_5caj, "A"]))
     out.append(("af3-5caj-template", "af3", [f"--sequence={seq}", f"--template={crystal_5caj}:A"], [],
+                [crystal_5caj, "A"]))
+    # openfold3 (OpenFold3 preview-2) keeps an alignment's repeated rows where openbind0 deduplicates them (7907 rows
+    # of 5CAJ's search against 7841), and reads a real template through openbind0's template stage
+    out.append(("openfold3-5caj-msa", "openfold3", [f"--sequence={seq}", f"--a3m={a3m}"], [], [crystal_5caj, "A"]))
+    out.append(("openfold3-5caj-template", "openfold3", [f"--sequence={seq}", f"--template={crystal_5caj}:A"], [],
                 [crystal_5caj, "A"]))
     # boltz2 divides its template term by the templates present, not the padded slots (3daf8f8e): by four, its one
     # template reached the trunk at a quarter strength and this read 1.6-2.3 A where native Boltz-2 reads 0.26-0.43

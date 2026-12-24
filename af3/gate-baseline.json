@@ -103,6 +103,21 @@
   "ptm": "0.8306",
   "rmsd": 1.845
  },
+ "openfold3-5caj-msa": {
+  "plddt": 91.26,
+  "ptm": "0.9069",
+  "rmsd": 1.974
+ },
+ "openfold3-5caj-template": {
+  "plddt": 94.37,
+  "ptm": "0.9404",
+  "rmsd": 0.58
+ },
+ "openfold3-6mrr": {
+  "plddt": 78.55,
+  "ptm": "0.6288",
+  "rmsd": 1.612
+ },
  "protenix2-6mrr": {
   "plddt": 87.62,
   "ptm": "0.8809",

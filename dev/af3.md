@@ -605,6 +605,7 @@ oracles) folds the other checkpoints the page offers, through the same dialect f
 | model | against its own af3-any-model oracles | 6MRR from its sequence | 5CAJ + its crystal |
 |---|---|---|---|
 | OpenBind-0 | trunk_out_pair 5.4e-7, PAE 4.2e-6 | 1.71 A | |
+| OpenFold3 | trunk_out_pair 6.5e-7, denoise 9.4e-6, PAE 2.7e-6 | 1.612 A (colabfold-jax 1.06-2.12 over 20 samples) | 0.580 A |
 | protenix2 | trunk_out_pair 1.0e-6, denoise 1.5e-6, PAE 2.4e-7 | 0.453 A | 0.136 A |
 | IntelliFold-2 (int5 bundle) | trunk_out_pair 4.5e-2 (the quantisation; z_after_msa 9.1e-3) | 1.551 A | 0.296 A |
 | RoseTTAFold3 (int5 bundle) | trunk_out_pair 4.85e-2 (WebGPU on the same bundle 4.90e-2) | 1.621 A, bonds 0.050 A | |
@@ -627,6 +628,23 @@ role-pair projections, one GEMM per matrix over the pairs sorted by it), the fou
 with the expander's bias on every single-attention head, the diffusion on the structural batch
 (the exporter writes it as `sbatch.*` and `af3` swaps it in for `batch.*` after the trunk), and
 its own confidence head, mapped back onto residues through the layout's gathers.
+
+OpenFold3 (`openfold3`, OpenFold3 preview-2, OpenFold3 0.4.5) is OpenBind-0's network with its own weights and three
+differences, all read off af3-any-model's model_config.py and model_registry.py by import: the token transformer
+normalises its pair conditioning per block (PER_BLOCK_PAIR_LAYER_NORM, folded into each block's projection as for
+OpenDDE), the MSA column attention's pair bias is transposed (TRANSPOSED_COLUMN_PAIR_BIAS), and its main MSA keeps
+repeated rows within the first 16,384 (`of3_main_msa_dedupe` False: 0.5.0, OpenBind-0, added the deduplication) - a
+colabfold-cpp variant of openbind0 (`variants.h`) with a `mainMsaKeepRepeats` row. Against colabfold-jax on its own
+batches: every featuriser field identical on 6MRR, 6MRR + GOL + SEP@3 and 5CAJ with its 7,907-row search (7,908 rows
+kept where OpenBind-0 keeps 7,842) but `ref_pos`, the random conformer draw; on 6MRR's batch target_feat 5.1e-8,
+z_init 5.7e-8, z_after_template 8.7e-8, z_after_msa 2.4e-7, trunk_out_pair 6.5e-7, single 4.6e-7, the denoiser's
+seams 2.4e-7 to 1.8e-5 (the step 9.4e-6), PAE 2.7e-6, PDE 2.4e-6 (pLDDT 6.3e-3 on the confidence dump's random
+inputs, ill-conditioned as for every model; OpenBind-0 reads 1.2e-4 there). 6MRR from its sequence folds to 1.18-1.97 A
+over five seeds (colabfold-jax 1.01-1.85 over 20 samples at the same three recycles); 5CAJ with its crystal as the
+template 0.25-0.58 A (colabfold-jax 1.49-1.97 at three recycles - OpenBind-0 shows the same gap, native 0.22-0.60
+against jax 1.46-2.92). With that real template the template seam reads 3.7e-3 for OpenFold3 and 6.7e-3 for
+OpenBind-0 against their trunk oracles, on template features (aatype, masks, distogram, unit vectors) identical to
+the reference's: a difference in the shared template stage, not yet found.
 
 boltz2's denoise reads 2.5e-2 because its token transformer amplifies its input ~2.2e4x: the seams
 before it are 1.2e-6 (`transformer.act`), and the transformer fed the oracle's own input reads
@@ -1968,7 +1986,7 @@ The README was rewritten as a user guide. These are the original passages it sho
 From the README's opening paragraph:
 
 `cf-af3` is a native CUDA AlphaFold 3 that also folds the models built on it: Boltz-2, Chai-1, Protenix-2,
-IntelliFold-2, RoseTTAFold3, OpenDDE, OpenBind-0 and Mol-1. It takes what AlphaFold 3 takes - an AF3 job JSON in either
+IntelliFold-2, RoseTTAFold3, OpenDDE, OpenBind-0, OpenFold3 and Mol-1. It takes what AlphaFold 3 takes - an AF3 job JSON in either
 dialect, or sequences with alignments - including proteins, DNA, RNA, CCD and SMILES ligands, glycans, ions, modified
 residues and bases, covalent bonds, templates, several seeds and samples, and a job's own `userCCD`. With `--search` it
 fetches the alignments and templates itself. It writes what AlphaFold 3 writes: the structure (PDB or mmCIF), pLDDT,
@@ -2005,6 +2023,7 @@ From the README's Models (the table and the note under it; the AlphaFold 3 terms
 | `rosettafold3` | RoseTTAFold3 (diffusion sampler only) | 352 MB |
 | `opendde` | OpenDDE | 541 MB |
 | `openbind0` | OpenBind-0 | 351 MB |
+| `openfold3` | OpenFold3 preview-2 | 352 MB |
 | `mol1` | Mol-1 (Molence Bio) - Protenix-2's model at c_z 448 with a PairMixer stack and a 320-wide trunk | 503 MB |
 
 Every set of weights carries its authors' licence; check it before use beyond research.
