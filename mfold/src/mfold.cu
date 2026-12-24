@@ -465,11 +465,11 @@ int main(int argc, char** argv) {
     return 1;
   }
   M.load(weights);
+  mfold::Config c = mfold::readConfig();
   CB(cublasCreate(&H));
   CB(cublasSetStream(H, STREAM));
   CB(cublasSetMathMode(H, FAST ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));
   M.upload(0);
-  mfold::Config c = mfold::readConfig();
   if (2 * L + 9 > c.ctx) {
     fprintf(stderr, "Error: %d residues need %d tokens, past the model's %d\n", L, 2 * L + 9, c.ctx);
     return 1;

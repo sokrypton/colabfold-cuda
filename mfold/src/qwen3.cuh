@@ -39,7 +39,14 @@ inline Config readConfig() {
   c.hidden = (int)M.meta("meta/hidden");
   c.heads = (int)M.meta("meta/heads");
   c.kvHeads = (int)M.meta("meta/kvHeads");
-  c.headDim = (int)M.meta("meta/headDim");
+  // With TILE = 64, attnK needs 4 * (65 * D + 128) bytes of dynamic shared memory.
+  // 186 is the largest even D that fits in 48 KiB without opt-in.
+  const double headDim = M.meta("meta/headDim");
+  if (!(headDim >= 2 && headDim <= 186) || headDim != (int)headDim) {
+    fprintf(stderr, "Error: expected an even headDim in [2, 186], got %g\n", headDim);
+    lfExit(1);
+  }
+  c.headDim = (int)headDim;
   c.inter = (int)M.meta("meta/inter");
   c.vocab = (int)M.meta("meta/vocab");
   c.ctx = (int)M.meta("meta/ctx");
@@ -283,12 +290,14 @@ inline void forward(const Config& c, const int* ids, int rows, float* K, float* 
   ropeTableK<<<blocks((size_t)rows * half), 256, 0, STREAM>>>(inv, cosSin, rows, half, pos0, posStride);
 
   float scale = 1.f / sqrtf((float)D);
+  // One thread per component and full warps for the shuffle. Keep the original two warps for D <= 64.
+  const unsigned qkThreads = D <= 64 ? 64u : 32u * blocks(D, 32);
   for (int l = 0; l < c.layers; ++l) {
     rmsNormK<<<rows, 256, 0, STREAM>>>(x, xn, blockW(l, "attnNorm"), rows, C, c.rmsEps);
     gemm(xn, blockW(l, "qkv"), qkv, rows, C, qkvCols);
     dim3 g(rows, c.heads + c.kvHeads);
-    qkNormRopeK<<<g, 64, D * sizeof(float), STREAM>>>(qkv, blockW(l, "qNorm"), blockW(l, "kNorm"), cosSin, rows,
-                                                      c.heads, c.kvHeads, D, c.rmsEps);
+    qkNormRopeK<<<g, qkThreads, D * sizeof(float), STREAM>>>(qkv, blockW(l, "qNorm"), blockW(l, "kNorm"), cosSin, rows,
+                                                             c.heads, c.kvHeads, D, c.rmsEps);
     float* Kl = K + (size_t)l * cacheRows * c.kvHeads * D;
     float* Vl = V + (size_t)l * cacheRows * c.kvHeads * D;
     stashKvK<<<blocks((size_t)rows * c.kvHeads * D), 256, 0, STREAM>>>(qkv, Kl, Vl, rows, c.heads, c.kvHeads, D,
