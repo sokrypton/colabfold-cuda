@@ -1,6 +1,10 @@
 // A grad test's command line: every setting is a flag (no environment is read), an unknown flag is refused, and a
 // value that does not parse is refused.
 #pragma once
+#include <cctype>
+#include <cerrno>
+#include <climits>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -14,15 +18,19 @@ inline const char* value(const char* a, const char* name) {
 }
 [[noreturn]] inline void refuse(const char* a, const char* why) { fprintf(stderr, "%s: %s\n", a, why); exit(2); }
 inline double number(const char* a, const char* v) {
+  if (!*v || std::isspace((unsigned char)*v)) refuse(a, "not a number");
   char* end = nullptr;
+  errno = 0;
   const double x = strtod(v, &end);
-  if (!*v || *end) refuse(a, "not a number");
+  if (*end || errno == ERANGE || !std::isfinite(x)) refuse(a, "not a number");
   return x;
 }
 inline int count(const char* a, const char* v) {
+  if (!*v || std::isspace((unsigned char)*v)) refuse(a, "not a count");
   char* end = nullptr;
+  errno = 0;
   const long x = strtol(v, &end, 10);
-  if (!*v || *end || x < 0) refuse(a, "not a count");
+  if (*end || errno == ERANGE || x < 0 || x > INT_MAX) refuse(a, "not a count");
   return (int)x;
 }
 inline const char* path(const char* a, const char* v) { if (!*v) refuse(a, "names no file"); return v; }

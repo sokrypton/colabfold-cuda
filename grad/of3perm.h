@@ -230,9 +230,10 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
     std::vector<std::map<std::string, std::string>> namings(1);
     for (auto& [nm, sl] : pdSlot) namings[0][nm] = nm;
     auto pit = P.perms.find({gAsym, gRi});
-    if (pit != P.perms.end()) {
+    if (pit != P.perms.end() && !pit->second.empty()) {
       const auto& base = pit->second[0];
       for (size_t q = 1; q < pit->second.size(); ++q) {
+        if (pit->second[q].size() != base.size()) continue;
         std::map<std::string, std::string> nmap; bool ok = true;
         for (size_t i = 0; i < base.size(); ++i) {
           if (!pdSlot.count(base[i])) continue;

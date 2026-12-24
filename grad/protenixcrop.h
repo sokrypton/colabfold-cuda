@@ -64,7 +64,12 @@ inline Crop crop(const std::vector<Token>& tok, int cropSize, const std::vector<
   // atom_sums: each token's reference space's atom count
   std::map<int, int> uidAtoms; for (const auto& t : tok) uidAtoms[t.uid] += t.atoms;
   if (method == 0) {
-    std::vector<int> chains; for (const auto& t : tok) chains.push_back(t.chain);
+    if (tok.empty()) throw std::runtime_error("No tokens to crop");
+    std::vector<int> chains;
+    for (const auto& t : tok) {
+      if (t.chain < 0) throw std::runtime_error("Negative chain index");
+      chains.push_back(t.chain);
+    }
     std::vector<int> uniq(chains); std::sort(uniq.begin(), uniq.end()); uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
     std::vector<int> len(uniq.back() + 1, 0); for (int c : chains) ++len[c];      // (torch.bincount)
     std::vector<int> offset; for (int c : uniq) offset.push_back((int)(std::find(chains.begin(), chains.end(), c) - chains.begin()));
