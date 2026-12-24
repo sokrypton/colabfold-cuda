@@ -30,6 +30,24 @@ using lf::samplesFlag;
 using lf::seedFlag;
 using lf::seedsFlag;
 
+// Duplicate seeds map to the same <stem>_seed<sd>_sample<sk> output path (and write it concurrently).
+static bool findDuplicateSeed(const std::vector<uint64_t>& seeds, uint64_t& dup) {
+  std::set<uint64_t> seen;
+  for (uint64_t s : seeds) if (!seen.insert(s).second) { dup = s; return true; }
+  return false;
+}
+static bool uniqueSeedsFlag(const char* arg, std::vector<uint64_t>& seeds) {
+  std::vector<uint64_t> parsed;
+  if (!seedsFlag(arg, parsed)) return false;
+  uint64_t dup = 0;
+  if (findDuplicateSeed(parsed, dup)) {
+    fprintf(stderr, "--seeds requires distinct values (duplicate seed %llu)\n", (unsigned long long)dup);
+    return false;
+  }
+  seeds = std::move(parsed);
+  return true;
+}
+
 // Whether the fold's pair stays bf16 PAST the trunk too (af3.cu's TRUNK_PAIR16): on a card short of room, where
 // every reader after the trunk takes bf16 rows - the distogram's contacts, the streamed diffusion preparation and the
 // confidence head - so the f32 pair is never made. Not for OpenDDE (its expander reads f32). foldFits sizes a
@@ -184,7 +202,7 @@ static int foldMain(int argc, char** argv) {
     else if (!strcmp(argv[i], "--save-distogram")) saveDistogram = true;
     else if (!strcmp(argv[i], "--save-plm-embeddings")) savePlm = true;
     else if (!strncmp(argv[i], "--seed=", 7)) { if (!seedFlag(argv[i] + 7, seed)) return 1; }
-    else if (!strncmp(argv[i], "--seeds=", 8)) { if (!seedsFlag(argv[i] + 8, seedsArg)) return 1; }
+    else if (!strncmp(argv[i], "--seeds=", 8)) { if (!uniqueSeedsFlag(argv[i] + 8, seedsArg)) return 1; }
     else if (!strncmp(argv[i], "--out=", 6)) out = argv[i] + 6;
     else if (!strncmp(argv[i], "--weights=", 10)) bundleDir = argv[i] + 10;    // af3-any-model's checkpoint, read as it is,
     else if (!strncmp(argv[i], "--family=", 9)) family = argv[i] + 9;          // whose bundle it is: its weight walk and dialect
@@ -355,6 +373,9 @@ static int foldMain(int argc, char** argv) {
     for (int k = 0; k < (int)M.meta("job.seeds.count"); ++k) seedList.push_back((uint64_t)M.meta("job.seeds." + std::to_string(k)));
   } else {
     seedList.push_back(seed);
+  }
+  if (uint64_t dup = 0; findDuplicateSeed(seedList, dup)) {
+    fprintf(stderr, "modelSeeds requires distinct values (duplicate seed %llu)\n", (unsigned long long)dup); return 1;
   }
   if (embeddingsOnly && seedList.size() != 1) {
     fprintf(stderr, "--embeddings-only requires exactly one seed (no confidence ranking)\n"); return 1;
@@ -941,10 +962,6 @@ static int foldMain(int argc, char** argv) {
     NS = (int)cn;
     std::vector<uint64_t> seeds;
     for (size_t k = 0; k < cn; ++k) seeds.push_back(sampleSeed(runs[c0 + k].first, runs[c0 + k].second));
-    if (!framesDir.empty() && c0 == 0 && gi == 0) {          // (the first seed's first batch's first sample)
-      TAP().reserve(FrameStreamer::planned(steps), mask.size() * 3 * 4);
-      frames.start(framesDir, mask.size() * 3, steps, structural ? M.i("structural.residueAtomGather") : nullptr);
-    }
     // several GPUs with the diffusion whole on every rank and several samples a batch: the samples DEALT, sample k on
     // rank k % N (each its own seed, so the same walk as in the batch), the coordinates gathered after - every rank
     // ran every sample before, the whole batch's diffusion on each
@@ -983,6 +1000,10 @@ static int foldMain(int argc, char** argv) {
         dopt.motifSlots.push_back(found); dopt.motifXyz.insert(dopt.motifXyz.end(), {x, y, z});
       }
       if (dopt.motifSlots.size() < 3) { fprintf(stderr, "--motif=%s: %zu atoms, a fit needs 3\n", dopt.motifFile.c_str(), dopt.motifSlots.size()); return 1; }
+    }
+    if (!framesDir.empty() && c0 == 0 && gi == 0) {          // (the first seed's first batch's first sample)
+      TAP().reserve(FrameStreamer::planned(steps), mask.size() * 3 * 4);
+      frames.start(framesDir, mask.size() * 3, steps, structural ? M.i("structural.residueAtomGather") : nullptr);
     }
     std::vector<float> xs = NS ? sample(steps, mySeeds, mask, [&](const float* noisy, float tHat, const float* dLevel) {
       return (const float*)denoiseStep(df, noisy, tHat, dLevel);
@@ -1461,7 +1482,7 @@ static int foldMain(int argc, char** argv) {
         else if (!f.compare(0, 9, "--frames=")) framesDir = f.substr(9);
         else if (!f.compare(0, 11, "--recycles=")) { recycles = atoi(f.c_str() + 11); setR = true; }
         else if (!f.compare(0, 7, "--seed=")) { if (!seedFlag(f.c_str() + 7, seed)) return 1; jobSeed = true; }
-        else if (!f.compare(0, 8, "--seeds=")) { if (!seedsFlag(f.c_str() + 8, seedsArg)) return 1; jobSeeds = true; }
+        else if (!f.compare(0, 8, "--seeds=")) { if (!uniqueSeedsFlag(f.c_str() + 8, seedsArg)) return 1; jobSeeds = true; }
         else if (f == "--af3-defaults") jobDefaults = true;
         else if (f == "--defaults") jobModelDefaults = true;
         else if (!f.compare(0, 11, "--msa-draw=")) { if (!msaDrawFlag(f.substr(11))) return 1; }

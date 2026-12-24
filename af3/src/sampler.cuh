@@ -616,6 +616,8 @@ struct FrameStreamer {
   // and its PDB gathers the residues' from them, so each frame must too, or every frame is scrambled (metal/af3's 4d26277)
   const int* gather = nullptr;
   std::vector<double> reference; double refCentre[3] = {};
+  bool active = false;
+  ~FrameStreamer() { if (active) finish(); }
   static bool isAtom(const std::string& l) { return l.size() >= 66 && (!l.compare(0, 4, "ATOM") || !l.compare(0, 6, "HETATM")); }
   static int planned(int steps) { return std::min(steps, MAX) + 1; }
   bool start(const std::string& d, size_t atoms3, int totalSteps, const int* residueAtomGather = nullptr) {
@@ -632,6 +634,7 @@ struct FrameStreamer {
       if (step % stride == 0 || step == steps)
         TAP().offer({{p, n3 * 4}}, [this, step](const char* host, const std::vector<size_t>&) { write((const float*)host, step); });
     };
+    active = true;
     return true;
   }
   // (the tap's thread) the template's atoms, superposed onto the first frame's - the page draws its own
@@ -662,7 +665,10 @@ struct FrameStreamer {
     char name[64]; snprintf(name, sizeof name, "/frame-%04d.pdb", step);
     if (writeWhole(dir + name, out.data(), out.size())) ++written;
   }
-  void finish() { FRAME_HOOK = nullptr; TAP().drain(); }
+  void finish() {
+    if (active) { FRAME_HOOK = nullptr; active = false; }
+    TAP().drain();
+  }
 };
 
 // AlphaFold 3's confidence files beside a structure: <stem>_confidences.json (atom_plddts in the
