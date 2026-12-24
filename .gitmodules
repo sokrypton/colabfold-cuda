@@ -1,3 +1,6 @@
 [submodule "cpp"]
 	path = cpp
 	url = https://github.com/sokrypton/colabfold-cpp.git
+[submodule "omm/openmm-opt"]
+	path = omm/openmm-opt
+	url = https://github.com/gelnesr/openmm-opt.git

@@ -18,6 +18,8 @@ work here and the traps that cost time more than once.
   the detached HEAD), `dev/check_cpp.sh push`, commit the pin here, then `dev/check_cpp.sh pull` and commit the pin in
   colabfold-metal. `dev/check_cpp.sh` alone fails unless `cpp/` is checked out at the pinned commit, clean, and that commit is
   colabfold-cpp's main - run it before pushing. A Colab tarball is `git ls-files --recurse-submodules | tar -cf - -T -`.
+- **`omm/openmm-opt` is gelnesr/openmm-opt, a git SUBMODULE** - omm's engine (`src/`) and its OpenMM plugin; `omm/src/md.cu`
+  and `nbtest.cu` build against it. Change it there, then commit the new pin here. `omm/relax/` does not use it.
 - **Still shared by hand, byte for byte:** `af2/gate.py` (whose header differs on the Metal side), `ef2/gate.py`,
   `rfd4p/gate.py`, `af3/score.py`, `af3/bonds.py`, `served.py` and `gate_baseline.py`, which Metal runs as they are -
   a change to one is made in both repositories (`diff` them before committing).

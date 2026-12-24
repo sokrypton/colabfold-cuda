@@ -9,6 +9,8 @@ return.
 
 This covers this repository's own code. Third-party code keeps its own licence:
 
+- omm/openmm-opt/: openmm-opt, a git submodule (https://github.com/gelnesr/openmm-opt), COFFEE-WARE;
+  its LICENSE is in the submodule.
 - omm/relax/lbfgs/: liblbfgs, MIT (Copyright (c) 1990 Jorge Nocedal, (c) 2007-2010
   Naoaki Okazaki); the notice is in each file.
 - cpp/featurise/jsmath.h: derived from fdlibm 5.3 by way of V8; Sun Microsystems'

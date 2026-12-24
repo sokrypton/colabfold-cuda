@@ -12,8 +12,11 @@ thermostat, from the export's positions).
 import argparse, os, re, subprocess, sys
 import numpy as np
 import openmm as mm, openmm.unit as u
-here = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, here); sys.path.insert(0, os.path.join(here, '..', 'openmm'))
+here = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, here)
 import systems
+try:   # installed, openmm-opt computes every NonbondedForce (its .pth loads it): off, so the stock arm is stock OpenMM - the
+    import openmm_opt; openmm_opt.set_drop_in(False)   # omm arms ask for openmm-opt's force by name
+except ImportError: pass
 ap = argparse.ArgumentParser()
 ap.add_argument('what', choices=['nve', 'nvt', 'npt'])
 ap.add_argument('--system', default='dhfr'); ap.add_argument('--amber-suite', default=None)
@@ -30,7 +33,7 @@ def build(arm, barostat=False):
     for f in s.getForces():
         if isinstance(f, mm.NonbondedForce): f.setUseDispersionCorrection(True)
     if arm in ('omm', 'omm+int'):
-        import omm_openmm
+        import openmm_opt as omm_openmm
         i, nb = next((i, f) for i, f in enumerate(s.getForces()) if isinstance(f, mm.NonbondedForce))
         s.addForce(omm_openmm.NonbondedForce(nb)); s.removeForce(i)
     if barostat: s.addForce(mm.MonteCarloBarostat(1 * u.bar, 300 * u.kelvin, 25))
@@ -45,7 +48,7 @@ def run_openmm(arm):
     # energy as omm-md does (from the half-step velocities)
     integ = mm.LangevinMiddleIntegrator(300 * u.kelvin, 1 / u.picosecond, dt * u.picoseconds)
     if arm == 'omm+int':   # (omm's integrator: NVE as a second one at zero friction, the state handed over)
-        import omm_openmm
+        import openmm_opt as omm_openmm
         integ = omm_openmm.LangevinMiddleIntegrator(300, 1, dt)
     c = mm.Context(s, integ, CUDA, {'Precision': 'mixed'}); c.setPositions(pos); c.setVelocitiesToTemperature(300 * u.kelvin, 1)
     integ.step(equil)
