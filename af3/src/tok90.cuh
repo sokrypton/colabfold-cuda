@@ -619,9 +619,13 @@ inline bool tokS192ShortOn() {
 inline bool tokR2Env()      { static const bool v = !(getenv("AF3_TOK_R2") && !atoi(getenv("AF3_TOK_R2"))); return v; }
 inline bool tokR2V256Env()  { static const bool v = !(getenv("AF3_TOK_R2_V256") && !atoi(getenv("AF3_TOK_R2_V256"))); return v; }
 inline bool tokUseR2V256(int n, int heads, size_t rows, int sms) {
-  return tokR2Env() && tokR2V256Env() && sms >= 114 && rows == 5 && heads == 16 &&
-         n >= 257 && n <= 384 && !tokUse2x2(n, heads, rows, sms) &&
-         !tokUseR4_200(n, heads, rows, sms) && !tokUseR3_400(n, heads, rows, sms);
+  if (!tokR2Env() || !tokR2V256Env() || sms < 114 || rows != 5 || heads != 16 || n < 257 || n > 384)
+    return false;
+  if (tokUse2x2(n, heads, rows, sms) || tokUseR4_200(n, heads, rows, sms) || tokUseR3_400(n, heads, rows, sms))
+    return false;
+  // Restrict to the validated single-wave (NST=2, SWZ=false) dispatch (e.g. 132-SM H100 SXM / GH200).
+  const int items = ((n + BQ - 1) / BQ + 1) / 2 * heads * (int)rows;
+  return items <= sms * 2;
 }
 // Single-owner predicate for V/256 pre-scaled qkvgWeightV256 <-> run2x2 / R4_200 / R3_400 / R2Single AP_MODE == 2 (#192s + #230b ONES + W128).
 inline bool tokV256Eligible(int n, int heads, size_t rows) {
@@ -1372,7 +1376,7 @@ __global__ void __launch_bounds__(2 * 128 + 32, 2) tok90R2SingleK(const __grid_c
   }
   __syncwarp();
   half* Ys = reinterpret_cast<half*>(smem + L::QGS + wg * KV_B) + (size_t)warp * 16 * D;
-  { auto epiF32 = [&]() __attribute__((always_inline)) {
+  auto epiF32 = [&]() __attribute__((always_inline)) {
 #pragma unroll
     for (int et = 0; et < 6; ++et) {
       const int e = et * 8 + tig * 2;
@@ -1388,25 +1392,32 @@ __global__ void __launch_bounds__(2 * 128 + 32, 2) tok90R2SingleK(const __grid_c
         *reinterpret_cast<half2*>(Ys + (g + 8) * D + ex) = __floats2half2_rn(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
       }
     }
-  }; if constexpr (S192) { if (p.halfEpi) {
-    const __half2 inv0h = __float2half2_rn(inv0), inv1h = __float2half2_rn(inv1);
+  };
+  if constexpr (S192) {
+    if (p.halfEpi) {
+      const __half2 inv0h = __float2half2_rn(inv0), inv1h = __float2half2_rn(inv1);
 #pragma unroll
-    for (int et = 0; et < 6; ++et) {
-      const int e = et * 8 + tig * 2;
-      const __half2 sA = tokSigH2(asH2(ga[et])), sB = tokSigH2(asH2(gb[et]));
-      const __half2 opA = asH2(et < 4 ? acc.o0[2 * et] : acc.o1[2 * (et - 4)]);
-      const __half2 opB = asH2(et < 4 ? acc.o0[2 * et + 1] : acc.o1[2 * (et - 4) + 1]);
-      const __half2 yA = __hmul2(__hmul2(opA, inv0h), sA), yB = __hmul2(__hmul2(opB, inv1h), sB);
-      if constexpr (E8) {
-        *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + g * D + e) = tokPackE8H2(yA);
-        *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + (g + 8) * D + e) = tokPackE8H2(yB);
-      } else {
-        const int ex = e ^ ((g & 4) << 1);
-        *reinterpret_cast<half2*>(Ys + g * D + ex) = yA;
-        *reinterpret_cast<half2*>(Ys + (g + 8) * D + ex) = yB;
+      for (int et = 0; et < 6; ++et) {
+        const int e = et * 8 + tig * 2;
+        const __half2 sA = tokSigH2(asH2(ga[et])), sB = tokSigH2(asH2(gb[et]));
+        const __half2 opA = asH2(et < 4 ? acc.o0[2 * et] : acc.o1[2 * (et - 4)]);
+        const __half2 opB = asH2(et < 4 ? acc.o0[2 * et + 1] : acc.o1[2 * (et - 4) + 1]);
+        const __half2 yA = __hmul2(__hmul2(opA, inv0h), sA), yB = __hmul2(__hmul2(opB, inv1h), sB);
+        if constexpr (E8) {
+          *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + g * D + e) = tokPackE8H2(yA);
+          *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + (g + 8) * D + e) = tokPackE8H2(yB);
+        } else {
+          const int ex = e ^ ((g & 4) << 1);
+          *reinterpret_cast<half2*>(Ys + g * D + ex) = yA;
+          *reinterpret_cast<half2*>(Ys + (g + 8) * D + ex) = yB;
+        }
       }
+    } else {
+      epiF32();
     }
-  } else epiF32(); } else epiF32(); }
+  } else {
+    epiF32();
+  }
   __syncwarp();
   if constexpr (E8) {
 #pragma unroll
@@ -4483,9 +4494,11 @@ inline void runR2Single(const half* qkvg, const half* bias, int stride, half* ou
     else go(std::false_type{});
   };
   auto disp = [&](auto e8Tag) {
-    if (apMode == 2)      launch(e8Tag, std::integral_constant<int, 2>{});
-    else if (apMode == 1) launch(e8Tag, std::integral_constant<int, 1>{});
-    else                  launch(e8Tag, std::integral_constant<int, 0>{});
+    if constexpr (!SWZ) {
+      if (apMode == 2) { launch(e8Tag, std::integral_constant<int, 2>{}); return; }
+    }
+    if (apMode == 1) launch(e8Tag, std::integral_constant<int, 1>{});
+    else             launch(e8Tag, std::integral_constant<int, 0>{});
   };
   if (p.e8 > 0.f) disp(std::true_type{});
   else            disp(std::false_type{});
