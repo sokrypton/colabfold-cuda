@@ -79,7 +79,10 @@ namespace lfdone { inline LF_TLS std::string path, log; inline LF_TLS int consol
   fflush(stdout); fflush(stderr);
   if (!lfdone::path.empty()) {
     std::string tmp = lfdone::path + ".tmp";
-    if (FILE* f = fopen(tmp.c_str(), "w")) { fprintf(f, "%d\n", code); fclose(f); rename(tmp.c_str(), lfdone::path.c_str()); }
+    if (FILE* f = fopen(tmp.c_str(), "w")) {
+      const bool ok = fprintf(f, "%d\n", code) > 0;       // (a full disk: an empty .done read as 0, a success)
+      if (fclose(f) == 0 && ok) rename(tmp.c_str(), lfdone::path.c_str()); else unlink(tmp.c_str());
+    }
   }
   if (lfdone::console >= 0) {
     std::ifstream log(lfdone::log);
@@ -2156,8 +2159,12 @@ inline void serveJobs(const std::string& dir, const char* name,
       CK(lfDeviceSynchronize());
     }
     lfdone::path.clear();
-    FILE* df = fopen((base + ".done.tmp").c_str(), "w"); fprintf(df, "%d\n", code); fclose(df);
-    rename((base + ".done.tmp").c_str(), (base + ".done").c_str());
+    // (unwritten, the server ends: its clients see it gone)
+    FILE* df = fopen((base + ".done.tmp").c_str(), "w");
+    const bool wrote = df && fprintf(df, "%d\n", code) > 0;
+    if (!(df && fclose(df) == 0 && wrote && rename((base + ".done.tmp").c_str(), (base + ".done").c_str()) == 0)) {
+      fprintf(stderr, "Error: cannot write %s.done: %s\n", base.c_str(), strerror(errno)); lfExit(1);
+    }
   }
 }
 // --mem: device memory in use at a phase boundary, and the largest scratch buffers
