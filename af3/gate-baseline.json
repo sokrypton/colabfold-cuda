@@ -118,6 +118,16 @@
   "ptm": "0.6288",
   "rmsd": 1.612
  },
+ "protenix1-5caj-template": {
+  "plddt": 96.4,
+  "ptm": "0.9737",
+  "rmsd": 0.508
+ },
+ "protenix1-6mrr": {
+  "plddt": 90.78,
+  "ptm": "0.8850",
+  "rmsd": 0.772
+ },
  "protenix2-6mrr": {
   "plddt": 87.62,
   "ptm": "0.8809",

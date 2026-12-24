@@ -1,7 +1,7 @@
 # AlphaFold 3 in CUDA
 
 `cf-af3` runs AlphaFold 3 natively on an NVIDIA GPU, and also the models built on it: Boltz-2, Chai-1, Protenix-2,
-IntelliFold-2, RoseTTAFold3, OpenDDE, OpenDDE-v2, OpenBind-0, OpenFold3, Mol-1 and Helico. It takes what AlphaFold 3 takes: an AlphaFold 3 job file,
+Protenix-v1, IntelliFold-2, RoseTTAFold3, OpenDDE, OpenDDE-v2, OpenBind-0, OpenFold3, Mol-1 and Helico. It takes what AlphaFold 3 takes: an AlphaFold 3 job file,
 or sequences with alignments. That covers proteins, DNA, RNA, ligands (by CCD code or SMILES), ions, glycans,
 modified residues and bases, covalent bonds, templates, crosslinks, and several seeds and samples. It writes what
 AlphaFold 3 writes: the structure and its confidence scores.
@@ -34,6 +34,7 @@ search). See the [top README](../README.md#what-you-need).
 | `boltz2` | Boltz-2 | 487 MB | reads pocket and contact constraints; a contact may name a ligand atom |
 | `chai1` | Chai-1 | 312 MB | also downloads ESM2 3B (2.5 GB, about 5 GB on disk), whose embeddings it reads; reads pocket and contact constraints; its own sampler; chai-lab's ipTM, which reads lower than AlphaFold 3's, most of all with an ion or only short chains; no `--gpus` |
 | `protenix2` | Protenix-2 | 292 MB | |
+| `protenix1` | Protenix-v1 (Protenix v1.0.0's checkpoint) | 261 MB | Protenix-2's network and featurisation at AlphaFold 3's widths (128-channel pair), but for a template stack twice as wide as its 64-channel pair |
 | `intellifold2` | IntelliFold-2 | 800 MB | wider pair: fewer tokens fit on a card |
 | `rosettafold3` | RoseTTAFold3 | 352 MB | diffusion sampler only |
 | `opendde` | OpenDDE | 541 MB | wider pair: fewer tokens fit on a card; no `--gpus` |
@@ -163,7 +164,7 @@ than fetched. Folds are byte-identical either way.
 | `--update=`, `--schedule=`, `--no-churn` | `exponential`, `geometric` | the diffusion step and noise schedule. `--update=euler --schedule=karras` is AlphaFold 3's own sampler; `--no-churn` drops the noise injection. Chai-1's default is the exponential step on its own schedule |
 | `--af3-defaults` | | AlphaFold 3's own run settings where the command sets neither: 10 recycles, 5 samples |
 | `--msa-draw=slot\|pass` | `slot` | the alignment rows a trunk pass reads. `slot`: AlphaFold 3's fresh draw of 1,024 rows each pass (Chai-1: its first rows), then every chain whose part of a drawn row is all gaps takes that part from one of its own unused rows that has residues - paired rows stay whole. `pass`: AlphaFold 3's own draw, which leaves a chain with few homologs beside deep ones out of most passes (CASP17's 9oef/9oeg antigen: 13 rows beside 10-14k, antigen DockQ ~0.03 under every model's own draw, 0.5-0.7 slot-drawn). Protenix keeps its own draw either way |
-| `--defaults` | | the model's own package's run settings where the command sets none (`cpp/featurise/run_defaults.h`, each read from its source): AlphaFold 3 10 recycles (11 passes) / 5 samples, Boltz-2 3 (4 passes) / 1, Chai-1 3 passes / 5 with its second-order sampler (`--chai-second-order`, chai-lab's `DiffusionConfig.second_order`), Protenix-2, OpenDDE, OpenDDE-v2 and Helico 10 passes (`--recycles=9`) / 5, Mol-1 20 passes (`--recycles=19`) / 5, IntelliFold-2 10 recycles (11 passes) / 5, OpenBind-0 and OpenFold3 3 recycles (4 passes) / 5, all 200 steps, and RoseTTAFold3 10 passes / 5 at 50 steps. Every model has a row |
+| `--defaults` | | the model's own package's run settings where the command sets none (`cpp/featurise/run_defaults.h`, each read from its source): AlphaFold 3 10 recycles (11 passes) / 5 samples, Boltz-2 3 (4 passes) / 1, Chai-1 3 passes / 5 with its second-order sampler (`--chai-second-order`, chai-lab's `DiffusionConfig.second_order`), Protenix-2, Protenix-v1, OpenDDE, OpenDDE-v2 and Helico 10 passes (`--recycles=9`) / 5, Mol-1 20 passes (`--recycles=19`) / 5, IntelliFold-2 10 recycles (11 passes) / 5, OpenBind-0 and OpenFold3 3 recycles (4 passes) / 5, all 200 steps, and RoseTTAFold3 10 passes / 5 at 50 steps. Every model has a row |
 | `--motif=<file>`, `--motif-until=<A>` | | motif inpainting: at each diffusion step the listed atoms are placed at their target coordinates, fitted rigidly so the motif keeps its shape and the fold chooses where it sits. Lines `<token> <atom> <x> <y> <z>` (a token 0-based, or `-<asym id>` for a whole chain), three at least. An atomised residue is one token an atom: that includes a ligand-bonded one in OpenBind-0 and RF3, and an X in RF3. `--motif-until` stops it below that noise level |
 | `--frames=<dir>` | | write every intermediate result as it lands (see [Output](#output)) |
 | `--save-plm-embeddings` | | save [per-residue ESM2 states for Chai-1](../plm/README.md#during-folding) for a single local job |
@@ -256,6 +257,7 @@ structures. The table gives the relative error of the trunk's pair output agains
 | AlphaFold 3 | 3.0e-5 | 0.612 Å |
 | Boltz-2 | 4.5e-7 | 0.579 Å |
 | Protenix-2 | 1.0e-6 | 1.504 Å |
+| Protenix-v1 | 8.5e-7 | 0.772 Å |
 | IntelliFold-2 | 4.5e-2 (measured on a quantised copy: the quantisation) | 1.575 Å |
 | RoseTTAFold3 | 4.85e-2 (measured on a quantised copy) | 1.014 Å |
 | OpenBind-0 | 5.4e-7 | 1.718 Å |

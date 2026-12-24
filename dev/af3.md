@@ -607,6 +607,7 @@ oracles) folds the other checkpoints the page offers, through the same dialect f
 | OpenBind-0 | trunk_out_pair 5.4e-7, PAE 4.2e-6 | 1.71 A | |
 | OpenFold3 | trunk_out_pair 6.5e-7, denoise 9.4e-6, PAE 2.7e-6 | 1.612 A (colabfold-jax 1.06-2.12 over 20 samples) | 0.580 A |
 | protenix2 | trunk_out_pair 1.0e-6, denoise 1.5e-6, PAE 2.4e-7 | 0.453 A | 0.136 A |
+| protenix1 | trunk_out_pair 8.5e-7, denoise 4.4e-6, PAE 1.3e-7 | 0.772 A | 0.508 A (seed 42: its N-terminal residue 7.4 A out; median 0.209 over 15 seeds) |
 | IntelliFold-2 (int5 bundle) | trunk_out_pair 4.5e-2 (the quantisation; z_after_msa 9.1e-3) | 1.551 A | 0.296 A |
 | RoseTTAFold3 (int5 bundle) | trunk_out_pair 4.85e-2 (WebGPU on the same bundle 4.90e-2) | 1.621 A, bonds 0.050 A | |
 | boltz2 | trunk_out_pair 4.5e-7, PAE 4.5e-7; denoise 2.5e-2 (see below) | 0.460 A (0.466 on its reference batch; WebGPU 0.507) | 0.347 A |
@@ -2432,3 +2433,37 @@ On one resident server (`served_helico.py`: five jobs whose contact maps differ,
 is its cold fold to 0.000 A. 🔴 Its first run read 1-13 A on EVERY case, the first included, and was the test's fault:
 `--seed` went to the fold and not to the featuriser. A warm fold that differs from its cold one on job #1 is a
 configuration difference, not carried state.
+
+## Protenix-v1 (2026-12-24)
+
+`--model=protenix1` is Protenix v1.0.0's checkpoint (ByteDance, Apache-2.0), af3-any-model's
+`protenix/protenix1.int8.bin.zst` at `0c7d5e70` (DN rows, a 449-wide target_feat). In colabfold-jax it differs from
+protenix2 only in widths (`PROTENIX1_SETTINGS`): stock AlphaFold 3's pair (128 channels, triangle heads 4, the
+diffusion's pair 128), and a template stack whose triangle multiplication is 128 wide on its 64-channel pair, its
+attention four heads of 32. Every convention tuple in model_config names both, and every `_FEATURISE` entry is shared
+through PROTENIX_FAMILY except `native_rng` (torch's dropout replay, a draw and not a feature). So it is a cpp
+VARIANT of protenix2 with no overrides (variants.h); every width is read off the blob, and the H != C template
+triangle is Helico's unfused form. No kernel changed.
+
+Featuriser, against colabfold-jax's own batch (`dump_af3_batch.py`): 6MRR and 6MRR + GOL + SEP@3 (83 tokens) exact in
+every compared field, token bonds 14 = 14; `ref_pos` the usual conformer floor, identical to protenix2's. cpp's
+`--family=protenix1` and `--family=protenix2` inputs are byte-identical on both jobs.
+
+Stages, `--f32` on the float32 blob, 6MRR on the reference's own batch (its `ref_pos` swapped in), against
+colabfold-jax's dumps (trunk taps one pass, the sigma-16 and the real-structure sigma-2 denoiser, the confidence head):
+target_feat 9.5e-8, z_init 8.0e-8, z_after_template 9.0e-8, z_after_msa 2.2e-7, trunk_out_pair 8.5e-7, single 6.3e-7;
+denoise 4.4e-6 (its seams 8.1e-8 to 4.6e-6), real denoise 9.8e-7; confidence pLDDT 1.6e-7, PAE 1.3e-7, PDE 2.9e-7.
+
+Folds, the gate's settings (4 passes, one sample, 200 steps), int8 here and float32 in colabfold-jax, 15 seeds each, CA
+RMSD to the crystal:
+
+| | cf-af3 | colabfold-jax |
+|---|---|---|
+| 6MRR from its sequence | median 1.659, 0.632-2.106 (2 of 15 in the 0.6 A mode) | median 1.592, 0.612-1.747 (3 of 15) |
+| 5CAJ + its crystal | median 0.209, 0.151-0.344 | median 0.224, 0.136-0.449 |
+
+colabfold-jax's protenix template prefilter drops a self-template (a > 95% substring of the query); its runs here turn
+the prefilter off, as cf-af3 has none. The same input as a job with the mmCIF inline folds to the same structures as
+`--template=<pdb>:A`. The float32 blob moves cf-af3 by 0.00-0.07 A on these seeds; the two tails above 1.9 A on 6MRR
+hold under `--f32` (1.871, 2.056), so they are sampling, not precision.
+

@@ -72,7 +72,7 @@ def cases():
     crystal_5caj = os.path.join(FIX, "5caj-crystal.pdb")
     crystal_1brs = os.path.join(FIX, "1brs-crystal.pdb")
     out = []
-    for model in ["af3", "protenix2", "boltz2", "intellifold2", "rosettafold3", "openbind0", "openfold3", "opendde", "opendde_v2", "mol1"]:
+    for model in ["af3", "protenix2", "protenix1", "boltz2", "intellifold2", "rosettafold3", "openbind0", "openfold3", "opendde", "opendde_v2", "mol1"]:
         out.append((f"{model}-6mrr", model, [f"--sequence={SEQ_6MRR}"], [],
                     [os.path.join(FIX, "6mrr-crystal.pdb")]))
     # the paths a plain protein never reaches: a ligand and an atomised modified residue, and a DNA
@@ -107,6 +107,12 @@ def cases():
     # boltz2 divides its template term by the templates present, not the padded slots (3daf8f8e): by four, its one
     # template reached the trunk at a quarter strength and this read 1.6-2.3 A where native Boltz-2 reads 0.26-0.43
     out.append(("boltz2-5caj-template", "boltz2", [f"--sequence={seq}", f"--template={crystal_5caj}:A"], [],
+                [crystal_5caj, "A"]))
+    # Protenix-v1's template stack is the one place its network is not protenix2's at another width: a 128-wide triangle
+    # multiplication on a 64-channel pair, through the unfused form (pairtrack.cuh, H != C). 6MRR runs it only on Protenix's
+    # empty slots; a real template is what makes it carry geometry - 5CAJ is a natural protein that does
+    # not fold from its sequence alone, so a stack that computed the wrong thing cannot pass
+    out.append(("protenix1-5caj-template", "protenix1", [f"--sequence={seq}", f"--template={crystal_5caj}:A"], [],
                 [crystal_5caj, "A"]))
     # Boltz-2's binding affinity (--affinity): the binder's SMILES standardised, the first fold's best sample cropped
     # to 256 tokens around it (223 of 292 here), the crop folded again with its own alignment rows, then the head
