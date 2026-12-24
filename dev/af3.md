@@ -2471,3 +2471,59 @@ the prefilter off, as cf-af3 has none. The same input as a job with the mmCIF in
 `--template=<pdb>:A`. The float32 blob moves cf-af3 by 0.00-0.07 A on these seeds; the two tails above 1.9 A on 6MRR
 hold under `--f32` (1.871, 2.056), so they are sampling, not precision.
 
+## HelixFold3: the featuriser, held to colabfold-jax; the network not yet ported (2026-12-24)
+
+HelixFold3 (Baidu PaddleHelix, the 2025-07-14 weights: af3-any-model `helixfold3/helixfold3.int8.bin.zst`, 357 MB,
+sha256 9e0dd81a...d67d) is **non-commercial**: its code and weights are licensed for non-commercial use only, under
+Attribution-NonCommercial-ShareAlike terms that also forbid incorporating it into unauthorised automated systems
+(screening or design workflows). cpp's fetch.h carries the blob and says so on fetching it.
+
+**The featuriser** is a variant of AlphaFold 3's column (cpp/featurise/variants.h `helixfold3`), the knobs of
+colabfold-jax's `model_registry.py` `_FEATURISE['helixfold3']`:
+
+| colabfold-jax knob | here |
+|---|---|
+| `helixfold3_conformers` (PaddleHelix's CCD frames, read as-is) | `helixfold3Conformers` (helixfold3_conformers.inc, generated from `alphafold3/constants/helixfold3_conformers.py`), `translateConformers: false` |
+| `drop_inner_terminal_atoms='keep_all'` (OXT on every amino acid, OP3 on every nucleotide) | `dropTerminalAtoms: "s:all"` (terminalAtoms 4) |
+| `padded_keys` | `paddedAtomKeys`, `maskPaddedKeys` |
+| `dedupe_self_msa='query'` (`_dedupe_query_row`) | `dedupeSelfMsa`, and the second row dropped when it is the query again (featurise.h, `hf3Features`) |
+| `dedupe_unpaired_msa` (each protein chain's unpaired rows, insertions ignored) | `dedupeUnpairedMsa` (msa.h) |
+| `hf3_features` + `_hf3_profile` (atom tokens' names blank; a ligand's query row UNK; a DNA query row its restype; the profile over the merged MSA's live rows, DNA and ligand the gap) | `hf3Features`, `ligandMsaUnk` |
+| `empty_template_gap='no_msa'`, slots `'atoms'` | `hf3EmptyTemplates` (af3_export.h: GAP slots with no alignment and no template, else AF3's zero slots with every non-protein token GAP) |
+| `keep_ligand_leaving_atoms`, `atomize_mse`, `ccd_unk` | `keepLigandLeavingAtoms`, `mseResidue: "s:atomised"`, `ccdUnknownResidue` |
+
+**Parity** (`dev/tools/af3/batch_parity.py`, against LocalFold's `js/tools/oracle/dump_af3_batch.py helixfold3` on
+colabfold-jax e8f9a43; every field below compared exactly, the atom gathers by the dense slot each live query and key
+maps to):
+
+| case | result |
+|---|---|
+| 6MRR from its sequence (68 tokens) | every field identical, ref_pos included |
+| 5CAJ chain A with `fixtures/5caj-a.a3m` (261 tokens, `--has-msa`) | every field identical: 7,841 MSA rows, profile, deletion mean |
+| a 16-nt DNA chain | every field identical |
+| 6MRR + GOL (74 tokens) | identical but the glycerol's 18 ref_pos values: the same conformer (every intra-token distance 0 A apart) in another pose - AlphaFold 3's own ligand conformer, which this featuriser does not reproduce for `alphafold3` either |
+
+What its featuriser does beyond that is **refused by name** (af3_export.h): a template (HelixFold3TemplateEmbedding's
+features), a modified residue or base (its kept leaving atoms, `modified_restype='hf3'`), an `X` (the CCD UNK), a
+SMILES ligand (`shared_smiles_ligand_names`), a free standard residue as a ligand (`free_residue_one_token`), and
+chains out of `hf3_chain_order` (protein, RNA, DNA; identical protein/RNA chains together).
+
+**The network is not ported**, and `cf-af3 --model=helixfold3` is refused in the weight walk (af3_weights.h
+`trunkWeights`) rather than folded with AlphaFold 3's network over HelixFold3's blob. What it needs, from colabfold-jax's
+`model_config.py` (helixfold3 true, alphafold3 false) and the name-gated branches:
+
+- trunk: the triangle multiplications' biases (projection, gate, gating_linear, output_projection - in the MSA stack,
+  pairformer, confidence pairformer and template pairformer), `TRIMUL_BIAS`; `TRI_ATT_BIAS` and `OPM_LR_BIAS` (rf3's
+  paths read them); MSA attention value width 32 (8 heads); `MSA_STACK_OUTER_RESIDUAL`; `RELPOS_SAME_RESIDUE_INDEX`;
+  `TRANSPOSED_COLUMN_PAIR_BIAS` (`swapTransposedBias`); `BF16_TRI_ATT_PAIR_BIAS`; `TARGET_DN_CLASS` (449-wide target_feat)
+  and `HF3_DN_CLASS` (`evoformer/hf3_dn_msa`); `DISTOGRAM_BIAS`; 10 recycling passes; 4,096 MSA rows;
+- templates: HelixFold3TemplateEmbedding (a_proj 108x64, u/v/z projections, its pairformer at tri hidden 128 and
+  transition 512), `TEMPLATE_STACK_OUTER_RESIDUAL`, `TEMPLATE_STACK_MULTICHAIN_MASK`, `TEMPLATE_MEAN_OVER_ALL_SLOTS`;
+- diffusion: affine LayerNorms (the conditioning, noise and output norms), `DIFFUSION_PROJECTED_RELPOS` (relpe_projection
+  139x128), `PER_AXIS_INV_SQ_DIST` (the (3,16) pair-distance embeddings), the trained Fourier embedding, `PADDED_SINGLE_COND`
+  (833), `SEQ_INDEX_ROPE` in the diffusion transformer and slot RoPE in its atom attention (none in CUDA today),
+  `KEY_MASKED_ATOM_ATTENTION`, `SAMPLER_GAMMA_TOKEN_CUTOFF` 1400;
+- confidence: `_helixfold3_embed` - an atom encoder/decoder (3 blocks, 4x32 heads) re-encoding the sampled atoms (a random
+  rotation and translation, `HF3_CONF_AUGMENT` pins it), per-atom pLDDT and resolved logits (`hf3_plddt_logits` 128->50),
+  biased PAE/PDE heads, `PRE_SYMMETRISED_PDE`, PAE bins to 32 A, frame-mask-weighted pTM/ipTM, and its ranking
+  (0.8 ipTM + 0.2 pTM - has_clash).

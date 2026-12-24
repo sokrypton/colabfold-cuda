@@ -42,6 +42,7 @@ search). See the [top README](../README.md#what-you-need).
 | `openbind0` | OpenBind-0 | 351 MB | |
 | `openfold3` | OpenFold3 preview-2 (OpenFold3 0.4.5) | 352 MB | OpenBind-0's network with its own weights; the token transformer's pair LayerNorm per block, the column attention's pair bias transposed, and an alignment's repeated rows kept |
 | `mol1` | Mol-1 (Molence Bio) | 503 MB | built on Protenix-2, with a wider pair representation (448 channels) and a different trunk |
+| `helixfold3` | HelixFold3 (Baidu PaddleHelix, 2025-07-14 weights; **non-commercial** (NC-SA): its code and weights are licensed for non-commercial use only, under Attribution-NonCommercial-ShareAlike terms that also forbid incorporating it into unauthorised automated systems (screening or design workflows)) | 357 MB | **not foldable yet**: its featuriser is ported and held to colabfold-jax's batch byte for byte, but for a CCD ligand's conformer pose, AlphaFold 3's own floor (a protein, DNA or RNA chain, an alignment, a CCD ligand; a template, a modified residue, an `X`, a SMILES ligand, a free standard residue or chains out of its order are refused), its network is not - `cf-af3 --model=helixfold3` refuses rather than fold it with AlphaFold 3's network |
 | `helico` | Helico (Open-Athena) | 232 MB | Protenix v1 trained without alignments and conditioned on a residue contact map instead (`--contacts=`, [below](#contacts-helico)); takes no alignment and no template (both refused) |
 
 Every model other than Boltz-2 and Chai-1 refuses a job that carries pocket or contact constraints.
