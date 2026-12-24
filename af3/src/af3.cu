@@ -1321,30 +1321,34 @@ static int foldMain(int argc, char** argv) {
         d->path = out == "/dev/null" ? out : stem + tag + ext;
       }
       SampleDone* dp = d.get(); done.push_back(std::move(d));
-      hostWork.push_back(std::async(std::launch::async, [dp, many, n = t.n, dense, &contact, contactText, &inputAtoms, cn, orderOut, atomOrder,
+      auto kOrder = k == 0 ? std::move(orderOut) : nullptr;
+      hostWork.push_back(std::async(std::launch::async, [dp, many, n = t.n, dense, &contact, contactText, &inputAtoms, cn,
+                                                         kOrder = std::move(kOrder), atomOrder,
                                                          scores = structural ? std::future<StructureScores>() : std::move(scoring[k]),
                                                          ids = chainNames()]() mutable {
-        chainNames() = ids;  // The writer thread has its own chain labels.
-        // (the PAE's text beside the structure's file)
-        std::future<std::vector<std::string>> paeText;
-        if (many && dp->path != "/dev/null")
-          paeText = std::async(std::launch::async, [dp, n] { return matrixText2(dp->ck.pae.data(), n); });
-        // AF3's clash and disorder terms, this sample's
-        dp->ss = scores.valid() ? scores.get() : scoresfast::structureScoresFast(dp->xk, inputAtoms, (int)cn);
-        dp->score = rankingScore(dp->ck.ptm, dp->ck.iptm, dp->ss);
-        if (!many) return;
-        std::future<void> structure = std::async(std::launch::async, [&] {
-          chainNames() = ids;
-          try {
-            auto order = writeStructure(dp->path, dp->xk, dp->ck.plddt.data());
-            if (dp->k == 0) orderOut->set_value(std::move(order));
-          } catch (...) { if (dp->k == 0) orderOut->set_exception(std::current_exception()); throw; }
-        });
-        if (dp->path != "/dev/null")
-          writeConfidences(dp->path, atomOrder.get(), n, dense, dp->ck.plddt, dp->ck.pae, dp->ck.tmTerm, contact, dp->ck.ptm,
-                           dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered,
-                           contactText.valid() ? &contactText.get() : nullptr, paeText.get());
-        structure.get();
+        try {
+          chainNames() = ids;  // The writer thread has its own chain labels.
+          // (the PAE's text beside the structure's file)
+          std::future<std::vector<std::string>> paeText;
+          if (many && dp->path != "/dev/null")
+            paeText = std::async(std::launch::async, [dp, n] { return matrixText2(dp->ck.pae.data(), n); });
+          // AF3's clash and disorder terms, this sample's
+          dp->ss = scores.valid() ? scores.get() : scoresfast::structureScoresFast(dp->xk, inputAtoms, (int)cn);
+          dp->score = rankingScore(dp->ck.ptm, dp->ck.iptm, dp->ss);
+          if (!many) return;
+          std::future<void> structure = std::async(std::launch::async, [dp, &ids, myOrder = std::move(kOrder)]() mutable {
+            try {
+              chainNames() = ids;
+              auto order = writeStructure(dp->path, dp->xk, dp->ck.plddt.data());
+              if (myOrder) myOrder->set_value(std::move(order));
+            } catch (...) { if (myOrder) myOrder->set_exception(std::current_exception()); throw; }
+          });
+          if (dp->path != "/dev/null")
+            writeConfidences(dp->path, atomOrder.get(), n, dense, dp->ck.plddt, dp->ck.pae, dp->ck.tmTerm, contact, dp->ck.ptm,
+                             dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered,
+                             contactText.valid() ? &contactText.get() : nullptr, paeText.get());
+          structure.get();
+        } catch (...) { if (kOrder) kOrder->set_exception(std::current_exception()); throw; }
       }));
     }
     CONF_REUSE = false; CONF_HELD = false;
