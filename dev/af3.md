@@ -642,10 +642,14 @@ z_init 5.7e-8, z_after_template 8.7e-8, z_after_msa 2.4e-7, trunk_out_pair 6.5e-
 seams 2.4e-7 to 1.8e-5 (the step 9.4e-6), PAE 2.7e-6, PDE 2.4e-6 (pLDDT 6.3e-3 on the confidence dump's random
 inputs, ill-conditioned as for every model; OpenBind-0 reads 1.2e-4 there). 6MRR from its sequence folds to 1.18-1.97 A
 over five seeds (colabfold-jax 1.01-1.85 over 20 samples at the same three recycles); 5CAJ with its crystal as the
-template 0.25-0.58 A (colabfold-jax 1.49-1.97 at three recycles - OpenBind-0 shows the same gap, native 0.22-0.60
-against jax 1.46-2.92). With that real template the template seam reads 3.7e-3 for OpenFold3 and 6.7e-3 for
-OpenBind-0 against their trunk oracles, on template features (aatype, masks, distogram, unit vectors) identical to
-the reference's: a difference in the shared template stage, not yet found.
+template 0.25-0.58 A (colabfold-jax 0.27-0.60 over ten samples, the same 261 residues and the deposited chain as
+template). With that real template, and the native batch's conformers put into jax's batch, the seams read
+target_feat 3.3e-8, z_init 5.2e-8, z_after_template 1.1e-7 and z_after_msa 3.1e-7 (OpenBind-0 1.4e-7, AlphaFold 3
+1.9e-7 and Boltz-2 1.5e-7 at z_after_template). Two traps produced an earlier reading of a 3-10x fold gap and a
+3.7e-3 template seam: a jax harness that built its query from ATOM records alone, which drops 5CAJ's six
+selenomethionines (HETATM) and folds 255 residues where this port folds 261; and comparing each side with its own
+conformers, which OpenFold3, OpenBind-0 and Boltz-2 rotate and shift at random, so the batches differ from
+target_feat on (2.9e-2) before any template stage runs.
 
 boltz2's denoise reads 2.5e-2 because its token transformer amplifies its input ~2.2e4x: the seams
 before it are 1.2e-6 (`transformer.act`), and the transformer fed the oracle's own input reads
