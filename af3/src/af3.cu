@@ -168,6 +168,47 @@ static bool pairNonfinite(const float* pair, size_t elems) {
   CK(cudaMemcpyAsync(&v, hit, 4, cudaMemcpyDeviceToHost, STREAM)); CK(cudaStreamSynchronize(STREAM));
   return v != 0;
 }
+// THE TRUNK'S VERDICT READ AFTER THE DIFFUSION'S PREPARATION IS QUEUED, NOT BEFORE IT (--host-gap bit 1). At the trunk's
+// end the host waited for the whole trunk (cudaDeviceSynchronize), read the half-accumulator flag (pvTrunkOverflowed) and
+// the f16 pair's Inf/NaN look (pairNonfinite), and then did ~3 ms of host work at 200 tokens (scratch given back, the
+// contacts, the diffusion's preparation, the sampler's set-up) with the card idle between launches: 3.5 ms of a 6.3 ms
+// window idle at 200 tokens. Here the same two looks are copied behind the trunk into pinned memory and read once the
+// preparation has been queued, so its host work runs while the card finishes the trunk. A hit runs the trunk again
+// exactly as before (the preparation queued meanwhile is thrown away with the run). One GPU, no frames, no structural
+// tokens, a pair the card has room for, no --save-*: elsewhere the old order.
+namespace trunklook {
+inline unsigned* PIN = nullptr;          // [0] the half-accumulator flag, [1] the f16 pair's Inf/NaN hit
+inline uint32_t* DEV = nullptr;          // (the hit word pairNonfiniteK writes)
+inline cudaEvent_t EV = nullptr;
+inline void arm(const float* pair, size_t elems, bool pv, bool nf) {
+  if (!PIN) { CK(cudaMallocHost(&PIN, 2 * sizeof(unsigned))); CK(cudaMalloc(&DEV, sizeof(uint32_t))); CK(cudaEventCreateWithFlags(&EV, cudaEventDisableTiming)); }
+  PIN[0] = PIN[1] = 0u;
+  if (pv) CK(cudaMemcpyAsync(PIN, fl90::pvOvfPtr(), sizeof(unsigned), cudaMemcpyDeviceToHost, STREAM));
+  if (nf) {
+    if (elems & 7) { fprintf(stderr, "pairNonfinite: %zu elements\n", elems); lfExit(1); }
+    CK(cudaMemsetAsync(DEV, 0, 4, STREAM));
+    const size_t quads = elems / 8;
+    pairNonfiniteK<<<(unsigned)std::min<size_t>(2112, (quads + 255) / 256), 256, 0, STREAM>>>(reinterpret_cast<const uint4*>(pair), quads, DEV);
+    CK(cudaMemcpyAsync(PIN + 1, DEV, sizeof(unsigned), cudaMemcpyDeviceToHost, STREAM));
+  }
+  CK(cudaEventRecord(EV, STREAM));
+}
+inline void read(unsigned& pv, unsigned& nf) { CK(cudaEventSynchronize(EV)); pv = PIN[0]; nf = PIN[1]; }
+// pvTrunkOverflowed's verdict from the copied flag: its test injector and its clearing of the device flag on a hit
+inline bool pvHit(unsigned v) {
+  static int force = getenv("AF3_PV_FORCE_TRUNK_OVF") ? atoi(getenv("AF3_PV_FORCE_TRUNK_OVF")) : 0;
+  if (force > 0) { --force; v = 1u; }
+  if (v) { CK(cudaMemsetAsync(fl90::pvOvfPtr(), 0, sizeof(unsigned), STREAM)); CK(cudaStreamSynchronize(STREAM)); }
+  return v != 0u;
+}
+// releaseScratch() without its device-wide wait where nothing it frees is a page buffer (scratchFree is then cudaFreeAsync
+// on STREAM, which every trunk stream has joined) and no page is held (pages::keepCardFree has nothing to give back)
+inline void releaseScratchOrdered() {
+  if (!pages::BUFS.empty() || !pages::IDLE.empty() || !pages::KEPT.empty()) { releaseScratch(); return; }
+  ++SCRATCH_RELEASES; ++MEM_GEN;
+  for (auto& [name, slot] : SCRATCH) { if (slot.first) CK(cudaFreeAsync(slot.first, STREAM)); slot = {nullptr, 0}; }
+}
+}  // namespace trunklook
 // several GPUs on a sharded pair, at the trunk's or the sampler's end: every rank's rows onto rank 0 into a whole bf16
 // pair, every shared buffer given back (collectively), the other ranks gone; rank 0 folds on alone
 static void pairOntoRank0(Trunk& t) {
@@ -258,6 +299,7 @@ static int foldMain(int argc, char** argv) {
   // the big-input paths when 18x the f32 pair does not fit the room (common.cuh, shortPair) - 8x for a fold that qualifies,
   // chosen again for every input (runInput: SHORT_PAIR_FAST_TIMES)
   SHORT_PAIR_TIMES = 18;
+  matrixjson::WORKER_NICE = (HOST_GAP & 2) ? 10 : 0;   // (--host-gap below may change it, before any worker starts)
   const int launchWorld = mg::WORLD;   // (the GPUs this process was launched on: a sharded fold drops to 1 at its end)
   bool processWarm = false;            // (a fold has run to its end in this process: until then each input is its cold fold -
                                        // SHORT_PAIR_COLD_KEEP; a refused input or an early exit does not count)
@@ -318,6 +360,7 @@ static int foldMain(int argc, char** argv) {
     else if (!strcmp(argv[i], "--profile")) profile = true;
     else if (!strncmp(argv[i], "--ctr-pp=", 9)) ctrpp::ON = atoi(argv[i] + 9);   // 0 = tc16::contractRK at 193..208 rows
     else if (!strncmp(argv[i], "--ctr400=", 9)) ctr4s::ON = atoi(argv[i] + 9);   // 0 = cuBLASLt at 400 rows
+    else if (!strncmp(argv[i], "--host-gap=", 11)) { HOST_GAP = atoi(argv[i] + 11); matrixjson::WORKER_NICE = (HOST_GAP & 2) ? 10 : 0; }   // host idle between launches (diffusion.cuh, HOST_GAP); 0 = the order before
     else if (!strcmp(argv[i], "--chai-second-order")) CHAI_SECOND_ORDER = true;     // chai-lab's two calls a step
     else if (!strncmp(argv[i], "--steps=", 8)) steps = atoi(argv[i] + 8);
     else if (!strncmp(argv[i], "--recycles=", 11)) recycles = atoi(argv[i] + 11);
@@ -1027,6 +1070,16 @@ static int foldMain(int argc, char** argv) {
     triP8EndFold();
     if (trunkGraph) CK(cudaGraphExecDestroy(trunkGraph));
     if (trunkGraphA) CK(cudaGraphExecDestroy(trunkGraphA));
+    // (trunklook above: the two looks below copied behind the trunk and read after the preparation is queued)
+    const bool lookLater = (HOST_GAP & 1) && mg::WORLD == 1 && !sharded(t) && framesDir.empty() && !shortPair(pairs, t.C) && !fl90::V8T_MISS &&
+                           !saveEmbeddings && !saveDistogram && !STAGES && !M.flag("trunk.dialect.structuralTokens") &&
+                           !(M.has("diffusion.conditioning.pairChannels") && shortPair(pairs, (int)M.meta("diffusion.conditioning.pairChannels")));
+    bool lookPv = false, lookNf = false;
+    if (lookLater) {
+      lookPv = trunkRedo < 2 && !pvRedo && trunkRedoAllowed() && fl90::PV_HACC_USED && !fl90::PV_HACC_OFF;
+      lookNf = zs::F16 && !BF16_PAIR && t.p16;
+      trunklook::arm(t.pair, pairs * t.C, lookPv, lookNf);
+    } else {
     CK(cudaDeviceSynchronize());
     // (claude, 2026-12-20) A TRUNK THAT OVERFLOWED IS RUN AGAIN AT ONCE, ALONE: the flag is read here as well as at the
     // group's end, and a hit runs only the trunk again (FP32 accumulators and native math, from zero recycled state, its
@@ -1052,6 +1105,9 @@ static int foldMain(int argc, char** argv) {
         if (!pvRedo && !groupHold) trunkRedo = 2;
         goto trunkAgain;
       }
+    }
+    }
+    {
       if (trunkRedo && !pvRedo) fl90::PV_HACC_OFF = false;
       fl90::PV_TRUNK_REDONE = (trunkRedo || fl90::PV_BLK_REDONE) && !pvRedo;      // (#848: a repeated block too, the diffusion keeps the form it had)
     }
@@ -1059,7 +1115,7 @@ static int foldMain(int argc, char** argv) {
     // rows), and on CASP17 12er (947 tokens, 10,000 rows) the trunk's 32.75 GB of MSA-sized scratch, taken while the
     // card had the room, left the distogram's contacts 0.27 GB short on a 40 GB A100 (pairToF32 releases it only for
     // a pair near the card's limit); the next trunk sizes its own again
-    if ((size_t)t.S * t.n > pairs) releaseScratch();
+    if ((size_t)t.S * t.n > pairs) { if (lookLater) trunklook::releaseScratchOrdered(); else releaseScratch(); }
     if (mg::WORLD > 1 && !sharded(t) && !repl) {   // the trunk done on every rank: the others leave, rank 0 folds on alone
       mg::SPLIT = nullptr;
       mg::barrier();
@@ -1135,8 +1191,11 @@ static int foldMain(int argc, char** argv) {
       });
       contactAsyncHooked = true;
     }
+    // (--host-gap bit 4: the worker that waits for the contacts' copy sleeps on it instead of polling a CPU)
+    if ((HOST_GAP & 4) && !contactAsyncBuf.ev) CK(cudaEventCreateWithFlags(&contactAsyncBuf.ev, cudaEventDisableTiming | cudaEventBlockingSync));
     std::vector<float> contact;
     std::shared_future<ContactReady> contactFuture;
+    matrixjson::WaitAll contactWait(contactFuture);     // (a pool task does not wait in its future's destructor - this does)
     bool contactAsyncStarted = false;
     if (!sharded(t) && needContact) {
       size_t cPairs = 0;
@@ -1147,7 +1206,7 @@ static int foldMain(int argc, char** argv) {
         const int* asymPtr = M.i(M.has("batch.outputAsymId") ? "batch.outputAsymId" : "batch.asymId");
         const int* resPtr = M.i("batch.residueIndex");
         const float* seqPtr = M.f("batch.seqMask");
-        contactFuture = std::async(std::launch::async, [cPairs, wantMany, nTok, asymPtr, resPtr, seqPtr]() {
+        auto contactTask = [cPairs, wantMany, nTok, asymPtr, resPtr, seqPtr]() {
           CK(cudaEventSynchronize(contactAsyncBuf.ev));
           ContactReady cr;
           cr.contact.assign(contactAsyncBuf.pin, contactAsyncBuf.pin + cPairs);
@@ -1164,7 +1223,8 @@ static int foldMain(int argc, char** argv) {
             }
           }
           return cr;
-        }).share();
+        };
+        contactFuture = ((HOST_GAP & 1) ? matrixjson::spawn(contactTask) : std::async(std::launch::async, contactTask)).share();   // (bit 1: a pool worker, not a new thread)
       } else {
         contact = contactProbabilities(t);
       }
@@ -1222,7 +1282,7 @@ static int foldMain(int argc, char** argv) {
     // each phase gets the whole card: the trunk's scratch given back before the diffusion (held to the end, 1044 tokens
     // peaked at 21.3 GB with the trunk's 8 GB of it)
     MEM_PHASE = "diffusion";
-    releaseScratch();
+    if (lookLater) trunklook::releaseScratchOrdered(); else releaseScratch();
     // on a card short of room the trunk's pair waits in host memory from here to the confidence head: the
     // streamed preparation reads it a chunk of rows at a time and the sampler not at all
     // (only where the preparation streams: the f16 path, and an encoder that takes the pair's projection)
@@ -1267,7 +1327,7 @@ static int foldMain(int argc, char** argv) {
     // ...and the encoder's per-token-pair projection and its pair MLP's temporaries, which only its preparation
     // reads (folded into the atom pairs' conditioning): held through every step they were 8.8 GB of the
     // sampler's peak at 10761 tokens (branch tier2-host-pair)
-    static const bool streamAll = getenv("AF3_PREP_STREAM_ALL") && atoi(getenv("AF3_PREP_STREAM_ALL"));
+    static const bool streamAll = getenv("AF3_PREP_STREAM_ALL") ? atoi(getenv("AF3_PREP_STREAM_ALL")) != 0 : (HOST_GAP & 1) != 0;
     if (streamAll && mg::WORLD == 1 && sh::DLO < 0)
       releaseScratchStream({ "dt.pn", "dt.flat", "enc.tpln", "enc.tp", "enc.h1", "enc.h2" });
     else
@@ -1325,18 +1385,38 @@ static int foldMain(int argc, char** argv) {
     }
     prepare();
     releaseConcatCopies(); memReport("diffusion prepared");
+    if (lookLater) {   // (the trunk's two looks, copied behind it at its end, read here - the preparation queued meanwhile)
+      unsigned pvV = 0u, nfV = 0u; trunklook::read(pvV, nfV); f1 = clock();
+      if (lookPv && trunklook::pvHit(pvV)) {
+        CK(cudaDeviceSynchronize()); releaseScratch();   // (the preparation's buffers too: it is made again after the trunk)
+        const bool smaller = !trunkRedo && kshiftDrop && gout90::kShiftBigWindow(t.n);
+        startTrunkRedo("the trunk", smaller ? 1 : 2); goto trunkAgain;
+      }
+      if (lookNf && nfV) {
+        CK(cudaDeviceSynchronize()); releaseScratch();   // (the preparation's buffers too: it is made again after the trunk)
+        fprintf(stderr, "warning: seed %llu: the pair left f16's range; running the trunk again with an f32 pair\n", (unsigned long long)seedGroups[gi][0]);
+        trunkThrownMs += ms(f0, clock()); ++pvRedone;
+        zWide = true; fl90::PV_HACC_OFF = true;
+        if (!pvRedo && !groupHold) trunkRedo = 2;
+        goto trunkAgain;
+      }
+    }
     // Pre-parse foldAtoms() + pdbTemplate() on a background thread behind the 300+ ms diffusion so
     // post-diffusion host scoring & PDB writing can start immediately after Sample 0's confidence launch.
     // (and the fold's mmCIF line template, when its samples' structures are .cif: see sampleHost below)
     static const bool hostPar = !(getenv("AF3_HOST_PAR") && !atoi(getenv("AF3_HOST_PAR")));
     CifTemplate cifTpl;                 // (written by the thread below, read once it is joined)
     std::future<void> atomsPreFuture;
+    matrixjson::WaitAll atomsPreWait(atomsPreFuture);   // (it reads cifTpl, a local: waited for before cifTpl goes)
     if (!structural) {
       const bool wantCifTpl = hostPar && cifPath(out) && (seedList.size() > 1 || samples > 1);
-      atomsPreFuture = std::async(std::launch::async, [&cifTpl, wantCifTpl] {
+      auto atomsPreTask = [&cifTpl, wantCifTpl] {
         foldAtoms(); pdbTemplate();
         if (wantCifTpl) cifTpl = foldCifTemplate();
-      });
+        // (--host-gap bit 8: the host pool's workers for the confidence phase's tasks started here, behind the diffusion)
+        if ((HOST_GAP & 8) && matrixjson::hostPoolOn()) matrixjson::hostPool().reserve(48);
+      };
+      atomsPreFuture = (HOST_GAP & 1) ? matrixjson::spawn(atomsPreTask) : std::async(std::launch::async, atomsPreTask);   // (bit 1: a pool worker, not a new thread)
     }
     // --samples=N: N diffusion samples off one trunk (AF3 runs five) for every seed, each through the
     // confidence head and ranked by AF3's ranking score (src/scores.cuh). A seed's samples run as one
@@ -1595,7 +1675,7 @@ static int foldMain(int argc, char** argv) {
     releaseConcatCopies(); memReport("diffusion");
     diffMs += ms(s0, clock());
     MEM_PHASE = "confidence";
-    releaseScratch();
+    if ((HOST_GAP & 1) && mg::WORLD == 1 && !sharded(t)) trunklook::releaseScratchOrdered(); else releaseScratch();   // (bit 1: no device-wide wait, the card is idle here)
     CHIRALITY = Chirality{};     // (rf3's index was scratch: the next batch of samples builds it again)
     size_t atoms3 = mask.size() * 3;
     // the confidence head reads the pseudo-beta of the token space it runs in
@@ -1627,6 +1707,9 @@ static int foldMain(int argc, char** argv) {
       confSlotsHooked = true;
     }
     if (confSlots.size() < cn) confSlots.resize(cn);
+    // (--host-gap bit 4: the threads that wait for a head's copies sleep on them instead of each polling a CPU the launching
+    // thread wants)
+    if (HOST_GAP & 4) for (auto& s : confSlots) if (!s.ev) CK(cudaEventCreateWithFlags(&s.ev, cudaEventDisableTiming | cudaEventBlockingSync));
     const size_t betaNeed = cn * (size_t)nD * 3;
     if (pinBetaCap < betaNeed) {
       if (pinBeta) CK(cudaFreeHost(pinBeta));

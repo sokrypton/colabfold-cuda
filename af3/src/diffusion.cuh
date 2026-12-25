@@ -10,6 +10,13 @@
 
 constexpr float SIGMA_DATA = 16.f;
 
+// --host-gap=<bits> (af3.cu), default 15; 0 is the order before. 1: the trunk's two end looks read once the diffusion's
+// preparation is queued, the releases between them stream-ordered (AF3_PREP_STREAM_ALL's default), the contacts and the
+// atom tables on host pool workers; 2: the host pool's workers below the launching thread's priority; 4: the workers
+// that wait for the contacts' and the confidence heads' copies sleep on their events instead of polling; 8: the host
+// pool's workers started behind the diffusion
+inline LF_TLS int HOST_GAP = 15;
+
 // features2d = [trunk pair (Cz) | relative one-hot (139)] per pair; one-hot built in place
 // (pair rows p0 .. p0 + rows; out holds just those rows)
 __global__ void pairFeaturesK(const float* trunkPair, const int* residueIndex, const int* tokenIndex,
@@ -3905,7 +3912,7 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
         for (int sb = 0; sb < kept; ++sb) refreshSuperBlockBias(sb, n);    // the kept super blocks' biases now
       }
       if (!lazy) {
-        static const bool streamAll = getenv("AF3_PREP_STREAM_ALL") && atoi(getenv("AF3_PREP_STREAM_ALL"));
+        static const bool streamAll = getenv("AF3_PREP_STREAM_ALL") ? atoi(getenv("AF3_PREP_STREAM_ALL")) != 0 : (HOST_GAP & 1) != 0;
         if (streamAll && mg::WORLD == 1 && sh::DLO < 0) releaseScratchStream({ "dt.pn16" });
         else releaseScratch({ "dt.pn16" });
         tc.pn16 = nullptr;
@@ -5822,7 +5829,7 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
     }
     // the chunk loop's working rows given back before the encoder and decoder prepare beside tp and pn16
     // (0.9 GB at 1530 tokens, which is what they ran out of)
-    static const bool streamAll = getenv("AF3_PREP_STREAM_ALL") && atoi(getenv("AF3_PREP_STREAM_ALL"));
+    static const bool streamAll = getenv("AF3_PREP_STREAM_ALL") ? atoi(getenv("AF3_PREP_STREAM_ALL")) != 0 : (HOST_GAP & 1) != 0;
     if (streamAll && mg::WORLD == 1 && !shardedPair)
       releaseScratchStream({ "dc.f2", "dc.f2n", "dc.pairChunk", "dc.trunkRows", "dc.trunkRows16", "dc.rel", "dc.relProj", "dc.tln", "dc.tproj",
                              "enc.tpln", "pt." });

@@ -17,6 +17,8 @@
 #include <tuple>
 #include <vector>
 #include <unistd.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 
 // The confidence files use fixed two-place decimals. Store the separator
 // with each field so every common value needs one seven-byte copy.
@@ -83,6 +85,17 @@ inline int hostThreads(size_t work, size_t grain) {
 // worker starts with it, and past CAP the caller runs it itself - so a task that waits for another never waits for a
 // worker. Host work only: no launch, no scratch<>(), nothing on STREAM (a sample's task does wait for its head's event,
 // as its own thread did). AF3_HOST_POOL=0: a thread a task, as before
+// (a worker's niceness above the launching thread's, 0: the same. The process's host work - the samples' scores and files,
+// several threads each - is many runnable threads on few CPUs: on a 6-CPU slice at 200 tokens the thread that queues the
+// confidence heads waited 1.5-5 ms for a CPU between two heads (nsys), the card idle. Below it, the workers take every
+// CPU it leaves and none it wants. A thread a worker starts inherits it. The results are the same bytes either way)
+inline int WORKER_NICE = 0;
+inline void workerNice() {
+  static thread_local int done = 0;
+  if (WORKER_NICE <= done) return;
+  setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), WORKER_NICE);     // (this thread only; best effort)
+  done = WORKER_NICE;
+}
 struct HostPool {
   std::mutex m;
   std::condition_variable cv;
@@ -98,6 +111,7 @@ struct HostPool {
       std::function<void()> f = std::move(q.front());
       q.pop_front();
       lk.unlock();
+      workerNice();
       f();
       f = nullptr;
       lk.lock();
@@ -111,7 +125,7 @@ struct HostPool {
     ++threads;
     lk.unlock();
     try {
-      std::thread([this, f = std::move(f)]() mutable { f(); f = nullptr; loop(); }).detach();
+      std::thread([this, f = std::move(f)]() mutable { workerNice(); f(); f = nullptr; loop(); }).detach();
     } catch (...) {
       // (no thread: the caller, which gave a copy, runs its own)
       std::lock_guard<std::mutex> g(m);
@@ -119,6 +133,18 @@ struct HostPool {
       return false;
     }
     return true;
+  }
+  // up to n workers started now, idle: a task given later is a wake, not a thread's start (a start beside the samples'
+  // scoring threads took the giving thread 0.5-4 ms; started from a thread the fold does not wait for)
+  void reserve(int n) {
+    std::unique_lock<std::mutex> lk(m);
+    while (threads < std::min(n, CAP)) {
+      ++threads;
+      lk.unlock();
+      try { std::thread([this] { workerNice(); loop(); }).detach(); }
+      catch (...) { lk.lock(); --threads; return; }
+      lk.lock();
+    }
   }
 };
 inline bool hostPoolOn() {
