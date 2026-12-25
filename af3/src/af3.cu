@@ -305,6 +305,8 @@ static int foldMain(int argc, char** argv) {
     else if (!strcmp(argv[i], "--stages")) STAGES = true;
     else if (!strcmp(argv[i], "--fold")) {}    // (accepted: every fold folds - the worker, the gates and the standalone pass it)
     else if (!strcmp(argv[i], "--profile")) profile = true;
+    else if (!strncmp(argv[i], "--ctr-pp=", 9)) ctrpp::ON = atoi(argv[i] + 9);   // 0 = tc16::contractRK at 193..208 rows
+    else if (!strncmp(argv[i], "--ctr400=", 9)) ctr4s::ON = atoi(argv[i] + 9);   // 0 = cuBLASLt at 400 rows
     else if (!strcmp(argv[i], "--chai-second-order")) CHAI_SECOND_ORDER = true;     // chai-lab's two calls a step
     else if (!strncmp(argv[i], "--steps=", 8)) steps = atoi(argv[i] + 8);
     else if (!strncmp(argv[i], "--recycles=", 11)) recycles = atoi(argv[i] + 11);

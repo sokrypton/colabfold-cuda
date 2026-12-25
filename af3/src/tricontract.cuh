@@ -2,6 +2,8 @@
 #pragma once
 #include "common.cuh"
 #include "tc8_90.cuh"
+#include "ctr16pp.cuh"   // the 193..208-row 16-bit contraction in ping-pong form (--ctr-pp)
+#include "ctr400s.cuh"   // the 400-row 16-bit contraction, 128 x 208 tiles (--ctr400)
 
 // The bf16 contraction, one np x np GEMM per channel. cuBLAS's default picks a 64x256 tile from
 // np 152 to 392 (cuBLAS 12, A100), where a 128x128 tile is up to a quarter faster - 66.5 against
@@ -466,8 +468,12 @@ inline void triContractTN(int np, size_t cs, int C, float alpha, const void* a, 
                          bool half = false, int m = 0) {
   if (!fp8) {
     const auto* x = (const __nv_bfloat16*)a; const auto* y = (const __nv_bfloat16*)b;
+    // where tc16 would run its ring at 193..208 rows: the same products, the same bytes, in ctr16pp.cuh's ping-pong form
+    static const int trig16 = pdlTrigMode("AF3_TC16_TRIG");
+    if (m <= 0 && ctrpp::ON && tc16::ringApplies(np, np) && ctrpp::contract(np, np, cs, C, alpha, x, y, p, half, trig16, 0)) return;
     if (m <= 0 && tc16::contract(np, np, cs, C, alpha, x, y, p, half)) return;    // (opus: Hopper, np <= 272 - tc8_90.cuh's tc16)
     if (half) { fprintf(stderr, "triContractTN: f16 planes and no tc16 ring to read them\n"); lfExit(1); }
+    if (ctr4s::contract(np, m, cs, C, alpha, x, y, p, 0)) return;   // 400-row planes (ctr400s.cuh)
     if (bf16ContractLt(np, cs, C, alpha, x, y, p, m)) return;
     const int mm = m > 0 ? m : np;
     bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, mm, mm, mm, alpha, (const __nv_bfloat16*)b, np, cs, (const __nv_bfloat16*)a, np, cs, p, np, cs, C);
