@@ -595,12 +595,12 @@ inline bool tokUseR3_400(int n, int heads, size_t rows, int sms) {
 //  fourth 64-key stage (keys >= n masked, the tensor maps clip at n) where the compact form holds a 16-key tile, so the window
 //  is no longer "193..208" but "four query tiles": 193..256. Same block deal: 128 blocks, one an SM, at most three warpgroups
 //  a block, where the generic two-query form has four on its busiest SMs. Bytes equal to the generic kernel in the plain
-//  modes and wherever the S192 route is off. The S192 + ONES route of the window is NOT extended to the new range by default:
-//  AF3_TOK_R4_FULL_S192=1 does that at level 2 only and changes bytes there (needs the paired gate).
+//  modes and wherever the S192 route is off. The S192 + ONES + W128 route is enabled by default at --approx=2 for 209..256
+//  (AF3_TOK_R4_FULL_S192=0 disables it and restores the level-1/plain path; plain and --approx level 1 stay byte-identical).
 //  AF3_TOK_R4_FULL=0: off, 193..208 as before. The full-tail form exists only in the 128-block kernel, so the extension
 //  requires AF3_TOK_R4_128 on (ChatGPT's review: the legacy 80-block body cannot cover a long tail).)
 inline bool tokR4FullEnv()     { static const bool v = !(getenv("AF3_TOK_R4_FULL") && !atoi(getenv("AF3_TOK_R4_FULL"))); return v; }
-inline bool tokR4FullS192Env() { static const bool v = getenv("AF3_TOK_R4_FULL_S192") && atoi(getenv("AF3_TOK_R4_FULL_S192")) > 0; return v; }
+inline bool tokR4FullS192Env() { static const bool v = !(getenv("AF3_TOK_R4_FULL_S192") && !atoi(getenv("AF3_TOK_R4_FULL_S192"))); return v; }
 inline bool tokR4_128Env()     { static const bool v = !(getenv("AF3_TOK_R4_128") && atoi(getenv("AF3_TOK_R4_128")) <= 0); return v; }
 inline bool tokR4LongTail(int n) { return (n + 63) / 64 == 4 && n - 3 * 64 > 16; }   // four 64-key tiles, more than 16 keys in the last
 inline bool tokUseR4_200(int n, int heads, size_t rows, int sms) {
