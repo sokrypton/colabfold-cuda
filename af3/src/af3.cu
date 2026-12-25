@@ -304,6 +304,7 @@ static int foldMain(int argc, char** argv) {
     if (!strcmp(argv[i], "--fast") || !strcmp(argv[i], "--exact") || parseApproxFlag(argv[i], approxTmp) > 0) {}   // (above)
     else if (!strcmp(argv[i], "--stages")) STAGES = true;
     else if (!strncmp(argv[i], "--d320=", 7)) dgemm90::D320 = atoi(argv[i] + 7);   // 320x128 out/down tile at 16a2 M 6337..7040; default 1; 0 = the 192x256 tile
+    else if (!strncmp(argv[i], "--n96-prew=", 11)) dgemm90::N96_PREW = atoi(argv[i] + 11);   // weight stages the 200-token 64x96 out/down form loads before its PDL wait: 4 (default) or 8
     else if (!strcmp(argv[i], "--fold")) {}    // (accepted: every fold folds - the worker, the gates and the standalone pass it)
     else if (!strcmp(argv[i], "--profile")) profile = true;
     else if (!strncmp(argv[i], "--ctr-pp=", 9)) ctrpp::ON = atoi(argv[i] + 9);   // 0 = tc16::contractRK at 193..208 rows

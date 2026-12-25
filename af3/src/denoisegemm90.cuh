@@ -4718,6 +4718,12 @@ inline void launchF16TileHyb192_256(const half* x, const half* wKMajorPerm32, ha
   if (!attr) { CK(cudaFuncSetAttribute(f16TileHyb192_256WsPersistK<ST, KFIX>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
   pdlLaunch(f16TileHyb192_256WsPersistK<ST, KFIX>, dim3((unsigned)sms), dim3(512), smem, p);
 }
+// Weight stages the 16-bit-accumulating 64x96 form issues before its PDL wait. All eight (the ring depth) made the
+// burst land on the kernel before it (token attention for the output projection, the up-SwiGLU for the down projection),
+// which runs on the same SMs; four of eight, the other four right after the wait, finished the 200-token diffusion 3 ms
+// sooner (H100 SXM, OpenBind-0 R10 S5 200 steps, 3, 4 and 5 level, 0 and 2 slower). Same bytes: only the TMA issue order.
+// --n96-prew=8 restores eight.
+inline int N96_PREW = 4;
 
 template <int ST, int KFIX = 0>
 inline void launchF16ZeroY1WgN96(const half* x, const half* wKMajorPerm32, half* out, int M, int N, int K, int liveM = -1) {
@@ -4730,6 +4736,14 @@ inline void launchF16ZeroY1WgN96(const half* x, const half* wKMajorPerm32, half*
   p.out = out; p.M = M; p.N = N; p.K = K; p.alpha = 1.f; p.liveM = (liveM > 0 && liveM < M) ? liveM : M;
   const int nTiles = N / BN, mTiles = (M + BM - 1) / BM;
   if (dgHaccShortN96On(M, N)) {
+    if constexpr (ST == 8) {
+      if (N96_PREW == 4) {
+        static LF_TLS bool attr4 = false;
+        if (!attr4) { CK(cudaFuncSetAttribute(f16ZeroY1WgN96K<ST, KFIX, true, true, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr4 = true; }
+        pdlLaunchCl2D(f16ZeroY1WgN96K<ST, KFIX, true, true, 4>, dim3((unsigned)mTiles, (unsigned)nTiles), dim3(1, 2, 1), dim3(128), smem, p);
+        return;
+      }
+    }
     static LF_TLS bool attrH = false;
     if (!attrH) { CK(cudaFuncSetAttribute(f16ZeroY1WgN96K<ST, KFIX, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrH = true; }
     pdlLaunchCl2D(f16ZeroY1WgN96K<ST, KFIX, true, true>, dim3((unsigned)mTiles, (unsigned)nTiles), dim3(1, 2, 1), dim3(128), smem, p);
