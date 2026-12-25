@@ -159,14 +159,15 @@ inline bool tokMap4(CUtensorMap& m, CUtensorMapDataType t, const void* ptr, std:
                          CU_TENSOR_MAP_INTERLEAVE_NONE, sw, l2p, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
 }
 inline bool tokFp8KvL2On(int n) {
-  return TOK90_E8 > 0.f && lfmath::allowApprox2() && TOK90_QK8 != nullptr && TOK90_VT8 != nullptr && n <= 1024;
+  return TOK90_E8 > 0.f && lfmath::allowApprox2() && TOK90_QK8 != nullptr && TOK90_VT8 != nullptr
+      && n > 896 && n <= 1024 && tokDeviceSms() >= 128;
 }
 inline CUtensorMapL2promotion tokKvL2p(int n) {
-  static const int v = getenv("AF3_TOK_KV_L2P") ? atoi(getenv("AF3_TOK_KV_L2P")) : -1; // -1=auto (128B for n<=832, or n<=1024 on FP8 K/V --approx=2)
+  static const int v = getenv("AF3_TOK_KV_L2P") ? atoi(getenv("AF3_TOK_KV_L2P")) : -1; // -1=auto (128B for n<=832, or 897..1024 on FP8 K/V >=128-SM --approx=2)
   return tokL2pEnum(v >= 0 ? v : ((n <= 832 || tokFp8KvL2On(n)) ? 2 : 0));
 }
 inline CUtensorMapL2promotion tokBL2p(int n) {
-  static const int v = getenv("AF3_TOK_B_L2P") ? atoi(getenv("AF3_TOK_B_L2P")) : -1; // -1=auto (128B for n<=832, or n<=1024 on FP8 K/V --approx=2)
+  static const int v = getenv("AF3_TOK_B_L2P") ? atoi(getenv("AF3_TOK_B_L2P")) : -1; // -1=auto (128B for n<=832, or 897..1024 on FP8 K/V >=128-SM --approx=2)
   return tokL2pEnum(v >= 0 ? v : ((n <= 832 || tokFp8KvL2On(n)) ? 2 : 0));
 }
 inline bool tokH2EpiOn() {
