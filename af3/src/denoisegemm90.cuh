@@ -467,7 +467,7 @@ __device__ __forceinline__ void dgFuseHaccOne(const uint32_t* acc, int gg, int o
 template <int BN, int MLP, class P>
 __device__ __forceinline__ void dgFuseResF16Hacc(const uint32_t* acc, const P& p,
                                                  int m0, int n0, int wg, int wiw, int lane) {
-  static_assert(BN == 192 || BN == 256, "dgFuseResF16Hacc supports BN=192 or 256");
+  static_assert(BN == 128 || BN == 192 || BN == 256, "dgFuseResF16Hacc supports BN=128 (d320), 192 or 256");
   static_assert(MLP == 2 || MLP == 4, "dgFuseResF16Hacc MLP");
   constexpr int NC = (BN / 32) / MLP;
   const int g = lane >> 2, tig = lane & 3;
@@ -3862,6 +3862,8 @@ inline void launchF16Tile192x256_3WgFuseRes(const half* x, const half* wKMajorPe
   pdlLaunch(fn, nf ? dim3((unsigned)(N / BN), (unsigned)p.mTiles) : dim3((unsigned)p.mTiles, (unsigned)(N / BN)), dim3(384), smem, p);
 }
 
+#include "d320_90.cuh"   // 320x128 5-WG tile, 22 x 6 = 132 CTAs at M=7000 (--d320)
+
 // Persistent warp-specialized 3-math-WG + 1-TMA-WG FP16 192x256 ZeroY GEMM (512 thr, setmaxnreg 32/160, ST=4 = 224.125 KiB).
 // Splits m64n256k16 into 2 x m64n128k16 so ptxas passes the 128-reg entry check and applies USETMAXREG 0x20/0xa0 with 0 spills!
 template <int ST, int KFIX = 0, bool PP = true, bool HACC = false, bool LD = false>
@@ -6426,6 +6428,7 @@ inline bool runF16ZyFuseRes(const half* x, const half* wPerm32, half* out, int M
     return true;
   }
   if (!(mask & 0x40)) return false;
+  if (useD320(M)) { launchF16Tile320x128_5WgFuseRes<4, KFIX>(x, wPerm32, out, M, 768, KFIX, fr); return true; }   // (d320)
   launchF16Tile192x256_3WgFuseRes<4, KFIX>(x, wPerm32, out, M, 768, KFIX, fr);
   return true;
 }
@@ -6449,6 +6452,7 @@ inline void runF16OutZy(const half* x, const half* wPerm32, half* out, int M, in
   else if (((M + 127) / 128) * 4 <= smCount()) launchF16Tile192<5, 768>(x, wPerm32, out, M, 768, 768, liveM);
   else if (((M + 127) / 128) * 3 <= smCount()) launchF16Tile256<4, 768>(x, wPerm32, out, M, 768, 768, true, liveM);
   else if (((M + 191) / 192) * 4 <= smCount()) launchF16Tile192_3Wg<4, 768>(x, wPerm32, out, M, 768, 768, liveM);
+  else if (useD320(M))                         launchF16Tile320x128_5Wg<4, 768>(x, wPerm32, out, M, 768, 768, liveM);   // (d320)
   else                                         launchF16Tile192x256_3Wg<4, 768>(x, wPerm32, out, M, 768, 768, liveM);
 }
 inline bool useF16DownZy(int M, int K, int N, const half* out) {
@@ -6465,6 +6469,7 @@ inline void runF16DownZy(const half* x, const half* wPerm32, half* out, int M, i
   else if (((M + 127) / 128) * 4 <= smCount()) launchF16Tile192<5, 1536>(x, wPerm32, out, M, 768, 1536, liveM);
   else if (((M + 127) / 128) * 3 <= smCount()) launchF16Tile256<4, 1536>(x, wPerm32, out, M, 768, 1536, true, liveM);
   else if (((M + 191) / 192) * 4 <= smCount()) launchF16Tile192_3Wg<4, 1536>(x, wPerm32, out, M, 768, 1536, liveM);
+  else if (useD320(M))                         launchF16Tile320x128_5Wg<4, 1536>(x, wPerm32, out, M, 768, 1536, liveM);   // (d320)
   else                                         launchF16Tile192x256_3Wg<4, 1536>(x, wPerm32, out, M, 768, 1536, liveM);
 }
 
