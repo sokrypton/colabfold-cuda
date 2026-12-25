@@ -1415,6 +1415,7 @@ __global__ void opmLeftToICS(const half* lt, half* out, int S, int L, int O) {
   out[t] = lt[((size_t)s * L + i) * O + c];
 }
 constexpr int OPM_SHALLOW = 128;
+#include "gopmin.cuh"
 // T: the projections and the contraction's inputs (f16 on the fast path, tensor cores, f32
 // accumulation); the contraction's output, the mask normaliser and the residual stay f32.
 template <class T>
@@ -1434,9 +1435,21 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
   const bool lnBlocked = !lnGiven && !roomFor((size_t)t.Smax * n * Cm * sizeof(T) + 2 * (size_t)t.Smax * n * O * sizeof(T)
                                               + contractBytes, {"opm.ln", "opm.lr", "opm.Pt", "opm.Pp", "opm.X"});
   const size_t brows = lnBlocked ? std::max<size_t>(n, std::min(rows, (size_t)CHUNK / Cm / n * n)) : rows;
-  T* ln = lnGiven ? lnGiven : scratch<T>("opm.ln", brows * Cm);
+  // (64 MSA channels to 32 + 32 on the fast path: the LayerNorm, the stacked projection and the mask in one kernel -
+  // gopmin.cuh, the same f16 operands and f32 sums; where the LayerNorm is not shared with the averaging, Boltz-2's)
+  bool fusedIn = false;
+  if constexpr (std::is_same_v<T, half>)
+    fusedIn = !lnGiven && gopm::hasPlain(Cm, O) && !hasW(pre + ".leftProjectionBias");
+  T* ln = lnGiven || fusedIn ? lnGiven : scratch<T>("opm.ln", brows * Cm);
   T* lr = scratch<T>("opm.lr", 2 * rows * O); T* L = lr; T* R = lr + rows * O;
-  {
+  if (fusedIn) {
+    if constexpr (std::is_same_v<T, half>) {
+      std::string w = concatColumns(pre + ".lr~stack", 1, {{pre + ".leftProjection", Cm * O, false},
+                                                           {pre + ".rightProjection", Cm * O, false}});
+      gopm::runPlain(t.msa, W(pre + ".layerNormInputScale"), W(pre + ".layerNormInputOffset"), Wh(w), Wh(w) + (size_t)Cm * O,
+                     t.msaMask, L, R, rows);
+    }
+  } else {
     std::string w = concatColumns(pre + ".lr~stack", 1, {{pre + ".leftProjection", Cm * O, false},
                                                          {pre + ".rightProjection", Cm * O, false}});
     const void* Wp; if constexpr (std::is_same_v<T, float>) Wp = W(w); else Wp = Wh(w);
@@ -1454,7 +1467,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
     biasRowsK<T><<<blocks(rows * O), 256, 0, STREAM>>>(L, W(pre + ".leftProjectionBias"), rows, O);
     biasRowsK<T><<<blocks(rows * O), 256, 0, STREAM>>>(R, W(pre + ".rightProjectionBias"), rows, O);
   }
-  scaleRows<T>(L, t.msaMask, rows, O, R);
+  if (!fusedIn) scaleRows<T>(L, t.msaMask, rows, O, R);
   // norm[i][j] = sum_s mask[s][i] mask[s][j]
   float* norm = scratch<float>("opm.norm", (size_t)n * n);
   const float one = 1.f, zero = 0.f;
@@ -1660,15 +1673,29 @@ __global__ void groupMajorDualRowsK(const float* __restrict__ L, const float* __
 inline bool deepMsaChunk(int msaDepth, size_t chunkPositions) {
   return msaDepth >= 1024 && chunkPositions >= (1u << 17);
 }
-inline void groupedOuterProduct(Trunk& t, const std::string& pre) {
+// fast16 (the fast path, not --f32): where gopmin.cuh takes the shape (sm_80+, chai-1's 64 -> 8 x 8), the front end in one
+// kernel at f32 accuracy and the contraction over f16 L, R into an f32 P on the tensor cores (Lg, Rg f16, half the bytes);
+// else, and under --f32, the f32 form below (its projections strict f32 - merge review R47 - and its contraction TF32 on
+// the fast path)
+inline void groupedOuterProduct(Trunk& t, const std::string& pre, bool fast16) {
   int n = t.n, S = t.S, Cm = t.Cm, C = t.C;
   int O = (int)M.meta(pre + ".outerChannels"), G = (int)M.meta(pre + ".groups"), K = O / G, per = G * K * K;
   size_t rows = (size_t)S * n;
+  const bool in16 = fast16 && gopm::has(Cm, O, K);
   // (its two whole group-major buffers a lever, so the MSA transition's whole-rows lever - decided after it in the first
   // block - leaves them their room: near the card's limit they are given back after each block, and on a 40 GB A100
   // chai-1's 9oeg (1,456 tokens, 10,000 rows) had the transition's 22 GB taken where the next block's gopm.rg wanted 3.73)
-  lever("gopm.whole", 2 * (size_t)t.Smax * n * O * sizeof(float), {"gopm.lg", "gopm.rg"});
-  float* Lg = scratch<float>("gopm.lg", rows * O); float* Rg = scratch<float>("gopm.rg", rows * O);
+  if (in16) lever("gopm.whole", 2 * (size_t)t.Smax * n * O * sizeof(half), {"gopm.lg16", "gopm.rg16"});
+  else lever("gopm.whole", 2 * (size_t)t.Smax * n * O * sizeof(float), {"gopm.lg", "gopm.rg"});
+  float* Lg = nullptr; float* Rg = nullptr; half* Lh = nullptr; half* Rh = nullptr;
+  if (in16) {
+    Lh = scratch<half>("gopm.lg16", rows * O); Rh = scratch<half>("gopm.rg16", rows * O);
+    for (const char* w : {".leftProjection", ".rightProjection"})
+      if (lenW(pre + w) != (size_t)Cm * O) { fprintf(stderr, "%s%s is not %d x %d\n", pre.c_str(), w, Cm, O); lfExit(1); }
+    gopm::run(t.msa, W(pre + ".layerNormInputScale"), W(pre + ".layerNormInputOffset"), W(pre + ".leftProjection"),
+              W(pre + ".rightProjection"), t.msaMask, Lh, Rh, rows);
+  } else {
+  Lg = scratch<float>("gopm.lg", rows * O); Rg = scratch<float>("gopm.rg", rows * O);
   // the LayerNorm and the two projections a block of rows at a time where the whole alignment's would not fit (chai-1
   // reads every row: at 11,431 rows and 839 tokens they were 7.4 GB beside the 4.9 GB the products need) - each row's own
   // arithmetic, so the same values either way
@@ -1680,8 +1707,13 @@ inline void groupedOuterProduct(Trunk& t, const std::string& pre) {
   for (int s0 = 0; s0 < S; s0 += Sb) {
     const int sc = std::min(Sb, S - s0); const size_t cr = (size_t)sc * n;
     layerNorm2<float, float>(t.msa + (size_t)s0 * n * Cm, ln, cr, Cm, pre + ".layerNormInputScale", pre + ".layerNormInputOffset");
-    linear<float, float>(ln, L, cr, Cm, O, pre + ".leftProjection");
-    linear<float, float>(ln, R, cr, Cm, O, pre + ".rightProjection");
+    // 🔴 THE PROJECTIONS IN FULL F32, NOT TF32: a weight's rounding is the same in every alignment row, so it adds up
+    // coherently over the rows the contraction sums (thousands) and the product's LayerNorm then amplifies it - in TF32
+    // they alone put chai-1's pair 24% off the --f32 fold's after one pass on 8OIJ (merge review R47)
+    { const bool tf32 = F32_TF32; F32_TF32 = false;
+      linear<float, float>(ln, L, cr, Cm, O, pre + ".leftProjection");
+      linear<float, float>(ln, R, cr, Cm, O, pre + ".rightProjection");
+      F32_TF32 = tf32; }
     if (G == 8 && O == 64 && deepMsaChunk(S, cr)) {
       // L and R are chunk-local. The output group stride spans all S rows.
       size_t offset = (size_t)s0 * n;
@@ -1689,6 +1721,7 @@ inline void groupedOuterProduct(Trunk& t, const std::string& pre) {
                                                        (float4*)(Lg + offset * K), (float4*)(Rg + offset * K), cr, rows);
     } else if (!blocked) groupMajorDualK<<<blocks((K & 3) == 0 ? (rows * O >> 2) : rows * O), 256, 0, STREAM>>>(L, R, t.msaMask, Lg, Rg, S, n, G, K);
     else groupMajorDualRowsK<<<blocks(cr * O), 256, 0, STREAM>>>(L, R, t.msaMask, Lg, Rg, s0, sc, S, n, G, K);
+  }
   }
   int Bi = (int)std::max<size_t>(1, std::min<size_t>(n, CHUNK / ((size_t)n * per * 2 + (size_t)n * C)));
   float* P = scratch<float>("gopm.P", (size_t)Bi * n * per);
@@ -1698,9 +1731,22 @@ inline void groupedOuterProduct(Trunk& t, const std::string& pre) {
   for (int i0 = 0; i0 < n; i0 += Bi) {
     int bi = std::min(Bi, n - i0);
     // per group, row-major P_g [(i,k)][(j,l)] = sum_s L_g[s,i,k] R_g[s,j,l]: col-major P^T = R_g (n*K x S) L_blk^T
-    CB(cublasSgemmStridedBatched(H, CUBLAS_OP_N, CUBLAS_OP_T, n * K, bi * K, S, &one, Rg, n * K, (long long)S * n * K,
-                                 Lg + (size_t)i0 * K, n * K, (long long)S * n * K, &zero, P, n * K,
-                                 (long long)bi * K * n * K, G));
+    // (f16 L, R: on the tensor cores, the sum over the alignment and P in f32 - in plain f32 this contraction was 38% of
+    // chai-1's trunk at 7,907 rows on an A100; the f32 form's TF32 on the fast path, f32 under --f32)
+    if (in16)
+      CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_T, n * K, bi * K, S, &one, Rh, CUDA_R_16F, n * K,
+                                    (long long)S * n * K, Lh + (size_t)i0 * K, CUDA_R_16F, n * K, (long long)S * n * K, &zero,
+                                    P, CUDA_R_32F, n * K, (long long)bi * K * n * K, G, CUBLAS_COMPUTE_32F,
+                                    CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    else if (F32_TF32)
+      CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_T, n * K, bi * K, S, &one, Rg, CUDA_R_32F, n * K,
+                                    (long long)S * n * K, Lg + (size_t)i0 * K, CUDA_R_32F, n * K, (long long)S * n * K, &zero,
+                                    P, CUDA_R_32F, n * K, (long long)bi * K * n * K, G, CUBLAS_COMPUTE_32F_FAST_TF32,
+                                    CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    else
+      CB(cublasSgemmStridedBatched(H, CUBLAS_OP_N, CUBLAS_OP_T, n * K, bi * K, S, &one, Rg, n * K, (long long)S * n * K,
+                                   Lg + (size_t)i0 * K, n * K, (long long)S * n * K, &zero, P, n * K,
+                                   (long long)bi * K * n * K, G));
     if (G == 8 && K == 8) {
       groupedPermuteNormK<8><<<(unsigned)(((size_t)bi * n + 7) / 8), 256, 0, STREAM>>>(
         P, Pp, bi, n, W(pre + ".productNormScale"), W(pre + ".productNormOffset"), 0.1f);
@@ -2124,7 +2170,7 @@ void msaBlock(Trunk& t, int k) {
     // chai-1 (modules.py): z += grouped OPM(m); m += attention(m, z) + transition(m), both off the same m; then the pair track in two
     // parallel stages - z += triOut(z) + triIn(z) + transition(z), then z += attnStart(z) + attnEnd(z)
     if (shortPair((size_t)t.n * t.n, t.C)) releaseScratch({ "tri.", "grid.", "tr." });     // (the last block's: its levers took this room)
-    groupedOuterProduct(t, B + ".outerProductMean"); stage("msa.opm");
+    groupedOuterProduct(t, B + ".outerProductMean", std::is_same_v<T, half>); stage("msa.opm");
     // (short of room, each module's scratch given back once it is done, as the other stacks' are: held, the grouped
     // outer product's five 0.42 GB rows sat beside the pair updates' and chai-1 ran out in its triangle at 1,600 tokens
     // under a T4's 15 GB, 97% of its line - 2026-12-01)
