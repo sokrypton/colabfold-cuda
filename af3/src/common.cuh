@@ -288,17 +288,12 @@ inline bool p6_16On() {
   static const bool off = getenv("AF3_P6_16") && !atoi(getenv("AF3_P6_16"));
   return lfmath::allowApprox2() && !off;
 }
-// (#789 / #792, Danial Gharaie 1,008) 16-bit level-2 P6 LAST48 ROW_HEADS lengths pairing Blk32K + biasT16 + Q16_PACKED:
-// 1,000 (SPLIT + Q6), 1,008 (4x4 RH48), 1,121..1,136 (qt=18), and 1,185..1,280 with last key tile 33..48 (HPAIR at 1,200).
-inline bool blk32kRhP6Win(int n) {
-  const int last = (n - 1) % 64 + 1;
-  return p6_16On() && last > 32 && last <= 48 &&
-         (n == 1000 || n == 1008 || (n >= 1121 && n <= 1136) || (n >= 1185 && n <= 1280));
-}
-// 16-bit level-2 P6 full-tile (LAST == 64) 4x4 lengths below 1,300 pairing Blk32K + biasT16 + Q16_PACKED:
-// 1,152 (qt=18), 1,216 (qt=19), and 1,280 (qt=20). Partial LAST 49..63 tails (e.g. 1,272) are excluded.
-inline bool blk32kFull64P6Win(int n) {
-  return p6_16On() && (n == 1152 || n == 1216 || n == 1280);
+// (#789 / #792, Danial Gharaie 1,008) 16-bit level-2 P6 lengths below 1,300 pairing Blk32K + biasT16 + Q16_PACKED:
+// qt=16: 1,000 (SPLIT + Q6) and 1,008 (4x4 RH48); qt=18..20: LAST 33..48 (ROW_HEADS) or LAST 64 (full-tile 4x4; 49..63 excluded).
+inline bool blk32kP6Win(int n) {
+  const int q = (n + 63) / 64, last = (n - 1) % 64 + 1;
+  const bool rh = last > 32 && last <= 48;
+  return p6_16On() && ((q == 16 && rh && (n & 7) == 0) || (q >= 18 && q <= 20 && (rh || last == 64)));
 }
 // (#802) 16-bit level-2 Blk32K + biasT16 + Q16_PACKED in streamRows16_4x3K<32, true> for n in [785, 800] (8-aligned);
 // AF3_4X3_B32=0 restores stock layout. SXM 700W OB0 R10 ABBA at 800 16a2: trunk -5.50 +- 2.14 ms (6/6), bit-exact.
@@ -319,7 +314,7 @@ inline bool blk32kOn(int n) {
   }();
   const int v = blk32kEnv();
   const int minN = (v >= 2) ? 769 : (lfmath::allowApprox() ? 1300 : 1200);
-  return v > 0 && ok && (n & 3) == 0 && (n >= minN || blk32kRhP6Win(n) || blk32kFull64P6Win(n) || fl4x3B32On(n)) && n <= flFastMax(false);
+  return v > 0 && ok && (n & 3) == 0 && (n >= minN || blk32kP6Win(n) || fl4x3B32On(n)) && n <= flFastMax(false);
 }
 // 16-bit head-major packed Q (SW64) for streamRows16_4x4K (port of NEON a5331177):
 // SXM 700W OB0 R10 ABBA at 1,400 (--approx=2 --no-fp8, 0/6 .cif diffs): -21.20 ms total (-22.85 ms trunk).
@@ -338,7 +333,7 @@ inline bool q16PackedOn(int n) {
   // (claude #718: 4k + 2 query tiles with a last key tile of 1..16 run streamRows16_4x3K, which has no packed-Q reader: flash90.cuh
   // short16To4x3. Excluded here by length alone, whatever the threshold override says)
   if ((qt1 % 4) == 2 && (n - 1) % 64 < 16) return false;
-  const bool rhP6 = !raw && (blk32kRhP6Win(n) || blk32kFull64P6Win(n) || fl4x3B32On(n));
+  const bool rhP6 = !raw && (blk32kP6Win(n) || fl4x3B32On(n));
   return ok && lfmath::approxManaged() && !PV_HACC_OFF && !PV_HACC_HOLD &&
          ((lo > 0 && n >= lo && n >= 1089 && qt1 != 16) || rhP6) &&
          n <= 1408 && n <= flFastMax(false) && (n & 7) == 0 && ((qt1 % 4) != 1 || fl4x3B32On(n));
