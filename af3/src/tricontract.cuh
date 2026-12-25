@@ -212,8 +212,9 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
   const bool isOpm8 = (opKind == 2) && batch == 1 && (ct == CUDA_R_16F || ct == CUDA_R_8F_E4M3);     // (e4m3: AF3_OPM_P8)
   // (claude, C122) 800 pads its planes to ld 896 (pairtrack.cuh triangle8LdGran), and at that stride FAST_ACCUM pays where it lost at ld 800:
   // GH200 128 planes 0.187 -> 0.151 ms a call; the 8a fold 2681.8 -> 2650.8 ms (ABBA 2 x 4, 8/8, nvjet 160x128 either way). AF3_TC8_FA800=0: as before
+  // SXM H100 8a2 R10 ABBA: FAST_ACCUM also wins across m >= 896 (896/912/928/944: -2.65..-8.30 ms total, 15/16 trunk, 16/16 total; m=768/832/864 excluded).
   static const bool tc8Fa800Env = !(getenv("AF3_TC8_FA800") && !atoi(getenv("AF3_TC8_FA800")));
-  const bool tc8FaShape = isTc8 && ct == CUDA_R_16BF && (m >= 608 && (m < 768 || m >= 960 || (tc8Fa800Env && m == 800 && lda == 896)));
+  const bool tc8FaShape = isTc8 && ct == CUDA_R_16BF && (m >= 608 && (m < 768 || m >= 896 || (tc8Fa800Env && m == 800 && lda == 896)));
   const bool approxOk = lfmath::allowApprox() && !fl90::PV_HACC_OFF;
   const int fast = (tc8FaShape && tc8FaEnv && approxOk) ? 1
                  : (isOpm8 && opm8FaEnv && approxOk) ? 1 : 0;
