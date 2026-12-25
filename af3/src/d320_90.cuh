@@ -190,8 +190,9 @@ inline void launchF16Tile320x128_5Wg(const half* x, const half* wKMajorPerm32, h
   if (!attr) { CK(cudaFuncSetAttribute(f16Tile320x128_5WgZeroYK<ST, KFIX>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
   pdlLaunch(f16Tile320x128_5WgZeroYK<ST, KFIX>, gr, dim3(640), smem, p);
 }
-// 16a2 HACC only (--approx=0/1 and the f32 overflow retry keep the existing forms); one full wave: M 6337..7040 on 132 SMs (Bench7 1400)
-inline bool useD320(int M) { return D320 && dgHaccEligible(M, 768) && ((M + 319) / 320) * 6 <= smCount(); }
+// 16a2 HACC only (--approx=0/1 and the f32 overflow retry keep the existing forms); one full wave: M 6337..7040 on 132 SMs (Bench7 1400).
+// Timed on 132-SM cards only: on 114 SMs (H100 PCIe) the one-wave window moves to M 5377..6080, untimed, so those keep 192x256.
+inline bool useD320(int M) { return D320 && smCount() == 132 && dgHaccEligible(M, 768) && ((M + 319) / 320) * 6 <= smCount(); }
 
 template <int ST, int KFIX = 0>
 inline void launchF16Tile320x128_5WgFuseRes(const half* x, const half* wKMajorPerm32, half* out, int M, int N, int K, const FuseResP& fr) {
