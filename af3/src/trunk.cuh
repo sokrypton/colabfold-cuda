@@ -5130,7 +5130,7 @@ void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n
                          !shortPair(pairs, C);
         tin90::LNH.out = pl; tin90::LNH.stride = plh ? (pairs + 7) & ~size_t(7) : (pairs + 3) & ~size_t(3); tin90::LNH.half = plh;
         tin90::LNH.fork = [=]() {
-          const int k = tin90::stLateFor(n);
+          const int k = tin90::stLateFor(n, fp8TriHopper());
           if (k > 0) { tin90::ST_LATE_FN = [=]() { forkRest(pl); }; tin90::ST_LATE_K = k; } else forkRest(pl);
         };
         tin90::LNH.standalone = [=]() {
