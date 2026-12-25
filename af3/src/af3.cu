@@ -473,6 +473,9 @@ static int foldMain(int argc, char** argv) {
     }
     cmp("confidence PAE", c.pae, "oracle.confidence.stages.out.full_pae");
     cmp("confidence PDE", c.pde, "oracle.confidence.stages.out.full_pde");
+    if (M.has("oracle.confidence.stages.out.ptm"))     // (helixfold3's frame-weighted pTM and ipTM, as model.py scores them)
+      printf("  %-24s %.6f (oracle %.6f)   ipTM %.6f (oracle %.6f)\n", "confidence pTM", c.ptm,
+             M.f("oracle.confidence.stages.out.ptm")[0], familyIptm(c.iptm), M.f("oracle.confidence.stages.out.iptm")[0]);
   }
 
   // OpenDDE's expander and refiner on the structural oracle's own residue-level inputs

@@ -78,15 +78,38 @@
   "ptm": "0.7423",
   "rmsd": 1.109
  },
+ "helixfold3-1brs-template": {
+  "plddt": 92.71,
+  "ptm": "0.9529",
+  "rmsd": 0.284
+ },
  "helixfold3-5caj-template": {
-  "plddt": 97.53,
-  "ptm": "0.9896",
-  "rmsd": 0.427
+  "plddt": 97.54,
+  "ptm": "0.9897",
+  "rmsd": 0.237
  },
  "helixfold3-6mrr": {
-  "plddt": 70.84,
-  "ptm": "0.7408",
-  "rmsd": 1.35
+  "plddt": 72.11,
+  "ptm": "0.7520",
+  "rmsd": 1.44
+ },
+ "helixfold3-6mrr-gol": {
+  "ligand": 0.022,
+  "plddt": 62.04,
+  "ptm": "0.6356",
+  "rmsd": 2.056
+ },
+ "helixfold3-dna-duplex": {
+  "nucleic": 0.044,
+  "plddt": 55.76,
+  "ptm": "0.2191",
+  "rmsd": null
+ },
+ "helixfold3-u1a-rna": {
+  "nucleic": 0.039,
+  "plddt": 54.23,
+  "ptm": "0.4845",
+  "rmsd": null
  },
  "intellifold2-6mrr": {
   "plddt": 85.41,

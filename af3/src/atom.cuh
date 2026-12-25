@@ -1443,7 +1443,8 @@ inline EncoderOut prepareEncoder(const std::string& E, const std::string& refPre
   o.noResidual = M.flag(E + ".blocks.0.diffusionNoResidual");
   // (helixfold3 rotates its DIFFUSION atom stacks' q and k by their slots; its input embedder's are not)
   o.slotRope = M.flag("trunk.dialect.seqIndexRope") && E == "diffusion.encoder";
-  packAtomPairLogitsMMA(logits, o.qMask, o.kMask, sh.subsets, o.heads, o.D, sh.queries, sh.keys, o.keyMasked);
+  // (the MMA kernel's packed layout; helixfold3's slot-rotated stacks take the plain kernel, which reads them unpacked)
+  if (!o.slotRope) packAtomPairLogitsMMA(logits, o.qMask, o.kMask, sh.subsets, o.heads, o.D, sh.queries, sh.keys, o.keyMasked);
   for (int b = 0; b < nblocks; ++b)
     o.blocks.push_back(prepareAtomBlock(E + ".blocks." + std::to_string(b), o.qCond, qRows, C, logits[b]));
   return o;

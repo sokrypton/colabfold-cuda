@@ -2560,18 +2560,66 @@ keeps an OXT only at a chain's last residue and an OP3 only at its first (pdb.h 
 The trunk pair's 1.4e-3 is the order of the bfloat16 rounding of the triangle attention's bias (a value on a rounding
 boundary falls the other way under another summation order); this is not proven bit by bit. The PAE and PDE inherit it.
 
-**End to end**, CA RMSD to the crystal, one sample a seed, seeds 1-5:
+**The default path's atom attention read a scrambled pair bias, until 2026-12-25.** On the half-precision path every
+atom-attention stack packs its pair logits into the tensor-core kernel's fragment layout (atom.cuh
+`packAtomPairLogitsMMA`), and HelixFold3's slot-rotated stacks then take the plain kernel (`atomAttentionMMA` reads no
+RoPE), which reads them unpacked. So every fold without `--exact` paired each atom with another atom's bias. A
+denoise step read 7.7e-2 against the oracle where `--exact` read 8.1e-6, and the folds' bond lengths were five times
+off: on 6MRR mainchain 0.15-0.20, side chain 0.25-0.35 and peptide 0.16-0.23 Å rms, against 0.031 / 0.050 / 0.015 for
+colabfold-jax. A slot-rotated stack now skips the packing. One denoise step on the default path reads 4.3e-3 (bf16
+pair, half atoms; `--exact` 8.1e-6), and the bonds are jax's: 6MRR 0.035 / 0.055 / 0.010.
+
+**End to end**, CA RMSD to the crystal, one sample a seed, seeds 1-5 (default path after the fix):
 
 | | colabfold-jax | `cf-af3 --model=helixfold3 --defaults --samples=1` | the same, `--exact` |
 |---|---|---|---|
-| 6MRR from sequence | 2.561 / 2.289 / 2.640 / 1.856 / 1.843 Å, pLDDT 68.4-70.2, pTM 0.71-0.74 | 2.636 / 2.233 / 1.885 / 2.485 / 1.895 Å, pLDDT 67.0-69.4, pTM 0.70-0.73 | |
-| 5CAJ self-template | 0.140 / 0.194 / 0.158 / 0.198 / 0.184 Å, pLDDT 97.7, pTM 0.99 | 0.459 / 0.451 / 0.416 / 0.489 / 0.436 Å, pLDDT 97.7, pTM 0.990 | 0.243 / 0.176 / 0.206 / 0.257 / 0.219 Å |
+| 6MRR from sequence | 2.561 / 2.289 / 2.640 / 1.856 / 1.843 Å, pLDDT 68.4-70.2, pTM 0.71-0.74 | 1.857 / 2.265 / 1.919 / 2.400 / 2.007 Å, pLDDT 68.8-69.8, pTM 0.71-0.73 | |
+| 5CAJ self-template | 0.140 / 0.194 / 0.158 / 0.198 / 0.184 Å, pLDDT 97.7, pTM 0.99 | 0.243 / 0.177 / 0.207 / 0.257 / 0.219 Å, pLDDT 97.7, pTM 0.990 | 0.243 / 0.176 / 0.206 / 0.257 / 0.219 Å |
 
-6MRR sits in colabfold-jax's spread. The self-template on the default (f16, bfloat16 pair) path sits 0.25 A above it,
-which is that path's cost - AlphaFold 3's own `af3-5caj-template` gate case is 0.489 A on it - and `--exact` brings it
-to 0.18-0.26 A against jax's 0.14-0.20, overlapping. The gate cases (af3/gate.py, 4 passes, one sample):
-`helixfold3-6mrr` 1.350 A, pLDDT 70.84, pTM 0.7408; `helixfold3-5caj-template` 0.427 A, pLDDT 97.53, pTM 0.9896.
+**Complexes, nucleic acids and ligands** (2026-12-25). Jobs: 1BRS A:D (barnase-barstar), from sequence and with
+each chain's crystal as its template; AF3's U1A example (protein + 21-nt RNA, 122 tokens); AF3's tetR dimer on DNA
+(476 tokens); 6MRR + GOL; AF3's 12-mer DNA duplex; and the U1A RNA alone. All runs are single sequence. Every batch
+field is identical to colabfold-jax's, except the GOL conformer's pose, which is a different pose of the same
+conformer: 18 values of `ref_pos`, patched to jax's for the seam check only.
 
-Not verified: a multi-chain input against the oracle (relposSameResidue across chains, the template multichain mask,
-the chain-pair clash and the frame-weighted ipTM), nucleic acids and ligands through the network, and the gamma
-cutoff, which only acts past 1,400 tokens.
+| seam (`--exact`, relRMS) | 1BRS | 1BRS self-template | U1A + RNA | tetR + DNA | 6MRR + GOL |
+|---|---:|---:|---:|---:|---:|
+| target_feat | 1.1e-7 | 1.1e-7 | 1.6e-7 | 1.3e-7 | 1.5e-7 |
+| z_init | 6.2e-8 | 6.2e-8 | 6.5e-8 | 6.5e-8 | 6.2e-8 |
+| z_after_template | 7.1e-8 | 7.9e-7 | 8.3e-8 | 7.4e-8 | 7.7e-8 |
+| z_after_msa | 1.2e-5 | 1.3e-5 | 7.5e-7 | 9.3e-6 | 3.9e-7 |
+| trunk_in_single | 7.9e-8 | 7.9e-8 | 8.1e-8 | 1.5e-7 | 8.2e-8 |
+| trunk_out_single | 2.6e-5 | 1.1e-5 | 6.9e-6 | 2.4e-5 | 2.0e-5 |
+| confidence pLDDT / PAE / PDE | 3.4e-7 / 2.5e-4 / 3.9e-4 | | 1.2e-6 / 4.3e-4 / 4.9e-4 | 7.3e-5 / 1.8e-4 / 2.1e-4 | 3.1e-7 / 9.8e-5 / 1.3e-4 |
+| pTM, ours / jax | 0.841521 / 0.841526 | | 0.784299 / 0.784323 | 0.887248 / 0.887249 | 0.822529 / 0.822536 |
+| ipTM, ours / jax | 0.844288 / 0.844292 | | 0.762418 / 0.762442 | 0.888848 / 0.888835 | 0.828295 / 0.828294 |
+
+The confidence pTM and ipTM come from `dump_hf3_confidence.py`'s frame-weighted scores, run on its random inputs; `cf-af3
+<dir>` prints both beside the oracle's. The ranking printed is 0.8 ipTM + 0.2 pTM. No input here has a clash: has_clash
+is 0 for jax and for us. The chain-pair clash itself (shared with the Protenix family) was not exercised.
+
+End to end, default path, seeds 1-5, one sample each:
+
+| | colabfold-jax | `cf-af3 --model=helixfold3 --defaults` |
+|---|---|---|
+| 1BRS from sequence: CA RMSD, fnat | 18.0-23.6 Å, fnat 0, pLDDT 31.9-34.1, ipTM 0.03-0.04 | 16.0-21.0 Å, fnat 0-0.055, pLDDT 30.4-31.5, ipTM 0.03-0.05 |
+| 1BRS self-template | 0.483 / 0.534 / 0.436 / 0.500 / 0.477 Å, fnat 0.98 / 0.98 / 0.95 / 0.96 / 0.96, pLDDT 92.9-93.1, ipTM 0.95 | 0.179 / 0.225 / 0.452 / 0.511 / 0.535 Å, fnat 0.96 / 0.93 / 0.96 / 0.96 / 0.91, pLDDT 92.3-92.7, ipTM 0.949-0.952 |
+| 6MRR + GOL | 2.68 / 2.16 / 2.50 / 1.86 / 2.09 Å, pLDDT 62.0-63.0, GOL bond rms 0.026-0.040 Å | 2.67 / 2.33 / 1.59 / 2.41 / 2.20 Å, pLDDT 59.5-61.3, GOL bond rms 0.021-0.030 Å |
+| U1A + RNA | pLDDT 47.9-56.2, pTM 0.36-0.55, nucleic bonds 0.038-0.041 Å; pairwise CA/C4' 9.8 Å (1.8-15.8) | pLDDT 45.6-54.9, pTM 0.37-0.54, nucleic 0.038-0.039; 13.5 (4.4-16.8) within ours, 11.9 (1.9-17.4) against jax |
+| tetR + DNA | pLDDT 32.2-33.7, pTM 0.27-0.28, nucleic 0.041-0.043; pairwise 15.4 (11.3-23.0) | pLDDT 31.0-34.0, pTM 0.23-0.29, nucleic 0.040-0.042; 23.7 (14.4-31.8) within, 21.6 (5.3-35.7) against jax |
+| DNA duplex | pLDDT 55.0-56.4, pTM 0.18-0.22, nucleic 0.043-0.047, Watson-Crick C1'-C1' median 10.4-10.7 Å; pairwise 2.3 (0.5-4.9) | pLDDT 50.1-55.3, pTM 0.19-0.21, nucleic 0.044-0.052, C1'-C1' 10.5-11.9 Å; 4.3 (2.1-7.0) within, 4.5 (0.5-7.9) against jax |
+| RNA hairpin | pLDDT 40.6-42.6, pTM 0.21-0.22, nucleic 0.040-0.055; pairwise 2.3 (0.6-4.5) | pLDDT 40.9-42.9, pTM 0.20-0.22, nucleic 0.038-0.047; 1.3 (0.7-2.2) within, 1.6 (0.5-4.5) against jax |
+
+These single-sequence nucleic folds are not determined, as their pLDDT says, so the spread is the comparison. Our seeds
+overlap jax's on every input. The duplex and tetR folds spread wider within our five seeds than within jax's, but
+`--exact` gives the same spread (duplex 4.2 within, 4.5 against jax; it is the same fold as the default path to 0.1 Å),
+and the seams of those inputs are at 1e-5. So the width is the sampler's own draws, not a defect in the port. fnat
+(`fnat` = the native interface's residue contacts under 5 Å kept, heavy atoms) sits beside RMSD for 1BRS.
+
+Gate cases (af3/gate.py, 4 passes, one sample; recorded after the fix, which moved the first two):
+`helixfold3-6mrr` 1.440 Å, pLDDT 72.11, pTM 0.7520; `helixfold3-5caj-template` 0.237 Å (was 0.427), pLDDT 97.54, pTM
+0.9897; `helixfold3-1brs-template` 0.284 Å, pLDDT 92.71, pTM 0.9529; `helixfold3-6mrr-gol` 2.056 Å, GOL bond rms 0.022
+Å; `helixfold3-dna-duplex` nucleic 0.044 Å, pLDDT 55.76; `helixfold3-u1a-rna` nucleic 0.039 Å, pLDDT 54.23.
+
+Not verified: an input that clashes (the chain-pair has_clash and its ranking penalty), and the gamma cutoff, which only
+acts past 1,400 tokens.

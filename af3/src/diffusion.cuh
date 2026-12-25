@@ -1641,8 +1641,11 @@ inline DecoderCache prepareDecoder(const EncoderOut& enc) {
       sameRefSpaceMaskK<<<blocks(per), 256, 0, STREAM>>>(pl, enc.qUid, tq.mask, enc.kUid, tk.mask, sh.subsets, d.heads,
                                                          sh.queries, sh.keys);
   }
-  packAtomPairLogitsMMA(logits, enc.qMask, enc.kMask, sh.subsets, d.heads, d.D, sh.queries, sh.keys,
-                        M.flag(Dd + ".blocks.0.keyMaskedAtomAttention"));
+  // (not for helixfold3's slot-rotated stacks: crossAttentionBlockT takes the plain kernel there, which reads the logits
+  // unpacked - packed, every half-precision fold read a scrambled pair bias, denoise 7.7e-2 against the oracle)
+  if (!enc.slotRope)
+    packAtomPairLogitsMMA(logits, enc.qMask, enc.kMask, sh.subsets, d.heads, d.D, sh.queries, sh.keys,
+                          M.flag(Dd + ".blocks.0.keyMaskedAtomAttention"));
   for (int b = 0; b < nblocks; ++b)
     d.blocks.push_back(prepareAtomBlock(Dd + ".blocks." + std::to_string(b), cond, qRows, d.C, logits[b]));
   return d;

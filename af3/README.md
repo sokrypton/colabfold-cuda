@@ -267,7 +267,7 @@ structures. The table gives the relative error of the trunk's pair output agains
 | OpenDDE-v2 | 1.05e-6 | 1.869 Å |
 | Chai-1 | 2e-7 to 6e-7 | 0.92-1.93 Å over five samples |
 | Mol-1 | 5.7e-8 to 1.3e-6 | 1.45-1.53 Å over five seeds |
-| HelixFold3 (against colabfold-jax) | 1.4e-3 | 1.350 Å |
+| HelixFold3 (against colabfold-jax) | 1.4e-3 | 1.440 Å |
 | Helico (against its own PyTorch modules) | 9.6e-7 | 1.109 Å |
 
 With their crystals as templates, 5CAJ folds to 0.49 Å and barnase-barstar to 0.55 Å (AlphaFold 3, single

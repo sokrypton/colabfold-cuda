@@ -119,6 +119,16 @@ def cases():
     # is a coordinate target: AF2's template prefilter, which HelixFold3 runs on a SEARCHED hit, would drop it
     out.append(("helixfold3-5caj-template", "helixfold3", [f"--sequence={seq}", f"--template={crystal_5caj}:A"], [],
                 [crystal_5caj, "A"]))
+    # helixfold3's ligand, DNA and RNA paths (its atom-token features, the nucleic RESTYPE and chain-type rows), each held
+    # to colabfold-jax's trunk seams (1e-5) and its spread over five seeds before it was added: a CCD ligand scored on
+    # bonds, AF3's DNA duplex, and the protein + RNA of AF3's own U1A example
+    out.append(("helixfold3-6mrr-gol", "helixfold3", [f"--sequence={SEQ_6MRR}", "--ligands=GOL"], [],
+                [os.path.join(FIX, "6mrr-crystal.pdb"), "A"], "GOL"))
+    out.append(("helixfold3-dna-duplex", "helixfold3", ["--sequence=GCGATCGATCGC:GCGATCGATCGC", "--kinds=dna,dna"], [], None,
+                "DA,DC,DG,DT"))
+    out.append(("helixfold3-u1a-rna", "helixfold3",
+                ["--sequence=AVPETRPNHTIYINNLNEKIKKDELKKSLYAIFSQFGQILDILVSRSLKMRGQAFVIFKEVSSATNALRSMQGFPFYDKPMRIQYAKTDSDIIAKMKGTFV"
+                 ":AAUCCAUUGCACUCCGGAUUU", "--kinds=protein,rna"], [], None, "A,C,G,U"))
     # Boltz-2's binding affinity (--affinity): the binder's SMILES standardised, the first fold's best sample cropped
     # to 256 tokens around it (223 of 292 here), the crop folded again with its own alignment rows, then the head
     # (--affinity is the featuriser's flag as well as the fold's: it standardises the binder and records the input's flags)
@@ -134,6 +144,10 @@ def cases():
     if os.path.exists(crystal_1brs):
         a, d = chain_sequence(crystal_1brs, "A"), chain_sequence(crystal_1brs, "D")
         out.append(("af3-1brs-template", "af3",
+                    [f"--sequence={a}:{d}", f"--template={crystal_1brs}:A@0+{crystal_1brs}:D@1"], [],
+                    [crystal_1brs, "A,D"]))
+        # a complex through helixfold3: relposSameResidue across chains and the template stack's per-chain mask
+        out.append(("helixfold3-1brs-template", "helixfold3",
                     [f"--sequence={a}:{d}", f"--template={crystal_1brs}:A@0+{crystal_1brs}:D@1"], [],
                     [crystal_1brs, "A,D"]))
     return out
