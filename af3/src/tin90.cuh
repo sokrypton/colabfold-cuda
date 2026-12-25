@@ -1317,8 +1317,8 @@ inline int stLateFor(int n, bool fp8 = true) {
   if (n < minN || n > maxN) return 0;
   static const bool hasEnv = getenv("AF3_ST_LATE") != nullptr;
   if (hasEnv) return stLateEnv();
-  // (@Danialgharaie: QT10 arm 2 forks before row attention; 16-bit extends arm 2 through QT13 (641..832); explicit AF3_ST_LATE overrides)
-  return (n >= 577 && n <= (fp8 ? 640 : 832)) ? 2 : 5;
+  // (@Danialgharaie: QT10 arm 2 forks before row attention; 16-bit extends arm 2 to 700..832 (stLag active); explicit AF3_ST_LATE overrides)
+  return ((n >= 577 && n <= 640) || (!fp8 && n >= 700 && n <= 832)) ? 2 : 5;
 }
 inline void stLateFlush() { if (ST_LATE_FN) { auto f = std::move(ST_LATE_FN); ST_LATE_FN = nullptr; ST_LATE_K = 0; f(); } }
 // (in time: 0 1 6 5 2 3 4)
