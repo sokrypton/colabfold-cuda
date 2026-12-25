@@ -3092,8 +3092,8 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
 
 // #951: the folded gate of goutTrans3F16K (its GFOLD form).
 inline const half* gtGateFold(const half* Wq, const float* g, const float* b);
-// Default from 577 tokens (trunk, GH200, 16-bit level 2: 600 / 1,000 / 1,400 -0.2 / -0.3 / -0.2%, level at 200 and 400); AF3_GT3_GF=0 off, 1 every length.
-inline bool gt3GateFold(int n) { static const int v = getenv("AF3_GT3_GF") ? atoi(getenv("AF3_GT3_GF")) : -1; return v != 0 && (v > 0 || n >= 577) && lfmath::allowApprox2(); }
+// Default from 513 tokens (trunk, GH200/H100 SXM, 16-bit level 2: 513..576 -0.05..-0.49%, 600 / 1,000 / 1,400 -0.2 / -0.3 / -0.2%, level at 200..448); AF3_GT3_GF=0 off, 1 every length.
+inline bool gt3GateFold(int n) { static const int v = getenv("AF3_GT3_GF") ? atoi(getenv("AF3_GT3_GF")) : -1; return v != 0 && (v > 0 || n >= 513) && lfmath::allowApprox2(); }
 // goutTrans3K or goutTrans90K: a 3-warpgroup pass costs ~1.40-1.43x a 2-warpgroup one with W1's gate and up paired in n64 (AB;
 // 1.58x in n32 quarters), so the 3-warpgroup form runs where 143 * w3 < 100 * w2 and w3 >= 3 (enables 600..1400 on 132 SMs
 // where 3*w3 == 2*w2 (+0..1): -4/-10/-17/-37/-76 ms SXM 8b, -82 ms at 1400 8b GH200, byte-identical; keeps 200/261/400/522
