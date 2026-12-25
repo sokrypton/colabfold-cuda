@@ -600,7 +600,7 @@ inline bool tokUseR3_400(int n, int heads, size_t rows, int sms) {
 //  AF3_TOK_R4_FULL=0: off, 193..208 as before. The full-tail form exists only in the 128-block kernel, so the extension
 //  requires AF3_TOK_R4_128 on (ChatGPT's review: the legacy 80-block body cannot cover a long tail).)
 inline bool tokR4FullEnv()     { static const bool v = !(getenv("AF3_TOK_R4_FULL") && !atoi(getenv("AF3_TOK_R4_FULL"))); return v; }
-inline bool tokR4FullS192Env() { static const bool v = !(getenv("AF3_TOK_R4_FULL_S192") && !atoi(getenv("AF3_TOK_R4_FULL_S192"))); return v; }
+inline bool tokR4FullS192Env() { static const bool v = !getenv("AF3_TOK_R4_FULL_S192") || atoi(getenv("AF3_TOK_R4_FULL_S192")) > 0; return v; }
 inline bool tokR4_128Env()     { static const bool v = !(getenv("AF3_TOK_R4_128") && atoi(getenv("AF3_TOK_R4_128")) <= 0); return v; }
 inline bool tokR4LongTail(int n) { return (n + 63) / 64 == 4 && n - 3 * 64 > 16; }   // four 64-key tiles, more than 16 keys in the last
 inline bool tokUseR4_200(int n, int heads, size_t rows, int sms) {
