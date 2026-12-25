@@ -3128,6 +3128,19 @@ inline bool gt3Use(int tiles, int sms, bool edge = false, bool edge16 = false) {
 // 317..318, 353..367 tokens on 132 SMs) the 2-D form runs: the count leaves out the second kernel and its pair round trip.
 // Level 2 only. AF3_GT_NOSPLIT=0: the count alone
 inline bool gtNeverSplit() { static const bool on = !(getenv("AF3_GT_NOSPLIT") && !atoi(getenv("AF3_GT_NOSPLIT"))); return on && lfmath::allowApprox2(); }
+// 33..48-column edge tiles (3 x 4x16 subtiles): auto n >= 512, plus n >= 480 when the edge form strictly saves
+// a wave in both 3-WG and 2-WG schedules (e.g. n = 496 on 132 SMs: 11->10 3-WG waves, 16->15 2-WG waves).
+inline bool gtE48Auto(int n, int sms) {
+  const int rem = n & 63;
+  if (rem <= 32 || rem > 48) return false;
+  if (n >= 512) return true;
+  if (n < 480) return false;
+  const int ft = n * ((n + 63) / 64);
+  const int et = n * (n / 64) + 3 * ((n + 3) / 4);
+  const int w2f = ((ft + 1) / 2 + sms - 1) / sms, w2e = ((et + 1) / 2 + sms - 1) / sms;
+  const int w3f = ((ft + 2) / 3 + sms - 1) / sms, w3e = ((et + 2) / 3 + sms - 1) / sms;
+  return w3e < w3f && w2e < w2f;
+}
 inline bool willGath8Trans(int n, const half* Wout) {
   static const bool enabled = !getenv("AF3_FUSE_GOUT_TRANS") || atoi(getenv("AF3_FUSE_GOUT_TRANS")) != 0;
   static const bool edgeEnabled = !getenv("AF3_GOUT_TRANS_EDGE") || atoi(getenv("AF3_GOUT_TRANS_EDGE")) != 0;
@@ -3145,7 +3158,7 @@ inline bool willGath8Trans(int n, const half* Wout) {
   static const bool e32On = !(getenv("AF3_GT_E32") && !atoi(getenv("AF3_GT_E32")));
   const int erQ = rem <= 16 ? 4 : 2;
   static const int e48Env = getenv("AF3_GT_E48") ? atoi(getenv("AF3_GT_E48")) : -1;
-  const bool e48 = (e48Env > 0 || (e48Env < 0 && n >= 512)) && rem > 32 && rem <= 48;
+  const bool e48 = (e48Env > 0 || (e48Env < 0 && gtE48Auto(n, sms))) && rem > 32 && rem <= 48;
   const int fullEdgePairs = (n * bodyTilesRow + (e48 ? 3 * ((n + 3) / 4) : (n + erQ - 1) / erQ) + 1) / 2;
   const int edgeWaves = (fullEdgePairs + sms - 1) / sms;
   static const bool edgeOverUnfused = !(getenv("AF3_GT_EDGE_UNF") && !atoi(getenv("AF3_GT_EDGE_UNF")));
@@ -3181,8 +3194,8 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
     const int fWaves = (fullPairs + sms - 1) / sms, tWaves = (transTiles + sms - 1) / sms;
     static const bool e32On = !(getenv("AF3_GT_E32") && !atoi(getenv("AF3_GT_E32")));   // (claude: 2 x 32 edge tiles for 17..32-column tails)
     const int erQ = rem <= 16 ? 4 : 2;
-    static const int e48Env = getenv("AF3_GT_E48") ? atoi(getenv("AF3_GT_E48")) : -1;   // (claude + ChatGPT #172: 33..48-column tails as 3 x (4 x 16); auto n >= 512)
-    const bool e48 = (e48Env > 0 || (e48Env < 0 && n >= 512)) && rem > 32 && rem <= 48;
+    static const int e48Env = getenv("AF3_GT_E48") ? atoi(getenv("AF3_GT_E48")) : -1;   // (claude + ChatGPT #172: 33..48-column tails as 3 x (4 x 16); auto n >= 512 or 3-WG+2-WG wave-saving n >= 480)
+    const bool e48 = (e48Env > 0 || (e48Env < 0 && gtE48Auto(n, sms))) && rem > 32 && rem <= 48;
     const int fullEdgePairs = (n * bodyTilesRow + (e48 ? 3 * ((n + 3) / 4) : (n + erQ - 1) / erQ) + 1) / 2;
     const int edgeWaves = (fullEdgePairs + sms - 1) / sms;
     // (on a tie in waves at n >= 256 the edge form still wins: fewer tiles a block - 1110 against 1305 at 261 - so fewer weight
@@ -3324,7 +3337,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
   if (ft.useEdge) {
     ParamsTE p{};
     static const int e48Env = getenv("AF3_GT_E48") ? atoi(getenv("AF3_GT_E48")) : -1;
-    const bool e48 = (e48Env > 0 || (e48Env < 0 && n >= 512)) && rem > 32 && rem <= 48;
+    const bool e48 = (e48Env > 0 || (e48Env < 0 && gtE48Auto(n, sms))) && rem > 32 && rem <= 48;
     const int er = (rem <= 16 || e48) ? 4 : 2, ew = 64 / er;
     const int bodyTiles = rowCount * bodyTilesRow, edgeTiles = e48 ? 3 * ((rowCount + 3) / 4) : (rowCount + er - 1) / er;
     fillBase(p, bodyTilesRow, bodyTiles + edgeTiles, true);
