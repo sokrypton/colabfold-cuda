@@ -30,7 +30,7 @@ constexpr int SMEM = OFF_BAR + (2 * NST) * 8 + 1024;
 static_assert(NST >= 2 && SMEM <= 232448 && (B_T % 1024) == 0, "ctr4s shared memory");
 struct Params { CUtensorMap ma, mb, mp; int MT, NT, tiles, kt, trig; float alpha; };
 inline int ON = 1;      // (--ctr400=0: cuBLASLt as before)
-inline bool applies(int np, int m) { return m <= 0 && np == 400 && hopperKernels(); }
+inline bool applies(int np, int m) { return m <= 0 && (np == 400 || np == 416) && hopperKernels(); }
 #if LF_TC8
 __global__ void __launch_bounds__(384, 1) contract4sK(const __grid_constant__ Params p) {
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -116,7 +116,7 @@ __global__ void __launch_bounds__(384, 1) contract4sK(const __grid_constant__ Pa
 #else
 __global__ void contract4sK(const __grid_constant__ Params p) {}
 #endif
-// P[r][s] = alpha sum_k x[r][k] y[s][k] per channel on 400 x 400 planes (rows np apart, p apart from x and y); false elsewhere
+// P[r][s] = alpha sum_k x[r][k] y[s][k] per channel on 400/416-row planes (rows np apart, p apart from x and y); false elsewhere
 inline bool contract(int np, int m, size_t cs, int C, float alpha, const __nv_bfloat16* x, const __nv_bfloat16* y, __nv_bfloat16* p, int trig) {
   if (!ON || !applies(np, m)) return false;
   const int n = np;
