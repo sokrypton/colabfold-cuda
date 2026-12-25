@@ -330,7 +330,7 @@ static int foldMain(int argc, char** argv) {
   });
   struct JoinAtExit { std::thread& t; ~JoinAtExit() { if (t.joinable()) t.join(); } } joinWarm{cublasWarm};
   Trunk t{};
-  if (haveWeights) { M.upload(0); if (fast) warmSegmentHalf(0); }      // now, beside the cuBLAS warm-up (both are needed before any fold)
+  if (haveWeights) { M.upload(0); scanZeroWeights(0); if (fast) warmSegmentHalf(0); }      // now, beside the cuBLAS warm-up (both are needed before any fold)
   if (!esmBundle.empty()) M.upload(esmSeg);
   if (cublasWarm.joinable()) cublasWarm.join();
   // Boltz-2's affinity pass (--affinity): the first fold's best sample, the pass's best-ipTM sample, and the head's answer
@@ -351,6 +351,7 @@ static int foldMain(int argc, char** argv) {
     catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 1; }
   }
   M.load(inputs[which]); DATA_DIR = inputs[which]; loadChainNames(DATA_DIR);   // (the job's chain ids, which the output files name chains by: structure.h)
+  scanZeroWeights((int)M.segs.size() - 1);     // (an input directory carrying weights of its own: common.cuh, DEAD MODULES)
   SHORT_PAIR_OWN = 0;     // (the room the ordinary paths are judged by: this input's own, measured at its first ask)
   // OpenDDE reads 1,280 rows a pass (its msa_depth, config/data.py), not AF3's 1,024 - its dialect's msaDepth
   msaCap = M.has("trunk.dialect.msaDepth") ? (int)M.meta("trunk.dialect.msaDepth") : 1024;
@@ -1271,7 +1272,7 @@ static int foldMain(int argc, char** argv) {
                               if (last || !shortHere) return;
                               size_t f, tt; deviceMemInfo(&f, &tt);
                               if (f < (size_t)t.n * t.n * t.C * 2 + spareKept(tt, 20)) parkToHost(t.pair, trunkPairB);
-                            });
+                            }, /*needPde=*/false);     // (its PDE is read by no output file and no ranking: not made)
         // ...and short of room, the head's own pair goes once its sample is scored, or the next sample's call holds it
         // beside the unparked trunk pair and its triangle's b: 7,936 tokens on a 40 GB A100 ran out there, "trib.bbf
         // wants 16.12 GB" with conf.pair's 16.12 still held from the sample before (2026-12-01)

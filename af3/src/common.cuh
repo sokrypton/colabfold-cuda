@@ -2750,6 +2750,85 @@ inline const float* Fdev(const std::string& k) {     // non-weight float inputs 
   return W(k);
 }
 
+// DEAD MODULES (Milot Mirdita's 53ceba95): a residual branch whose output projection (and the grid attention's bias) or
+// transition2 is all zero adds exactly zero, and is not run - Mol-1's 77 single-track modules and most of its
+// confidence head, the confidence heads' pair attentions and one block's triangles in Protenix-2, OpenDDE and Helico.
+// Scanned when a file reaches the device (scanZeroWeights(seg): the weights at start-up, an input's directory after
+// its load), and each answer is the segment's it was read from: a name another segment holds now (a server's next job,
+// a batch's next input) is read afresh, never answered from a model before. Exactly zero, not small: a weight of
+// 1e-30 still moves a sum, and the skip must leave every output byte as it was.
+// Compile-time: build.sh --define=LF_DEAD_SKIP=0 runs every module (the control build).
+#ifndef LF_DEAD_SKIP
+#define LF_DEAD_SKIP 1
+#endif
+__global__ void weightNonZeroK(const float* __restrict__ w, size_t n, int* __restrict__ out) {
+  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  size_t stride = (size_t)gridDim.x * blockDim.x;
+  for (; i < n; i += stride)
+    if (!(w[i] == 0.f)) { *out = 1; return; }      // (a NaN is not zero)
+}
+inline LF_TLS std::map<std::string, int> ZERO_WEIGHTS;     // a weight found all zero, and the segment it was read from
+inline bool isZeroWeight(const std::string& name) {
+  auto z = ZERO_WEIGHTS.find(name);
+  if (z == ZERO_WEIGHTS.end()) return false;
+  auto e = M.index.find(name);
+  return e != M.index.end() && e->second.seg == z->second;
+}
+inline void scanZeroWeights(int seg) {
+#if LF_DEAD_SKIP
+  for (auto it = ZERO_WEIGHTS.begin(); it != ZERO_WEIGHTS.end();) {     // (an unloaded segment's answers)
+    auto e = M.index.find(it->first);
+    if (e == M.index.end() || e->second.seg != it->second) it = ZERO_WEIGHTS.erase(it); else ++it;
+  }
+  auto endsWith = [](const std::string& s, const char* suf) {
+    size_t n = strlen(suf);
+    return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
+  };
+  std::vector<std::string> cand;
+  for (const auto& [name, e] : M.index) {
+    if (e.seg != seg || e.kind != 't' || e.devOffset == Model::DROPPED || e.length == 0) continue;
+    if (endsWith(name, ".outputProjection") || endsWith(name, ".outputProjectionBias") || endsWith(name, ".transition2"))
+      cand.push_back(name);
+  }
+  if (cand.empty()) return;
+  int* dFlags = nullptr;
+  CK(cudaMalloc(&dFlags, cand.size() * sizeof(int)));
+  CK(cudaMemsetAsync(dFlags, 0, cand.size() * sizeof(int), STREAM));
+  for (size_t idx = 0; idx < cand.size(); ++idx) {
+    size_t n = M.at(cand[idx]).length;
+    unsigned grid = (unsigned)std::min<size_t>((n + 255) / 256, 256);
+    weightNonZeroK<<<grid, 256, 0, STREAM>>>(M.dev(cand[idx]), n, dFlags + idx);
+  }
+  std::vector<int> hFlags(cand.size(), 0);
+  CK(cudaMemcpyAsync(hFlags.data(), dFlags, cand.size() * sizeof(int), cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaStreamSynchronize(STREAM));
+  CK(cudaFree(dFlags));
+  size_t found = 0;
+  for (size_t idx = 0; idx < cand.size(); ++idx)
+    if (!hFlags[idx]) { ZERO_WEIGHTS[cand[idx]] = seg; ++found; }
+#ifdef LF_DEAD_SKIP_LOG
+  fprintf(stderr, "dead-module scan: segment %d, %zu of %zu output weights all zero\n", seg, found, cand.size());
+  for (size_t idx = 0; idx < cand.size(); ++idx) if (!hFlags[idx]) fprintf(stderr, "  zero: %s\n", cand[idx].c_str());
+#endif
+  (void)found;
+#else
+  (void)seg;
+#endif
+}
+inline bool isDeadTriangle(const std::string& pre) {
+  return isZeroWeight(pre + ".outputProjection");
+}
+inline bool isDeadGridAttention(const std::string& pre) {
+  if (!isZeroWeight(pre + ".outputProjection")) return false;
+  return !hasW(pre + ".outputProjectionBias") || isZeroWeight(pre + ".outputProjectionBias");
+}
+inline bool isDeadTransition(const std::string& pre) {
+  return isZeroWeight(pre + ".transition2");
+}
+inline bool isDeadSingleAttention(const std::string& B) {
+  return isZeroWeight(B + ".singleAttention.outputProjection");
+}
+
 // ---------------------------------------------------------------- precision
 // The activations' storage type is T throughout a stage: float for the precise path that
 // is checked against AF3, half for the fast one. Residual streams stay f32 either way.

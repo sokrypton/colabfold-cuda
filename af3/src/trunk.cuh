@@ -21,6 +21,9 @@ __global__ void scaleRowsK(T* x, const float* mask, size_t rows, int C, T* y = n
       unsigned c8 = (unsigned)(C >> 3), u = (unsigned)t;
       if (u >= (unsigned)rows * c8) return;
       float m = mask[u / c8];
+      // (a row whose mask is 1 is left as it is - x * 1 - without reading or writing it: chai-1's alignment values, 1 GB a
+      // block at 7,841 rows x 261 tokens, of which the masked rows are a fraction)
+      if (m == 1.f) return;
       half2 mh = __float2half2_rn(m);
       auto scale8 = [&](half* p) {
         uint4 v = reinterpret_cast<const uint4*>(p)[u];
@@ -2116,7 +2119,7 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
 }
 
 template <class T>
-void msaBlock(Trunk& t, int k) {
+void msaBlock(Trunk& t, int k, bool last) {
   std::string B = "trunk.msaBlocks." + std::to_string(k);
   const size_t pairRoom = shortPair((size_t)t.n * t.n, t.C) ? 0 : DEEP_MSA_FLOOR;
   LEVER_FLOOR += pairRoom;     // (until the pair's updates)
@@ -2130,7 +2133,9 @@ void msaBlock(Trunk& t, int k) {
     // under a T4's 15 GB, 97% of its line - 2026-12-01)
     const bool shortHere = shortPair((size_t)t.n * t.n, t.C);
     if (shortHere) releaseScratch({ "gopm." });
-    msaAttention<T>(t, B + ".msaAttention1", B + ".msaTransition"); stage("msa.attention+transition");
+    // (the last block's MSA update is read by nothing: the stack returns the pair, and the next pass embeds a fresh MSA -
+    // the H100A agent's 455ab5b)
+    if (!last) { msaAttention<T>(t, B + ".msaAttention1", B + ".msaTransition"); stage("msa.attention+transition"); }
     if (shortHere) releaseScratch({ "msaatt." });
     LEVER_FLOOR -= pairRoom;
     PAIR16 = t.p16;
@@ -2154,9 +2159,12 @@ void msaBlock(Trunk& t, int k) {
                              B + ".msaAttention1.actNormScale", B + ".msaAttention1.actNormOffset");
   }
   if (!updateFirst) { outerProductMean<T>(t, B + ".outerProductMean", lnOpm); stage("msa.opm"); }
-  msaAttention<T>(t, B + ".msaAttention1", "", lnAtt); stage("msa.attention");
-  transition<T>(t.msa, (size_t)t.S * t.n, t.Cm, 4, B + ".msaTransition", nullptr,
-                t.Smax > 1024 ? NEVER_WHOLE : (size_t)t.Smax * t.n); stage("msa.transition");   // (deep: chunks, msaAttention)
+  // (the last block's MSA update is read only where the outer product comes after it - 455ab5b, as above)
+  if (!last || updateFirst) {
+    msaAttention<T>(t, B + ".msaAttention1", "", lnAtt); stage("msa.attention");
+    transition<T>(t.msa, (size_t)t.S * t.n, t.Cm, 4, B + ".msaTransition", nullptr,
+                  t.Smax > 1024 ? NEVER_WHOLE : (size_t)t.Smax * t.n); stage("msa.transition");   // (deep: chunks, msaAttention)
+  }
   if (updateFirst) { outerProductMean<T>(t, B + ".outerProductMean"); stage("msa.opm"); }
   LEVER_FLOOR -= pairRoom;
   PAIR16 = t.p16;
@@ -2412,6 +2420,13 @@ void singleTrack(float* single, const float* pair, const float* seqMask, int n, 
     if (!trn && M.flag("trunk.dialect.singleTransitionF32")) { transition<float>(single, n, Cs, 4, B + ".singleTransition"); return; }
     transition<T>(single, n, Cs, 4, B + ".singleTransition", trn);
   };
+  // an attention whose output projection is all zero adds nothing (common.cuh, isDeadSingleAttention): the transition
+  // alone - which skips itself when its transition2 is all zero. (Not in Chai-1's parallel block, whose transition
+  // reads the LayerNorm the attention's dual LayerNorm makes: none of its modules is zero, and its bytes stay its own)
+  if (isDeadSingleAttention(B) && (!parallel || isDeadTransition(B + ".singleTransition"))) {
+    if (!parallel) singleTransition();
+    return;
+  }
   size_t pairs = (size_t)n * n;
   std::string A = B + ".singleAttention";
   int heads = (int)M.meta(A + ".heads"), d = (int)M.meta(A + ".dimension"), Wd = heads * d;
@@ -2865,7 +2880,7 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
     } else zIn = scratch<char>("trunk.zBeforeMsa", zBytes);
     CK(cudaMemcpyAsync(zIn, t.pair, zBytes, cudaMemcpyDefault, STREAM));
   }
-  for (int k = 0; k < msaBlocks; ++k) msaBlock<T>(t, k);
+  for (int k = 0; k < msaBlocks; ++k) msaBlock<T>(t, k, k + 1 == msaBlocks);
   if (zIn && !zHost) WITH_PT(t.p16, pairAddK<PT, PT><<<blocks((zElems & 3) == 0 ? (zElems >> 2) : zElems), 256, 0, STREAM>>>(t.pair, reinterpret_cast<const PT*>(zIn), zElems));
   else if (zIn) WITH_PT(t.p16, {
     const size_t per = std::min(zElems, CHUNK);

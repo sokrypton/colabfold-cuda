@@ -2,6 +2,7 @@
 // Transcribed from cpu/af3/diffusion/diffusion-sampler.js.
 #pragma once
 #include <charconv>
+#include "matrixjson.cuh"
 #include "diffusion.cuh"
 #include "../../cpp/af3/src/rigid.cuh"
 #include "../../cpp/structure.h"   // (chainLabel: the job's chain ids)
@@ -701,22 +702,17 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
   std::string j;
   j.reserve((size_t)n * n * 14 + order.size() * 16 + 4096);
   auto fixed2 = [&](float v) { char b[64]; auto r = std::to_chars(b, b + sizeof b, v, std::chars_format::fixed, 2); j.append(b, r.ptr); };
-  auto matrix = [&](const std::vector<float>& m) {
-    j += "[";
-    for (int i = 0; i < n; ++i) {
-      j += i ? ",\n  [" : "[";
-      for (int c = 0; c < n; ++c) { if (c) j += ", "; fixed2(m[(size_t)i * n + c]); }
-      j += "]";
-    }
-    j += "]";
-  };
   j += "{\"atom_chain_ids\": [";
   for (size_t k = 0; k < order.size(); ++k) { if (k) j += ", "; j += "\"" + chainId(asym[order[k] / dense]) + "\""; }
   j += "],\n \"atom_plddts\": [";
   for (size_t k = 0; k < order.size(); ++k) { if (k) j += ", "; fixed2(plddt[order[k]]); }
   j += "],\n";
-  if (!contact.empty()) { j += " \"contact_probs\": "; matrix(contact); j += ",\n"; }
-  j += " \"pae\": "; matrix(pae);
+  if (!contact.empty()) {
+    j += " \"contact_probs\": ";
+    matrixjson::append(j, contact, n);
+    j += ",\n";
+  }
+  j += " \"pae\": "; matrixjson::append(j, pae, n);
   j += ",\n \"token_chain_ids\": [";
   for (int i = 0; i < n; ++i) { if (i) j += ", "; j += "\"" + chainId(asym[i]) + "\""; }
   j += "],\n \"token_res_ids\": [";

@@ -787,34 +787,45 @@ inline void pairUpdates(const mg::Shared& z, mg::Shared*& zTp, const std::string
     if constexpr (std::is_same_v<T, half>) if (fusedAtt(p)) { rowAttention(s, mask, n, C, heads, D, p, sw); return; }
     rowAttentionGeneric<T>(s, mask, n, C, heads, D, p, sw);
   };
-  tri(z, pre + ".triangleMultiplicationOutgoing"); stage("tri.out");
+  if (!isDeadTriangle(pre + ".triangleMultiplicationOutgoing"))
+    tri(z, pre + ".triangleMultiplicationOutgoing");
+  stage("tri.out");
   // the incoming form straight on z where the fused bf16 triangle runs (no transposes); else as the outgoing form on z^T
-  bool direct = false;
-  if constexpr (std::is_same_v<T, half>) direct = PAIR16 && (C == 128 || C == 256) && blockedFused(n, C) && !fp8Tensor();
-  if (direct) triangleSharded<T>(z, mask, n, C, pre + ".triangleMultiplicationIncoming", divide, true);
-  else {
-    const mg::Shared& zT = zTof();
-    transpose(z, zT, n, C);
-    tri(zT, pre + ".triangleMultiplicationIncoming");
-    transpose(zT, z, n, C);
+  if (!isDeadTriangle(pre + ".triangleMultiplicationIncoming")) {
+    bool direct = false;
+    if constexpr (std::is_same_v<T, half>) direct = PAIR16 && (C == 128 || C == 256) && blockedFused(n, C) && !fp8Tensor();
+    if (direct) triangleSharded<T>(z, mask, n, C, pre + ".triangleMultiplicationIncoming", divide, true);
+    else {
+      const mg::Shared& zT = zTof();
+      transpose(z, zT, n, C);
+      tri(zT, pre + ".triangleMultiplicationIncoming");
+      transpose(zT, z, n, C);
+    }
   }
   stage("tri.in");
-  att(z, pre + ".pairAttention1", false); stage("grid.row");
-  // (the transposes and the transition inside: rowAttention's `from`)
-  if (fusedAtt(pre + ".pairAttention2") && shortPair((size_t)n * n, C)) {
-    columnAttentionRing(z, mask, n, C, heads, D, pre + ".pairAttention2", !swap, pre + ".pairTransition", transitionFactor);
-    stage("grid.col+transition");
-    return;
+  if (!isDeadGridAttention(pre + ".pairAttention1"))
+    att(z, pre + ".pairAttention1", false);
+  stage("grid.row");
+  if (!isDeadGridAttention(pre + ".pairAttention2")) {
+    // (the transposes and the transition inside: rowAttention's `from`)
+    const bool deadTr = isDeadTransition(pre + ".pairTransition");
+    if (!deadTr && fusedAtt(pre + ".pairAttention2") && shortPair((size_t)n * n, C)) {
+      columnAttentionRing(z, mask, n, C, heads, D, pre + ".pairAttention2", !swap, pre + ".pairTransition", transitionFactor);
+      stage("grid.col+transition");
+      return;
+    }
+    const mg::Shared& zT = zTof();
+    if (!deadTr && fusedAtt(pre + ".pairAttention2")) {
+      rowAttention(zT, mask, n, C, heads, D, pre + ".pairAttention2", !swap, &z, pre + ".pairTransition", transitionFactor);
+      stage("grid.col+transition");
+      return;
+    }
+    transpose(z, zT, n, C);
+    att(zT, pre + ".pairAttention2", !swap); stage("grid.col");
+    transpose(zT, z, n, C);
+  } else {
+    stage("grid.col");
   }
-  const mg::Shared& zT = zTof();
-  if (fusedAtt(pre + ".pairAttention2")) {
-    rowAttention(zT, mask, n, C, heads, D, pre + ".pairAttention2", !swap, &z, pre + ".pairTransition", transitionFactor);
-    stage("grid.col+transition");
-    return;
-  }
-  transpose(z, zT, n, C);
-  att(zT, pre + ".pairAttention2", !swap); stage("grid.col");
-  transpose(zT, z, n, C);
   const int rowsHere = storedRows(n, mg::RANK);
   if (rowsHere) transition<T>((float*)z.local, (size_t)rowsHere * n, C, transitionFactor, pre + ".pairTransition");
   stage("transition");
