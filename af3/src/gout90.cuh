@@ -3139,7 +3139,7 @@ inline bool gtE48Auto(int n, int sms) {
   const int et = n * (n / 64) + 3 * ((n + 3) / 4);
   const int w2f = ((ft + 1) / 2 + sms - 1) / sms, w2e = ((et + 1) / 2 + sms - 1) / sms;
   const int w3f = ((ft + 2) / 3 + sms - 1) / sms, w3e = ((et + 2) / 3 + sms - 1) / sms;
-  return w3e < w3f && w2e < w2f;
+  return w3e < w3f && w2e < w2f && gt3Use(ft, sms) == gt3Use(et, sms, true, false);
 }
 inline bool willGath8Trans(int n, const half* Wout) {
   static const bool enabled = !getenv("AF3_FUSE_GOUT_TRANS") || atoi(getenv("AF3_FUSE_GOUT_TRANS")) != 0;
