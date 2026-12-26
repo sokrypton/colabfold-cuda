@@ -381,15 +381,16 @@ inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8, bool who
 // The producer (goutgGin90K's Blk32K transposed tiles) writes its bias transposed only when this holds.
 // (claude #620, q600 / q601, ChatGPT 16:18: off-grid 16-bit Blk32K lengths whose last key tile is 33..48 wide run the RH=false
 // streamRows16_4x4K<48, false, ..> body, which ptxas serializes (C7512: one wait a product). The RH=true body keeps its groups:
-// GH200 16a2 R2 trunk 1,384 2152 -> 2108 ms, 1,392 2257 -> 2208 (-2.1%), byte-identical; last 16 / 32 (1,360 / 1,376) and on-grid
-// 1,400 (last 56) are faster with RH=false and keep it. Level 2 only (measured there); AF3_BLK32K_RH=0/1 still forces either way.
-// One predicate for both sides: the RH=true consumer has no transposed-bias form, so the producer then writes the stock layout)
+// GH200 16a2 R2 trunk 1,384 2152 -> 2108 ms, 1,392 2257 -> 2208 (-2.1%), byte-identical; H100 SXM 16a1 R10 trunk 1,384 / 1,392 -2.7%,
+// byte-identical; last 16 / 32 (1,360 / 1,376) and on-grid 1,400 (last 56) are faster with RH=false and keep it. Level >=1 (plain
+// keeps RH=false); AF3_BLK32K_RH=0/1 still forces either way.
+// One predicate for both sides: the RH=true consumer has no transposed-bias form at level 1 (EF24), so the producer writes stock layout)
 // (ChatGPT 16:34: only where the 4x4 form runs - qt % 4 != 1; the 4x3 LAST48 bodies at qt 21 / 25 / 29 are grouped - and only in the
 // EF24 softmax the measurement ran: mode 3 with approximate exps)
 inline bool blk32kRhAuto(int n) {
   if (fl4x3B32On(n)) return true;
   const int last = (n - 1) % BK + 1, qt1 = (n + BQ - 1) / BQ;
-  if (last <= 32 || last > 48 || (qt1 % 4) == 1 || !lfmath::allowApprox2() || !approxExpAllowed()) return false;
+  if (last <= 32 || last > 48 || (qt1 % 4) == 1 || !lfmath::allowApprox() || !approxExpAllowed()) return false;
   return pvHaccPlan(n, 4, 32, false, false).mode == 3;
 }
 // (claude #718, q704t / q705t / q707t) Off-grid 16-bit lengths with a short last key tile take the 4x3 form: 1..32 wide at 16 query
