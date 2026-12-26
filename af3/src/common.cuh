@@ -2078,7 +2078,15 @@ inline void scribbleSlots(const char* family, const std::string& name) {
   SCRIBBLE_LAST = family;
 }
 #endif
+// (work on another stream names its scratch apart: SCRATCH_NS is appended, so a buffer of the same name on the main
+// stream is another buffer - and a private one, never a shared slot: a slot's families take turns on ONE stream, and
+// a buffer live on a second stream at the same time could be any of them. ESMFold2's samples walked together,
+// ef2/src/sampler.cuh's sampleMany; SCRATCH_TALLY, where set, is told every buffer asked for and its bytes)
+inline LF_TLS const char* SCRATCH_NS = nullptr;
+inline LF_TLS std::map<std::string, size_t>* SCRATCH_TALLY = nullptr;
 template <class T> T* scratch(const std::string& name, size_t n, bool fatal = true) {
+  if (SCRATCH_NS) return scratchNamed<T>(name + SCRATCH_NS, n, fatal);
+  if (SCRATCH_TALLY) { size_t& most = (*SCRATCH_TALLY)[name]; most = std::max(most, std::max<size_t>(n, 1) * sizeof(T)); }
   const char* family = sharedFamily(name, n * sizeof(T));
   if (!family) return scratchNamed<T>(name, n, fatal);
 #if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1

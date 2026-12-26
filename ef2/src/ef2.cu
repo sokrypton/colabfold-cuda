@@ -578,9 +578,11 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
       });
     };
   }
-  std::vector<float> coords = sample(dn, sampler, seed, &stepsRun);
-  std::vector<std::vector<float>> moreCoords;   // (samples 1 ..: the same denoiser, the sampler's seed + (k << 32))
-  for (int k = 1; k < NSAMP; ++k) moreCoords.push_back(sample(dn, sampler, seed + ((uint64_t)k << 32)));
+  std::vector<uint64_t> sampleSeeds;            // (samples 1 ..: the same denoiser, the sampler's seed + (k << 32))
+  for (int k = 0; k < NSAMP; ++k) sampleSeeds.push_back(seed + ((uint64_t)k << 32));
+  std::vector<std::vector<float>> moreCoords = sampleMany(dn, sampler, sampleSeeds, &stepsRun);   // (walked together)
+  std::vector<float> coords = std::move(moreCoords[0]);
+  moreCoords.erase(moreCoords.begin());
   FRAME_HOOK = nullptr;
   if (!FRAMES_DIR.empty()) TAP().drain();
   mem("sampler");
