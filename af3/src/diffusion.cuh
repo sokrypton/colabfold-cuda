@@ -2675,16 +2675,19 @@ gatedAddAdaLnSamples80K(float* __restrict__ act, const half* y, const half* gate
 inline LF_TLS int8_t *ADALN_I8_OUT = nullptr, *ADALN_I8_OUT2 = nullptr;
 inline LF_TLS float  *ADALN_I8_SC  = nullptr, *ADALN_I8_SC2  = nullptr;
 inline LF_TLS bool    ADALN_I8_DONE = false;
+inline LF_TLS bool    ADALN_I8_DUAL_OUT = false;
 
-// Ampere INT8 twin of gatedAddAdaLnSamples80K: preserves exact FP32 act residual (evict_last) and LN reduction,
-// then fuses per-row dynamic int8 quantization (127 / row_absmax) directly into the store (half the write bytes,
-// zero extra quantization launch for QKVg b=1..23 and SwiGLU Up).
-template <bool RAW, bool Dual>
+// Ampere INT8 twin of gatedAddAdaLnSamples80K: preserves exact FP32 act residual (evict_last) and two-pass
+// centered-variance LN reduction with exact C=768 division, then fuses per-row dynamic int8 quantization
+// (127 / row_absmax) directly into the store (half the write bytes, zero extra quantization launch for QKVg
+// b=1..23 and SwiGLU Up). When DUAL_OUT=true (Boltz-2 Hybrid QKVg), writes both half out16 (for exact FP16
+// Q,K) and int8 out8/outSc (for INT8 V,G) in one pass.
+template <bool RAW, bool Dual, bool DUAL_OUT = false>
 __global__ void __launch_bounds__(96)
 gatedAddAdaLnSamples80I8K(float* __restrict__ act, const half* y, const half* gate, int ldg,
                           const half* scale, const half* shift, int lds, int8_t* out8, float* outSc, int period,
                           const half* scale2, const half* shift2, int8_t* out8_2, float* outSc_2,
-                          const half* y2, const half* gate2) {
+                          const half* y2, const half* gate2, half* out16 = nullptr) {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
   { const unsigned long long oN = LF_DT_OFF[0], oR = LF_DT_OFF[1];
     scale += oN; shift += oN; gate += oR;
@@ -2723,18 +2726,41 @@ gatedAddAdaLnSamples80I8K(float* __restrict__ act, const half* y, const half* ga
     asm volatile("st.global.L2::cache_hint.v4.f32 [%0], {%1,%2,%3,%4}, %5;"
                  :: "l"(act + base + h * 128), "f"(v[h].x), "f"(v[h].y), "f"(v[h].z), "f"(v[h].w), "l"(keep) : "memory");
   }
-  auto adjacent = [](float x) { return x + __shfl_xor_sync(~0u, x, 1); };
-  auto sum = [](float4 x) { return x.x + x.y + x.z + x.w; };
-  auto sq = [](float4 x) { return x.x * x.x + x.y * x.y + x.z * x.z + x.w * x.w; };
-  float s = adjacent(sum(v[0])) + adjacent(sum(v[1]));
-  float ss = adjacent(sq(v[0])) + adjacent(sq(v[1]));
-  for (int o = 16; o > 1; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
-  __shared__ float2 red[3];
+  auto sum4 = [](float4 x) { return (x.x + x.y) + (x.z + x.w); };
+  float s = sum4(v[0]) + sum4(v[1]);
+#pragma unroll
+  for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+  __shared__ float redMean[3], redVar[3];
   __shared__ float redMx[B][3];
-  if (!lane) red[warp] = make_float2(s, ss);
+  if (!lane) redMean[warp] = s;
   __syncthreads();
-  float mean = (red[0].x + red[1].x + red[2].x) * (1.f / 768.f);
-  float inv = rsqrtf(fmaxf((red[0].y + red[1].y + red[2].y) * (1.f / 768.f) - mean * mean, 0.f) + ADA_EPS);
+  const float mean = __fdiv_rn(redMean[0] + redMean[1] + redMean[2], 768.f);
+  auto sqD4 = [mean](float4 x) {
+    const float d0 = x.x - mean, d1 = x.y - mean, d2 = x.z - mean, d3 = x.w - mean;
+    return (d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3);
+  };
+  float ss = sqD4(v[0]) + sqD4(v[1]);
+#pragma unroll
+  for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+  if (!lane) redVar[warp] = ss;
+  __syncthreads();
+  const float varSum = redVar[0] + redVar[1] + redVar[2];
+  float inv;
+  if (isfinite(varSum)) {
+    inv = rsqrtf(__fdiv_rn(varSum, 768.f) + ADA_EPS);
+  } else {
+    constexpr float S = 0x1p-72f;
+    auto sqS4 = [mean](float4 x) {
+      const float d0 = (x.x - mean) * S, d1 = (x.y - mean) * S, d2 = (x.z - mean) * S, d3 = (x.w - mean) * S;
+      return (d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3);
+    };
+    float ss2 = sqS4(v[0]) + sqS4(v[1]);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) ss2 += __shfl_xor_sync(0xffffffffu, ss2, o);
+    if (!lane) redVar[warp] = ss2;
+    __syncthreads();
+    inv = rsqrtf(__fdiv_rn(redVar[0] + redVar[1] + redVar[2], 768.f)) * S;
+  }
   float o[B][2][4];
 #pragma unroll
   for (int b = 0; b < B; ++b) {
@@ -2750,29 +2776,173 @@ gatedAddAdaLnSamples80I8K(float* __restrict__ act, const half* y, const half* ga
         o[b][h][j] = val;
         mx = fmaxf(mx, fabsf(val));
       }
+      if constexpr (DUAL_OUT) {
+        if (b == 0 && out16) {
+          uint2 packed16;
+          packed16.x = diffi8::packH2(o[b][h][0], o[b][h][1]);
+          packed16.y = diffi8::packH2(o[b][h][2], o[b][h][3]);
+          *reinterpret_cast<uint2*>(out16 + base + h * 128) = packed16;
+        }
+      }
     }
 #pragma unroll
-    for (int off = 16; off; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, off));
+    for (int off = 16; off; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
     if (!lane) redMx[b][warp] = mx;
   }
   __syncthreads();
 #pragma unroll
   for (int b = 0; b < B; ++b) {
-    float rmx = fmaxf(redMx[b][0], fmaxf(redMx[b][1], redMx[b][2]));
-    const bool ok = (rmx > 0.f && isfinite(rmx));
+    const float rmx = fmaxf(redMx[b][0], fmaxf(redMx[b][1], redMx[b][2]));
+    const bool ok = (rmx > 1e-30f && isfinite(rmx));
     const float qSc = ok ? (127.f / rmx) : 0.f;
     if (threadIdx.x == 0) (b ? outSc_2 : outSc)[row] = ok ? (rmx * (1.f / 127.f)) : 0.f;
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
       *reinterpret_cast<uint32_t*>((b ? out8_2 : out8) + base + h * 128) =
-          diffi8::q4f(o[b][h][0], o[b][h][1], o[b][h][2], o[b][h][3], qSc);
+          ok ? diffi8::q4f(o[b][h][0], o[b][h][1], o[b][h][2], o[b][h][3], qSc) : 0u;
     }
   }
 #else
   (void)act; (void)y; (void)gate; (void)ldg; (void)scale; (void)shift; (void)lds; (void)out8; (void)outSc; (void)period;
-  (void)scale2; (void)shift2; (void)out8_2; (void)outSc_2; (void)y2; (void)gate2; __trap();
+  (void)scale2; (void)shift2; (void)out8_2; (void)outSc_2; (void)y2; (void)gate2; (void)out16; __trap();
 #endif
 }
+
+#if LF_DIFF_I8_SM80 && LF_DIFF_I8_V2
+// Universal Ampere fused AdaLN + per-row INT8 quantizer for C=768 covering S=1, b=0 (y==nullptr), and period<195.
+// Uses two-pass centered variance + exact C=768 division + ADA_EPS + cold 0x1p-72f retry for extreme finite rows.
+// Eliminates quantRowI8K<768> launches and cuts AdaLN output write traffic in half across all sample counts & lengths.
+template <bool RAW, bool Dual, bool DUAL_OUT = false>
+__global__ void __launch_bounds__(96, 8)
+gatedAddAdaLnVec80I8K(float* __restrict__ act, const half* y, const half* gate, int ldg,
+                      const half* scale, const half* shift, int lds, int8_t* out8, float* outSc, int period,
+                      const half* scale2, const half* shift2, int8_t* out8_2, float* outSc_2,
+                      const half* y2, const half* gate2, half* out16 = nullptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
+  { const unsigned long long oN = LF_DT_OFF[0], oR = LF_DT_OFF[1];
+    if (oN | oR) {
+      scale += oN; shift += oN; if (gate) gate += oR;
+      if constexpr (Dual) { scale2 += oN; shift2 += oN; if (gate2) gate2 += oR; }
+    } }
+  __shared__ float redMean[3], redVar[3];
+  __shared__ float rmx3[Dual ? 2 : 1][3];
+  const unsigned r = blockIdx.x, pr = r < (unsigned)period ? r : r % (unsigned)period;
+  const int c = threadIdx.x * 8, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  float4 x0 = *reinterpret_cast<const float4*>(act + (size_t)r * 768 + c);
+  float4 x1 = *reinterpret_cast<const float4*>(act + (size_t)r * 768 + c + 4);
+  const uint4 sc8 = __ldg(reinterpret_cast<const uint4*>(scale + (size_t)pr * lds + c));
+  const uint4 sh8 = __ldg(reinterpret_cast<const uint4*>(shift + (size_t)pr * lds + c));
+  if (y) {
+    const uint4 yy8 = __ldg(reinterpret_cast<const uint4*>(y + (size_t)r * 768 + c));
+    const uint4 g8  = __ldg(reinterpret_cast<const uint4*>(gate + (size_t)pr * ldg + c));
+    const half2* yh = reinterpret_cast<const half2*>(&yy8); const half2* gh = reinterpret_cast<const half2*>(&g8);
+    float2 y0 = __half22float2(yh[0]), y1 = __half22float2(yh[1]), y2_ = __half22float2(yh[2]), y3 = __half22float2(yh[3]);
+    float2 g0 = __half22float2(gh[0]), g1 = __half22float2(gh[1]), g2_ = __half22float2(gh[2]), g3 = __half22float2(gh[3]);
+    x0 = make_float4(x0.x + y0.x * sigm(g0.x), x0.y + y0.y * sigm(g0.y), x0.z + y1.x * sigm(g1.x), x0.w + y1.y * sigm(g1.y));
+    x1 = make_float4(x1.x + y2_.x * sigm(g2_.x), x1.y + y2_.y * sigm(g2_.y), x1.z + y3.x * sigm(g3.x), x1.w + y3.y * sigm(g3.y));
+    if constexpr (Dual) {
+      if (y2) {
+        const uint4 yy8b = __ldg(reinterpret_cast<const uint4*>(y2 + (size_t)r * 768 + c));
+        const uint4 g8b  = __ldg(reinterpret_cast<const uint4*>(gate2 + (size_t)pr * ldg + c));
+        const half2* yhb = reinterpret_cast<const half2*>(&yy8b); const half2* ghb = reinterpret_cast<const half2*>(&g8b);
+        float2 yb0 = __half22float2(yhb[0]), yb1 = __half22float2(yhb[1]), yb2 = __half22float2(yhb[2]), yb3 = __half22float2(yhb[3]);
+        float2 gb0 = __half22float2(ghb[0]), gb1 = __half22float2(ghb[1]), gb2 = __half22float2(ghb[2]), gb3 = __half22float2(ghb[3]);
+        x0.x += yb0.x * sigm(gb0.x); x0.y += yb0.y * sigm(gb0.y); x0.z += yb1.x * sigm(gb1.x); x0.w += yb1.y * sigm(gb1.y);
+        x1.x += yb2.x * sigm(gb2.x); x1.y += yb2.y * sigm(gb2.y); x1.z += yb3.x * sigm(gb3.x); x1.w += yb3.y * sigm(gb3.y);
+      }
+    }
+    *reinterpret_cast<float4*>(act + (size_t)r * 768 + c) = x0;
+    *reinterpret_cast<float4*>(act + (size_t)r * 768 + c + 4) = x1;
+  }
+  float s = ((x0.x + x0.y) + (x0.z + x0.w)) + ((x1.x + x1.y) + (x1.z + x1.w));
+#pragma unroll
+  for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+  if (!lane) redMean[warp] = s;
+  const half2* sc2 = reinterpret_cast<const half2*>(&sc8); const half2* sh2 = reinterpret_cast<const half2*>(&sh8);
+  float2 sc0 = __half22float2(sc2[0]), sc1 = __half22float2(sc2[1]), sc2_ = __half22float2(sc2[2]), sc3 = __half22float2(sc2[3]);
+  float2 sh0 = __half22float2(sh2[0]), sh1 = __half22float2(sh2[1]), sh2_ = __half22float2(sh2[2]), sh3 = __half22float2(sh2[3]);
+  auto adaH = [](float v) { return RAW ? v : sigmH(v); };
+  sc0 = make_float2(adaH(sc0.x), adaH(sc0.y)); sc1 = make_float2(adaH(sc1.x), adaH(sc1.y));
+  sc2_ = make_float2(adaH(sc2_.x), adaH(sc2_.y)); sc3 = make_float2(adaH(sc3.x), adaH(sc3.y));
+  __syncthreads();
+  const float mean = __fdiv_rn(redMean[0] + redMean[1] + redMean[2], 768.f);
+  const float d0 = x0.x - mean, d1 = x0.y - mean, d2 = x0.z - mean, d3 = x0.w - mean;
+  const float d4 = x1.x - mean, d5 = x1.y - mean, d6 = x1.z - mean, d7 = x1.w - mean;
+  float ss = ((d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3)) + ((d4 * d4 + d5 * d5) + (d6 * d6 + d7 * d7));
+#pragma unroll
+  for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+  if (!lane) redVar[warp] = ss;
+  __syncthreads();
+  const float varSum = redVar[0] + redVar[1] + redVar[2];
+  float inv;
+  if (isfinite(varSum)) {
+    inv = rsqrtf(__fdiv_rn(varSum, 768.f) + ADA_EPS);
+  } else {
+    constexpr float S = 0x1p-72f;
+    const float e0 = d0 * S, e1 = d1 * S, e2 = d2 * S, e3 = d3 * S;
+    const float e4 = d4 * S, e5 = d5 * S, e6 = d6 * S, e7 = d7 * S;
+    float ss2 = ((e0 * e0 + e1 * e1) + (e2 * e2 + e3 * e3)) + ((e4 * e4 + e5 * e5) + (e6 * e6 + e7 * e7));
+#pragma unroll
+    for (int o = 16; o; o >>= 1) ss2 += __shfl_xor_sync(0xffffffffu, ss2, o);
+    if (!lane) redVar[warp] = ss2;
+    __syncthreads();
+    inv = rsqrtf(__fdiv_rn(redVar[0] + redVar[1] + redVar[2], 768.f)) * S;
+  }
+  const float n0 = d0 * inv, n1 = d1 * inv, n2 = d2 * inv, n3 = d3 * inv;
+  const float n4 = d4 * inv, n5 = d5 * inv, n6 = d6 * inv, n7 = d7 * inv;
+  const float v0 = sc0.x * n0 + sh0.x, v1 = sc0.y * n1 + sh0.y, v2 = sc1.x * n2 + sh1.x, v3 = sc1.y * n3 + sh1.y;
+  const float v4 = sc2_.x * n4 + sh2_.x, v5 = sc2_.y * n5 + sh2_.y, v6 = sc3.x * n6 + sh3.x, v7 = sc3.y * n7 + sh3.y;
+  if constexpr (DUAL_OUT) {
+    if (out16) {
+      uint4 o8; half2* o2 = reinterpret_cast<half2*>(&o8);
+      o2[0] = __floats2half2_rn(v0, v1); o2[1] = __floats2half2_rn(v2, v3);
+      o2[2] = __floats2half2_rn(v4, v5); o2[3] = __floats2half2_rn(v6, v7);
+      *reinterpret_cast<uint4*>(out16 + (size_t)r * 768 + c) = o8;
+    }
+  }
+  float mx0 = fmaxf(fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3))),
+                    fmaxf(fmaxf(fabsf(v4), fabsf(v5)), fmaxf(fabsf(v6), fabsf(v7))));
+#pragma unroll
+  for (int o = 16; o; o >>= 1) mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, o));
+  if (!lane) rmx3[0][warp] = mx0;
+  float u0 = 0.f, u1 = 0.f, u2 = 0.f, u3 = 0.f, u4 = 0.f, u5 = 0.f, u6 = 0.f, u7 = 0.f;
+  if constexpr (Dual) {
+    const uint4 sc8b = __ldg(reinterpret_cast<const uint4*>(scale2 + (size_t)pr * lds + c));
+    const uint4 sh8b = __ldg(reinterpret_cast<const uint4*>(shift2 + (size_t)pr * lds + c));
+    const half2* sc2b = reinterpret_cast<const half2*>(&sc8b); const half2* sh2b = reinterpret_cast<const half2*>(&sh8b);
+    float2 sb0 = __half22float2(sc2b[0]), sb1 = __half22float2(sc2b[1]), sb2 = __half22float2(sc2b[2]), sb3 = __half22float2(sc2b[3]);
+    float2 hb0 = __half22float2(sh2b[0]), hb1 = __half22float2(sh2b[1]), hb2 = __half22float2(sh2b[2]), hb3 = __half22float2(sh2b[3]);
+    u0 = adaH(sb0.x) * n0 + hb0.x; u1 = adaH(sb0.y) * n1 + hb0.y; u2 = adaH(sb1.x) * n2 + hb1.x; u3 = adaH(sb1.y) * n3 + hb1.y;
+    u4 = adaH(sb2.x) * n4 + hb2.x; u5 = adaH(sb2.y) * n5 + hb2.y; u6 = adaH(sb3.x) * n6 + hb3.x; u7 = adaH(sb3.y) * n7 + hb3.y;
+    float mx1 = fmaxf(fmaxf(fmaxf(fabsf(u0), fabsf(u1)), fmaxf(fabsf(u2), fabsf(u3))),
+                      fmaxf(fmaxf(fabsf(u4), fabsf(u5)), fmaxf(fabsf(u6), fabsf(u7))));
+#pragma unroll
+    for (int o = 16; o; o >>= 1) mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, o));
+    if (!lane) rmx3[1][warp] = mx1;
+  }
+  __syncthreads();
+  {
+    const float rmx = fmaxf(rmx3[0][0], fmaxf(rmx3[0][1], rmx3[0][2]));
+    const bool ok = (rmx > 1e-30f && isfinite(rmx));
+    const float qSc = ok ? (127.f / rmx) : 0.f;
+    if (threadIdx.x == 0) outSc[r] = ok ? (rmx * (1.f / 127.f)) : 0.f;
+    *reinterpret_cast<uint2*>(out8 + (size_t)r * 768 + c) =
+        ok ? make_uint2(diffi8::q4f(v0, v1, v2, v3, qSc), diffi8::q4f(v4, v5, v6, v7, qSc)) : make_uint2(0u, 0u);
+  }
+  if constexpr (Dual) {
+    const float rmx = fmaxf(rmx3[1][0], fmaxf(rmx3[1][1], rmx3[1][2]));
+    const bool ok = (rmx > 1e-30f && isfinite(rmx));
+    const float qSc = ok ? (127.f / rmx) : 0.f;
+    if (threadIdx.x == 0) outSc_2[r] = ok ? (rmx * (1.f / 127.f)) : 0.f;
+    *reinterpret_cast<uint2*>(out8_2 + (size_t)r * 768 + c) =
+        ok ? make_uint2(diffi8::q4f(u0, u1, u2, u3, qSc), diffi8::q4f(u4, u5, u6, u7, qSc)) : make_uint2(0u, 0u);
+  }
+#else
+  (void)act; (void)y; (void)gate; (void)ldg; (void)scale; (void)shift; (void)lds; (void)out8; (void)outSc; (void)period;
+  (void)scale2; (void)shift2; (void)out8_2; (void)outSc_2; (void)y2; (void)gate2; (void)out16; __trap();
+#endif
+}
+#endif
 
 // (the five samples of a token in one block, written for Hopper with nothing of Hopper's in it: Blackwell too - a B200's diffusion -10 ms of 420 at 400 tokens -
 // and Ada where the residual is bf16, which the Ampere form above does not read; with an f32 one that form is 7 to 19 ms a fold ahead there.
@@ -2835,13 +3005,16 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
           if constexpr (!A16)
             if (y && !noRes && (out2 != nullptr) == (y2 != nullptr) && period >= 195 && period <= 65535 && rows == 5 * period && ccMajor() == 8 && !(ADALN_E8 > 0.f)) {
 #if LF_DIFF_I8_SM80
-              if (ADALN_I8_OUT && ADALN_I8_SC && (!out2 || (ADALN_I8_OUT2 && ADALN_I8_SC2))) {
+              if (ccOf() < 89 && ADALN_I8_OUT && ADALN_I8_SC && (!out2 || (ADALN_I8_OUT2 && ADALN_I8_SC2 && !ADALN_I8_DUAL_OUT))) {
                 if (out2)
-                  gatedAddAdaLnSamples80I8K<R, true><<<dim3(5, period), th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds,
-                      ADALN_I8_OUT, ADALN_I8_SC, period, scale2, shift2, ADALN_I8_OUT2, ADALN_I8_SC2, y2, gate2);
+                  gatedAddAdaLnSamples80I8K<R, true, false><<<dim3(5, period), th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds,
+                      ADALN_I8_OUT, ADALN_I8_SC, period, scale2, shift2, ADALN_I8_OUT2, ADALN_I8_SC2, y2, gate2, nullptr);
+                else if (LF_DIFF_I8_V2 && ADALN_I8_DUAL_OUT)
+                  gatedAddAdaLnSamples80I8K<R, false, true><<<dim3(5, period), th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds,
+                      ADALN_I8_OUT, ADALN_I8_SC, period, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, out);
                 else
-                  gatedAddAdaLnSamples80I8K<R, false><<<dim3(5, period), th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds,
-                      ADALN_I8_OUT, ADALN_I8_SC, period, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+                  gatedAddAdaLnSamples80I8K<R, false, false><<<dim3(5, period), th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds,
+                      ADALN_I8_OUT, ADALN_I8_SC, period, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
                 ADALN_I8_DONE = true;
                 return;
               }
@@ -2851,6 +3024,33 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
                                                          scale2, shift2, out2, y2, gate2);
               return;
             }
+#if LF_DIFF_I8_SM80 && LF_DIFF_I8_V2
+          if constexpr (!A16)
+            if (ADALN_I8_OUT && ADALN_I8_SC && !noRes && ccOf() >= 80 && ccOf() < 89 && !(ADALN_E8 > 0.f) &&
+                (!y || gate != nullptr) && (!y2 || (y != nullptr && gate2 != nullptr)) && ((ldg | lds) & 7) == 0 &&
+                (!out2 || (ADALN_I8_OUT2 && ADALN_I8_SC2 && !ADALN_I8_DUAL_OUT))) {
+              const uintptr_t alignBits =
+                  reinterpret_cast<uintptr_t>(act) | reinterpret_cast<uintptr_t>(scale) | reinterpret_cast<uintptr_t>(shift) |
+                  reinterpret_cast<uintptr_t>(y) | reinterpret_cast<uintptr_t>(gate) |
+                  (out2 ? (reinterpret_cast<uintptr_t>(scale2) | reinterpret_cast<uintptr_t>(shift2) |
+                           reinterpret_cast<uintptr_t>(y2) | reinterpret_cast<uintptr_t>(gate2)) : 0u) |
+                  (ADALN_I8_DUAL_OUT ? reinterpret_cast<uintptr_t>(out) : 0u);
+              const uintptr_t out8Bits = reinterpret_cast<uintptr_t>(ADALN_I8_OUT) | (out2 ? reinterpret_cast<uintptr_t>(ADALN_I8_OUT2) : 0u);
+              if ((alignBits & 15u) == 0u && (out8Bits & 7u) == 0u) {
+                if (out2)
+                  gatedAddAdaLnVec80I8K<R, true, false><<<(unsigned)rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds,
+                      ADALN_I8_OUT, ADALN_I8_SC, period, scale2, shift2, ADALN_I8_OUT2, ADALN_I8_SC2, y2, gate2, nullptr);
+                else if (ADALN_I8_DUAL_OUT)
+                  gatedAddAdaLnVec80I8K<R, false, true><<<(unsigned)rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds,
+                      ADALN_I8_OUT, ADALN_I8_SC, period, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, out);
+                else
+                  gatedAddAdaLnVec80I8K<R, false, false><<<(unsigned)rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds,
+                      ADALN_I8_OUT, ADALN_I8_SC, period, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+                ADALN_I8_DONE = true;
+                return;
+              }
+            }
+#endif
 #if LF_ADA_MX12_ON
           // (5 samples, or a chain's 3 or 2: any other count keeps the f16 rows)
           if constexpr (!R && !A16)
@@ -4433,18 +4633,28 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if (qkv8 || qkvHyb) { x8 = scratch<uint8_t>("dt.x8", prows * C); zeroOnce(x8, prows * C); }
       if (qkvHyb) { xSc = scratch<float>("dt.x8sc", prows + 16); zeroOnce(xSc, (prows + 16) * sizeof(float)); }
     }
-    bool dualDone = false, qkvI8Ready = false, nrTnI8Ready = false;
-    const diffi8::PackedW *wQkvI8 = nullptr, *wNrUpI8 = nullptr;
+    bool dualDone = false, qkvI8Ready = false, nrTnI8Ready = false, nrUpI8Fused3 = false;
+    const diffi8::PackedW *wQkvI8 = nullptr, *wQkvVgI8 = nullptr, *wNrUpI8 = nullptr;
     if constexpr (std::is_same_v<T, half>) {
       if (useDiffI8 && !blk16 && !qkv8 && !qkvHyb && !qkvOnly && !anyUp && grows) {
         std::string wqI8 = qkvgWeight(B, C, Wd, false);
         wQkvI8 = diffi8::prepareLinear(Wh(wqI8), krows, C, 4 * Wd, at(x, C), i8Q, at(qkvg, 4 * Wd));
       }
+      if (LF_DIFF_I8_V2 && useDiffI8 && !blk16 && !qkv8 && !qkvHyb && !qkvOnly && anyUp && !noResidual &&
+          grows && krows >= 512 && (Wd & 63) == 0) {
+        std::string wqI8 = qkvgWeight(B, C, Wd, false);
+        wQkvVgI8 = diffi8::prepareLinearSlice(Wh(wqI8), krows, C, 4 * Wd, 2 * Wd, 2 * Wd, at(x, C), i8Q, at(qkvg, 4 * Wd) + 2 * Wd);
+      }
       if (useDiffI8 && noResidual && !blk16 && !nr8 && grows) {
         bool upNr = false;
         std::string w1Nr = upGatedTransition1(B, C, I, upNr);
-        wNrUpI8 = upNr ? diffi8::prepareLinear(Wh(w1Nr), krows, C, 3 * I, at(tn, C), i8T, at(wide, (size_t)3 * I))
-                       : diffi8::prepareUpSwiglu(Wh(w1Nr), krows, C, I, at(tn, C), i8T, at(gated, I));
+        if (upNr) {
+          wNrUpI8 = diffi8::prepareUpSwiglu3(Wh(w1Nr), krows, C, I, at(tn, C), i8T, at(gated, I));
+          if (wNrUpI8) nrUpI8Fused3 = true;
+          else wNrUpI8 = diffi8::prepareLinear(Wh(w1Nr), krows, C, 3 * I, at(tn, C), i8T, at(wide, (size_t)3 * I));
+        } else {
+          wNrUpI8 = diffi8::prepareUpSwiglu(Wh(w1Nr), krows, C, I, at(tn, C), i8T, at(gated, I));
+        }
       }
     }
     if (krows) {
@@ -4455,7 +4665,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         if (wQkvI8 && wNrUpI8 && !qkv8 && !nr8 && !qkvHyb) {
           ADALN_I8_OUT = i8Q; ADALN_I8_SC = i8QSc;
           ADALN_I8_OUT2 = i8T; ADALN_I8_SC2 = i8TSc;
-          ADALN_I8_DONE = false;
+          ADALN_I8_DUAL_OUT = false; ADALN_I8_DONE = false;
         }
         gatedAddAdaLn<T>(at(act, C), b > 0 ? at(att, C) : nullptr, zPrevAtt ? at(zPrevAtt, ldr) : nullptr, ldr,
                          at(g, ldn), at(g + C, ldn), ldn, qkv8 ? reinterpret_cast<T*>(x8) : (qkvAllE8 ? nullptr : at(x, C)), krows, C, n, false,
@@ -4464,14 +4674,16 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         dualDone = ADALN_DUAL_DONE;
         qkvI8Ready = nrTnI8Ready = ADALN_I8_DONE;
         ADALN_E8 = 0.f; ADALN_E8B = 0.f; ADALN_DUAL8 = nullptr; ADALN_DUALSC = nullptr; ADALN_DUAL_DONE = false;
-        ADALN_I8_OUT = ADALN_I8_OUT2 = nullptr; ADALN_I8_SC = ADALN_I8_SC2 = nullptr; ADALN_I8_DONE = false;
+        ADALN_I8_OUT = ADALN_I8_OUT2 = nullptr; ADALN_I8_SC = ADALN_I8_SC2 = nullptr; ADALN_I8_DUAL_OUT = false; ADALN_I8_DONE = false;
         if (qkv8) e8Sat("denoiser: QKV AdaLN (qkv8Sc)", x8, (size_t)krows * C);
         if (nr8) e8Sat("denoiser: transition AdaLN (adaln8Scale, input-fed)", nrTn8, (size_t)krows * C);
       } else {
         if (qkv8) ADALN_E8 = qkv8Sc;
         if (qkvHyb) { ADALN_DUAL8 = x8; ADALN_DUALSC = xSc; ADALN_DUAL_DONE = false; }
-        if (wQkvI8 && !qkv8 && !qkvHyb && !useAct16) {
-          ADALN_I8_OUT = i8Q; ADALN_I8_SC = i8QSc; ADALN_I8_DONE = false;
+        if ((wQkvI8 || wQkvVgI8) && !qkv8 && !qkvHyb && !useAct16) {
+          ADALN_I8_OUT = i8Q; ADALN_I8_SC = i8QSc;
+          ADALN_I8_DUAL_OUT = (wQkvVgI8 != nullptr);
+          ADALN_I8_DONE = false;
         }
         if (useAct16) {
           if (b == 0) ADALN_ACT_BF_INIT = actBf;
@@ -4482,7 +4694,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         dualDone = ADALN_DUAL_DONE;
         qkvI8Ready = ADALN_I8_DONE;
         ADALN_E8 = 0.f; ADALN_DUAL8 = nullptr; ADALN_DUALSC = nullptr; ADALN_DUAL_DONE = false;
-        ADALN_I8_OUT = ADALN_I8_OUT2 = nullptr; ADALN_I8_SC = ADALN_I8_SC2 = nullptr; ADALN_I8_DONE = false;
+        ADALN_I8_OUT = ADALN_I8_OUT2 = nullptr; ADALN_I8_SC = ADALN_I8_SC2 = nullptr; ADALN_I8_DUAL_OUT = false; ADALN_I8_DONE = false;
         ADALN_ACT_BF = nullptr; ADALN_ACT_BF_INIT = nullptr;
         if (qkv8) e8Sat("denoiser: QKV AdaLN (qkv8Sc)", x8, (size_t)krows * C);
       }
@@ -4708,6 +4920,13 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           if (!qDone && wQkvI8) {
             diffi8::launchLinear(wQkvI8, at(x, C), i8Q, i8QSc, qkvI8Ready, at(qkvg, 4 * Wd), krows, C, 4 * Wd, 1.f);
             qDone = true;
+          } else if (!qDone && wQkvVgI8 && !useTokV512) {
+            // Boltz-2 Hybrid QKVg: exact FP16 for Q,K [0..2*Wd) + INT8 IMMA for V,G [2*Wd..4*Wd), zero extra scratch.
+            CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, 2 * Wd, (int)grows, C, &one, Wh(wq), CUDA_R_16F, 4 * Wd,
+                            at(x, C), CUDA_R_16F, C, &zero, at(qkvg, 4 * Wd), CUDA_R_16F, 4 * Wd,
+                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            diffi8::launchLinear(wQkvVgI8, at(x, C), i8Q, i8QSc, qkvI8Ready, at(qkvg, 4 * Wd) + 2 * Wd, krows, C, 2 * Wd, 1.f, 4 * Wd);
+            qDone = true;
           }
         }
 #if LF_MXFP8_DIFF_SM12 && LF_DT_QKV12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
@@ -4921,17 +5140,23 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     }
     const diffi8::PackedW *wUpI8 = noResidual ? wNrUpI8 : nullptr, *wDownI8 = nullptr;
     bool tnI8Ready = noResidual ? nrTnI8Ready : false;
+    bool upI8Fused3 = noResidual ? nrUpI8Fused3 : false;
     if constexpr (std::is_same_v<T, half>) {
       if (useDiffI8 && !blk16 && !up8 && grows) {
         if (!noResidual) {
-          wUpI8 = up ? diffi8::prepareLinear(Wh(w1), krows, C, 3 * I, at(tn, C), i8T, at(wide, (size_t)3 * I))
-                     : diffi8::prepareUpSwiglu(Wh(w1), krows, C, I, at(tn, C), i8T, at(gated, I));
+          if (up) {
+            wUpI8 = diffi8::prepareUpSwiglu3(Wh(w1), krows, C, I, at(tn, C), i8T, at(gated, I));
+            if (wUpI8) upI8Fused3 = true;
+            else wUpI8 = diffi8::prepareLinear(Wh(w1), krows, C, 3 * I, at(tn, C), i8T, at(wide, (size_t)3 * I));
+          } else {
+            wUpI8 = diffi8::prepareUpSwiglu(Wh(w1), krows, C, I, at(tn, C), i8T, at(gated, I));
+          }
         }
         wDownI8 = diffi8::prepareLinear(Wh(B + ".ffwTransition2"), krows, I, C, at(gated, I), i8G, at(proj, C));
       }
     }
     if (krows && !noResidual && !up8) {
-      if (wUpI8 && !useAct16) { ADALN_I8_OUT = i8T; ADALN_I8_SC = i8TSc; ADALN_I8_DONE = false; }
+      if (wUpI8 && !useAct16) { ADALN_I8_OUT = i8T; ADALN_I8_SC = i8TSc; ADALN_I8_DUAL_OUT = false; ADALN_I8_DONE = false; }
       if (useAct16) ADALN_ACT_BF = actBf;
 #if LF_ADA_MX12_ON && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
       if constexpr (std::is_same_v<T, half>) {
@@ -4942,7 +5167,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
 #endif
       gatedAddAdaLn<T>(at(act, C), at(att, C), at(z, ldr), ldr, at(g + 2 * C, ldn), at(g + 3 * C, ldn), ldn, at(tn, C), krows, C, n, false);
       tnI8Ready = ADALN_I8_DONE;
-      ADALN_I8_OUT = ADALN_I8_OUT2 = nullptr; ADALN_I8_SC = ADALN_I8_SC2 = nullptr; ADALN_I8_DONE = false;
+      ADALN_I8_OUT = ADALN_I8_OUT2 = nullptr; ADALN_I8_SC = ADALN_I8_SC2 = nullptr; ADALN_I8_DUAL_OUT = false; ADALN_I8_DONE = false;
       tnMx = ADALN_MX.done; ADALN_MX = {};
       ADALN_ACT_BF = nullptr;
     }
@@ -4956,7 +5181,13 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           if (!up) {
             diffi8::launchUpSwiglu(wUpI8, at(tn, C), i8T, i8TSc, tnI8Ready, at(gated, I), krows, C, I);
             upSwF16Done = true;
+#if LF_DIFF_I8_V2
+          } else if (upI8Fused3) {
+            diffi8::launchUpSwiglu3(wUpI8, at(tn, C), i8T, i8TSc, tnI8Ready, at(gated, I), krows, C, I);
+            upSwF16Done = true;
+#endif
           } else {
+            (void)upI8Fused3;
             diffi8::launchLinear(wUpI8, at(tn, C), i8T, i8TSc, tnI8Ready, at(wide, (size_t)3 * I), krows, C, 3 * I, 1.f);
             upI8WideDone = true;
           }
