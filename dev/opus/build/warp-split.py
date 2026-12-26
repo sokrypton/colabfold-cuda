@@ -554,6 +554,14 @@ def host_only_build(src, root, previous):
         "20279",
     ]
 
+    prepare(src, root, previous)
+    start = time.monotonic()
+    work = root / "af3"
+    folder = root / ".sp"
+    folder.mkdir()
+    hr = folder / "host_relink"
+    hr.mkdir()
+
     def preprocessed_sha256(cu_dir, cu_rel):
         r = sp.run(
             [*base_nvcc, "-E", "-I" + str(cu_dir / "src"), cu_rel],
@@ -568,19 +576,11 @@ def host_only_build(src, root, previous):
         return h.hexdigest()
 
     prev_fp8_sha = preprocessed_sha256(previous / "af3", "src/fp8pair.cu")
-    cur_fp8_sha = preprocessed_sha256(src.resolve(strict=True) / "af3", "src/fp8pair.cu")
+    cur_fp8_sha = preprocessed_sha256(work, "src/fp8pair.cu")
     ensure(
         prev_fp8_sha == cur_fp8_sha,
         "af3/src/fp8pair.cu (or its included headers) changed; run a full split build instead of --host-only",
     )
-
-    prepare(src, root, previous)
-    start = time.monotonic()
-    work = root / "af3"
-    folder = root / ".sp"
-    folder.mkdir()
-    hr = folder / "host_relink"
-    hr.mkdir()
 
     # Copy split metadata and side objects from the verified previous split.
     shutil.copyfile(previous / ".sp-pin", root / ".sp-pin")
@@ -626,105 +626,110 @@ def host_only_build(src, root, previous):
     p0_flags = [*flags, "-I" + str(work / "src"), f'-DSP_LIST="{folder / "part0.inc"}"']
 
     p0_obj = folder / "p0.o"
-    dry = sp.run(
-        [*p0_flags, "--dryrun", "-c", str(wrapper), "-o", str(p0_obj)],
-        cwd=work, stdout=sp.PIPE, stderr=sp.STDOUT, text=True, check=True,
-    )
-    dry_cmds = [ln[3:].strip() for ln in dry.stdout.splitlines() if ln.startswith("#$ ")]
-    env_exports = {}
-    pre_dev = cicc_cmd = pre_host = cudafe_host = gxx_cmd = None
-    for c in dry_cmds:
-        if "=" in c and not c.startswith(("gcc", "g++", "cudafe++", "nvcc", '"')):
-            k, v = c.split("=", 1)
-            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
-                env_exports[k] = v.strip('"')
-        elif pre_dev is None and (" -E " in c) and ("cpp1.ii" in c):
-            pre_dev = c
-        elif cicc_cmd is None and ("cicc" in c) and ("--gen_device_file_name" in c):
-            cicc_cmd = c
-        elif pre_host is None and (" -E " in c) and ("cpp4.ii" in c):
-            pre_host = c
-        elif cudafe_host is None and c.startswith("cudafe++ ") and ("cpp4.ii" in c):
-            cudafe_host = c
-        elif (" -c " in c) and (str(p0_obj) in c):
-            gxx_cmd = c
-    ensure(
-        pre_dev and cicc_cmd and pre_host and cudafe_host and gxx_cmd,
-        "Failed to parse nvcc --dryrun device/host commands",
-    )
+    keep_tmp = hr / "tmp"
+    keep_tmp.mkdir()
+    try:
+        dry = sp.run(
+            [*p0_flags, "--keep", "--keep-dir", str(keep_tmp), "--dryrun", "-c", str(wrapper), "-o", str(p0_obj)],
+            cwd=work, stdout=sp.PIPE, stderr=sp.STDOUT, text=True, check=True,
+        )
+        dry_cmds = [ln[3:].strip() for ln in dry.stdout.splitlines() if ln.startswith("#$ ")]
+        env_exports = {}
+        pre_dev = cicc_cmd = pre_host = cudafe_host = gxx_cmd = None
+        for c in dry_cmds:
+            if "=" in c and not c.startswith(("gcc", "g++", "cudafe++", "nvcc", '"')):
+                k, v = c.split("=", 1)
+                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
+                    env_exports[k] = v.strip('"')
+            elif pre_dev is None and (" -E " in c) and ("cpp1.ii" in c):
+                pre_dev = c
+            elif cicc_cmd is None and ("cicc" in c) and ("--gen_device_file_name" in c):
+                cicc_cmd = c
+            elif pre_host is None and (" -E " in c) and ("cpp4.ii" in c):
+                pre_host = c
+            elif cudafe_host is None and c.startswith("cudafe++ ") and ("cpp4.ii" in c):
+                cudafe_host = c
+            elif (" -c " in c) and (str(p0_obj) in c):
+                gxx_cmd = c
+        ensure(
+            pre_dev and cicc_cmd and pre_host and cudafe_host and gxx_cmd,
+            "Failed to parse nvcc --dryrun device/host commands",
+        )
 
-    stub_c = hr / "af3_sp.cudafe1.stub.c"
-    gpu_out = hr / "af3_sp.cudafe1.gpu"
-    dev_stub = hr / "af3_sp.dev.stub.c"
-    cicc_cmd = re.sub(r'--gen_device_file_name\s+"[^"]+"', f'--gen_device_file_name "{gpu_out}"', cicc_cmd)
-    cicc_cmd = re.sub(r'--stub_file_name\s+"[^"]+"', f'--stub_file_name "{dev_stub}"', cicc_cmd)
-    cudafe_host = re.sub(r'--stub_file_name\s+"[^"]+"', f'--stub_file_name "{stub_c}"', cudafe_host)
-    ensure(str(gpu_out) in cicc_cmd and str(stub_c) in cudafe_host, "Failed to redirect front-end outputs")
-    run_env = dict(os.environ)
-    run_env.update(env_exports)
+        stub_c = hr / "af3_sp.cudafe1.stub.c"
+        gpu_out = hr / "af3_sp.cudafe1.gpu"
+        dev_stub = hr / "af3_sp.dev.stub.c"
+        cicc_cmd = re.sub(r'--gen_device_file_name\s+"[^"]+"', f'--gen_device_file_name "{gpu_out}"', cicc_cmd)
+        cicc_cmd = re.sub(r'--stub_file_name\s+"[^"]+"', f'--stub_file_name "{dev_stub}"', cicc_cmd)
+        cudafe_host = re.sub(r'--stub_file_name\s+"[^"]+"', f'--stub_file_name "{stub_c}"', cudafe_host)
+        ensure(str(gpu_out) in cicc_cmd and str(stub_c) in cudafe_host, "Failed to redirect front-end outputs")
+        run_env = dict(os.environ)
+        run_env.update(env_exports)
 
-    def run_stage(label, cmd_str):
-        t0 = time.monotonic()
-        r = sp.run(["bash", "-lc", cmd_str], cwd=work, env=run_env, stdout=sp.PIPE, stderr=sp.STDOUT, text=True)
-        (folder / f"host_{label}.log").write_text(r.stdout)
-        if r.returncode != 0:
-            tail = "\n".join(r.stdout.splitlines()[-20:])
-            ensure(False, f"Host-only {label} failed (rc={r.returncode}). See {folder / f'host_{label}.log'}\n{tail}")
-        return time.monotonic() - t0
+        def run_stage(label, cmd_str):
+            t0 = time.monotonic()
+            r = sp.run(["bash", "-lc", cmd_str], cwd=work, env=run_env, stdout=sp.PIPE, stderr=sp.STDOUT, text=True)
+            (folder / f"host_{label}.log").write_text(r.stdout)
+            if r.returncode != 0:
+                tail = "\n".join(r.stdout.splitlines()[-20:])
+                ensure(False, f"Host-only {label} failed (rc={r.returncode}). See {folder / f'host_{label}.log'}\n{tail}")
+            return time.monotonic() - t0
 
-    def run_dev_gpu_pass():
-        run_stage("pre_dev", pre_dev)
-        # cicc emits the complete .cudafe1.gpu and .stub.c before LLVM codegen; stop once both stabilize.
-        with compiler(["bash", "-lc", cicc_cmd], work, folder / "host_cicc.log", env=run_env) as proc:
-            prev_sizes = None
-            same = 0
-            while proc.poll() is None:
-                if gpu_out.is_file() and dev_stub.is_file():
-                    sizes = (gpu_out.stat().st_size, dev_stub.stat().st_size)
-                    same = same + 1 if sizes == prev_sizes and min(sizes) > 0 else 0
-                    prev_sizes = sizes
-                    if same >= 4:
-                        break
-                time.sleep(0.5)
-            ensure(proc.poll() in (None, 0), f"Host-only cicc front end failed. See {folder / 'host_cicc.log'}")
-        ensure(gpu_out.is_file() and gpu_out.stat().st_size > 0, "cicc did not emit device IR")
+        def run_dev_gpu_pass():
+            run_stage("pre_dev", pre_dev)
+            # cicc emits the complete .cudafe1.gpu and .stub.c before LLVM codegen; stop once both stabilize.
+            with compiler(["bash", "-lc", cicc_cmd], work, folder / "host_cicc.log", env=run_env) as proc:
+                prev_sizes = None
+                same = 0
+                while proc.poll() is None:
+                    if gpu_out.is_file() and dev_stub.is_file():
+                        sizes = (gpu_out.stat().st_size, dev_stub.stat().st_size)
+                        same = same + 1 if sizes == prev_sizes and min(sizes) > 0 else 0
+                        prev_sizes = sizes
+                        if same >= 4:
+                            break
+                    time.sleep(0.5)
+                ensure(proc.poll() in (None, 0), f"Host-only cicc front end failed. See {folder / 'host_cicc.log'}")
+            ensure(gpu_out.is_file() and gpu_out.stat().st_size > 0, "cicc did not emit device IR")
 
-    def run_host_pass():
-        run_stage("pre_host", pre_host)
-        run_stage("cudafe_host", cudafe_host)
+        def run_host_pass():
+            run_stage("pre_host", pre_host)
+            run_stage("cudafe_host", cudafe_host)
 
-    t_fe0 = time.monotonic()
-    # Verify unpartitioned src/af3.cu device IR (covers all side-owned template specializations),
-    # then run part 0's host/stub front-end pass sequentially to avoid peak-RAM contention.
-    frontend(work, flags, folder)
-    run_host_pass()
-    run_dev_gpu_pass()
-    t_fe = time.monotonic() - t_fe0
+        t_fe0 = time.monotonic()
+        # Verify unpartitioned src/af3.cu device IR (covers all side-owned template specializations),
+        # then run part 0's host/stub front-end pass sequentially to avoid peak-RAM contention.
+        frontend(work, flags, folder)
+        run_host_pass()
+        run_dev_gpu_pass()
+        t_fe = time.monotonic() - t_fe0
 
-    # Fail closed if any unpartitioned device IR or registered kernel set changed (p0 or side parts).
-    prev_full_sha = prev_full_sha_file.read_text().strip()
-    cur_full_sha = (folder / "af3.gpu.sha256").read_text().strip()
-    ensure(
-        cur_full_sha == prev_full_sha,
-        f"Device IR changed ({prev_full_sha[:12]} -> {cur_full_sha[:12]}); run a full split or warp-quick.py instead",
-    )
-    ensure(
-        pins["registered"](folder / "stub.c") == pins["registered"](prev_sp / "stub.c"),
-        "Registered kernel set changed; run a full split build instead of --host-only",
-    )
-    ensure(
-        pins["registered"](dev_stub) == pins["registered"](prev_p0_stub),
-        "Part 0 registered kernel set changed; run a full split build instead of --host-only",
-    )
+        # Fail closed if any unpartitioned device IR or registered kernel set changed (p0 or side parts).
+        prev_full_sha = prev_full_sha_file.read_text().strip()
+        cur_full_sha = (folder / "af3.gpu.sha256").read_text().strip()
+        ensure(
+            cur_full_sha == prev_full_sha,
+            f"Device IR changed ({prev_full_sha[:12]} -> {cur_full_sha[:12]}); run a full split or warp-quick.py instead",
+        )
+        ensure(
+            pins["registered"](folder / "stub.c") == pins["registered"](prev_sp / "stub.c"),
+            "Registered kernel set changed; run a full split build instead of --host-only",
+        )
+        ensure(
+            pins["registered"](dev_stub) == pins["registered"](prev_p0_stub),
+            "Part 0 registered kernel set changed; run a full split build instead of --host-only",
+        )
 
-    # Splice cached .nv_fatbin wrapper into this slot's verified stub and compile host C++ only.
-    stub_txt = dev_stub.read_text()
-    stub_txt = re.sub(r'#include\s+"[^"]*fatbin\.c"', f'#include "{fatbin_c}"', stub_txt)
-    if str(fatbin_c) not in stub_txt:
-        stub_txt = f'#include "{fatbin_c}"\n' + stub_txt
-    stub_c.write_text(stub_txt)
+        # Splice cached .nv_fatbin wrapper into this slot's verified stub and compile host C++ only.
+        stub_txt = dev_stub.read_text()
+        stub_txt = re.sub(r'#include\s+"[^"]*fatbin\.c"', f'#include "{fatbin_c}"', stub_txt)
+        if str(fatbin_c) not in stub_txt:
+            stub_txt = f'#include "{fatbin_c}"\n' + stub_txt
+        stub_c.write_text(stub_txt)
 
-    t_gxx = run_stage("gxx", gxx_cmd)
+        t_gxx = run_stage("gxx", gxx_cmd)
+    finally:
+        shutil.rmtree(keep_tmp, ignore_errors=True)
     objects = [folder / f"p{i}.o" for i in range(n + 1)]
     target_file = root / "cf-af3-sp"
     t_link0 = time.monotonic()
