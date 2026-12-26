@@ -1130,14 +1130,17 @@ static int foldMain(int argc, char** argv) {
       CK(cudaStreamSynchronize(STREAM));
       forgetEntries(M.unload(seg));
       return code;
-    });
+    }, lf::standalone::OWN_QUEUE == serveDir);
     if (IN_MULTI) return 0;
     finish(0);
   }
   if (waitInput) {          // the exporter writes model.idx last, by a rename
     std::string idx = std::string(argv[1]) + "/model.idx", failed = std::string(argv[1]) + "/model.failed";
-    for (int k = 0; access(idx.c_str(), R_OK) != 0; ++k) {
+    for (int k = 0;; ++k) {
+      const bool ended = waitForever && lf::standalone::inputMade();     // (asked first: standalone_api.h)
+      if (access(idx.c_str(), R_OK) == 0) break;
       if (access(failed.c_str(), F_OK) == 0) { fprintf(stderr, "af2: the input's export failed\n"); return 1; }
+      if (ended) { fprintf(stderr, "af2: the input %s was removed before it was read\n", idx.c_str()); return 1; }
       if (k > 600000 && !waitForever) { fprintf(stderr, "no %s after ten minutes\n", idx.c_str()); return 1; }
       usleep(1000);
     }

@@ -536,7 +536,7 @@ inline size_t templateSpill(const std::string& line) {
 // Returns the dense slot of every ATOM/HETATM record, in file order.
 inline std::vector<size_t> writePdb(const std::string& path, const std::vector<float>& x, const float* bfactors = nullptr) {
   std::vector<size_t> order;
-  std::ifstream tf(DATA_DIR + "/template.pdb");
+  std::ifstream tf(heldPath(DATA_DIR + "/template.pdb"));
   if (tf) {
     FILE* f = openOut(path, "w");
     if (!f) { fprintf(stderr, "cannot write %s: %s\n", path.c_str(), strerror(errno)); lfExit(1); }
@@ -628,7 +628,7 @@ struct FrameStreamer {
   static int planned(int steps) { return std::min(steps, MAX) + 1; }
   bool start(const std::string& d, size_t atoms3, int totalSteps, const int* residueAtomGather = nullptr) {
     gather = residueAtomGather;
-    std::ifstream tf(DATA_DIR + "/template.pdb");
+    std::ifstream tf(heldPath(DATA_DIR + "/template.pdb"));
     if (!tf) { fprintf(stderr, "frames: no %s/template.pdb, none written\n", DATA_DIR.c_str()); return false; }
     for (std::string l; std::getline(tf, l);) {
       lines.push_back(l);

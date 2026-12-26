@@ -340,8 +340,11 @@ static int foldMain(int argc, char** argv) {
   if (waitInput) {          // the exporter writes model.idx last, by a rename
     std::string idx = inputs[which] + "/model.idx";
     std::string failed = inputs[which] + "/model.failed";     // the wrapper's word that the export died
-    for (int k = 0; access(idx.c_str(), R_OK) != 0; ++k) {
+    for (int k = 0;; ++k) {
+      const bool ended = waitForever && lf::standalone::inputMade();     // (asked first: standalone_api.h)
+      if (access(idx.c_str(), R_OK) == 0) break;
       if (access(failed.c_str(), F_OK) == 0) { fprintf(stderr, "af3: the input's export failed\n"); return 1; }
+      if (ended) { fprintf(stderr, "af3: the input %s was removed before it was read\n", idx.c_str()); return 1; }
       if (k > 600000 && !waitForever) { fprintf(stderr, "no %s after ten minutes\n", idx.c_str()); return 1; }
       usleep(1000);
     }
@@ -350,7 +353,15 @@ static int foldMain(int argc, char** argv) {
     try { lf::standalone::affinityFeaturise(inputs[which], "", affinityChain); }
     catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 1; }
   }
-  M.load(inputs[which]); DATA_DIR = inputs[which]; loadChainNames(DATA_DIR);   // (the job's chain ids, which the output files name chains by: structure.h)
+  holdFiles(inputs[which], {"template.pdb", "components.txt"});     // (read again when the structure is written: structure.h)
+  const bool hadTemplate = heldFiles().count(inputs[which] + "/template.pdb") > 0;
+  M.load(inputs[which]);
+  if (!hadTemplate && access((inputs[which] + "/model.idx").c_str(), R_OK) != 0) {
+    fprintf(stderr, "af3: the input %s was removed while it was being read\n", inputs[which].c_str()); return 1;
+  }
+  if (!hadTemplate)      // (an older exporter's input, or an incomplete copy of one)
+    fprintf(stderr, "af3: warning: %s has no template.pdb, which names the atoms: every element is written C, and no bonds\n", inputs[which].c_str());
+  DATA_DIR = inputs[which]; loadChainNames(DATA_DIR);   // (the job's chain ids, which the output files name chains by: structure.h)
   SHORT_PAIR_OWN = 0;     // (the room the ordinary paths are judged by: this input's own, measured at its first ask)
   // OpenDDE reads 1,280 rows a pass (its msa_depth, config/data.py), not AF3's 1,024 - its dialect's msaDepth
   msaCap = M.has("trunk.dialect.msaDepth") ? (int)M.meta("trunk.dialect.msaDepth") : 1024;
@@ -1536,7 +1547,7 @@ static int foldMain(int argc, char** argv) {
       freeTrunk(t); CHIRALITY = Chirality{};
       forgetEntries(M.unload(seg));
       return code;
-    });
+    }, lf::standalone::OWN_QUEUE == serveDir);
     return 0;
   }
   bool detach = false;
