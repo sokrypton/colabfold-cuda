@@ -4706,6 +4706,18 @@ __global__ void addBiasHeadsK(float* pl, const float* bias, size_t pairs, int he
 // SHARED_SLOT - so a later short fork would share it too. "st." still releases it - scheduleSingleTrack)
 inline LF_TLS bool ST_PL_PRIVATE = false;
 inline LF_TLS int ST_SLOT = 0;   // (AF3_ST_LAG: this block's logits parity - see singleTrackJoin)
+// (the single track's pair logits are free once its attention has read them: a forked track records stPlFreeEv() there, on
+// the second stream, and the next block's join (--st-tail=1, the sequential single-buffer track) waits for that event
+// instead of the whole track - its output projection and transition only write the single, which no main-stream kernel
+// reads inside the trunk, and the next track runs after them on the same stream. The trunk's end still joins the whole
+// track. Same kernels, same inputs: graph edges only. --st-tail=0: the whole track before the next block's logits - tin90::ST_TAIL)
+inline LF_TLS bool ST_PL_FREE_WANT = false;
+inline cudaEvent_t stPlFreeEv() {
+  static LF_TLS cudaEvent_t ev = nullptr;
+  if (!ev) CK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+  return ev;
+}
+inline void stPlFreeMark() { if (ST_PL_FREE_WANT) { CK(cudaEventRecord(stPlFreeEv(), STREAM)); ST_PL_FREE_WANT = false; } }
 // (claude, AF3_ST_PLH=1: the single track's pair logits stored f16 - half the bytes written by tin90K's LNH / lnh90K and read
 // by singleAttnFusedK's staged tiles; a minor rounding (11-bit mantissa) of logits that are summed into f32 scores. Where the
 // fused BPF attention and lnh90K / LNH make them: a Hopper card, a half track, 128 channels, 16 heads of 24, no extra bias,
@@ -4965,6 +4977,7 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
         else go(singleAttnFusedK<24, false, 1, true>, "singleAttnFusedK<24,bpf>", 1);
       } else if (stQG == 2) go(singleAttnFusedK<24, true, 2>, "singleAttnFusedK<24,true,2>", 2);
       else go(singleAttnFusedK<24>, "singleAttnFusedK<24>", 1);
+      stPlFreeMark();                  // (the logits' last reader)
       linear<T, float>(o, single, n, Wd, Cs, A + ".outputProjection", false, 1.f);
       singleTransition();
       return nullptr;
@@ -4981,6 +4994,7 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
      qkvg + Wd, cudaType<T>(), 4 * Wd, d, qkvg, cudaType<T>(), 4 * Wd, d, &zero, logits, CUDA_R_32F, ldn,
      (size_t)n * ldn, heads, CUBLAS_COMPUTE_32F, algo));
   launchSingleSoftmax<T>(logits, pl, seqMask, P, (size_t)heads * n, n, 1.f / sqrtf((float)d), ldn, stPlStride);
+  stPlFreeMark();                      // (the logits' last reader)
   CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_N, d, n, ldn, &one,
      qkvg + 2 * Wd, cudaType<T>(), 4 * Wd, d, P, cudaType<T>(), ldn, (size_t)n * ldn, &zero, o, cudaType<T>(),
      Wd, d, heads, CUBLAS_COMPUTE_32F, algo));
@@ -5034,6 +5048,13 @@ inline void singleTrackJoinSlot(int s) {
 inline void singleTrackJoin() {
   if (ST_PENDING) CK(cudaStreamWaitEvent(STREAM, stEvent(1), 0));
   ST_PENDING = false;
+  singleTrackJoinSlot(0); singleTrackJoinSlot(1);
+  ST_SLOT = 0;
+}
+// (--st-tail: the block before's track only as far as its attention - the last reader of the logits the next block writes; the
+// rest stays pending, ST_PENDING, for the next full join)
+inline void singleTrackJoinLogits() {
+  if (ST_PENDING) CK(cudaStreamWaitEvent(STREAM, stPlFreeEv(), 0));
   singleTrackJoinSlot(0); singleTrackJoinSlot(1);
   ST_SLOT = 0;
 }
@@ -5097,7 +5118,9 @@ void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n
     tin90::stLateFlush();
     const bool lag = stLag(n);
     const int slot = ST_SLOT;
+    const bool cutHere = CAP_SPLIT_AT > 0 && CAP_SPLIT_CNT + 1 == CAP_SPLIT_AT && capturingNow();
     if (lag) singleTrackJoinSlot(slot);      // (AF3_ST_LAG: the track of block b - 2 read this parity's logits last)
+    else if (tin90::ST_TAIL && !cutHere) singleTrackJoinLogits();   // (--st-tail: only its attention reads the logits this one writes)
     else singleTrackJoin();                  // (the block before's track still reads the logits this one writes)
     if (!lag && CAP_SPLIT_AT > 0 && ++CAP_SPLIT_CNT == CAP_SPLIT_AT && capturingNow() &&
         !ST_PENDING && !ST_PEND2[0] && !ST_PEND2[1] && !tin90::LNH.want && !tin90::ST_LATE_FN) capSplitCut();   // (q534: nothing in flight)
@@ -5108,7 +5131,9 @@ void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n
         Side side(stEvent(0), lag ? stDoneEv(slot) : stEvent(1));
         PrivateTrack pt;
         SCRATCH_NS = "@side"; pt.side(true);
+        ST_PL_FREE_WANT = !lag;        // (the attention marks where the logits are free; else the track's end)
         singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 2, pl);
+        stPlFreeMark();
         SCRATCH_NS = nullptr; pt.side(false);
         side.join(false);
       }
@@ -5146,6 +5171,7 @@ void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n
     forkRest(p);
     return;
   }
+  if (ST_PENDING) singleTrackJoin();   // (a track's tail left pending by --st-tail writes the single this one reads)
   singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias); stage("single");
 }
 template <class T>

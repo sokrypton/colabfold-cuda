@@ -360,6 +360,7 @@ static int foldMain(int argc, char** argv) {
     else if (!strcmp(argv[i], "--profile")) profile = true;
     else if (!strncmp(argv[i], "--ctr-pp=", 9)) ctrpp::ON = atoi(argv[i] + 9);   // 0 = tc16::contractRK at 193..208 rows
     else if (!strncmp(argv[i], "--ctr400=", 9)) ctr4s::ON = atoi(argv[i] + 9);   // 0 = cuBLASLt at 400 rows
+    else if (!strncmp(argv[i], "--st-tail=", 10)) tin90::ST_TAIL = atoi(argv[i] + 10);   // 0 = a block waits for the whole single track before its logits, arm 2 at 577..640 (trunk.cuh, singleTrackJoinLogits)
     else if (!strncmp(argv[i], "--host-gap=", 11)) { HOST_GAP = atoi(argv[i] + 11); matrixjson::WORKER_NICE = (HOST_GAP & 2) ? 10 : 0; }   // host idle between launches (diffusion.cuh, HOST_GAP); 0 = the order before
     else if (!strcmp(argv[i], "--chai-second-order")) CHAI_SECOND_ORDER = true;     // chai-lab's two calls a step
     else if (!strncmp(argv[i], "--steps=", 8)) steps = atoi(argv[i] + 8);

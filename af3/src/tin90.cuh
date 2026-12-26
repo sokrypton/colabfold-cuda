@@ -1308,6 +1308,11 @@ inline LF_TLS LnhFuse LNH;
 // incoming tin90K, before its contraction) | 1..4 (before the k-th pair update: incoming triangle, row attention, column
 // attention, transition) | 0 (fork at once, as before); held only for token counts in [AF3_ST_LATE_MINN, AF3_ST_LATE_MAXN],
 // default [545, any])
+// (--st-tail=1, default: a block joins the previous single track only up to its attention - trunk.cuh, singleTrackJoinLogits.
+// With that join the 577..640 band takes the default arm 5 as well. H100 600 16a2 (nsys, a fold): the 11.9 us waits of the next
+// tin90K for the track's transition at the block boundaries go and the card is busy 3.9 ms less; Bench7 3-call folds, 3 x 12 paired
+// reps: 22 / 36 faster (trunk 24 / 36), -1..-3 ms. Same bytes. --st-tail=0: arm 2 there and the whole-track join)
+inline int ST_TAIL = 1;
 inline LF_TLS std::function<void()> ST_LATE_FN;
 inline LF_TLS int ST_LATE_K = 0;      // (the arm of the fork now held)
 inline int stLateEnv() { static const int v = getenv("AF3_ST_LATE") ? atoi(getenv("AF3_ST_LATE")) : 5; return v; }
@@ -1321,8 +1326,8 @@ inline int stLateFor(int n, bool fp8, bool lag) {
   if (!hasEnv && !hasMin && !hasMax && fp8 && n >= 385 && n <= 448) return 6;
   if (n < minN || n > maxN) return 0;
   if (hasEnv) return stLateEnv();
-  // (@Danialgharaie: QT10 arm 2 forks before row attention; @tlpinney PR #331: 16-bit extends arm 2 to 700..832 when lag is active)
-  return ((n >= 577 && n <= 640) || (!fp8 && lag && n >= 700 && n <= 832)) ? 2 : 5;
+  // (@Danialgharaie: QT10 arm 2 forks before row attention, unless --st-tail joins the track at its attention; @tlpinney PR #331: 16-bit extends arm 2 to 700..832 when lag is active)
+  return ((n >= 577 && n <= 640 && !ST_TAIL) || (!fp8 && lag && n >= 700 && n <= 832)) ? 2 : 5;
 }
 inline void stLateFlush() { if (ST_LATE_FN) { auto f = std::move(ST_LATE_FN); ST_LATE_FN = nullptr; ST_LATE_K = 0; f(); } }
 // (in time: 0 1 6 5 2 3 4)
