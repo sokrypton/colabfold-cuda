@@ -1011,7 +1011,7 @@ FL90_DEVI uint32_t ex2h2Fold279(uint32_t s, uint32_t b) {
 // a softmax step (140 -> 56 in streamRows16_4x4K), HGMMA / DEPBAR unchanged. GH200 warm trunk, --approx 16b: 1400 -0.28%,
 // 1000 -0.56%, 600 -0.15%. The 8-bit kernels were neutral (left as they were), and the same change LOSES with the native exps
 // (plain 1400 16b +0.38%, 1000 +0.78%): their longer exps want the per-quartet overlap.
-template <bool IS_FIRST, int N, bool ONE_FENCE = false, bool P6 = false>
+template <bool IS_FIRST, int N, bool ONE_FENCE = false, bool P6 = false, bool HRANGE = false>
 FL90_DEVI void softmaxPV192s(int s, uint32_t (&S)[16], PVAcc<true>& acc,
                              __half2& peaks, __half2& threshold, uint32_t& bFold, uint32_t& ovfBad,
                              uint32_t startBaseS, uint32_t startStepS, float thOff = 4.5f, bool p6D4 = false) {
@@ -1042,8 +1042,15 @@ FL90_DEVI void softmaxPV192s(int s, uint32_t (&S)[16], PVAcc<true>& acc,
     const float2 nf = __half22float2(both);
     // Rejected (the second run) on the running maximum BEFORE the ceil: NaN, above 1000 (c + thOff + 1 must stay exact), and
     // finite below -1024 (under the clamp a finite row would underflow unevenly with nothing going inf: ChatGPT's witness).
-    if ((nf.x != -INFINITY) && !(nf.x >= -1024.f && nf.x <= 1000.f)) ovfBad |= 0x00008000u;
-    if ((nf.y != -INFINITY) && !(nf.y >= -1024.f && nf.y <= 1000.f)) ovfBad |= 0x80000000u;
+    if constexpr (HRANGE) {
+      // The same reject on both halves at once: in half, x in [-1024, 1000] <=> |x + 12| <= 1012 (x + 12 is exact or rounds
+      // monotonically past the representable bounds -1012 / 1012), NaN fails the unordered compare, -inf is let through.
+      const uint32_t outR = __hgtu2_mask(__habs2(__hadd2(both, __float2half2_rn(12.f))), __float2half2_rn(1012.f));
+      ovfBad |= outR & ~__heq2_mask(both, __float2half2_rn(-INFINITY)) & 0x80008000u;
+    } else {
+      if ((nf.x != -INFINITY) && !(nf.x >= -1024.f && nf.x <= 1000.f)) ovfBad |= 0x00008000u;
+      if ((nf.y != -INFINITY) && !(nf.y >= -1024.f && nf.y <= 1000.f)) ovfBad |= 0x80000000u;
+    }
     const __half2 cNew = __floats2half2_rn(ceilf(nf.x), ceilf(nf.y));
     if constexpr (!IS_FIRST) {
       // d = c_new - c_old >= 0, an integer. Codes 64 x max(0, 25 - d) -> shifted: 2^(10 - d) -> times 2^-10: 2^-d, subnormal
@@ -3944,6 +3951,10 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
   constexpr uint64_t KD_HI = ((uint64_t)(512 >> 4) << 32) | ((uint64_t)2 << 62);
   uint32_t u = 0;
   int q0, row0, h;
+  // (EF24 16-bit) the pvOvf verdict accumulated over the thread's items - |max| of its live output words and l, and the rescale
+  // rejects - and raised by ONE atomic after the item loop instead of a test, branch and atomic in every writeOut
+  __half2 ovfMax = __float2half2_rn(0.f);
+  uint32_t ovfAny = 0u;
   for (int k = 0; itemAt(k, q0, row0, h); ++k) {
     const int qSlot = k & 1;
     barWait(qFull + qSlot, (uint32_t)(k >> 1) & 1u);
@@ -3988,8 +3999,15 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
           const uint4 out4 = (tig & 2) ? make_uint4(u0, u1, q0v, q1v) : make_uint4(p0, p1, u0, u1);
           *reinterpret_cast<uint4*>(reinterpret_cast<half*>(p.out) + (size_t)(row0 + rOff) * p.outRowStride
                                     + (size_t)i * p.outPosStride + h * D + tig * 8) = out4;
-          if constexpr (PV_HACC) {
-            if (acc.overflowed(side) || (EF == 24 && (!isfinite(inv) || (ovfBad & (side ? 0x80000000u : 0x00008000u))))) { atomicExch(p.pvOvf, 1u); }
+          if constexpr (PV_HACC && EF == 24) {
+            // A non-finite o half makes its output half inf/NaN; l = 0 (inv = inf) makes 0 x inf = NaN or inf; a non-finite l
+            // is caught on l itself. So |max| > 65504 or NaN over the four output words and l[side] covers acc.overflowed and
+            // !isfinite(inv); an f16 overflow of the output itself is flagged too (stricter). Checked once after the item loop.
+            ovfMax = __hmax2_nan(ovfMax, __hmax2_nan(__hmax2_nan(__habs2(asH2(r[0])), __habs2(asH2(r[1]))),
+                                         __hmax2_nan(__hmax2_nan(__habs2(asH2(r[2])), __habs2(asH2(r[3]))), __habs2(asH2(acc.l[side])))));
+            ovfAny |= ovfBad & (side ? 0x80000000u : 0x00008000u);
+          } else if constexpr (PV_HACC) {
+            if (acc.overflowed(side)) { atomicExch(p.pvOvf, 1u); }
           }
         }
       }
@@ -4045,7 +4063,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
           constexpr bool IS_FIRST = decltype(firstTag)::value;
           constexpr int N = decltype(widthTag)::value;
           if constexpr (EF == 24 && PV_HACC) {
-            softmaxPV192s<IS_FIRST, N, true, P6>(s, S, as, ps, ts, bFoldS, ovfBadS, startBaseS, startStepS, p.use195 ? (P6 ? 14.5f : 8.5f) : 4.5f, P6 && p.use195);
+            softmaxPV192s<IS_FIRST, N, true, P6, true>(s, S, as, ps, ts, bFoldS, ovfBadS, startBaseS, startStepS, p.use195 ? (P6 ? 14.5f : 8.5f) : 4.5f, P6 && p.use195);
             return;
           }
           constexpr bool shift6 = (EXP_FMA == 2 || EXP_FMA == 3);
@@ -4204,7 +4222,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
       constexpr bool IS_FIRST = decltype(firstTag)::value;
       constexpr int N = decltype(widthTag)::value;
       if constexpr (EF == 24 && PV_HACC) {
-        softmaxPV192s<IS_FIRST, N, true, P6>(s, S, acc, peaks, threshold, bFold, ovfBad, vStartBase, startStepS, p.use195 ? (P6 ? 14.5f : 8.5f) : 4.5f, P6 && p.use195);
+        softmaxPV192s<IS_FIRST, N, true, P6, true>(s, S, acc, peaks, threshold, bFold, ovfBad, vStartBase, startStepS, p.use195 ? (P6 ? 14.5f : 8.5f) : 4.5f, P6 && p.use195);
         return;
       }
       constexpr bool shift6 = (EXP_FMA == 2 || EXP_FMA == 3);
@@ -4353,6 +4371,9 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
       writeOut(wg, q0,      a0, ovfBad0);
       writeOut(wg, q0 + BQ, a1, ovfBad1);
     }
+  }
+  if constexpr (PV_HACC && EF == 24) {
+    if (__hgtu2_mask(ovfMax, __float2half2_rn(65504.f)) != 0u || ovfAny != 0u) atomicExch(p.pvOvf, 1u);
   }
 #endif
 }
