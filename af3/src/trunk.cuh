@@ -5053,6 +5053,41 @@ inline void capSplitCut() {
   else { CK(made); if (!CAP_SPLIT_FAIL) CK(cudaGraphLaunch(CAP_SPLIT_A, STREAM)); }
   CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
 }
+// (--p0cap, --approx=2 only) Pass 0's pairformer blocks after the first, captured in chunks and each chunk launched as soon as it is
+// captured, so they take the captured passes' forms: the single track forked onto the second stream and its pair logits folded into
+// the next block's first tin90K (LNH). The eager pass 0 runs the track unforked with lnh90K - it may not launch eagerly on the second
+// stream on Hopper, where that slows every later graph-replayed diffusion step (C86) - and at 200 / 400 tokens it was the slowest pass
+// (13.8 / 45.9 ms against 11.0-11.4 / 43.5 for passes 1-10). LNH rounds the logits otherwise, so the bytes change: level 2 only.
+// Block 0 stays eager (it sizes every scratch buffer the captured blocks ask for, as pass 0 does for the recycle capture); chunks are
+// cut where nothing is in flight on the second stream (as AF3_CAPSPLIT), so the card runs one while the host records the next.
+// Warm folds only: a fold of the same length has captured a recycle pass in this process, so every weight form the captured blocks
+// ask for exists (a cold fold makes them as it goes, which a capture cannot). --p0cap=0 off; --p0cap-max=<tokens> the longest fold taken
+inline LF_TLS int P0CAP_MODE = 1, P0CAP_MAX = 320;   // (200 tokens: total -1.5 ms, 11/12 paired; 400 did not separate from noise)
+inline LF_TLS bool P0CAP = false;          // (af3.cu: around pass 0's runTrunk)
+inline LF_TLS bool P0CAP_ON = false;       // (a chunk being captured)
+inline LF_TLS int P0CAP_CNT = 0, P0CAP_NEXT = 0;
+inline LF_TLS int P0CAP_SEEN_N = -1;       // (the length of the last captured recycle pass)
+inline std::vector<cudaGraphExec_t>& p0capExecs() { static LF_TLS std::vector<cudaGraphExec_t> v; return v; }
+inline void p0capLaunch() {
+  cudaGraph_t g;
+  CK(cudaStreamEndCapture(STREAM, &g));
+  cudaGraphExec_t e;
+  CK(cudaGraphInstantiate(&e, g, 0));
+  CK(cudaGraphDestroy(g));
+  CK(cudaGraphLaunch(e, STREAM));
+  p0capExecs().push_back(e);
+}
+inline void p0capDestroy() {     // (af3.cu, after the fold's clock)
+  for (cudaGraphExec_t e : p0capExecs()) CK(cudaGraphExecDestroy(e));
+  p0capExecs().clear();
+}
+inline void p0capMaybeCut() {    // (at a fork, after the joins: the first cut at the 2nd fork, then every 8th)
+  if (!P0CAP_ON || ++P0CAP_CNT < P0CAP_NEXT) return;
+  if (ST_PENDING || ST_PEND2[0] || ST_PEND2[1] || tin90::LNH.want || tin90::ST_LATE_FN) { P0CAP_NEXT = P0CAP_CNT + 1; return; }
+  p0capLaunch();
+  CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
+  P0CAP_NEXT = P0CAP_CNT + 8;
+}
 template <class T>
 void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n, int C, int Cs,
                          const std::string& B, const float* extraBias) {
@@ -5101,6 +5136,7 @@ void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n
     else singleTrackJoin();                  // (the block before's track still reads the logits this one writes)
     if (!lag && CAP_SPLIT_AT > 0 && ++CAP_SPLIT_CNT == CAP_SPLIT_AT && capturingNow() &&
         !ST_PENDING && !ST_PEND2[0] && !ST_PEND2[1] && !tin90::LNH.want && !tin90::ST_LATE_FN) capSplitCut();   // (q534: nothing in flight)
+    if (!lag) p0capMaybeCut();       // (--p0cap: pass 0 chunk boundary)
     struct SlotFlip { bool on; ~SlotFlip() { if (on) ST_SLOT ^= 1; } } slotFlip{ lag };
     auto forkRest = [=](float* pl) {
       CK(cudaEventRecord(stEvent(0), STREAM));
@@ -5215,6 +5251,7 @@ void pairformerBlockAt(float* pair, float* single, const float* pairMask, const 
     float* pl = preLnhPl;
     if (!lag && CAP_SPLIT_AT > 0 && ++CAP_SPLIT_CNT == CAP_SPLIT_AT && capturingNow() &&
         !ST_PENDING && !ST_PEND2[0] && !ST_PEND2[1] && !tin90::LNH.want && !tin90::ST_LATE_FN) capSplitCut();
+    if (!lag) p0capMaybeCut();       // (--p0cap: pass 0 chunk boundary)
     if (lag) ST_SLOT ^= 1;
     auto forkRest = [=](float* p) {
       CK(cudaEventRecord(stEvent(0), STREAM));
@@ -5714,7 +5751,30 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
       singleTrackJoin();
     }
   }
+  // (--p0cap: pass 0's blocks 1.. in captured chunks - P0CAP above. Not with a block that must run eagerly - the overflow look's or the
+  // safe one's - nor under FP32 accumulators, whose forms a warm fold has not made)
+  bool p0cap = false;
+  if constexpr (std::is_same_v<T, half>) {
+    p0cap = P0CAP && k == 0 && blocks_ > 2 && t.n <= P0CAP_MAX && ST_FORK && !sharded(t) && !tight && PAIR16 && !STAGES && !capturingNow() &&
+            !stLag(t.n) && fl90::PV_BLK_LOOK < 0 && fl90::PV_BLK_SAFE < 0 && !fl90::PV_HACC_OFF &&
+            !M.flag("trunk.dialect.parallelPairformer") && P0CAP_SEEN_N == t.n;
+    if (p0cap) {
+      size_t fr = 0, tot = 0;     // (a chunk that cannot be instantiated cannot be run again: taken with 1 GiB free)
+      p0cap = cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr >= ((size_t)1 << 30);
+    }
+    if (p0cap)      // (every block's folded LNH weight, eagerly: a capture cannot make one)
+      for (int j = 0; j < blocks_; ++j) {
+        const std::string B = "trunk.pairformerBlocks." + std::to_string(j);
+        if (lnhTinWanted(t.C, nullptr, B))
+          tin90::lnhPacked(Wh(B + ".singlePairLogitsProjection"), W(B + ".singlePairLogitsNormScale"), W(B + ".singlePairLogitsNormOffset"));
+      }
+  }
   for (; k < blocks_; ++k) {
+    if (p0cap && k == 1) {
+      singleTrackJoin();
+      CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
+      P0CAP_ON = true; P0CAP_CNT = 0; P0CAP_NEXT = 2;
+    }
     if (k == fl90::PV_BLK_SAFE && !tight && !fl90::PV_HACC_OFF && PAIR16 && !sharded(t)) {      // (#858)
       const std::string B = "trunk.pairformerBlocks." + std::to_string(k);
       fl90::PV_HACC_OFF = true;
@@ -5739,6 +5799,8 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
   if (tin90::LNH.want) tin90::lnhStandalone();     // (the last block's logits: no next block to take them)
   tin90::stLateFlush();
   ST_FORK = false; singleTrackJoin();
+  if (P0CAP_ON) { P0CAP_ON = false; p0capLaunch(); }
+  else if (capturingNow()) P0CAP_SEEN_N = t.n;     // (a captured recycle pass: its forms all made)
   PAIR16 = false;
   memReport("  trunk: pairformer");
   // ...and the pair track's own, before the next pass's template stack allocates beside it: held, they

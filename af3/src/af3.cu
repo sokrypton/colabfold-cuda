@@ -361,6 +361,8 @@ static int foldMain(int argc, char** argv) {
     else if (!strncmp(argv[i], "--ctr-pp=", 9)) ctrpp::ON = atoi(argv[i] + 9);   // 0 = tc16::contractRK at 193..208 rows
     else if (!strncmp(argv[i], "--ctr400=", 9)) ctr4s::ON = atoi(argv[i] + 9);   // 0 = cuBLASLt at 400 rows
     else if (!strncmp(argv[i], "--host-gap=", 11)) { HOST_GAP = atoi(argv[i] + 11); matrixjson::WORKER_NICE = (HOST_GAP & 2) ? 10 : 0; }   // host idle between launches (diffusion.cuh, HOST_GAP); 0 = the order before
+    else if (!strncmp(argv[i], "--p0cap=", 8)) P0CAP_MODE = atoi(argv[i] + 8);           // pass 0's blocks captured at level 2 (trunk.cuh P0CAP): 0 off
+    else if (!strncmp(argv[i], "--p0cap-max=", 12)) P0CAP_MAX = atoi(argv[i] + 12);      // ...to this many tokens
     else if (!strcmp(argv[i], "--chai-second-order")) CHAI_SECOND_ORDER = true;     // chai-lab's two calls a step
     else if (!strncmp(argv[i], "--steps=", 8)) steps = atoi(argv[i] + 8);
     else if (!strncmp(argv[i], "--recycles=", 11)) recycles = atoi(argv[i] + 11);
@@ -982,7 +984,11 @@ static int foldMain(int argc, char** argv) {
         static const int blkEnv = getenv("AF3_PV_BLK") ? atoi(getenv("AF3_PV_BLK")) : 17;
         fl90::PV_BLK_REDONE = fl90::PV_BLK_SAFE >= 0;     // (an earlier seed's hit: the block starts in the safe forms, no look)
         fl90::PV_BLK_LOOK = (fl90::PV_BLK_SAFE < 0 && hasLigand && fast && earlyLook && !trunkRedo && !pvRedo && trunkRedoAllowed()) ? blkEnv : -1;
+        // (--p0cap: level 2, the 16-bit trunk whose eager passes may not fork - trunk.cuh P0CAP)
+        P0CAP = P0CAP_MODE > 0 && lfmath::allowApprox2() && fast && GRAPHS && !ST_EAGER_LOOP && hopperKernels() && !trunkOracle && !t.native &&
+                !t.mcOn && !trunkRedo && !pvRedo && mg::WORLD == 1;
         if (fast) runTrunk<half>(t, trunkOracle ? seam : none); else runTrunk<float>(t, trunkOracle ? seam : none);
+        P0CAP = false;
         fl90::PV_BLK_LOOK = -1;
         static const bool blkSafe = !(getenv("AF3_PV_BLK_SAFE") && !atoi(getenv("AF3_PV_BLK_SAFE")));     // (#858)
         if (blkSafe && fl90::PV_BLK_REDONE) fl90::PV_BLK_SAFE = blkEnv;
@@ -2151,6 +2157,7 @@ static int foldMain(int argc, char** argv) {
     if (profiling) prof::stop(40);
     }
     if (df.graph) CK(cudaGraphExecDestroy(df.graph));
+    p0capDestroy();        // (--p0cap: pass 0's chunks, after the fold's clock)
     df.preSingle = df.preSnProj = nullptr;
     releaseScratch();      // the next fold's trunk starts from the card it had
     // (and rf3's chirality index, whose arrays were scratch: kept, the next fold read freed memory in chiralGradK - an
