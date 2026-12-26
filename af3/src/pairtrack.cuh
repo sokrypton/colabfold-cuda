@@ -2894,11 +2894,11 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     tin90::stLateAt(3);
     int gtTinNextSlot = -1;
     if constexpr (std::is_same_v<T, half>) {
-      // AF3_GT_TIN: unset (<0) = auto (n >= 960 where pair_4 >= 235 MB > 4.7x L2 and non-edge wave overhead dW <= 1),
+      // AF3_GT_TIN: unset (<0) = auto (n >= 960 with non-edge wave overhead dW <= 1, plus non-edge n in 832..959 where tilesT == tilesE),
       // 0 = force off, 1 = force on.
       static const int gtTinEnv = getenv("AF3_GT_TIN") ? atoi(getenv("AF3_GT_TIN")) : -1;
       auto gtTinAuto = [&](int L) -> bool {
-        if (L < 960) return false;
+        if (L < 832) return false;
         const int sms = tri90::smCount();
         const int rem = L & 63;
         const int tilesT = L * ((L + 63) / 64);
@@ -2908,7 +2908,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         else if (rem > 16 && rem <= 32) tilesE = L * (L / 64) + (L + 1) / 2;
         else if (rem > 32 && rem <= 48 && gout90::gtE48Auto(L, sms)) tilesE = L * (L / 64) + 3 * ((L + 3) / 4);
         const int wE = (tilesE + 3 * sms - 1) / (3 * sms);
-        return (wT - wE) <= 1;
+        return L >= 960 ? (wT - wE) <= 1 : (tilesT == tilesE);
       };
       const bool gtTinOn = gtTinEnv >= 0 ? gtTinEnv != 0 : gtTinAuto(n);
       if (gtTinOn && gout90::FUSE_GIN.done && tin8FuseEnvOk() && !nextOutPre.empty() && gout90::FUSE_TRANS.want && !tci8::convOnly() &&
