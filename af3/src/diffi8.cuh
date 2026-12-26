@@ -402,9 +402,21 @@ inline int smCount() {
   return sms;
 }
 
+#ifndef LF_DIFF_I8_ROOM
+#define LF_DIFF_I8_ROOM 1
+#endif
+
 inline bool active() {
 #if LF_DIFF_I8_SM80
-  return bf16Kernels() && int8Asked() && !DENOISER16 && !SCRATCH_DIRECT && ccOf() >= 80 && ccOf() < 89;
+  if (!(bf16Kernels() && int8Asked() && !DENOISER16 && ccOf() >= 80 && ccOf() < 89)) return false;
+#if LF_DIFF_I8_ROOM
+  // Replace coarse !SCRATCH_DIRECT (set from the trunk's pair size) with a real free-VRAM check for
+  // diffusion INT8 activation buffers + packed weights (~180-220 MB across 24 blocks), keeping a
+  // constant request size so ROOM_ANSWERED matches between eager step 1 and captured step 2.
+  return !SCRATCH_DIRECT || roomFor((size_t)256 << 20, { "dt.i8q", "dt.i8o", "dt.i8t", "dt.i8g" });
+#else
+  return !SCRATCH_DIRECT;
+#endif
 #else
   return false;
 #endif
