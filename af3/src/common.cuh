@@ -460,14 +460,14 @@ inline unsigned s8Q4Mask() { static const unsigned v = getenv("AF3_S8_Q4") ? (un
 // 2-pass trunk ms, ABAB: 401 79.6 -> 70.8 (-11%), 403 80.0 -> 70.9, 418 86.3 -> 75.4 (-13%), 430 86.3 -> 77.9, 447 91.9 -> 80.2
 // (-13%); 400 / 420 / 448 the same bytes. Not below 401: at 385..400 the tail is 1..16 columns, the edge forms run and the swap
 // is level (386 / 390: +0.5..+1.0%))
-// (#819, claude) The stream forms below the 385..400 window as well, both precisions: from AF3_STREAM_LOW (273) to 384 tokens at
-// level 2 (=0: the resident / mixed forms, as before). 8-bit: the 4x4 V^T form from 321; at five query tiles (257..320) the 4x2
+// (#819, claude) The stream forms below the 385..400 window as well: from AF3_STREAM_LOW (273) to 384 tokens (16-bit at
+// level >= 1, 8-bit at level 2; =0: the resident / mixed forms, as before). 8-bit: the 4x4 V^T form from 321; at five query tiles (257..320) the 4x2
 // form, because the 4x4 deal of qt % 4 == 1 is three triples + quads, and three triples need nine tiles. Not in 8-bit where the last
 // tile holds 1..16 columns: the short-tail forms of flash90K are faster there (GH200: 257 / 266 +2.4 / +3.8 % trunk with the
 // stream form, 321 / 329 / 336 +1.4 / +3.0 / +3.0 %); 16-bit wins there from 321 on (-11 %).
 inline int streamLowMin() { static const int v = getenv("AF3_STREAM_LOW") ? atoi(getenv("AF3_STREAM_LOW")) : 273; return v; }
-inline bool streamLow(int n) { return streamLowMin() > 0 && n >= std::max(257, streamLowMin()) && n <= 384 && lfmath::allowApprox2(); }
-inline bool streamLow8(int n) { return streamLow(n) && ((n - 1) & 63) >= 16; }
+inline bool streamLow(int n) { return streamLowMin() > 0 && n >= std::max(257, streamLowMin()) && n <= 384 && lfmath::allowApprox(); }
+inline bool streamLow8(int n) { return lfmath::allowApprox2() && streamLow(n) && ((n - 1) & 63) >= 16; }
 inline bool s8NewRange(int n) { return streamLow8(n) || (lfmath::allowApprox2() && n >= s8StreamLo() && n <= 768 && !(n >= 577 && n <= 640) && !(n <= 448 && (n & 3) == 0)); }
 inline bool s8New4(int n) { return s8NewRange(n) && (streamLow8(n) ? n >= 321 : n >= s8Lo4()); }
 inline bool s8Q4(int n) { return lfmath::allowApprox2() && n >= 769 && n <= flFastMax(true) && (n + 63) / 64 < 32 && ((s8Q4Mask() >> ((n + 63) / 64)) & 1u); }   // (qt < 32: ChatGPT, the 32-bit mask)
