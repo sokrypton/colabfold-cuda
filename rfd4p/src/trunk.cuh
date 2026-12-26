@@ -120,22 +120,84 @@ inline std::string stacked(const std::string& key, const std::vector<std::string
 
 // ---------------------------------------------------------------- the two conditioned wrappers
 //
-// `out = Norm(x) * sigmoid(gamma) + beta`, gamma and beta two linears of `Norm(cond; norm_cond)`.
-// `condRows` is `n` for the token track and 1 for the pair track's single broadcast row.
-inline void adaLn(const float* x, const float* cond, float* out, size_t rows, int C, size_t condRows,
-                  int condC, const float* rowMask, const std::string& pre, int normType = 0) {
-  float* normedX = scratch<float>("rfd4p.ada.x", rows * C);
+#ifndef LF_RFD4P_PAIR_INIT
+#define LF_RFD4P_PAIR_INIT 1
+#endif
+
+#if LF_RFD4P_PAIR_INIT
+// One channel per thread to stage the broadcast conditioning, then one pair per warp.
+// Keep both RMS reductions in rmsNormRegK<12, true>'s order, including the f32 scale
+// between them. Only a stage tap needs the result before the final half rounding.
+__global__ void __launch_bounds__(384)
+pairInitK(const float* __restrict__ raw, const float* __restrict__ weight,
+          const float* __restrict__ gamma, const float* __restrict__ gammaBias,
+          const float* __restrict__ beta, const float* __restrict__ mask,
+          half* __restrict__ z, float* __restrict__ tap, size_t rows) {
+  constexpr int C = 384, K = C / 32;
+  __shared__ float w[C], gate[C], shift[C];
+  const int t = threadIdx.x, lane = t & 31;
+  w[t] = weight ? weight[t] : 1.f;
+  gate[t] = 1.f / (1.f + __expf(-(gamma[t] + (gammaBias ? gammaBias[t] : 0.f))));
+  shift[t] = beta[t];
+  __syncthreads();
+
+  const size_t row = (size_t)blockIdx.x * (C / 32) + t / 32;
+  if (row >= rows) return;
+  const size_t base = row * C + lane;
+  const bool live = !mask || mask[row] != 0.f;
+  float v[K];
+  if (live) {
+    #pragma unroll
+    for (int k = 0; k < K; ++k) v[k] = raw[base + k * 32];
+    #pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+      float sq = 0.f;
+      #pragma unroll
+      for (int k = 0; k < K; ++k) sq += v[k] * v[k];
+      #pragma unroll
+      for (int o = 16; o; o >>= 1) sq += __shfl_xor_sync(~0u, sq, o);
+      const float inv = rsqrtf(sq / (float)C + 1e-5f);
+      #pragma unroll
+      for (int k = 0; k < K; ++k) {
+        const int c = k * 32 + lane;
+        const float x = v[k] * inv;
+        v[k] = pass == 0 ? x * w[c] : fmaf(x, gate[c], shift[c]);
+      }
+    }
+  }
+  #pragma unroll
+  for (int k = 0; k < K; ++k) {
+    const float y = live ? v[k] : 0.f;
+    z[base + k * 32] = __float2half(y);
+    if (tap) tap[base + k * 32] = y;
+  }
+}
+#endif
+
+struct AdaCond { const float* gamma; const float* gammaBias; const float* beta; };
+
+inline AdaCond projectAdaCond(const float* cond, size_t condRows, int condC, int C,
+                              const std::string& pre, int normType) {
   float* normedC = scratch<float>("rfd4p.ada.c", condRows * condC);
   float* gamma = scratch<float>("rfd4p.ada.g", condRows * C);
   float* beta = scratch<float>("rfd4p.ada.b", condRows * C);
-  normSingle(x, normedX, rows, C, nullptr, nullptr, normType);
   normSingle(cond, normedC, condRows, condC, optW(wn(pre + ".norm_cond.weight")),
              optW(wn(pre + ".norm_cond.bias")), normType);
   linear<float, float>(normedC, gamma, condRows, condC, C, wn(pre + ".to_gamma.0.weight"), true);
   linear<float, float>(normedC, beta, condRows, condC, C, wn(pre + ".to_beta.weight"), true);
   addOptBias(beta, wn(pre + ".to_beta.bias"), condRows, C);
-  adaLnApplyK<<<blocks(rows * C), 256, 0, STREAM>>>(normedX, gamma, optW(wn(pre + ".to_gamma.0.bias")),
-                                                    beta, rowMask, out, rows, C, condRows == 1);
+  return {gamma, optW(wn(pre + ".to_gamma.0.bias")), beta};
+}
+
+// `out = Norm(x) * sigmoid(gamma) + beta`, gamma and beta two linears of `Norm(cond; norm_cond)`.
+// `condRows` is `n` for the token track and 1 for the pair track's single broadcast row.
+inline void adaLn(const float* x, const float* cond, float* out, size_t rows, int C, size_t condRows,
+                  int condC, const float* rowMask, const std::string& pre, int normType = 0) {
+  float* normedX = scratch<float>("rfd4p.ada.x", rows * C);
+  normSingle(x, normedX, rows, C, nullptr, nullptr, normType);
+  const AdaCond a = projectAdaCond(cond, condRows, condC, C, pre, normType);
+  adaLnApplyK<<<blocks(rows * C), 256, 0, STREAM>>>(normedX, a.gamma, a.gammaBias, a.beta,
+                                                    rowMask, out, rows, C, condRows == 1);
 }
 
 // `out = x * sigmoid(cond W + b)` - the residual's gate, zero-initialised at training time.
@@ -951,15 +1013,20 @@ inline void forwardT(Trunk& t, const float* seq, const float* cond0, const float
   float* zInit = nullptr;
   TZ* zInitZ = nullptr;
   if (hasPairTrack) {
-    zInit = scratch<float>("rfd4p.zInit", pairs * P);
+    const bool conditioned = hasW(wn("nn.pair_repr_builder.cond_factory.linear_out.weight"));
+    const bool fuseInit = LF_RFD4P_PAIR_INIT && std::is_same_v<TZ, half> && P == 384 && d.normType == 0 && conditioned;
+    if (!fuseInit || tap) zInit = scratch<float>("rfd4p.zInit", pairs * P);
     float* raw = scratch<float>("rfd4p.zi.raw", pairs * P);
     linear<float, float>(pairF, raw, pairs, d.pairF, P,
                          wn("nn.pair_repr_builder.init_repr_factory.linear_out.weight"), true);
     addOptBias(raw, wn("nn.pair_repr_builder.init_repr_factory.linear_out.bias"), pairs, P);
-    normSingle(raw, zInit, pairs, P, optW(wn("nn.pair_repr_builder.init_repr_factory.ln_out.weight")),
-               optW(wn("nn.pair_repr_builder.init_repr_factory.ln_out.bias")), d.normType);
-    maskRowsK<<<blocks(pairs * P), 256, 0, STREAM>>>(zInit, pairMask, pairs, P);
-    if (hasW(wn("nn.pair_repr_builder.cond_factory.linear_out.weight"))) {
+    const float* initW = optW(wn("nn.pair_repr_builder.init_repr_factory.ln_out.weight"));
+    if (!fuseInit) {
+      normSingle(raw, zInit, pairs, P, initW,
+                 optW(wn("nn.pair_repr_builder.init_repr_factory.ln_out.bias")), d.normType);
+      maskRowsK<<<blocks(pairs * P), 256, 0, STREAM>>>(zInit, pairMask, pairs, P);
+    }
+    if (conditioned) {
       float* zCondRaw = scratch<float>("rfd4p.zi.craw", PC);
       float* zCond = scratch<float>("rfd4p.zi.cond", PC);
       linear<float, float>(pairCondF, zCondRaw, 1, d.pairCondF, PC,
@@ -967,15 +1034,28 @@ inline void forwardT(Trunk& t, const float* seq, const float* cond0, const float
       addOptBias(zCondRaw, wn("nn.pair_repr_builder.cond_factory.linear_out.bias"), 1, PC);
       normSingle(zCondRaw, zCond, 1, PC, optW(wn("nn.pair_repr_builder.cond_factory.ln_out.weight")),
                  optW(wn("nn.pair_repr_builder.cond_factory.ln_out.bias")), d.normType);
-      float* adaOut = scratch<float>("rfd4p.zi.ada", pairs * P);
-      adaLn(zInit, zCond, adaOut, pairs, P, 1, PC, pairMask, "nn.pair_repr_builder.adaln", d.normType);
-      CK(cudaMemcpyAsync(zInit, adaOut, pairs * P * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
+#if LF_RFD4P_PAIR_INIT
+      if (fuseInit) {
+        const AdaCond a = projectAdaCond(zCond, 1, PC, P, "nn.pair_repr_builder.adaln", d.normType);
+        half* dst = scratch<half>("rfd4p.zInit16", pairs * P);
+        pairInitK<<<blocks(pairs * 32, 384), 384, 0, STREAM>>>(
+            raw, initW, a.gamma, a.gammaBias, a.beta, pairMask, dst, zInit, pairs);
+        zInitZ = (TZ*)dst;
+      } else
+#endif
+      {
+        float* adaOut = scratch<float>("rfd4p.zi.ada", pairs * P);
+        adaLn(zInit, zCond, adaOut, pairs, P, 1, PC, pairMask, "nn.pair_repr_builder.adaln", d.normType);
+        CK(cudaMemcpyAsync(zInit, adaOut, pairs * P * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
+      }
     }
     emit("o/zInit", zInit, pairs * P);
-    zInitZ = (TZ*)zInit;
-    if constexpr (std::is_same_v<TZ, half>) {
-      zInitZ = scratch<half>("rfd4p.zInit16", pairs * P);
-      toHalfK<<<blocks(pairs * P), 256, 0, STREAM>>>(zInit, zInitZ, pairs * P);
+    if (!fuseInit) {
+      zInitZ = (TZ*)zInit;
+      if constexpr (std::is_same_v<TZ, half>) {
+        zInitZ = scratch<half>("rfd4p.zInit16", pairs * P);
+        toHalfK<<<blocks(pairs * P), 256, 0, STREAM>>>(zInit, zInitZ, pairs * P);
+      }
     }
   }
 
