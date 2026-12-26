@@ -3419,7 +3419,7 @@ inline bool flashGrid2R48L2Sm12Try(const half* qkvg, const half* bias, int strid
   if constexpr (!std::is_same_v<OT, uint8_t> && !std::is_same_v<OT, half>) return false;
   else {
     const int cc = ccOf();
-    if ((cc != 120 && cc != 121) || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
+    if ((cc != 120 && cc != 121 && !(LF_FG2R48_L2_SM89 && cc == 89)) || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
     if (!qkvg || !bias || !out || n < 256 || heads <= 0 || heads > 65535 || rows == 0 || stride < n) return false;
     const size_t sms = (size_t)gemm16Sms();
     const size_t blks = (size_t)((n + fg2r48l2::BQ - 1) / fg2r48l2::BQ) * rows * (size_t)heads;
@@ -3437,7 +3437,7 @@ inline bool flashGrid2R48L2Sm12Try(const half* qkvg, const half* bias, int strid
     static LF_TLS unsigned* ovf = nullptr;
     if (state < 0) {
       if (capturingNow()) return false;
-      state = fg2r48l2::ready() ? 1 : 0;
+      state = fg2r48l2::ready(cc) ? 1 : 0;
     }
     if (!state) return false;
     if (!ovf) {
@@ -3445,8 +3445,10 @@ inline bool flashGrid2R48L2Sm12Try(const half* qkvg, const half* bias, int strid
       ovf = fl90::pvOvfDev();
       if (!ovf) return false;
     }
-    const bool useA16 = lfmath::allowApprox() && cc == 120 &&
-                        ((LF_FG2R48_L2_SM12 == 1 && sms <= 176) || LF_FG2R48_L2_SM12 == 3);
+    const bool useA16 = lfmath::allowApprox() &&
+                        ((cc == 120 && ((LF_FG2R48_L2_SM12 == 1 && sms <= 176) || LF_FG2R48_L2_SM12 == 3)) ||
+                         (LF_FG2R48_L2_SM89 && LF_HACC_SM89 && haccAllowed() && cc == 89 && sms <= 128 &&
+                          (LF_FG2R48_L2_SM12 == 1 || LF_FG2R48_L2_SM12 == 3)));
     fl90::PV_HACC_USED = true;
     if constexpr (std::is_same_v<OT, uint8_t>)
       fg2r48l2::launchOut8(useA16, qkvg, bias, stride, out, n, heads, scale, qBias, rows, ovf, STREAM);

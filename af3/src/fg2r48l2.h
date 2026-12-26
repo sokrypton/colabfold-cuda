@@ -15,6 +15,9 @@
 #ifndef LF_FG2R48_L2_SM12
 #define LF_FG2R48_L2_SM12 1
 #endif
+#ifndef LF_FG2R48_L2_SM89
+#define LF_FG2R48_L2_SM89 1
+#endif
 #if LF_FG2R48_L2_SM12
 #include <cstddef>
 #include <cstdint>
@@ -34,7 +37,7 @@ constexpr size_t SMEM = 2 * STAGE;                                 // 43,008 B (
 
 // Returns true iff native sm_120/sm_121 device code is present (ptxVersion >= 120) and dynamic SMEM is
 // configured for all 4 instantiations ({F32, A16} x {uint8_t, half}). Call once outside CUDA graph capture.
-bool ready();
+bool ready(int cc);
 
 void launchOut8(bool useA16, const half* qkvg, const half* bias, int biasStride, uint8_t* out,
                 int n, int heads, float scale, const float* qBias, size_t rows,

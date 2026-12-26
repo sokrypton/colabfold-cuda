@@ -12,7 +12,7 @@ namespace fg2r48l2 {
 static_assert(SMEM <= 49152 && (size_t)MINB * (SMEM + 1024) <= 101376, "2 CTAs/SM in 100 KB SMEM");
 static_assert((size_t)WARPS * 16 * 96 <= SMEM, "swizzled epilogue fits stages");
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+#if defined(__CUDA_ARCH__) && ((LF_FG2R48_L2_SM89 && __CUDA_ARCH__ == 890) || __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
 #define FG2R48L2_DEV 1
 #else
 #define FG2R48L2_DEV 0
@@ -465,12 +465,15 @@ fg2r48K(const half* qkvg, const half* bias, int biasStride, OT* out,
 #endif
 }
 
-bool ready() {
+bool ready(int cc) {
+  auto okArch = [&](const cudaFuncAttributes& x) {
+    return cc == 89 ? (LF_FG2R48_L2_SM89 && x.ptxVersion == 89) : (x.ptxVersion >= 120);
+  };
   cudaFuncAttributes a{}, b{}, c{}, d{};
-  if (cudaFuncGetAttributes(&a, fg2r48K<uint8_t, false>) != cudaSuccess || a.ptxVersion < 120 ||
-      cudaFuncGetAttributes(&b, fg2r48K<uint8_t, true>) != cudaSuccess || b.ptxVersion < 120 ||
-      cudaFuncGetAttributes(&c, fg2r48K<half, false>) != cudaSuccess || c.ptxVersion < 120 ||
-      cudaFuncGetAttributes(&d, fg2r48K<half, true>) != cudaSuccess || d.ptxVersion < 120) {
+  if (cudaFuncGetAttributes(&a, fg2r48K<uint8_t, false>) != cudaSuccess || !okArch(a) ||
+      cudaFuncGetAttributes(&b, fg2r48K<uint8_t, true>) != cudaSuccess || !okArch(b) ||
+      cudaFuncGetAttributes(&c, fg2r48K<half, false>) != cudaSuccess || !okArch(c) ||
+      cudaFuncGetAttributes(&d, fg2r48K<half, true>) != cudaSuccess || !okArch(d)) {
     (void)cudaGetLastError();
     return false;
   }
