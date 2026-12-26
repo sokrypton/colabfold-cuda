@@ -32,6 +32,9 @@
 #ifndef LF_ATOM80_CHAINED
 #define LF_ATOM80_CHAINED 1
 #endif
+#ifndef LF_ATOM80_SM89
+#define LF_ATOM80_SM89 1
+#endif
 
 namespace atom80 {
 
@@ -658,7 +661,7 @@ struct QkvW10Args {
 template <bool CHAINED, int START_SRC>
 __global__ void __launch_bounds__(320, fitBlocks(2, QKV_W10_SMEM))
 atomQkvW10K(const QkvW10Args p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && (__CUDA_ARCH__ < 890 || (LF_ATOM80_SM89 && __CUDA_ARCH__ == 890))
   extern __shared__ __align__(16) uint8_t smem[];
   half* sXq = reinterpret_cast<half*>(smem);
   half* sXk = sXq + 80 * 128; // 40,960 B total for sXq + sXk
@@ -840,7 +843,7 @@ struct FqW10Args {
 template <bool SACT, bool FUSE_QKV, bool CHAINED>
 __global__ void __launch_bounds__(320, fitBlocks(2, ffnW10Smem<SACT>()))
 atomFfnW10K(const FqW10Args p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && (__CUDA_ARCH__ < 890 || (LF_ATOM80_SM89 && __CUDA_ARCH__ == 890))
   constexpr int SACT_B = SACT ? 40960 : 0;
   extern __shared__ __align__(16) uint8_t smem[];
 
@@ -1273,7 +1276,7 @@ atomAtt80_2H_K(const half* __restrict__ qg, const float* __restrict__ qBias,
                size_t q1, const half* __restrict__ pairLogitsH, half* __restrict__ out,
                int heads, float scale, int subsets, float outScale,
                const uint16_t* __restrict__ packedIds) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && (__CUDA_ARCH__ < 890 || (LF_ATOM80_SM89 && __CUDA_ARCH__ == 890))
   constexpr int D = 32, KEYS = 128, HALF_K = 64, LD = 32;
   __shared__ __align__(16) half Ks[2][KEYS * LD]; // 16 KB
   __shared__ __align__(16) half Vs[2][KEYS * LD]; // 16 KB
@@ -1504,7 +1507,7 @@ atomAtt80_2H_K(const half* __restrict__ qg, const float* __restrict__ qBias,
 // before them were fused already). Every card as far from --f32 with them as without.
 inline bool onThisCard() { return !hopperKernels() && bf16Kernels() && ccMajor() >= 8 && ccMajor() != 10; }
 // Strict Ampere gate (sm_80..sm_87): keeps T4 (sm_75), Ada (sm_89), Hopper (sm_90), and Blackwell (sm_100/sm_120) untouched.
-inline bool onAmpere() { const int cc = ccOf(); return !hopperKernels() && bf16Kernels() && cc >= 80 && cc < 89; }
+inline bool onAmpere() { const int cc = ccOf(); return !hopperKernels() && bf16Kernels() && ((cc >= 80 && cc < 89) || (LF_ATOM80_SM89 && cc == 89)); }
 
 inline bool useAggr16() {
 #if !LF_ATOM80
@@ -1622,7 +1625,7 @@ inline bool useFq80(size_t q1) {
   (void)q1;
   return false;
 #else
-  return onAmpere() && q1 >= 16 && fitsSmem((size_t)ffnW10Smem<false>());
+  return onAmpere() && q1 >= 16 && (ccOf() != 89 || ((q1 + 15) / 16) >= (size_t)gemm16Sms()) && fitsSmem((size_t)ffnW10Smem<false>());
 #endif
 }
 
@@ -1734,7 +1737,7 @@ inline bool useAtt2H80(int heads, int subs) {
   (void)heads; (void)subs;
   return false;
 #else
-  return onAmpere() && heads >= 2 && (heads & 1) == 0 && subs > 0;
+  return onAmpere() && heads >= 2 && (heads & 1) == 0 && subs > 0 && (ccOf() != 89 || subs >= 64);
 #endif
 }
 
