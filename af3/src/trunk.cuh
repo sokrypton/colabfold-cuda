@@ -4711,13 +4711,18 @@ inline LF_TLS int ST_SLOT = 0;   // (AF3_ST_LAG: this block's logits parity - se
 // instead of the whole track - its output projection and transition only write the single, which no main-stream kernel
 // reads inside the trunk, and the next track runs after them on the same stream. The trunk's end still joins the whole
 // track. Same kernels, same inputs: graph edges only. --st-tail=0: the whole track before the next block's logits - tin90::ST_TAIL)
-inline LF_TLS bool ST_PL_FREE_WANT = false;
+// Every fork arms it (stPlFreeArm, both the regular fork and the fused GT->TIN8 one) and marks at the track's end if the attention
+// did not; ST_PL_FREE_MARKED says the newest forked track recorded the event, and the join falls back to the whole track if not.
+inline LF_TLS bool ST_PL_FREE_WANT = false, ST_PL_FREE_MARKED = false;
 inline cudaEvent_t stPlFreeEv() {
   static LF_TLS cudaEvent_t ev = nullptr;
   if (!ev) CK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
   return ev;
 }
-inline void stPlFreeMark() { if (ST_PL_FREE_WANT) { CK(cudaEventRecord(stPlFreeEv(), STREAM)); ST_PL_FREE_WANT = false; } }
+inline void stPlFreeArm(bool lag) { ST_PL_FREE_MARKED = false; ST_PL_FREE_WANT = tin90::ST_TAIL && !lag; }
+inline void stPlFreeMark() {
+  if (ST_PL_FREE_WANT) { CK(cudaEventRecord(stPlFreeEv(), STREAM)); ST_PL_FREE_WANT = false; ST_PL_FREE_MARKED = true; }
+}
 // (claude, AF3_ST_PLH=1: the single track's pair logits stored f16 - half the bytes written by tin90K's LNH / lnh90K and read
 // by singleAttnFusedK's staged tiles; a minor rounding (11-bit mantissa) of logits that are summed into f32 scores. Where the
 // fused BPF attention and lnh90K / LNH make them: a Hopper card, a half track, 128 channels, 16 heads of 24, no extra bias,
@@ -5052,8 +5057,9 @@ inline void singleTrackJoin() {
   ST_SLOT = 0;
 }
 // (--st-tail: the block before's track only as far as its attention - the last reader of the logits the next block writes; the
-// rest stays pending, ST_PENDING, for the next full join)
+// rest stays pending, ST_PENDING, for the next full join. A pending track that did not record the event: the whole track)
 inline void singleTrackJoinLogits() {
+  if (ST_PENDING && !ST_PL_FREE_MARKED) { singleTrackJoin(); return; }
   if (ST_PENDING) CK(cudaStreamWaitEvent(STREAM, stPlFreeEv(), 0));
   singleTrackJoinSlot(0); singleTrackJoinSlot(1);
   ST_SLOT = 0;
@@ -5131,7 +5137,7 @@ void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n
         Side side(stEvent(0), lag ? stDoneEv(slot) : stEvent(1));
         PrivateTrack pt;
         SCRATCH_NS = "@side"; pt.side(true);
-        ST_PL_FREE_WANT = !lag;        // (the attention marks where the logits are free; else the track's end)
+        stPlFreeArm(lag);              // (the attention marks where the logits are free; else the track's end)
         singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 2, pl);
         stPlFreeMark();
         SCRATCH_NS = nullptr; pt.side(false);
@@ -5171,7 +5177,7 @@ void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n
     forkRest(p);
     return;
   }
-  if (ST_PENDING) singleTrackJoin();   // (a track's tail left pending by --st-tail writes the single this one reads)
+  if (tin90::ST_TAIL && ST_PENDING) singleTrackJoin();   // (a track's tail left pending by --st-tail writes the single this one reads)
   singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias); stage("single");
 }
 template <class T>
@@ -5252,7 +5258,9 @@ void pairformerBlockAt(float* pair, float* single, const float* pairMask, const 
           ~PrivateTrack() { ST_PL_PRIVATE = plWas; SCRATCH_PRIVATE = scrWas; }
         } pt;
         SCRATCH_NS = "@side";
+        stPlFreeArm(lag);              // (as the regular fork: the attention marks where the logits are free; else the track's end)
         singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias, -1, 2, p);
+        stPlFreeMark();
         SCRATCH_NS = nullptr;
         side.join(false);
       }
