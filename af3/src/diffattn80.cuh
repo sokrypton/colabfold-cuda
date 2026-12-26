@@ -21,6 +21,9 @@
 #ifndef LF_DIFF_ATTN80
 #define LF_DIFF_ATTN80 1
 #endif
+#ifndef LF_DIFF_ATTN80_SM89
+#define LF_DIFF_ATTN80_SM89 1
+#endif
 
 #if LF_DIFF_ATTN80
 namespace diffattn80 {
@@ -506,7 +509,7 @@ diffAttn48K(const half* __restrict__ qkvg, const half* __restrict__ bias, int bi
 inline bool tryRun(const half* qkvg, const half* bias, int stride, half* out,
                    int n, int heads, size_t rows, float scale, const float* qBias) {
   const int cc = ccOf();
-  if (!bf16Kernels() || cc < 80 || cc >= 89 || !qkvg || !bias || !out || n <= 0 || heads <= 0 || rows == 0) return false;
+  if (!bf16Kernels() || cc < 80 || cc > 89 || (cc == 89 && (!LF_DIFF_ATTN80_SM89 || n > 640)) || !qkvg || !bias || !out || n <= 0 || heads <= 0 || rows == 0) return false;
   if (stride < n || (stride & 7) != 0) return false;
   if ((((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out) & 15) != 0) return false;
   if (rows > 65535u) return false;
