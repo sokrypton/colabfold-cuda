@@ -15,6 +15,9 @@
 #ifndef LF_DIFFGLU80_SM80
 #define LF_DIFFGLU80_SM80 1
 #endif
+#ifndef LF_DIFFGLU80_SM89
+#define LF_DIFFGLU80_SM89 1
+#endif
 
 namespace diffglu80 {
 
@@ -273,7 +276,7 @@ inline bool active() {
 #if LF_DIFFGLU80_SM80
   static const bool ok = [] {
     const int cc = ccOf();
-    return bf16Kernels() && cc >= 80 && cc < 89 &&
+    return bf16Kernels() && ((cc >= 80 && cc < 89) || (LF_DIFFGLU80_SM89 && cc == 89)) &&
            smHolds(2, (size_t)3 * (128 + BN) * BK * 2);
   }();
   return ok && !SCRATCH_DIRECT;
@@ -355,7 +358,7 @@ inline void launchUpTile(const half* X, const half* Wp, half* out, int rows, int
 }
 
 inline bool runUpSwiglu(const half* X, const half* W1, half* out, int rows, int C, int I) {
-  if (!active() || rows <= 0 || C <= 0 || I <= 0 || (C & 31) != 0 || (I & 63) != 0) return false;
+  if (!active() || (ccOf() == 89 && rows < 1536) || rows <= 0 || C <= 0 || I <= 0 || (C & 31) != 0 || (I & 63) != 0) return false;
   if ((((uintptr_t)X | (uintptr_t)out) & 15u) != 0u) return false;
   const half* Wp = packedWeight(W1, C, I);
   if (!Wp) return false;
