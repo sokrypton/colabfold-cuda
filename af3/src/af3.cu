@@ -319,12 +319,18 @@ static int foldMain(int argc, char** argv) {
 #ifndef LF_KEEP16_SM12
 #define LF_KEEP16_SM12 1
 #endif
-#if LF_KEEP16_SM12
-  // (...and on GeForce Blackwell, sm_120 / sm_121: each reader past the trunk then takes the bf16 form a 32 GB 5090
-  // already takes short of room, past ~1,700 tokens - the contacts widened from bf16, the streamed
-  // conditioning, the confidence head's blocks under PAIR16. --define=LF_KEEP16_SM12=0 compiles it out, and the #line
-  // below keeps every later __LINE__ (CK's) where it was: that build is the one without this, byte for byte)
-  const bool keep16 = fast && (ptc::ready() || hopperKernels() || ccOf() == 120 || ccOf() == 121);   // (pairStays16)
+#ifndef LF_KEEP16_SM8X
+#define LF_KEEP16_SM8X 1
+#endif
+#if LF_KEEP16_SM12 || LF_KEEP16_SM8X
+  // (...and on GeForce Blackwell sm_120/sm_121 and Ampere/Ada sm_80..sm_89: each reader past the trunk takes the bf16
+  // form - contacts widened from bf16, streamed diffusion conditioning, and the confidence head's blocks under PAIR16,
+  // unlocking BF16/INT8/FP8 pairformer kernels + direct pair init + single-track fork.
+  // --define=LF_KEEP16_SM8X=0 disables sm_80..sm_89; --define=LF_KEEP16_SM12=0 disables sm_120/121, and the #line
+  // below keeps every later __LINE__ (CK's) where it was.)
+  const bool keep16 = fast && (ptc::ready() || hopperKernels() ||
+      (LF_KEEP16_SM12 && (ccOf() == 120 || ccOf() == 121)) ||
+      (LF_KEEP16_SM8X && ccOf() >= 80 && ccOf() <= 89));   // (pairStays16)
 #else
   const bool keep16 = fast && (ptc::ready() || hopperKernels());   // (pairStays16)
 #endif
