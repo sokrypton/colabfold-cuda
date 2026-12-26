@@ -159,7 +159,7 @@ recipes = {
     "upswiglu90": ["upSwigluE8ZeroYK", "upSwiglu2WgK"],
     "atom": ["atomAttentionMMA1WH2", "atomAttentionMMA5SDB", "atomAttentionTmaK"],
 }
-PLAIN = {"atomAttentionMMA5SDB", "tok90R400_128ctaK"}
+PLAIN = {"atomAttentionMMA5SDB", "tok90R400_128ctaK", "upSwigluE8WResK"}
 
 
 def check_single_body(code, k):
@@ -611,6 +611,9 @@ def heads(files, n, s, k):
         return h + flash_body_switches(f, k)
     if n == "tok90":
         t = s[s.index("namespace tk90 {") : s.index("inline CUtensorMapL2promotion tokL2pEnum")]
+        # Shift selection belongs to the host. Device slices have no approximation state.
+        if "inline float tokPv8Shift()" in t:
+            t = t.replace(block(t, "inline float tokPv8Shift()", "\n}"), "")
         t = re.sub(r"(?m)^inline LF_TLS .*", "", t)
         t = re.sub(
             "(?m)^__device__ (unsigned|int) (TOK_S192_OVF_\\w+) = [^;]*;", r"extern __device__ \1 \2;", t
@@ -701,6 +704,14 @@ void qbuild_map(CUtensorMap* m, const void* p, int r, int c, int br, int bc) {
 """
 
 
+def up_wres_decl(s):
+    # This non-template kernel stays in the driver, outside the editable families.
+    if "upSwigluE8WResK(" not in s:
+        return ""
+    start, body, _ = span(s, "upSwigluE8WResK")
+    return s[start:body].rstrip() + ";\n"
+
+
 def upsplit(files, cold, active):
     """Isolate a small host policy and its matching launcher as a unit."""
     file = "af3/src/upswiglu90.cuh"
@@ -720,6 +731,12 @@ def upsplit(files, cold, active):
     for target, chunk in [("inline int packMode8(", policy), ("inline void launchCtE8(", launch)]:
         decl = chunk[chunk.index(target) :].split("{", 1)[0].strip().removeprefix("inline ") + ";"
         base = base.replace(chunk, decl)
+    # The 128x256 launcher stays in the driver and calls the lifted planner.
+    mix = "inline int up8MixPlan("
+    if mix in policy:
+        proto = policy[policy.index(mix):].split("{", 1)[0].strip().removeprefix("inline ")
+        base = base.replace("int packMode8(", proto + ";\nint packMode8(", 1)
+        policy = policy.replace(mix, "int up8MixPlan(", 1)
     cold[file] = base.encode()
     target = "af3/src/af3.cu"
     drv = cold[target].decode()
@@ -749,6 +766,7 @@ extern void qbuild_map(CUtensorMap*,const void*,int,int,int,int);
     wrappers += block(common, "template <class... KA, class... A>\ninline void pdlLaunch", "\n}")
     wrappers += "\nnamespace upsw90 {\n"
     wrappers += block(s, "struct PParams {")
+    wrappers += up_wres_decl(s)
     wrappers += block(s, "#ifndef UPSW_OPT", "#endif")
     wrappers += block(s, "inline bool perm32On(", "\n}")
     wrappers += block(s, "inline bool use2Wg8(", "\n}")
@@ -2683,7 +2701,8 @@ def tok_expand(files, short=False, vt=False, r4=False, full=False):
     tc = get(files, "flash_tc5")
     require("#define LF_TLS\n" in c, "Unexpected driver storage model for STREAM")
     src = zy16_host(s) + "#include <type_traits>\n#include <array>\n#include <cstddef>\n"
-    if not vt and not r4 and "lfmath::allowApprox2" in s:
+    shift = "inline float tokPv8Shift()" in s and not (short or r4 or full)
+    if shift or (not vt and not r4 and "lfmath::allowApprox2" in s):
         src += level2_guard(c)
     src += block(c, "#ifndef LF_TLS", "#endif") + block(c, "#define CK(", "while (0)")
     src += block(c, "template <class... KA, class... A>\ninline void pdlLaunch", "\n}")
@@ -2695,6 +2714,8 @@ def tok_expand(files, short=False, vt=False, r4=False, full=False):
         + "}\n"
     )
     src += s[s.index("namespace tk90 {") : s.index("inline LF_TLS bool TOK90_BIASPRE")]
+    if shift:
+        src += block(s, "inline float tokPv8Shift()", "\n}")
     src += (
         block(s, "struct VtParams : Params {")
         + "\nextern float TOK90_E8, TOK90_VT8_SCALE;\nextern bool TOK90_RAN,TOK90_V256,TOK90_VT8_RAN;\nextern const uint8_t* TOK90_VT8;\n"
@@ -4129,6 +4150,7 @@ using half = __half;
     else:
         definition = block(s, "struct PParams {")
         src = src.replace("namespace " + ns + " {\n", "namespace " + ns + " {\n" + definition)
+        src += up_wres_decl(s)
         src += decl("makeMap2D128")
         src += block(s, "#ifndef UPSW_OPT", "#endif")
         src += block(s, "inline bool perm32On(", "\n}") + block(s, "inline bool use2Wg8(", "\n}")
