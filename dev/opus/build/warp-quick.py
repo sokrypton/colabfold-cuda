@@ -2031,6 +2031,10 @@ def zy16_expand(files, wide=False):
     src += "\nnamespace dgemm90 {\n" + block(s, "struct ZeroYP {")
     if wide:
         src += block(s, "struct F16N256P {")
+        # The copied launcher names QKVG FinK. Its body stays in the base split.
+        if "f16Tile192x256_3WgZeroYFinK(" in s:
+            start, body, _ = span(s, "f16Tile192x256_3WgZeroYFinK")
+            src += s[start:body].rstrip() + ";\n"
     # Both ZeroY routes call the N96 launcher. Share the original runtime switch.
     if "N96_PREW" in s:
         require(len(re.findall(r"^inline int N96_PREW = [0-9]+;$", s, re.M)) == 1, "Unknown N96_PREW switch")
