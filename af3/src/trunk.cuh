@@ -5053,26 +5053,76 @@ inline void capSplitCut() {
   else { CK(made); if (!CAP_SPLIT_FAIL) CK(cudaGraphLaunch(CAP_SPLIT_A, STREAM)); }
   CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
 }
-// (--p0cap, --approx=2 only) Pass 0's pairformer blocks after the first, captured in chunks and each chunk launched as soon as it is
-// captured, so they take the captured passes' forms: the single track forked onto the second stream and its pair logits folded into
+// (--p0cap, --approx=2 --no-fp8 only) Pass 0's pairformer blocks after the first, captured in chunks and each chunk launched as soon as
+// it is captured, so they take the captured passes' forms: the single track forked onto the second stream and its pair logits folded into
 // the next block's first tin90K (LNH). The eager pass 0 runs the track unforked with lnh90K - it may not launch eagerly on the second
 // stream on Hopper, where that slows every later graph-replayed diffusion step (C86) - and at 200 / 400 tokens it was the slowest pass
 // (13.8 / 45.9 ms against 11.0-11.4 / 43.5 for passes 1-10). LNH rounds the logits otherwise, so the bytes change: level 2 only.
 // Block 0 stays eager (it sizes every scratch buffer the captured blocks ask for, as pass 0 does for the recycle capture); chunks are
 // cut where nothing is in flight on the second stream (as AF3_CAPSPLIT), so the card runs one while the host records the next.
-// Warm folds only: a fold of the same length has captured a recycle pass in this process, so every weight form the captured blocks
-// ask for exists (a cold fold makes them as it goes, which a capture cannot). --p0cap=0 off; --p0cap-max=<tokens> the longest fold taken
+// 🔴 THE SAME PASS-0 MATH FOR EVERY FOLD, COLD OR WARM, WHATEVER CAME BEFORE IT. A capture cannot make a weight form or a stream, so the
+// captured blocks need what an eager pass at this length makes. The first fold to take the path at a length (in this process, since the
+// derived weights were last given back: DERIVED_GEN) makes them first: blocks 0..47 run once eagerly over a zero pair and single before
+// that pass 0's embedding - at a pass boundary, as any pass's blocks are followed by the next pass's embedding (run between the MSA stack
+// and block 0, one sweep changed the cold fold's bytes) - and the pair, the single and the overflow flag then come back: nothing of it is
+// kept but its forms (p0capSweep). Every fold, seed group and request then takes the captured blocks from its first pass 0 on: a seed's
+// bytes do not depend on what ran before it (a cold fold pays one eager block sweep).
+// ...AND NO PASS STARTED AGAIN ON A HALF-UPDATED PAIR. Before the first captured block: 1 GiB free and a 64 MiB spare allocated, or the
+// blocks run eagerly (the plain pass 0's bytes - block 0 was the plain one). A chunk whose instantiate still finds no room cannot be
+// undone (the chunks before it ran): the spare and the finished chunks are given back and it is instantiated once more; failing that
+// the fold stops with an error. --p0cap=0 off; --p0cap-max=<tokens> the longest fold taken. --p0cap-test=<bits>, a test hook: 1 the
+// preflight fails, 2 chunk 1's first instantiate fails as out of memory, 4 its second too, 8 prints the card's free memory around each,
+// 16 sweeps before every pass 0 taken
 inline LF_TLS int P0CAP_MODE = 1, P0CAP_MAX = 320;   // (200 tokens: total -1.5 ms, 11/12 paired; 400 did not separate from noise)
+inline LF_TLS int P0CAP_TEST = 0;
 inline LF_TLS bool P0CAP = false;          // (af3.cu: around pass 0's runTrunk)
 inline LF_TLS bool P0CAP_ON = false;       // (a chunk being captured)
-inline LF_TLS int P0CAP_CNT = 0, P0CAP_NEXT = 0;
-inline LF_TLS int P0CAP_SEEN_N = -1;       // (the length of the last captured recycle pass)
+inline LF_TLS int P0CAP_CNT = 0, P0CAP_NEXT = 0, P0CAP_CHUNK = 0;
+inline LF_TLS void* P0CAP_SPARE = nullptr;
+inline std::vector<int>& p0capReady() { static LF_TLS std::vector<int> v; return v; }    // (lengths whose forms an eager sweep made)
+inline LF_TLS uint64_t P0CAP_READY_GEN = 0;
+inline bool p0capIsReady(int n) {
+  if (P0CAP_READY_GEN != DERIVED_GEN) { p0capReady().clear(); P0CAP_READY_GEN = DERIVED_GEN; }
+  for (int m : p0capReady()) if (m == n) return true;
+  return false;
+}
 inline std::vector<cudaGraphExec_t>& p0capExecs() { static LF_TLS std::vector<cudaGraphExec_t> v; return v; }
+inline size_t p0capFree() { size_t f = 0, tot = 0; return cudaMemGetInfo(&f, &tot) == cudaSuccess ? f : 0; }
+inline cudaError_t p0capInstantiate(cudaGraphExec_t* e, cudaGraph_t g, int c, int attempt) {
+  if ((attempt == 0 && (P0CAP_TEST & 2) && c == 1) || (attempt == 1 && (P0CAP_TEST & 4) && c == 1)) {
+    fprintf(stderr, "p0cap test: chunk %d instantiate %d made to fail\n", c, attempt);
+    return cudaErrorMemoryAllocation;
+  }
+  const size_t f0 = (P0CAP_TEST & 8) ? p0capFree() : 0;
+  const cudaError_t r = cudaGraphInstantiate(e, g, 0);
+  if (P0CAP_TEST & 8) {
+    size_t nodes = 0; cudaGraphGetNodes(g, nullptr, &nodes);
+    fprintf(stderr, "p0cap test: chunk %d, %zu nodes, free %.1f -> %.1f MiB\n", c, nodes, f0 / 1048576.0, p0capFree() / 1048576.0);
+  }
+  return r;
+}
 inline void p0capLaunch() {
   cudaGraph_t g;
   CK(cudaStreamEndCapture(STREAM, &g));
-  cudaGraphExec_t e;
-  CK(cudaGraphInstantiate(&e, g, 0));
+  cudaGraphExec_t e = nullptr;
+  const int c = P0CAP_CHUNK++;
+  cudaError_t made = p0capInstantiate(&e, g, c, 0);
+  if (made == cudaErrorMemoryAllocation) {       // (the chunks before this one ran: room is made, nothing is run again)
+    cudaGetLastError();
+    CK(cudaStreamSynchronize(STREAM));
+    for (cudaGraphExec_t x : p0capExecs()) CK(cudaGraphExecDestroy(x));
+    p0capExecs().clear();
+    if (P0CAP_SPARE) { CK(lfFree(P0CAP_SPARE)); P0CAP_SPARE = nullptr; }
+    int dev = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGraphMemTrim(dev));
+    made = p0capInstantiate(&e, g, c, 1);
+    if (made == cudaErrorMemoryAllocation) {
+      fprintf(stderr, "--p0cap: no room to instantiate chunk %d of the trunk's first pass after the chunks before it ran; the fold stops "
+                      "(run it again with --p0cap=0)\n", c);
+      lfExit(1);
+    }
+    fprintf(stderr, "note: --p0cap: chunk %d of the trunk's first pass was instantiated on a second attempt, with the spare given back\n", c);
+  }
+  CK(made);
   CK(cudaGraphDestroy(g));
   CK(cudaGraphLaunch(e, STREAM));
   p0capExecs().push_back(e);
@@ -5080,6 +5130,13 @@ inline void p0capLaunch() {
 inline void p0capDestroy() {     // (af3.cu, after the fold's clock)
   for (cudaGraphExec_t e : p0capExecs()) CK(cudaGraphExecDestroy(e));
   p0capExecs().clear();
+  if (P0CAP_SPARE) { CK(lfFree(P0CAP_SPARE)); P0CAP_SPARE = nullptr; }
+}
+inline bool p0capPreflight() {   // (before the first captured block: false - the blocks run eagerly)
+  if (P0CAP_TEST & 1) { fprintf(stderr, "p0cap test: preflight made to fail\n"); return false; }
+  if (p0capFree() < ((size_t)1 << 30)) return false;
+  if (!P0CAP_SPARE && cudaMalloc(&P0CAP_SPARE, (size_t)64 << 20) != cudaSuccess) { cudaGetLastError(); P0CAP_SPARE = nullptr; return false; }
+  return true;
 }
 inline void p0capMaybeCut() {    // (at a fork, after the joins: the first cut at the 2nd fork, then every 8th)
   if (!P0CAP_ON || ++P0CAP_CNT < P0CAP_NEXT) return;
@@ -5614,9 +5671,79 @@ inline std::vector<float> contactProbabilitiesSharded(Trunk& t) {
   return out;
 }
 
+// (the trunk's pairformer: whether its single track forks - set by runTrunk for the blocks)
+inline bool trunkStFork(const Trunk& t) {
+  // (...and a Hopper card, measured on a GH200 - AF3_ST_FORK=0/1 on any card)
+  static const int stForkEnv = getenv("AF3_ST_FORK") ? atoi(getenv("AF3_ST_FORK")) : -1;
+  // (on Hopper it forks only inside a captured pass - singleTrack's caller: an eager launch on the second stream cost the
+  // diffusion 17 ms a fold there. Whole folds on a GH200, off / on: AlphaFold 3 337.6 / 335.7 ms at 261 tokens, 640.7 / 639.4 at
+  // 512; Boltz-2 401.7 / 398.0 and 783.8 / 782.2; nothing below 200 tokens, where the pass is not captured)
+  return !sharded(t) && (stForkEnv >= 0 ? stForkEnv != 0 : (ccMajor() == 8 || ccMajor() == 12 || hopperKernels()));
+}
+// one pairformer block of the trunk, fused into the next where it may be
+template <class T>
+void pairformerBlockPlain(Trunk& t, int k, int blocks_) {
+  // (#857) 16-bit above 1,024 tokens: the last block's pair attention with 16x the numerator's room (no #195), as the confidence head's last block
+  // (common.cuh CONF_LAST_BLOCK): every protein job that lost its trunk overflowed first in this block, identical chains from 1,200 tokens on.
+  // No time on clean folds (1,200 / 1,400). AF3_TRUNK_GUARD=<n>: above n tokens; =0: off
+  static const int guardN = getenv("AF3_TRUNK_GUARD") ? (atoi(getenv("AF3_TRUNK_GUARD")) > 0 ? atoi(getenv("AF3_TRUNK_GUARD")) : INT_MAX) : 1024;
+  const bool was = fl90::CONF_LAST_BLOCK;
+  fl90::CONF_LAST_BLOCK = was || (k == blocks_ - 1 && t.n > guardN && !fp8TriHopper() && lfmath::allowApprox2());
+  const bool canFuseNext = (k + 1 < blocks_) && (k + 1 != fl90::PV_BLK_SAFE) && (k + 1 != fl90::PV_BLK_LOOK);
+  const std::string nextB = canFuseNext ? ("trunk.pairformerBlocks." + std::to_string(k + 1)) : std::string();
+  pairformerBlock<T>(t, k, nextB);
+  fl90::CONF_LAST_BLOCK = was;
+}
+inline void pairformerBlocksDone() {
+  gout90::FUSE_TIN8 = {};
+  if (tin90::LNH.want) tin90::lnhStandalone();     // (the last block's logits: no next block to take them)
+  tin90::stLateFlush();
+}
+// (--p0cap) whether this pass 0 takes the captured blocks (P0CAP above): not with a block that must run eagerly - the overflow look's or
+// the safe one's - nor under FP32 accumulators
+inline bool p0capEligible(const Trunk& t, int blocks_) {
+  int mixer = 0; while (M.has("trunk.pairMixerBlocks." + std::to_string(mixer) + ".singleChannels")) ++mixer;
+  return P0CAP && blocks_ > 2 && !mixer && t.n <= P0CAP_MAX && t.p16 && !sharded(t) && !shortPair((size_t)t.n * t.n, t.C) && !STAGES &&
+         !capturingNow() && !stLag(t.n) && fl90::PV_BLK_LOOK < 0 && fl90::PV_BLK_SAFE < 0 && !fl90::PV_HACC_OFF &&
+         !M.flag("trunk.dialect.parallelPairformer") && trunkStFork(t);
+}
+// (--p0cap) the forms the captured blocks ask for, made by one eager sweep of the blocks over a zero pair and single, at a pass
+// boundary - before the pass's embedding, as a pass's blocks are followed by the next pass's - and then the pair and single as they
+// were, the overflow flag too: nothing of the sweep is kept but its forms (P0CAP above). No room for the copy: the fold's pass 0 runs eagerly
+template <class T>
+void p0capSweep(Trunk& t) {
+  if constexpr (std::is_same_v<T, half>) {
+    int blocks_ = 0; while (M.has("trunk.pairformerBlocks." + std::to_string(blocks_) + ".singleChannels")) ++blocks_;
+    if (!p0capEligible(t, blocks_) || (p0capIsReady(t.n) && !(P0CAP_TEST & 16))) return;
+    const size_t pb = (size_t)t.n * t.n * t.C * 2, sb = (size_t)t.n * t.Cs * 4;
+    char* keep = scratchNamed<char>("p0cap.keep", pb + sb, false);
+    SCRATCH_ASKED.erase("p0cap.keep");           // (pass 0 only: not for the capture to size)
+    if (!keep) return;
+    const unsigned ovf = fl90::pvFlagNow();
+    const bool v8miss = fl90::V8T_MISS, haccUsed = fl90::PV_HACC_USED;
+    CK(cudaMemcpyAsync(keep, t.pair, pb, cudaMemcpyDeviceToDevice, STREAM));
+    CK(cudaMemcpyAsync(keep + pb, t.single, sb, cudaMemcpyDeviceToDevice, STREAM));
+    CK(cudaMemsetAsync(t.pair, 0, pb, STREAM));
+    CK(cudaMemsetAsync(t.single, 0, sb, STREAM));
+    PAIR16 = t.p16; ST_FORK = trunkStFork(t);
+    for (int j = 0; j < blocks_; ++j) pairformerBlockPlain<T>(t, j, blocks_);
+    pairformerBlocksDone();
+    ST_FORK = false; singleTrackJoin();
+    PAIR16 = false;
+    CK(cudaMemcpyAsync(t.pair, keep, pb, cudaMemcpyDeviceToDevice, STREAM));
+    CK(cudaMemcpyAsync(t.single, keep + pb, sb, cudaMemcpyDeviceToDevice, STREAM));
+    CK(cudaStreamSynchronize(STREAM));
+    CK(cudaMemcpyToSymbol(fl90::LF_FL_PVOVF, &ovf, sizeof ovf));
+    fl90::V8T_MISS = v8miss; fl90::PV_HACC_USED = haccUsed;
+    releaseScratchStream({ "p0cap.keep" });
+    p0capReady().push_back(t.n);
+  }
+}
+
 // The whole trunk pass. `onSeam(name, ptr, n)` sees the oracle's seams.
 template <class T>
 void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size_t)>& onSeam) {
+  if (P0CAP) p0capSweep<T>(t);     // (--p0cap: the first such fold at this length - P0CAP above)
   embed<T>(t, onSeam); stage("embed"); memReport("  trunk: embedded");
   size_t pairs = (size_t)t.n * t.n;
   // on a card short of room, the embedder's and template stack's scratch given back before the MSA
@@ -5711,12 +5838,7 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
     onSeam("single", t.single, (size_t)t.n * t.Cs);
     return;
   }
-  // (...and a Hopper card, measured on a GH200 - AF3_ST_FORK=0/1 on any card)
-  static const int stForkEnv = getenv("AF3_ST_FORK") ? atoi(getenv("AF3_ST_FORK")) : -1;
-  // (on Hopper it forks only inside a captured pass - singleTrack's caller: an eager launch on the second stream cost the
-  // diffusion 17 ms a fold there. Whole folds on a GH200, off / on: AlphaFold 3 337.6 / 335.7 ms at 261 tokens, 640.7 / 639.4 at
-  // 512; Boltz-2 401.7 / 398.0 and 783.8 / 782.2; nothing below 200 tokens, where the pass is not captured)
-  ST_FORK = !sharded(t) && (stForkEnv >= 0 ? stForkEnv != 0 : (ccMajor() == 8 || ccMajor() == 12 || hopperKernels()));
+  ST_FORK = trunkStFork(t);
   int k = 0;
   if constexpr (std::is_same_v<T, half>) {
     // Chai-1 reads the block input five times. Preserve it until singleTrack
@@ -5751,17 +5873,10 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
       singleTrackJoin();
     }
   }
-  // (--p0cap: pass 0's blocks 1.. in captured chunks - P0CAP above. Not with a block that must run eagerly - the overflow look's or the
-  // safe one's - nor under FP32 accumulators, whose forms a warm fold has not made)
+  // (--p0cap: pass 0's blocks 1.. in captured chunks - P0CAP above. Its forms made by p0capSweep, before this pass's embedding)
   bool p0cap = false;
   if constexpr (std::is_same_v<T, half>) {
-    p0cap = P0CAP && k == 0 && blocks_ > 2 && t.n <= P0CAP_MAX && ST_FORK && !sharded(t) && !tight && PAIR16 && !STAGES && !capturingNow() &&
-            !stLag(t.n) && fl90::PV_BLK_LOOK < 0 && fl90::PV_BLK_SAFE < 0 && !fl90::PV_HACC_OFF &&
-            !M.flag("trunk.dialect.parallelPairformer") && P0CAP_SEEN_N == t.n;
-    if (p0cap) {
-      size_t fr = 0, tot = 0;     // (a chunk that cannot be instantiated cannot be run again: taken with 1 GiB free)
-      p0cap = cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr >= ((size_t)1 << 30);
-    }
+    p0cap = k == 0 && p0capEligible(t, blocks_) && ST_FORK && p0capIsReady(t.n);
     if (p0cap)      // (every block's folded LNH weight, eagerly: a capture cannot make one)
       for (int j = 0; j < blocks_; ++j) {
         const std::string B = "trunk.pairformerBlocks." + std::to_string(j);
@@ -5771,9 +5886,14 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
   }
   for (; k < blocks_; ++k) {
     if (p0cap && k == 1) {
-      singleTrackJoin();
-      CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
-      P0CAP_ON = true; P0CAP_CNT = 0; P0CAP_NEXT = 2;
+      if (p0capPreflight()) {
+        singleTrackJoin();
+        CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
+        P0CAP_ON = true; P0CAP_CNT = 0; P0CAP_NEXT = 2; P0CAP_CHUNK = 0;
+      } else {
+        fprintf(stderr, "note: --p0cap: no room for the captured blocks; the trunk's first pass runs eagerly\n");
+        p0cap = false;
+      }
     }
     if (k == fl90::PV_BLK_SAFE && !tight && !fl90::PV_HACC_OFF && PAIR16 && !sharded(t)) {      // (#858)
       const std::string B = "trunk.pairformerBlocks." + std::to_string(k);
@@ -5784,23 +5904,11 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
       continue;
     }
     if (k == fl90::PV_BLK_LOOK && !tight && pairformerBlockLooked<T>(t, k)) continue;      // (#848)
-    // (#857) 16-bit above 1,024 tokens: the last block's pair attention with 16x the numerator's room (no #195), as the confidence head's last block
-    // (common.cuh CONF_LAST_BLOCK): every protein job that lost its trunk overflowed first in this block, identical chains from 1,200 tokens on.
-    // No time on clean folds (1,200 / 1,400). AF3_TRUNK_GUARD=<n>: above n tokens; =0: off
-    static const int guardN = getenv("AF3_TRUNK_GUARD") ? (atoi(getenv("AF3_TRUNK_GUARD")) > 0 ? atoi(getenv("AF3_TRUNK_GUARD")) : INT_MAX) : 1024;
-    const bool was = fl90::CONF_LAST_BLOCK;
-    fl90::CONF_LAST_BLOCK = was || (k == blocks_ - 1 && t.n > guardN && !fp8TriHopper() && lfmath::allowApprox2());
-    const bool canFuseNext = (k + 1 < blocks_) && (k + 1 != fl90::PV_BLK_SAFE) && (k + 1 != fl90::PV_BLK_LOOK);
-    const std::string nextB = canFuseNext ? ("trunk.pairformerBlocks." + std::to_string(k + 1)) : std::string();
-    pairformerBlock<T>(t, k, nextB);
-    fl90::CONF_LAST_BLOCK = was;
+    pairformerBlockPlain<T>(t, k, blocks_);
   }
-  gout90::FUSE_TIN8 = {};
-  if (tin90::LNH.want) tin90::lnhStandalone();     // (the last block's logits: no next block to take them)
-  tin90::stLateFlush();
+  pairformerBlocksDone();
   ST_FORK = false; singleTrackJoin();
   if (P0CAP_ON) { P0CAP_ON = false; p0capLaunch(); }
-  else if (capturingNow()) P0CAP_SEEN_N = t.n;     // (a captured recycle pass: its forms all made)
   PAIR16 = false;
   memReport("  trunk: pairformer");
   // ...and the pair track's own, before the next pass's template stack allocates beside it: held, they

@@ -551,6 +551,7 @@ inline size_t poolIdle() {
   return last = idle;
 }
 inline LF_TLS uint64_t MEM_GEN = 1;
+inline LF_TLS uint64_t DERIVED_GEN = 0;    // (forgetDerivedWeights: every derived weight form given back - trunk.cuh P0CAP_READY)
 // ---------------------------------------------------------------- scratch pages
 // 🔴 A LARGE SCRATCH BUFFER ON A CARD SHORT OF ROOM IS PAGES, NOT ONE ALLOCATION. The pool keeps what it is given back
 // in the pieces it was cut into: with live blocks among them, 5.2 GB of a pool's idle pages could not hold one 0.60 GB
@@ -3393,7 +3394,7 @@ inline size_t compactWeights(int seg, const std::function<bool(const std::string
   return freed;
 }
 inline void forgetDerivedWeights() {
-  ++MEM_GEN;
+  ++MEM_GEN; ++DERIVED_GEN;
   CK(lfDeviceSynchronize());
   for (auto& [k, h] : WH) if (!WH_MIRROR.count(k)) { if (WH_POOL.erase(h)) CK(cudaFreeAsync(h, STREAM)); else CK(lfFree(h)); }
   WH.clear(); WH_MIRROR.clear(); WH_AT.clear(); WH_POOL.clear();
