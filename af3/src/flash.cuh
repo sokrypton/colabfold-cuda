@@ -1343,6 +1343,14 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
     // running maximum keeps it - its P exponentiated against the stale maximum (at most 2^8, an f16), the cross-lane
     // maximum, the two rescale exponentials and the O and l rescale skipped; any row past it takes the full step for
     // the warp (the first tile always). o / l is the same softmax whichever reference P was taken against
+    // 🔴 The f16 accumulators (ACC16) take P against the maximum + 8 - 2^-8 at most - so that n keys of |V| sum within f16's
+    // 65,504; a maximum kept stale gives that back. At a rise of 8 P reached 1, and 2,064 keys of V = 32 overflowed to inf,
+    // silently (WARP's probe). They keep it for a rise of 4 (P <= 1/16; n |V| up to a million), +0.1-0.3% of an A100's trunk
+    // over 8 (2: +0.2-0.7%); past that sum the accumulators are ~10% off by rounding alone, with or without SPEC
+#ifndef LF_SPEC_RISE16
+#define LF_SPEC_RISE16 4.f
+#endif
+    constexpr float SPEC_RISE = ACC16 ? LF_SPEC_RISE16 : 8.f;
     __half2 hn[MT][2];
     float t0_[MT], t1_[MT];
 #pragma unroll
@@ -1357,7 +1365,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
       if (tile > 0) {
         bool over = false;
 #pragma unroll
-        for (int mt = 0; mt < MT; ++mt) over |= t0_[mt] > mx[mt][0] + 8.f || t1_[mt] > mx[mt][1] + 8.f;
+        for (int mt = 0; mt < MT; ++mt) over |= t0_[mt] > mx[mt][0] + SPEC_RISE || t1_[mt] > mx[mt][1] + SPEC_RISE;
         full = __any_sync(~0u, over);
         if (!full) {
 #pragma unroll

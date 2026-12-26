@@ -10,9 +10,9 @@
   "rmsd": 0.323
  },
  "1brs-multimer-template-model5": {
-  "plddt": 95.52,
-  "ptm": "0.9095",
-  "rmsd": 0.388
+  "plddt": 95.85,
+  "ptm": "0.9107",
+  "rmsd": 0.237
  },
  "5caj-msa": {
   "plddt": 96.02,
@@ -25,9 +25,9 @@
   "rmsd": 1.795
  },
  "5caj-seq": {
-  "plddt": 32.14,
-  "ptm": "0.2133",
-  "rmsd": 22.636
+  "plddt": 32.13,
+  "ptm": "0.2130",
+  "rmsd": 22.397
  },
  "5caj-seq-model3": {
   "plddt": 31.88,
