@@ -270,11 +270,11 @@ static void writeConfidences(const std::string& dir, const std::string& pdb, int
   fprintf(f, "],\n \"token_res_ids\": [");
   for (int i = 0; i < n; ++i) fprintf(f, "%s%d", i ? ", " : "", (int)res[i].num);
   fprintf(f, "],\n \"note\": \"BioEmu2 has no confidence head: pLDDT, PAE and pTM are not predicted\"}\n");
-  fclose(f);
+  closeOut(f, stem + "_confidences.json");
   f = openOut(stem + "_summary_confidences.json", "w");
   fprintf(f, "{\"ptm\": null, \"iptm\": null, \"mean_plddt\": null, \"ranking_score\": null,"
              " \"note\": \"BioEmu2 has no confidence head\"}\n");
-  fclose(f);
+  closeOut(f, stem + "_summary_confidences.json");
 }
 
 // the contact map: the softmax mass of the first bins of each pair's 64 (Boltz's, over 2-22 A), up to 8 A

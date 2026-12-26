@@ -255,7 +255,7 @@ void writeConfidences(const std::string& pdb, const float* pair, int L, const fl
   fprintf(f, "],\n \"token_res_ids\": [");
   for (int i = 0; i < L; ++i) fprintf(f, "%s%d", i ? ", " : "", ri[i] + 1);
   fprintf(f, "]}\n");
-  fclose(f);
+  closeOut(f, stem + "_confidences.json");
   // the chain-level fields under AlphaFold 3's names and definitions (cpp/featurise/ptm.h), as af3 and ef2
   // write them and the page's AF2 archive does: chain_ptm, chain_iptm (a complex), chain_pair_iptm, chain_pair_pae_min
   // and chain_plddt, each in chain order
@@ -293,7 +293,7 @@ void writeConfidences(const std::string& pdb, const float* pair, int L, const fl
   list(f, "chain_plddt", chainPlddt);
   fprintf(f, "\"ptm\": %.4f, \"iptm\": %s, \"mean_plddt\": %.2f}\n", ptm,
           std::isfinite(iptm) ? std::to_string(iptm).c_str() : "null", mean);
-  fclose(f);
+  closeOut(f, stem + "_summary_confidences.json");
 }
 
 // --frames=DIR: each pass streamed as the page shows a local AF2 fold's - its structure (superposed onto
@@ -915,7 +915,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     const std::vector<float> logits = download(paeLogits, pairs * 64);
     FILE* lf = openOut(stem + "_pae_logits.f32", "wb");
     fwrite(logits.data(), 4, logits.size(), lf);
-    fclose(lf);
+    closeOut(lf, stem + "_pae_logits.f32");
     std::string j = "{\"plddt\": [";
     char b[48];
     for (int i = 0; i < L; ++i) { snprintf(b, sizeof b, "%s%.9g", i ? ", " : "", plddt[i]); j += b; }
@@ -927,7 +927,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     j += (std::isfinite(iptm) ? std::string(b) : std::string("null")) + "}\n";
     FILE* jf = openOut(stem + "_raw_confidences.json", "w");
     fwrite(j.data(), 1, j.size(), jf);
-    fclose(jf);
+    closeOut(jf, stem + "_raw_confidences.json");
   }
   double mean = 0; for (float v : plddt) mean += v; mean /= L;
   // the PDB
@@ -980,7 +980,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
               chain, ri[i] + 1, p[0], p[1], p[2], 1.0, plddt[i], ATOM37[a][0]);
     }
   }
-  fprintf(f, "END\n"); fclose(f);
+  fprintf(f, "END\n"); closeOut(f, out);
   }
   // (the last pass's pair as f32: the recycled copy where the pair itself is bf16)
   writeConfidences(out, AF2_P16 ? prevPair : t.pair, L, mask37, aatype, asym, ri, firstAsym, plddt, pae, ptm, iptm, mean,
@@ -997,7 +997,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     // --multi thread's capture)
     std::string summary, relaxed; { std::lock_guard<std::recursive_mutex> l(CAPTURE_MU); relaxed = omm_relax::relaxPdbText(text, 3, 0, 0, summary); }
     const std::string stem = out.size() > 4 && (out.substr(out.size() - 4) == ".pdb" || cifPath(out)) ? out.substr(0, out.size() - 4) : out;
-    writeWhole(stem + "_relaxed.pdb", relaxed.data(), relaxed.size());
+    { FILE* rf = openOut(stem + "_relaxed.pdb", "w"); fwrite(relaxed.data(), 1, relaxed.size(), rf); closeOut(rf, stem + "_relaxed.pdb"); }
     printf("relaxed: %s  -> %s_relaxed.pdb  (%.0f ms)\n", summary.c_str(), stem.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count());
   }
   release();

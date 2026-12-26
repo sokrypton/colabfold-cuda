@@ -151,7 +151,7 @@ inline void writePdb(const std::string& templatePath, const std::string& out, co
     }
     fprintf(f, "%s\n", line.c_str());
   }
-  fclose(f);
+  closeOut(f, out);
 }
 
 

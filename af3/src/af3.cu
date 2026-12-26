@@ -1338,7 +1338,7 @@ static int foldMain(int argc, char** argv) {
       FILE* rf = openOut(stem + "_ranking_scores.csv", "w");
       fprintf(rf, "seed,sample,ranking_score\n");
       for (auto& r : ranking) fprintf(rf, "%s\n", r.c_str());
-      fclose(rf);
+      closeOut(rf, stem + "_ranking_scores.csv");
     }
     if (structural) {
       DIFF_EXTRA_BIAS = nullptr;
@@ -1465,7 +1465,7 @@ static int foldMain(int argc, char** argv) {
                  "  \"affinity_pred_value1\": %.9g,\n  \"affinity_probability_binary1\": %.9g,\n"
                  "  \"affinity_pred_value2\": %.9g,\n  \"affinity_probability_binary2\": %.9g\n}\n",
               r.value, r.prob, r.m1.value, r.m1.prob, r.m2.value, r.m2.prob);
-      fclose(f);
+      closeOut(f, path);
     }
     return 0;
   };

@@ -553,7 +553,7 @@ inline std::vector<size_t> writePdb(const std::string& path, const std::vector<f
       }
       fprintf(f, "%s\n", line.c_str());
     }
-    fclose(f);
+    closeOut(f, path);
     return order;
   }
   static const char* RES[20] = {"ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE",
@@ -599,7 +599,7 @@ inline std::vector<size_t> writePdb(const std::string& path, const std::vector<f
             resIdx[t], x[i * 3], x[i * 3 + 1], x[i * 3 + 2], 1.0, bfactors ? bfactors[i] : 0.0, el);
   }
   fprintf(f, "END\n");
-  fclose(f);
+  closeOut(f, path);
   return order;
 }
 
@@ -724,7 +724,7 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
   j += "]}\n";
   FILE* f = openOut(stem + "_confidences.json", "w");
   fwrite(j.data(), 1, j.size(), f);
-  fclose(f);
+  closeOut(f, stem + "_confidences.json");
 
   // the chains, by asym id; chain_pair_iptm, chain_ptm and chain_iptm as AlphaFold 3 defines them (cpp/featurise/ptm.h,
   // every port's): tmTerm the INTERFACE term (confidence.cuh's tmChainK), anchored on the tokens with frames
@@ -810,5 +810,5 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
     fprintf(f, "  \"fraction_disordered\": %.2f,\n  \"has_clash\": %.1f,\n  \"mean_plddt\": %.2f\n}\n",
             fractionDisordered, hasClash ? 1.0 : 0.0, meanPlddt);
   }
-  fclose(f);
+  closeOut(f, stem + "_summary_confidences.json");
 }

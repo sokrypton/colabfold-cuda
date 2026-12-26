@@ -644,7 +644,7 @@ inline void writeConfidences(const std::string& pdb, int T, const Confidence& co
   fprintf(f, "],\n \"token_res_ids\": [");
   for (int i = 0; i < T; ++i) fprintf(f, "%s%d", i ? ", " : "", res[i] + 1);
   fprintf(f, "]}\n");
-  fclose(f);
+  closeOut(f, stem + "_confidences.json");
   // 🔴 THE CHAIN-LEVEL FIELDS, AS ALPHAFOLD 3 DEFINES THEM (cpp/featurise/ptm.h, every port's): chain_pair_iptm off
   // its INTERFACE term (d0 from the pair's own chains, tmInterfaceK - summed per chain on the device), anchored on the
   // tokens with frames; chain_ptm its diagonal; chain_iptm the mean of a chain's row (iptm_xchain). ESM's own reference
@@ -723,5 +723,5 @@ inline void writeConfidences(const std::string& pdb, int T, const Confidence& co
   }
   if (chains) fprintf(f, "\"ptm\": %.4f, \"iptm\": %.4f, \"mean_plddt\": %.2f}\n", conf.ptm, conf.iptm, 100 * conf.meanPlddt);
   else fprintf(f, "\"ptm\": %.4f, \"iptm\": null, \"mean_plddt\": %.2f}\n", conf.ptm, 100 * conf.meanPlddt);
-  fclose(f);
+  closeOut(f, stem + "_summary_confidences.json");
 }

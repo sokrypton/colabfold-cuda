@@ -98,6 +98,12 @@ inline FILE* openOut(const std::string& path, const char* mode) {
   if (!f) { fprintf(stderr, "Error: cannot write %s: %s\n", path.c_str(), strerror(errno)); lfExit(1); }
   return f;
 }
+// ...and closed: a write that failed on the way (a full disk, a quota) stops the job by name, where it left a truncated
+// file behind and the job reported success
+inline void closeOut(FILE* f, const std::string& path) {
+  const bool bad = ferror(f) != 0;
+  if (fclose(f) != 0 || bad) { fprintf(stderr, "Error: cannot write %s: %s\n", path.c_str(), strerror(errno)); lfExit(1); }
+}
 // ---------------------------------------------------------------- process settings
 // What a command line fixes for the whole process: taken OUT of argv by processSettings(), the first statement of every
 // port's main - before --gpus forks the ranks (each inherits them) and before anything reads one - and read through
