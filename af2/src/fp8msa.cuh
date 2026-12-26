@@ -196,9 +196,7 @@ inline void gemm(const F8* X, const W& w, void* Y, cudaDataType yt, size_t rows,
   const Plan& pl = it->second;
   if (bias) CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias)));
   void* ws = pl.ws ? scratch<unsigned char>("f8.ws", pl.ws) : nullptr;
-  // (C is not read at beta 0, and with an e4m3 output its layout (bf16) is not D's: CUDA 13.4's cuBLASLt refuses C = Y there
-  // - CUBLAS_STATUS_INVALID_VALUE, every call then on the bf16 route below - where a null C is accepted by every version)
-  if (cublasStatus_t st = cublasLtMatmul(lt, pl.op, &alpha, w.wt, pl.la, X, pl.lb, &beta, beta == 0.f ? nullptr : Y, pl.lc, Y, pl.ld, &pl.algo, ws, pl.ws, STREAM);
+  if (cublasStatus_t st = cublasLtMatmul(lt, pl.op, &alpha, w.wt, pl.la, X, pl.lb, &beta, Y, pl.lc, Y, pl.ld, &pl.algo, ws, pl.ws, STREAM);
       st != CUBLAS_STATUS_SUCCESS) {
     if (yt == CUDA_R_8F_E4M3) {      // (offered by the heuristic and refused by the matmul - an RTX PRO 6000, status 7: the bf16 route)
       static LF_TLS bool said = false;
