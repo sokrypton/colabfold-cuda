@@ -5067,12 +5067,16 @@ inline void capSplitCut() {
 // and block 0, one sweep changed the cold fold's bytes) - and the pair, the single and the overflow flag then come back: nothing of it is
 // kept but its forms (p0capSweep). Every fold, seed group and request then takes the captured blocks from its first pass 0 on: a seed's
 // bytes do not depend on what ran before it (a cold fold pays one eager block sweep).
-// ...AND NO PASS STARTED AGAIN ON A HALF-UPDATED PAIR. Before the first captured block: 1 GiB free and a 64 MiB spare allocated, or the
-// blocks run eagerly (the plain pass 0's bytes - block 0 was the plain one). A chunk whose instantiate still finds no room cannot be
-// undone (the chunks before it ran): the spare and the finished chunks are given back and it is instantiated once more; failing that
-// the fold stops with an error. --p0cap=0 off; --p0cap-max=<tokens> the longest fold taken. --p0cap-test=<bits>, a test hook: 1 the
-// preflight fails, 2 chunk 1's first instantiate fails as out of memory, 4 its second too, 8 prints the card's free memory around each,
-// 16 sweeps before every pass 0 taken
+// ...AND NO PASS STARTED AGAIN ON A HALF-UPDATED PAIR. Before the first captured block: 1 GiB free and a 64 MiB spare taken from the
+// scratch pool, or the blocks run eagerly (the plain pass 0's bytes - block 0 was the plain one). A chunk whose instantiate still finds
+// no room cannot be undone (the chunks before it ran): the spare and the finished chunks are given back, the pools and graph memory
+// trimmed, and it is instantiated once more; failing that the fold stops with an error. The chunks and the spare live for pass 0 only:
+// given back as soon as its last chunk is launched (an executable graph destroyed in flight is freed when it completes; the spare
+// goes back to the pool in stream order), so the later passes, the diffusion and the confidence head never hold them. Before the
+// cold sweep, too, a cheap check: less than 1 GiB free beside the pair and single it keeps, and the fold neither sweeps nor takes
+// the captured blocks (the plain pass 0). --p0cap=0 off; --p0cap-max=<tokens> the longest fold taken. --p0cap-test=<bits>, a test
+// hook: 1 the preflight fails, 2 chunk 1's first instantiate fails as out of memory, 4 its second too, 8 prints the card's free memory
+// around each, 16 sweeps before every pass 0 taken, 32 the check before the sweep fails
 inline LF_TLS int P0CAP_MODE = 1, P0CAP_MAX = 320;   // (200 tokens: total -1.5 ms, 11/12 paired; 400 did not separate from noise)
 inline LF_TLS int P0CAP_TEST = 0;
 inline LF_TLS bool P0CAP = false;          // (af3.cu: around pass 0's runTrunk)
@@ -5112,7 +5116,8 @@ inline void p0capLaunch() {
     CK(cudaStreamSynchronize(STREAM));
     for (cudaGraphExec_t x : p0capExecs()) CK(cudaGraphExecDestroy(x));
     p0capExecs().clear();
-    if (P0CAP_SPARE) { CK(lfFree(P0CAP_SPARE)); P0CAP_SPARE = nullptr; }
+    if (P0CAP_SPARE) { CK(cudaFreeAsync(P0CAP_SPARE, STREAM)); P0CAP_SPARE = nullptr; }
+    trimPool();          // (the spare and every idle pool page back to the card)
     int dev = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGraphMemTrim(dev));
     made = p0capInstantiate(&e, g, c, 1);
     if (made == cudaErrorMemoryAllocation) {
@@ -5127,15 +5132,15 @@ inline void p0capLaunch() {
   CK(cudaGraphLaunch(e, STREAM));
   p0capExecs().push_back(e);
 }
-inline void p0capDestroy() {     // (af3.cu, after the fold's clock)
+inline void p0capDestroy() {     // (runTrunk, after pass 0's last chunk is launched: in flight, a chunk is freed when it completes)
   for (cudaGraphExec_t e : p0capExecs()) CK(cudaGraphExecDestroy(e));
   p0capExecs().clear();
-  if (P0CAP_SPARE) { CK(lfFree(P0CAP_SPARE)); P0CAP_SPARE = nullptr; }
+  if (P0CAP_SPARE) { CK(cudaFreeAsync(P0CAP_SPARE, STREAM)); P0CAP_SPARE = nullptr; }   // (stream order: no wait)
 }
 inline bool p0capPreflight() {   // (before the first captured block: false - the blocks run eagerly)
   if (P0CAP_TEST & 1) { fprintf(stderr, "p0cap test: preflight made to fail\n"); return false; }
   if (p0capFree() < ((size_t)1 << 30)) return false;
-  if (!P0CAP_SPARE && cudaMalloc(&P0CAP_SPARE, (size_t)64 << 20) != cudaSuccess) { cudaGetLastError(); P0CAP_SPARE = nullptr; return false; }
+  if (!P0CAP_SPARE && cudaMallocFromPoolAsync(&P0CAP_SPARE, (size_t)64 << 20, scratchPool(), STREAM) != cudaSuccess) { cudaGetLastError(); P0CAP_SPARE = nullptr; return false; }
   return true;
 }
 inline void p0capMaybeCut() {    // (at a fork, after the joins: the first cut at the 2nd fork, then every 8th)
@@ -5716,6 +5721,11 @@ void p0capSweep(Trunk& t) {
     int blocks_ = 0; while (M.has("trunk.pairformerBlocks." + std::to_string(blocks_) + ".singleChannels")) ++blocks_;
     if (!p0capEligible(t, blocks_) || (p0capIsReady(t.n) && !(P0CAP_TEST & 16))) return;
     const size_t pb = (size_t)t.n * t.n * t.C * 2, sb = (size_t)t.n * t.Cs * 4;
+    // (a cheap look before the sweep: short of 1 GiB beside the copy it keeps, no sweep and no captured blocks - the plain pass 0)
+    if ((P0CAP_TEST & 32) || p0capFree() < ((size_t)1 << 30) + pb + sb) {
+      fprintf(stderr, "note: --p0cap: %s; the trunk's first pass runs eagerly\n", (P0CAP_TEST & 32) ? "p0cap test: the check before the sweep made to fail" : "no room for the one-time block sweep");
+      return;
+    }
     char* keep = scratchNamed<char>("p0cap.keep", pb + sb, false);
     SCRATCH_ASKED.erase("p0cap.keep");           // (pass 0 only: not for the capture to size)
     if (!keep) return;
@@ -5908,7 +5918,7 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
   }
   pairformerBlocksDone();
   ST_FORK = false; singleTrackJoin();
-  if (P0CAP_ON) { P0CAP_ON = false; p0capLaunch(); }
+  if (P0CAP_ON) { P0CAP_ON = false; p0capLaunch(); p0capDestroy(); }   // (the chunks and the spare: pass 0 only)
   PAIR16 = false;
   memReport("  trunk: pairformer");
   // ...and the pair track's own, before the next pass's template stack allocates beside it: held, they

@@ -2158,7 +2158,7 @@ static int foldMain(int argc, char** argv) {
     if (profiling) prof::stop(40);
     }
     if (df.graph) CK(cudaGraphExecDestroy(df.graph));
-    p0capDestroy();        // (--p0cap: pass 0's chunks, after the fold's clock)
+    p0capDestroy();        // (--p0cap: runTrunk gives its chunks back after pass 0; here only a fold that stopped inside it)
     df.preSingle = df.preSnProj = nullptr;
     releaseScratch();      // the next fold's trunk starts from the card it had
     // (and rf3's chirality index, whose arrays were scratch: kept, the next fold read freed memory in chiralGradK - an
