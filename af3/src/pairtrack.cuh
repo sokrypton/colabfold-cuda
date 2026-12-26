@@ -955,7 +955,7 @@ inline void triangleBlockedTN(float* pair, const float* mask, int n, int C, cons
         if (!attr) { smemAttr(kern, (int)wideTriInSmemW(CC, WI)); attr = true; }
         auto in = [&](RectMap rm, size_t rows, TQ* ao, TQ* bo, half* t2o) {
           kern<<<(unsigned)((rows + triInRowsOf(WI) - 1) / triInRowsOf(WI)), 32 * triInWarpsOf(WI), wideTriInSmemW(CC, WI), STREAM>>>(
-            pair, mask, lnS, lnO, wt, ao, bo, t2o, n, np, cs, nullptr, rm);
+            pair, mask, lnS, lnO, wt, ao, bo, t2o, n, np, cs, nullptr, rm, /*m8tile=*/false);
         };
         RectMap whole; whole.T = !outgoing;
         in(whole, cs, nullptr, b, nullptr);
@@ -1025,7 +1025,7 @@ inline void triangleBlockedFused(float* pair, const float* mask, int n, int C, c
         if (!attr) { smemAttr(kern, (int)wideTriInSmemW(CC, WI)); attr = true; }
         auto in = [&](RectMap rm, size_t rows, B16* ao, B16* bo, half* t2o) {
           kern<<<(unsigned)((rows + triInRowsOf(WI) - 1) / triInRowsOf(WI)), 32 * triInWarpsOf(WI), wideTriInSmemW(CC, WI), STREAM>>>(
-            pair, mask, lnS, lnO, wt, ao, bo, t2o, n, np, cs, nullptr, rm);
+            pair, mask, lnS, lnO, wt, ao, bo, t2o, n, np, cs, nullptr, rm, /*m8tile=*/false);
         };
         in(RectMap{}, cs, nullptr, b, nullptr);
         int lo, hi; mg::myShare(pair, np, 8, lo, hi);        // (multi-GPU: this rank's blocks)
@@ -1251,7 +1251,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
                 constexpr auto kern = triIn256For<CC, WI, F8, PT>();
                 if (!attr) { smemAttr(kern, (int)wideTriInSmemW(CC, WI)); attr = true; }
                 kern<<<(unsigned)((cs8 + triInRowsOf(WI) - 1) / triInRowsOf(WI)), 32 * triInWarpsOf(WI), wideTriInSmemW(CC, WI), STREAM>>>(
-                  pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, a8, b8, t2, n, np8, cs8, nullptr, rm));
+                  pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, a8, b8, t2, n, np8, cs8, nullptr, rm, /*m8tile=*/false));
             });
           }
           // (incoming P[i][j] = sum_k a[k][j] b[k][i]: with the transposed operands, sum_k b'[i][k] a'[j][k])
@@ -1283,7 +1283,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
                 constexpr auto kern = triIn256For<CC, WI, __nv_bfloat16, PT>();
                 if (!attr) { smemAttr(kern, (int)wideTriInSmemW(CC, WI)); attr = true; }
                 kern<<<(unsigned)((cs + triInRowsOf(WI) - 1) / triInRowsOf(WI)), 32 * triInWarpsOf(WI), wideTriInSmemW(CC, WI), STREAM>>>(
-                  pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, ab, bb, t2, n, np, cs, nullptr, RectMap{}));
+                  pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, ab, bb, t2, n, np, cs, nullptr, RectMap{}, /*m8tile=*/false));
             });
           }
           triContractBf16(outgoing, np, cs, C, alpha, ab, bb, pb);
@@ -1303,7 +1303,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             constexpr auto kern = triIn256For<CC, WI, half, PT>();
             if (!attr) { smemAttr(kern, (int)wideTriInSmemW(CC, WI)); attr = true; }
             kern<<<(unsigned)((cs + triInRowsOf(WI) - 1) / triInRowsOf(WI)), 32 * triInWarpsOf(WI), wideTriInSmemW(CC, WI), STREAM>>>(
-              pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, a, b, t2, n, np, cs, nullptr, RectMap{}));
+              pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, a, b, t2, n, np, cs, nullptr, RectMap{}, /*m8tile=*/false));
         });
         contract();
         triangleOutRun<CC, WO>(prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"), Wh(pre + ".outputProjection"), t2, into(pair), n, np);

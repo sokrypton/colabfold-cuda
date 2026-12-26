@@ -354,13 +354,13 @@ inline void triangleOn(const mg::Shared& z, const float* mask, int n, int C, con
               static LF_TLS bool attrW = false;
               if (!attrW) { smemAttr(kernW, (int)wideTriInSmemW(CC, 8)); attrW = true; }
               kernW<<<(unsigned)(((size_t)rows * np + triInRowsOf(8) - 1) / triInRowsOf(8)), 32 * 8, wideTriInSmemW(CC, 8), STREAM>>>(
-                base, mask, lnS, lnO, wt, (TQ*)aL - back, (TQ*)bL - back, gate, n, np, cs, nullptr, win);
+                base, mask, lnS, lnO, wt, (TQ*)aL - back, (TQ*)bL - back, gate, n, np, cs, nullptr, win, /*m8tile=*/false);
               return;
             }
           }
           if (!attr) { smemAttr(kern, (int)wideTriInSmemW(CC, WI)); attr = true; }
           kern<<<grid, 32 * triInWarpsOf(WI), wideTriInSmemW(CC, WI), STREAM>>>(
-            base, mask, lnS, lnO, wt, (TQ*)aL - back, (TQ*)bL - back, gate, n, np, cs, nullptr, win);
+            base, mask, lnS, lnO, wt, (TQ*)aL - back, (TQ*)bL - back, gate, n, np, cs, nullptr, win, /*m8tile=*/false);
         };
         if (!rounds) produce(0, C, t2);
         // step q's slots filled: this rank's rows of every rank's channels for the step, into that rank's slot (on `st`)
@@ -412,7 +412,7 @@ inline void triangleOn(const mg::Shared& z, const float* mask, int n, int C, con
           RectMap gm = rm; gm.ab0 = gm.ab1 = 0;                        // (the gating linear alone)
           if (!attr) { smemAttr(kern, (int)wideTriInSmemW(CC, WI)); attr = true; }
           kern<<<(unsigned)((rm.size + triInRowsOf(WI) - 1) / triInRowsOf(WI)), 32 * triInWarpsOf(WI), wideTriInSmemW(CC, WI), STREAM>>>(
-            base, mask, lnS, lnO, wt, (TQ*)nullptr, (TQ*)nullptr, t2, n, np, cs, nullptr, gm);
+            base, mask, lnS, lnO, wt, (TQ*)nullptr, (TQ*)nullptr, t2, n, np, cs, nullptr, gm, /*m8tile=*/false);
           rm.stride = mineRm.size;
           triangleOutRun<CC, WO, B16>((const B16*)pS.local + (size_t)r0 * np, W(WNAME(pre, "centerNormScale")), W(WNAME(pre, "centerNormOffset")),
                                       Wh(WNAME(pre, "outputProjection")), t2, into(base), n, np, nullptr, rm);

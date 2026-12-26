@@ -1855,6 +1855,28 @@ inline int ccOf() {
   }();
   return cc;
 }
+// A V100 (sm_70) and nothing newer: Volta's own m8n8k4 is what the LF_M8N8K4 device paths are written for, and the
+// runtime dispatch beside them must say the same thing that macro says.  ccOf() is major * 10 + minor, so this is
+// "< 7.5" - writing "< 750" here reads as "< 75.0" and is true on an A100 (80), a T4 (75) and an H100 (90) as well,
+// which dispatches kernels whose bodies those architectures compile away and then reports success.  One name, one
+// threshold: the compile-time macro and this predicate can then only disagree in the one place they are written.
+// LF_M8N8K4 cannot be read here: it is 1 only for sub-75 DEVICE code, so in the host pass (this function) it is 0 on
+// every card, and testing it directly would disable the m8 dispatch on the V100 too. What it stands for is asked the
+// way a host can ask it instead: the probe kernel's ptxVersion, the architecture of the code actually loaded on this
+// card (fp8Tensor's rule, twenty lines down). An image whose device pass was 75 or newer has no m8 body to dispatch
+// into, whatever the card reports.
+static __global__ void m8ProbeK() {}     // (its attributes name the architecture this card's code was compiled for)
+inline bool m8Runnable() {
+  static const bool on = [] {
+    // (this build's code is for a card newer than the one it is running on - a compute_70 image on an Ampere SM,
+    // where m8n8k4 does not exist - so the m8 arm is not dispatchable whatever the card reports)
+    cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, m8ProbeK));
+    if (a.ptxVersion >= 75) return false;
+    return ccOf() < 75;
+  }();
+  return on;
+}
+
 inline int ccMajor() { return ccOf() / 10; }
 static __global__ void fp8ProbeK() {}     // (its attributes name the architecture this card's code was compiled for)
 // FP8 tensor instructions (Ada and Blackwell: compute capability 8.9 on, Hopper's 9.0 aside, below; an A100 has none). --no-fp8 keeps the 16-bit

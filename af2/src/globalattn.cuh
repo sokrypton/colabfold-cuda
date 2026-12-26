@@ -27,6 +27,13 @@ __global__ void __launch_bounds__(WARPS * 32, 3) gaInK(const float* __restrict__
     float* __restrict__ qsum, float* __restrict__ msum, int L, int N, int rowsPerBlock) {
   constexpr int C = ga::C, H = ga::H, D = ga::D, NIN = ga::NIN;
   constexpr int LDW = NIN + 8, LDX = C + 8;
+  // Volta's m8n8k4 wants its B operand as four CONTIGUOUS k of one output column. This kernel fills its weight stage
+  // itself (below), so unlike triangleOutK there is no host prepack and no tile pointer for a flag to travel with:
+  // the layout is decided here, in one place, and the read below and the fill agree by construction.
+  // LDW8 = C + 4 halves = 136 B a column: 136/4 = 34 banks, so consecutive columns start 2 banks apart and an
+  // 8-byte read a lane covers all 32 banks once - conflict-free, which the [k][NIN] form could not be.
+  constexpr bool M8T = C == 64 && NIN == 80;
+  constexpr int LDW8 = C + 4;
   __shared__ __align__(16) union {
     struct {
       half Ws[C * LDW];
@@ -38,9 +45,18 @@ __global__ void __launch_bounds__(WARPS * 32, 3) gaInK(const float* __restrict__
     };
   } sm;
   __shared__ float sS[C], sO[C], sGb[H * D];
-  for (int t = threadIdx.x; t < C * NIN; t += WARPS * 32) {
-    int k = t / NIN, c = t % NIN;
-    sm.Ws[k * LDW + c] = c < D ? wk[k * D + c] : c < 2 * D ? wv[k * D + c - D] : wg[k * H * D + c - 2 * D];
+  if (LF_M8N8K4 && M8T) {
+    // [col][k], one column's 64 k contiguous (C*LDW8 halves fit inside Ws's C*LDW)
+    for (int t = threadIdx.x; t < C * NIN; t += WARPS * 32) {
+      int k = t % C, c = t / C;
+      const half w = c < D ? wk[k * D + c] : c < 2 * D ? wv[k * D + c - D] : wg[k * H * D + c - 2 * D];
+      sm.Ws[c * LDW8 + k] = w;
+    }
+  } else {
+    for (int t = threadIdx.x; t < C * NIN; t += WARPS * 32) {
+      int k = t / NIN, c = t % NIN;
+      sm.Ws[k * LDW + c] = c < D ? wk[k * D + c] : c < 2 * D ? wv[k * D + c - D] : wg[k * H * D + c - 2 * D];
+    }
   }
   if (threadIdx.x < C) { sS[threadIdx.x] = lnS[threadIdx.x]; sO[threadIdx.x] = lnO[threadIdx.x]; sGb[threadIdx.x] = gb[threadIdx.x]; }
   __syncthreads();
@@ -92,6 +108,8 @@ __global__ void __launch_bounds__(WARPS * 32, 3) gaInK(const float* __restrict__
     for (int ks = 0; ks < C / 16; ++ks) ldsm4(xa[ks], xs + (lane & 15) * LDX + ks * 16 + (lane >> 4) * 8);
     float acc[NIN / 8][4] = {};
     uint32_t f[2][4];
+    // the generic m16n8k16 products, kept a callable so the m8 arm below replaces rather than duplicates them
+    auto gemmGeneric16 = [&]() {
     ldsm4t(f[0], sm.Ws + kl * LDW + cl);
 #pragma unroll
     for (int ks = 0; ks < C / 16; ++ks)
@@ -102,6 +120,44 @@ __global__ void __launch_bounds__(WARPS * 32, 3) gaInK(const float* __restrict__
         else if (ks + 1 < C / 16) ldsm4t(f[cur ^ 1], sm.Ws + ((ks + 1) * 16 + kl) * LDW + cl);
         mma16816(acc[2 * n2], xa[ks], f[cur][0], f[cur][1]); mma16816(acc[2 * n2 + 1], xa[ks], f[cur][2], f[cur][3]);
       }
+    };
+#if LF_M8N8K4
+    if constexpr (M8T) {
+      // B out of the [col][k] stage (one 8-byte read a lane, bank-free by LDW8's 34-bank stride), A off the 16-k
+      // groups xa already holds through the same compile-time shuffles the other Volta arms use, and each 16-column
+      // group's m8n8k4 grid retiled onto the accumulator layout the epilogue already reads
+      float d8[NIN / 16][8] = {};
+      const int mrbq = (lane >> 2) & 1, Lbq = ((lane & 3) << 2) | ((lane >> 4) << 4);
+      const int dcolq = 8 * ((lane >> 3) & 1) + (lane & 3) + 4 * (lane >> 4);
+#pragma unroll
+      for (int ks = 0; ks < C / 16; ++ks) {
+        uint32_t q4[4][2];
+        const uint32_t p4[4] = {xa[ks][0], xa[ks][1], xa[ks][2], xa[ks][3]};
+#pragma unroll
+        for (int jb = 0; jb < 4; ++jb) {
+          const int r = (jb >> 1) * 2, ta_ = (2 * jb) & 3, tb_ = (ta_ + 1) & 3;
+          uint32_t lo = __shfl_sync(~0u, p4[r], Lbq | ta_), hi = __shfl_sync(~0u, p4[r + 1], Lbq | ta_);
+          q4[jb][0] = mrbq ? hi : lo;
+          lo = __shfl_sync(~0u, p4[r], Lbq | tb_); hi = __shfl_sync(~0u, p4[r + 1], Lbq | tb_);
+          q4[jb][1] = mrbq ? hi : lo;
+        }
+#pragma unroll
+        for (int n2 = 0; n2 < NIN / 16; ++n2) {
+#pragma unroll
+          for (int jb = 0; jb < 4; ++jb) {
+            const uint2 bb = *reinterpret_cast<const uint2*>(sm.Ws + (size_t)(dcolq + 16 * n2) * LDW8 + 4 * (ks * 4 + jb));
+            mmaM8N8K4(d8[n2], q4[jb][0], q4[jb][1], bb.x, bb.y);
+          }
+        }
+      }
+#pragma unroll
+      for (int n2 = 0; n2 < NIN / 16; ++n2) { m8Retile(d8[n2], 0, acc[2 * n2]); m8Retile(d8[n2], 1, acc[2 * n2 + 1]); }
+    } else {
+      gemmGeneric16();
+    }
+#else
+    gemmGeneric16();
+#endif
     __syncwarp();                         // (every lane has its fragments: the next row's LN may take the tile)
 #pragma unroll
     for (int hh = 0; hh < 2; ++hh) {
@@ -243,11 +299,24 @@ __global__ void __launch_bounds__(WARPS * 32, 4) gaOutK(const half* __restrict__
     const half* __restrict__ wo, const float* __restrict__ bo, float* __restrict__ msa, int L, int N, int rowsPerBlock) {
   constexpr int C = ga::C, H = ga::H, D = ga::D, NIN = ga::NIN;
   constexpr int K = H * D, LDW = C + 8, LDX = K + 8;
+  // as in gaInK: the stage is filled here, so the layout is decided here too - no host prepack, no flag, and no way
+  // for the two to disagree. LDW8 = K + 4 halves = 136 B a column = 34 banks, so an 8-byte read a lane covers all
+  // 32 banks once (columns start two banks apart).
+  constexpr bool M8T = C == 64 && K == 64;
+  constexpr int LDW8 = K + 4;
   __shared__ __align__(16) half Ws[K * LDW];
   __shared__ __align__(16) half Xs[WARPS][16 * LDX];
   __shared__ float sBo[C];
   const int b0 = blockIdx.x * 16;
-  for (int t = threadIdx.x; t < K * C; t += WARPS * 32) Ws[(t / C) * LDW + t % C] = wo[t];
+  if (LF_M8N8K4 && M8T) {
+    for (int t = threadIdx.x; t < K * C; t += WARPS * 32) {
+      const int k = t % K, c = t / K;
+      const half w = wo[(size_t)k * C + c];
+      Ws[c * LDW8 + k] = w;
+    }
+  } else {
+    for (int t = threadIdx.x; t < K * C; t += WARPS * 32) Ws[(t / C) * LDW + t % C] = wo[t];
+  }
   if (threadIdx.x < C) sBo[threadIdx.x] = bo[threadIdx.x];
   __syncthreads();
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
@@ -297,6 +366,39 @@ __global__ void __launch_bounds__(WARPS * 32, 4) gaOutK(const half* __restrict__
     }
     float acc[C / 8][4] = {};
     uint32_t f[2][4];
+#if LF_M8N8K4
+    if constexpr (M8T) {
+      // as in gaInK: B out of the [col][k] stage one 8-byte read a lane, A off xa's 16-k groups through the shared
+      // shuffle recipe, each 16-column group retiled onto the accumulator the epilogue reads
+      float d8[C / 16][8] = {};
+      const int mrbq = (lane >> 2) & 1, Lbq = ((lane & 3) << 2) | ((lane >> 4) << 4);
+      const int dcolq = 8 * ((lane >> 3) & 1) + (lane & 3) + 4 * (lane >> 4);
+#pragma unroll
+      for (int ks = 0; ks < K / 16; ++ks) {
+        uint32_t q4[4][2];
+        const uint32_t p4[4] = {xa[ks][0], xa[ks][1], xa[ks][2], xa[ks][3]};
+#pragma unroll
+        for (int jb = 0; jb < 4; ++jb) {
+          const int r = (jb >> 1) * 2, ta_ = (2 * jb) & 3, tb_ = (ta_ + 1) & 3;
+          uint32_t lo = __shfl_sync(~0u, p4[r], Lbq | ta_), hi = __shfl_sync(~0u, p4[r + 1], Lbq | ta_);
+          q4[jb][0] = mrbq ? hi : lo;
+          lo = __shfl_sync(~0u, p4[r], Lbq | tb_); hi = __shfl_sync(~0u, p4[r + 1], Lbq | tb_);
+          q4[jb][1] = mrbq ? hi : lo;
+        }
+#pragma unroll
+        for (int n2 = 0; n2 < C / 16; ++n2) {
+#pragma unroll
+          for (int jb = 0; jb < 4; ++jb) {
+            const uint2 bb = *reinterpret_cast<const uint2*>(Ws + (size_t)(dcolq + 16 * n2) * LDW8 + 4 * (ks * 4 + jb));
+            mmaM8N8K4(d8[n2], q4[jb][0], q4[jb][1], bb.x, bb.y);
+          }
+        }
+      }
+#pragma unroll
+      for (int n2 = 0; n2 < C / 16; ++n2) { m8Retile(d8[n2], 0, acc[2 * n2]); m8Retile(d8[n2], 1, acc[2 * n2 + 1]); }
+    } else
+#endif
+    {
     ldsm4t(f[0], Ws + kl * LDW + cl);
 #pragma unroll
     for (int ks = 0; ks < K / 16; ++ks)
@@ -307,6 +409,7 @@ __global__ void __launch_bounds__(WARPS * 32, 4) gaOutK(const half* __restrict__
         else if (ks + 1 < K / 16) ldsm4t(f[cur ^ 1], Ws + ((ks + 1) * 16 + kl) * LDW + cl);
         mma16816(acc[2 * n2], xa[ks], f[cur][0], f[cur][1]); mma16816(acc[2 * n2 + 1], xa[ks], f[cur][2], f[cur][3]);
       }
+    }
     __syncwarp();
 #pragma unroll
     for (int hh = 0; hh < 2; ++hh) {
@@ -353,6 +456,12 @@ inline void globalAttentionFused(float* msa, const float* msaMask, int L, int N,
 //               cuBLASLt's f32-output GEMM ran a GEMM and then its epilogue over the whole MSA (0.62 + 0.93 ms)
 inline void lnQkvg64(const float* x, const float* lnS, const float* lnO, const half* W, const float* qb, half* out,
                      size_t q0, size_t rows) {
+  // (on a Volta gridInK reads its weight in the m8 tile layout - gridInTilesT's transpose of it, af3/src/fusedtriangle.cuh,
+  // a chunk's NC*C halves contiguous - and this launcher passes the plain qkvg. No call can ask for it today: the shape
+  // gate in the row attention needs Wp == 8 * 8, i.e. a head left unpadded, which is flashNarrow's answer, and
+  // flashNarrow is false wherever flashRegStaged() is - a Volta. This stops the edit that makes it reachable instead
+  // of a fold that reads a plain weight as tiles.)
+  if (m8Runnable()) { fprintf(stderr, "af2: the extra MSA's fused q/k/v/gate projection has no tiled weight on a V100\n"); lfExit(1); }
   constexpr int C = 64, NQ = 256, WARPS = 8, NC = 64, R = 16 * WARPS;
   const size_t smem = (size_t)R * (C + 8) * 2 + (size_t)2 * C * (NC + 8) * 2 + (size_t)C * 24 * 2;
   static LF_TLS bool attr = false;

@@ -198,6 +198,13 @@ inline void transitionFast(float* pair, size_t P, int C, const std::string& Tn) 
 template <int WARPS>
 void triInFused(const float* pair, const float* mask, const std::string& Tn, half* a, half* b, half* t2, int n, int np,
                 size_t cs) {
+  // (on a Volta triInK reads its weight in the m8 tile layout - triInTilesT's copy of it, af3/src/fusedtriangle.cuh:
+  // [step][chunk][TI_NC n][C k], which m8n8k4's B fragment lands in - and this launcher passes the plain Wpg, the
+  // tiled one being af3's own triangle256 path's. Unreachable on a V100 today, not by luck: triangleFast wants
+  // L >= FUSED_MIN_TOKENS (80) and trunkBlock gives any L >= fused256MinTokens (60 or 80) at this width to
+  // triangle256 first, whose big form fits a 96 KB Volta; so this is a trip for the edit that makes it reachable
+  // rather than a fold read as tiles.)
+  if (m8Runnable()) { fprintf(stderr, "ef2: the triangle's fused input kernel has no tiled weight on a V100\n"); lfExit(1); }
   constexpr int CW = 256, R = 16 * WARPS;
   size_t pp = (size_t)np * np;
   size_t smem = (size_t)R * (CW + 8) * 2 + 2 * tiStage(CW);

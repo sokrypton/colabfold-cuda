@@ -241,6 +241,29 @@ inline void tileTriIn(const half* Wpg, const half* Wg, int C, int NC, half* out)
   size_t n8 = (size_t)5 * C * C / 8;
   tileTriInK<<<(unsigned)((n8 + 255) / 256), 256, 0, STREAM>>>(Wpg, Wg, C, NC, out);
 }
+// The same five segments re-laid for Volta's m8n8k4: inside each C*NC stage the tile becomes [col][k], the 4-k
+// groups XOR'd by the column, so a lane's B fragment is one contiguous 8-byte read. Only the positions INSIDE a
+// stage change - every block keeps the offset the [k][NC] form put it at - which is why the kernel's staging
+// arithmetic and its segment numbering stay untouched.
+__global__ void tileTriInM8K(const half* __restrict__ Wpg, const half* __restrict__ Wg, int C, int NC,
+                             half* __restrict__ out) {
+  size_t g = (size_t)blockIdx.x * blockDim.x + threadIdx.x;      // one (stage, column, 4-k group)
+  if (g >= (size_t)5 * C * C / 4) return;
+  const int perStage = (C / 4) * NC, t = (int)(g / perStage), r = (int)(g % perStage);
+  const int c = r / (C / 4), kb = r % (C / 4), k = 4 * kb;
+  const int k01 = C / NC;                                        // stages one 2C^2 segment holds
+  const int part = t < 2 * k01 ? 0 : t < 4 * k01 ? 1 : 2;
+  const int j = t - (part == 0 ? 0 : part == 1 ? 2 * k01 : 4 * k01);
+  const half* s = part < 2 ? Wpg + (size_t)k * 4 * C + part * 2 * C + j * NC + c
+                           : Wg + (size_t)k * C + j * NC + c;
+  const size_t rs = part < 2 ? (size_t)4 * C : (size_t)C;
+  half* d = out + (size_t)t * C * NC + (size_t)c * C + (((kb ^ ((c >> 2) & 3)) << 2));
+  d[0] = s[0]; d[1] = s[rs]; d[2] = s[2 * rs]; d[3] = s[3 * rs];
+}
+inline void tileTriInM8(const half* Wpg, const half* Wg, int C, int NC, half* out) {
+  size_t n4 = (size_t)5 * C * C / 4;
+  tileTriInM8K<<<(unsigned)((n4 + 255) / 256), 256, 0, STREAM>>>(Wpg, Wg, C, NC, out);
+}
 __global__ void tileTriIn3K(const half* __restrict__ Wp, const half* __restrict__ Wgate, const half* __restrict__ Wg,
                             int C, int NC, half* __restrict__ out) {
   size_t e = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 8, seg = (size_t)2 * C * C;
@@ -283,6 +306,89 @@ constexpr int TI_NC = 32;
 __host__ __device__ constexpr size_t tiStage(int C) { return (size_t)2 * C * TI_NC * 2; }
 __device__ __forceinline__ int tiSw(int k, int c) { return stageSw<TI_NC>(k, c); }
 
+// LF_M8N8K4 (Volta): the three streaming kernels' stages with k CONTIGUOUS of a row - [n][k] where they
+// were [k][n] - because Volta's m8n8k4 wants four consecutive k of one column in a register pair and sm_70
+// has no ldmatrix.trans to transpose the tile on the way in. The transposes below are once a weight,
+// cached (as triInTiles' are). A row of C halves is C / 8 eight-half chunks XOR-swizzled by (n & 7): the
+// rows are 256 bytes at C 128 and so all begin on the same bank, and unswizzled every lane of a fragment's
+// 16 distinct rows would land in one chunk position; swizzled they take 8 (the four halves a lane reads
+// are 8-byte aligned, so the swizzle has to be at that granularity, and 8 chunk positions is as far as
+// four bits of a bank pair reach). The cp.async copy stays one contiguous run: the swizzle permutes
+// chunks within a row, so a whole-row write covers the same bytes.
+// (m8Runnable(), common.cuh: the one place this threshold is written)
+__host__ __device__ constexpr int tSw(int C, int n, int c) { return n * C + (c ^ ((n & (C / 8 - 1)) << 3)); }
+// triInK's weights (the projection's a|b, its gate, the gating linear - 5 C^2 halves) as the stage layout
+// of m8Runnable()'s kernel: [step][chunk][TI_NC n][C k], a step's two chunks adjacent so that the streaming
+// kernel copies 2 TI_NC C halves in one run. A thread one 16-byte piece: eight k of one column, which is
+// one 16-bit read a row of the source (a gather, but once a weight)
+__global__ void tileTriInTK(const half* __restrict__ Wpg, const half* __restrict__ Wg, int C, half* __restrict__ out) {
+  const size_t e = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 8;
+  if (e >= (size_t)5 * C * C) return;
+  const int jc = (int)(e / ((size_t)TI_NC * C)), rem = (int)(e - (size_t)jc * TI_NC * C);
+  const int n = rem / C, o = rem - n * C, k0 = o ^ ((n & (C / 8 - 1)) << 3);
+  const int j = jc >> 1, c = jc & 1, st = C / 16;                 // (j < st: the projection | its gate)
+  const half* p; size_t ld;
+  if (j < st) { p = Wpg + (size_t)(j * TI_NC + n) + (c ? 2 * C : 0); ld = 4 * C; }
+  else { p = Wg + (size_t)((2 * (j - st) + c) * TI_NC + n); ld = C; }
+  half h[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) h[i] = p[(size_t)(k0 + i) * ld];
+  *reinterpret_cast<uint4*>(out + e) = *reinterpret_cast<const uint4*>(h);
+}
+inline const half* triInTilesT(const half* Wpg, const half* Wg, int C) {
+  static LF_TLS std::map<std::pair<const half*, const half*>, half*> tiles;
+  static LF_TLS std::vector<half*> chunks; static LF_TLS size_t used = 0, have = 0;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] { for (half* p : chunks) CK(cudaFreeAsync(p, STREAM)); chunks.clear(); tiles.clear(); used = have = 0; });
+    hooked = true;
+  }
+  auto it = tiles.find({Wpg, Wg});
+  if (it != tiles.end()) return it->second;
+  size_t n = (triInTileHalves(C) + 127) / 128 * 128;
+  if (used + n > have) {
+    have = std::max<size_t>(n, (size_t)8 << 20);
+    chunks.push_back(poolAllocT<half>(have)); used = 0;
+  }
+  half* out = chunks.back() + used; used += n;
+  tileTriInTK<<<(unsigned)(((size_t)5 * C * C / 8 + 255) / 256), 256, 0, STREAM>>>(Wpg, Wg, C, out);
+  return tiles[{Wpg, Wg}] = out;
+}
+// any [K][ld] weight's cols columns in the [chunk][NC n][K k] stage layout of m8Runnable()'s kernels (tSw) - gridInK's
+// Wq, triOutPK's Wout, the pair bias's projection: the streaming kernel then copies a chunk in one contiguous run,
+// and one global read at run time is one run of the source. A thread one 16-byte piece, eight k of one column -
+// a gather, but once a weight
+__global__ void tileColsTK(const half* __restrict__ W, int K, int ld, int cols, int NC, half* __restrict__ out) {
+  const size_t e = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 8;
+  if (e >= (size_t)K * cols) return;
+  const int j = (int)(e / ((size_t)NC * K)), rem = (int)(e - (size_t)j * NC * K);
+  const int n = rem / K, o = rem - n * K, k0 = o ^ ((n & (K / 8 - 1)) << 3);
+  const half* p = W + (size_t)j * NC + n;
+  half h[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) h[i] = p[(size_t)(k0 + i) * ld];
+  *reinterpret_cast<uint4*>(out + e) = *reinterpret_cast<const uint4*>(h);
+}
+inline const half* gridInTilesT(const half* W, int K, int ld, int cols, int NC) {
+  static LF_TLS std::map<std::tuple<const half*, int, int, int>, half*> tiles;
+  static LF_TLS std::vector<half*> chunks; static LF_TLS size_t used = 0, have = 0;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] { for (half* p : chunks) CK(cudaFreeAsync(p, STREAM)); chunks.clear(); tiles.clear(); used = have = 0; });
+    hooked = true;
+  }
+  auto it = tiles.find({W, ld, cols, NC});
+  if (it != tiles.end()) return it->second;
+  size_t n = ((size_t)K * cols + 127) / 128 * 128;
+  if (used + n > have) {
+    have = std::max<size_t>(n, (size_t)8 << 20);
+    chunks.push_back(poolAllocT<half>(have)); used = 0;
+  }
+  half* out = chunks.back() + used; used += n;
+  tileColsTK<<<(unsigned)(((size_t)K * cols / 8 + 255) / 256), 256, 0, STREAM>>>(W, K, ld, cols, NC, out);
+  return tiles[{W, ld, cols, NC}] = out;
+}
+
 // TA: a and b's type - f16, or bf16 so the contraction can write a bf16 product (f16 overflows).
 // BIAS: AlphaFold 2's projections carry biases, AF3's do not - `bias` is [4C, the projection | gate columns
 // in Wpg's order][C, the gating linear's]; without BIAS the kernel is the one AF3 has always run
@@ -317,6 +423,22 @@ __global__ void __launch_bounds__(WARPS * 32) triInK(const float* __restrict__ p
   // then C/32 steps of the gating linear, 32 columns each
   // (the gating linear two tiles a step, one a stage: four of twelve steps become two, eight chains each)
   const int steps = C / 16 + C / TI_NC / 2;
+#if LF_M8N8K4
+  // (the tiles triInTilesT made are already this stage's layout, and a step's two chunks are adjacent in
+  // them: the copy is one contiguous run of 2 TI_NC C halves, a lane 16 bytes of it)
+  auto issue = [&](int j, int st) {
+    half* d = W0(st);
+    const half* s = Wpg + (size_t)j * 2 * TI_NC * C;
+    constexpr int N8 = 2 * TI_NC * C / 8;
+#pragma unroll
+    for (int it = 0; it < (N8 + NTH - 1) / NTH; ++it) {
+      int e = (it * NTH + (int)threadIdx.x) * 8;
+      if (N8 % NTH != 0 && e >= 2 * TI_NC * C) break;
+      cpAsync16(d + e, s + e, true);
+    }
+    cpCommit();
+  };
+#else
   const int k0 = (int)threadIdx.x / (TI_NC / 8), c0_ = ((int)threadIdx.x % (TI_NC / 8)) * 8, sw0 = tiSw(k0, c0_);
   auto issue = [&](int j, int st) {
     half *w0 = W0(st) + sw0, *w1 = W1(st) + sw0;
@@ -335,12 +457,29 @@ __global__ void __launch_bounds__(WARPS * 32) triInK(const float* __restrict__ p
     }
     cpCommit();
   };
+#endif
   issue(0, 0);
   lnRowsToShared<C, R, WARPS, PT>(pair, [&](int r) { return pairOf(row0 + r); }, lnScale, lnOffset, Xs, LDX, warp, lane);
   __syncthreads();
+#if LF_M8N8K4
+  // A in the m8n8k4 layout: a thread's row 8*rb + (lane&3) + 4*hi and four k a fragment, so two registers
+  // where the m16n8k8 fragment takes two for eight (64 at C 128 against 32). Xs becomes Ta/Tb's storage
+  // after the first step's barrier, so these cannot be re-read from it
+  uint32_t xa[C / 4][2];
+  {
+    const int arow = 8 * ((lane >> 2) & 1) + (lane & 3) + 4 * (lane >> 4);
+    const half* ar = Xs + (warp * 16 + arow) * LDX;
+#pragma unroll
+    for (int kb = 0; kb < C / 4; ++kb) {
+      const uint2 t = *reinterpret_cast<const uint2*>(ar + 4 * kb);
+      xa[kb][0] = t.x; xa[kb][1] = t.y;
+    }
+  }
+#else
   uint32_t xa[KS][4];
 #pragma unroll
   for (int ks = 0; ks < KS; ++ks) ldsm4(xa[ks], Xs + (warp * 16 + (lane & 15)) * LDX + ks * 16 + (lane >> 4) * 8);
+#endif
   int lr0 = warp * 16 + g, lr1 = lr0 + 8;                          // the thread's rows within the block
   size_t pr0 = pairOf(row0 + lr0), pr1 = pairOf(row0 + lr1);
   float m0 = pr0 != SIZE_MAX ? (mask ? __ldg(mask + pr0) : 1.f) : 0.f, m1 = pr1 != SIZE_MAX ? (mask ? __ldg(mask + pr1) : 1.f) : 0.f;
@@ -363,6 +502,33 @@ __global__ void __launch_bounds__(WARPS * 32) triInK(const float* __restrict__ p
       }
     }
     float p[TI_NC / 8][4] = {}, q[TI_NC / 8][4] = {};
+#if LF_M8N8K4
+    {
+      // a 16-column block of the step at a time on Volta's own tensor core: the block's 16 columns of B are
+      // one 8-byte read a lane a 4-k chunk, all C/4 of them accumulated into one 16x16 grid that m8Retile
+      // puts back on p's (q's) two 8-column accumulators
+      const int brow = 8 * (((lane >> 2) >> 1) & 1) + (lane & 3) + 4 * (lane >> 4);
+      const int swb = (brow & (C / 8 - 1)) << 3;
+#pragma unroll
+      for (int cb = 0; cb < TI_NC / 16; ++cb) {
+        const half* r0 = w0 + (cb * 16 + brow) * C;
+        const half* r1 = w1 + (cb * 16 + brow) * C;
+        float d8[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f}, e8[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int kb = 0; kb < C / 4; ++kb) {
+          const uint2 bp = *reinterpret_cast<const uint2*>(r0 + (4 * kb ^ swb));
+          const uint2 bq = *reinterpret_cast<const uint2*>(r1 + (4 * kb ^ swb));
+          mmaM8N8K4(d8, xa[kb][0], xa[kb][1], bp.x, bp.y);
+          mmaM8N8K4(e8, xa[kb][0], xa[kb][1], bq.x, bq.y);
+        }
+        float s4[4];
+        m8Retile(d8, 0, s4); p[2 * cb][0] = s4[0]; p[2 * cb][1] = s4[1]; p[2 * cb][2] = s4[2]; p[2 * cb][3] = s4[3];
+        m8Retile(d8, 1, s4); p[2 * cb + 1][0] = s4[0]; p[2 * cb + 1][1] = s4[1]; p[2 * cb + 1][2] = s4[2]; p[2 * cb + 1][3] = s4[3];
+        m8Retile(e8, 0, s4); q[2 * cb][0] = s4[0]; q[2 * cb][1] = s4[1]; q[2 * cb][2] = s4[2]; q[2 * cb][3] = s4[3];
+        m8Retile(e8, 1, s4); q[2 * cb + 1][0] = s4[0]; q[2 * cb + 1][1] = s4[1]; q[2 * cb + 1][2] = s4[2]; q[2 * cb + 1][3] = s4[3];
+      }
+    }
+#else
     constexpr int N2 = TI_NC / 16, STEPS = KS * N2;
     const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
     uint32_t f0[4], f1[4];
@@ -378,6 +544,7 @@ __global__ void __launch_bounds__(WARPS * 32) triInK(const float* __restrict__ p
       }
       mma16816(q[2 * n2], xa[ks], f1[0], f1[1]); mma16816(q[2 * n2 + 1], xa[ks], f1[2], f1[3]);
     }
+#endif
     if constexpr (BIAS) {
 #pragma unroll
       for (int nt = 0; nt < TI_NC / 8; ++nt) {
@@ -522,8 +689,13 @@ __global__ void __launch_bounds__(WARPS * 32) triOutPK(const TP* __restrict__ pr
   constexpr int PV = 16 / sizeof(TP);
   constexpr int R = 16 * WARPS, NTH = 32 * WARPS, LDP = R + PV, LDX = C + 8, LDW = C + 8, KS = C / 16, NT = C / 8;
   extern __shared__ __align__(16) unsigned char smem[];
+#if LF_M8N8K4
+  constexpr size_t WSSZ = (size_t)C * C;                            // (Volta: [C][C], k contiguous - 2 KB less)
+#else
+  constexpr size_t WSSZ = (size_t)C * LDW;
+#endif
   half* Ws = (half*)smem;                                           // [C][LDW]
-  half* Xs = Ws + C * LDW;                                          // [R][LDX]
+  half* Xs = Ws + WSSZ;                                             // [R][LDX]
   TP* Pst = (TP*)(Xs + R * LDX);                                    // two stages of [C][LDP]
   // the center norm's scale and offset, read once: a thread's half row of them was 128 scalar loads a
   // tile from global memory, four times the epilogue's (ncu: lg_throttle the kernel's top stall)
@@ -531,6 +703,11 @@ __global__ void __launch_bounds__(WARPS * 32) triOutPK(const TP* __restrict__ pr
   for (int c = threadIdx.x; c < C; c += NTH) { Ns[c] = cnScale[c]; Ns[C + c] = cnOffset[c]; }
   int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
   const size_t tiles = (pp + R - 1) / R;
+#if LF_M8N8K4
+  // (Wout is gridInTilesT's transpose of the output projection: [C n][C k] with k contiguous, so the stage is one
+  // plain contiguous copy and a fragment's B one 8-byte read)
+  for (int t = threadIdx.x; t * 8 < C * C; t += NTH) cpAsync16(Ws + t * 8, Wout + t * 8, true);
+#else
   {
     const int k0 = (int)threadIdx.x / (C / 8), c0 = ((int)threadIdx.x % (C / 8)) * 8;
 #pragma unroll
@@ -539,6 +716,7 @@ __global__ void __launch_bounds__(WARPS * 32) triOutPK(const TP* __restrict__ pr
       cpAsync16(Ws + k * LDW + c0, Wout + (size_t)k * C + c0, true);
     }
   }
+#endif
   const int c0_p = (int)threadIdx.x / (R / PV), r0_p = ((int)threadIdx.x % (R / PV)) * PV;
   auto issue = [&](size_t tile, int st) {
     TP* Ps = Pst + st * C * LDP;
@@ -614,6 +792,39 @@ __global__ void __launch_bounds__(WARPS * 32) triOutPK(const TP* __restrict__ pr
     }
     __syncthreads();
     float acc[NT][4] = {};
+#if LF_M8N8K4
+    {
+      // the whole GEMM read from shared on demand: Xs holds this tile's rows until the epilogue's barrier, so
+      // neither operand needs a register held across the loop - A one 8-byte read a 4-k chunk, shared by the
+      // NT/2 column blocks, and B one the block (which is what took this kernel's 192 bytes of spill away)
+      const int arow = 8 * ((lane >> 2) & 1) + (lane & 3) + 4 * (lane >> 4);
+      const int brow = 8 * (((lane >> 2) >> 1) & 1) + (lane & 3) + 4 * (lane >> 4);
+      const int swb = (brow & (C / 8 - 1)) << 3;
+      const half* ar = Xs + (warp * 16 + arow) * LDX;
+      const half* br = Ws + brow * C;
+      float d8[NT / 2][8];
+#pragma unroll
+      for (int cb = 0; cb < NT / 2; ++cb)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) d8[cb][i] = 0.f;
+#pragma unroll
+      for (int kb = 0; kb < C / 4; ++kb) {
+        const uint2 aa = *reinterpret_cast<const uint2*>(ar + 4 * kb);
+        const int o = 4 * kb ^ swb;
+#pragma unroll
+        for (int cb = 0; cb < NT / 2; ++cb) {
+          const uint2 bb = *reinterpret_cast<const uint2*>(br + cb * 16 * C + o);
+          mmaM8N8K4(d8[cb], aa.x, aa.y, bb.x, bb.y);
+        }
+      }
+      float s4[4];
+#pragma unroll
+      for (int cb = 0; cb < NT / 2; ++cb) {
+        m8Retile(d8[cb], 0, s4); for (int i = 0; i < 4; ++i) acc[2 * cb][i] = s4[i];
+        m8Retile(d8[cb], 1, s4); for (int i = 0; i < 4; ++i) acc[2 * cb + 1][i] = s4[i];
+      }
+    }
+#else
     const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
     uint32_t xa[2][4], f[2][4];
     ldsm4(xa[0], Xs + (warp * 16 + (lane & 15)) * LDX + cl);
@@ -633,6 +844,7 @@ __global__ void __launch_bounds__(WARPS * 32) triOutPK(const TP* __restrict__ pr
         mma16816(acc[et + 1], xa[xcur], f[cur][2], f[cur][3]);
       }
     }
+#endif
     // the accumulators through the warp's own Xs rows (dead since its fragments were loaded; the next
     // tile's norm writes them after the loop's last barrier), 64 f32 columns at a time - 16 rows of 68
     // floats is exactly those rows' 4352 bytes - then written back as whole-row pieces
@@ -823,11 +1035,14 @@ void triInLaunch(const float* pair, const float* mask, const float* lnScale, con
   constexpr int C = 128, R = 16 * WARPS;
   size_t pp = (size_t)np * np;
   size_t smem = (size_t)R * (C + 8) * 2 + 2 * tiStage(C);
+  // a Volta: the kernel reads its weights from the transposed stage layout triInTilesT makes (once a
+  // weight), so Wpg is that tile's base and Wg is not read at all
+  const half* WpgT = m8Runnable() ? triInTilesT(Wpg, Wg, C) : Wpg;
   WITH_PAIR_T(
     static LF_TLS bool attr = false;
     if (!attr) { smemAttr((triInK<C, WARPS, TA, BIAS, PT>), (int)smem); attr = true; }
     triInK<C, WARPS, TA, BIAS, PT><<<(unsigned)((pp + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
-      pair, mask, lnScale, lnOffset, Wpg, Wg, a, b, t2, n, np, cs, bias));
+      pair, mask, lnScale, lnOffset, WpgT, Wg, a, b, t2, n, np, cs, bias));
 }
 inline size_t triInSmem(int warps) { return (size_t)16 * warps * (128 + 8) * 2 + 2 * tiStage(128); }
 template <class TA, bool BIAS = false>
@@ -864,6 +1079,9 @@ void triOutLaunch(const TP* prod, const float* cnScale, const float* cnOffset, c
   if (fitsSmem(triOutPSmem<TP>(WARPS))) {
     size_t smem = triOutPSmem<TP>(WARPS);
     size_t tiles = (pp + R - 1) / R;
+    // (a Volta: the output projection as its [C][C] transposed stage, once a weight - the one-shot triOutK below
+    // is not launched there and keeps Wout as it is)
+    const half* WoutT = m8Runnable() ? gridInTilesT(Wout, C, C, C, C) : Wout;
     WITH_PAIR_T(
       static LF_TLS int grid = 0;
       if (!grid) {
@@ -874,7 +1092,7 @@ void triOutLaunch(const TP* prod, const float* cnScale, const float* cnOffset, c
         grid = std::max(1, perSm) * sms;
       }
       triOutPK<C, WARPS, TP, BIAS, PT><<<(unsigned)std::min<size_t>(grid, tiles), 32 * WARPS, smem, STREAM>>>(
-        prod, cnScale, cnOffset, Wout, t2, pair, n, np, cs, bias));
+        prod, cnScale, cnOffset, WoutT, t2, pair, n, np, cs, bias));
     return;
   }
   size_t smem = (size_t)C * (C + 8) * 2 + (size_t)R * (C + 8) * 2 + (size_t)C * (R + 16 / sizeof(TP)) * sizeof(TP);
@@ -913,6 +1131,10 @@ __global__ void __launch_bounds__(WARPS * 32, C <= 128 ? 4 : 3) lnHeadsK(const f
   half* Xs = (half*)smem; half* Ws = Xs + R * LDX; float* Os = (float*)smem;
   int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
   size_t row0 = (size_t)blockIdx.x * R;
+#if LF_M8N8K4
+  // a V100: Wp arrives pre-laid as [n][k] with k contiguous (gridInTilesT) - one contiguous run of C*N halves
+  for (int t = (int)threadIdx.x; t < C * (N / 8); t += NTH) cpAsync16(Ws + (size_t)t * 8, Wp + (size_t)t * 8, true);
+#else
   {
     const int k0 = (int)threadIdx.x / (N / 8), c0 = ((int)threadIdx.x % (N / 8)) * 8;
 #pragma unroll
@@ -921,6 +1143,7 @@ __global__ void __launch_bounds__(WARPS * 32, C <= 128 ? 4 : 3) lnHeadsK(const f
       if ((C * (N / 8)) % NTH == 0 || k < C) cpAsync16(Ws + k * LDW + c0, Wp + (size_t)k * N + c0, true);
     }
   }
+#endif
   cpCommit();
   lnRowsToShared<C, R, WARPS, PT>(x, [&](int r) { size_t row = row0 + r; return row < rows ? row : SIZE_MAX; },
                               lnScale, lnOffset, Xs, LDX, warp, lane);
@@ -930,6 +1153,35 @@ __global__ void __launch_bounds__(WARPS * 32, C <= 128 ? 4 : 3) lnHeadsK(const f
   cpWait<0>();
   __syncthreads();
   float acc[N / 8][4] = {};
+#if LF_M8N8K4
+  if constexpr (N == 16) {
+    // one m8n8k4 column block is exactly this projection's N. A from the LN'd rows in shared, one 8-byte read a 4-k
+    // chunk; B from the stage, four contiguous k under the lane's column. The stage's row here is the column (brow),
+    // not a key-row offset - this kernel holds the whole C*N weight - so the swizzle is (brow & (C/8-1)) << 3, and
+    // since 4*kb has its low two bits clear and the XOR only touches bits 3-4, one uint2 never crosses an 8-half group.
+    // A is read, not held: preloading it was v2, 16.10 against 16.08 (dev notes), for 64 registers this does not spend.
+    const int arow = 8 * ((lane >> 2) & 1) + (lane & 3) + 4 * (lane >> 4);
+    const int brow = 8 * (((lane >> 2) >> 1) & 1) + (lane & 3) + 4 * (lane >> 4);
+    const int swb = (brow & (C / 8 - 1)) << 3;
+    const half* ar = Xs + (warp * 16 + arow) * LDX;
+    const half* br = Ws + brow * C;
+    float d8[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int kb = 0; kb < C / 4; ++kb) {
+      const uint2 aa = *reinterpret_cast<const uint2*>(ar + 4 * kb);
+      const uint2 bb = *reinterpret_cast<const uint2*>(br + (4 * kb ^ swb));
+      mmaM8N8K4(d8, aa.x, aa.y, bb.x, bb.y);
+    }
+    float s4[4];
+    m8Retile(d8, 0, s4);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) acc[0][i] = s4[i];
+    m8Retile(d8, 1, s4);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) acc[1][i] = s4[i];
+  } else
+#endif
+  {
   const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
   uint32_t xa[2][4], f[2][4];
   ldsm4(xa[0], Xs + (warp * 16 + (lane & 15)) * LDX + cl);
@@ -947,6 +1199,7 @@ __global__ void __launch_bounds__(WARPS * 32, C <= 128 ? 4 : 3) lnHeadsK(const f
       }
       mma16816(acc[2 * n2], xa[xcur], f[cur][0], f[cur][1]); mma16816(acc[2 * n2 + 1], xa[xcur], f[cur][2], f[cur][3]);
     }
+  }
   }
   __syncthreads();
 #pragma unroll
@@ -986,9 +1239,10 @@ inline void lnHeadsRaw(const float* x, const float* scale, const float* offset, 
   size_t smem = (size_t)R * (C + 8) * 2 + (size_t)C * (N + 8) * 2;
   WITH_PAIR_T(
     static LF_TLS bool attr = false;
+    const half* w8 = m8Runnable() ? gridInTilesT(w, C, N, N, N) : w;
     if (!attr) { smemAttr((lnHeadsK<C, N, WARPS, PT>), (int)smem); attr = true; }
     lnHeadsK<C, N, WARPS, PT><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
-      x, scale, offset, w, out, rows, biasOut, L, H, stride, tr, r0, pairMask, rowBias));
+      x, scale, offset, w8, out, rows, biasOut, L, H, stride, tr, r0, pairMask, rowBias));
 }
 template <int N, int C = 128>
 inline void lnHeads128(const float* x, const std::string& scale, const std::string& offset, const std::string& w,
@@ -1026,14 +1280,36 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
                                                  // grid rows); every row's LN, and its bias where `bias` - see gridInRaw
   constexpr int R = 16 * WARPS * MT, XR = 16 * WARPS, NTH = 32 * WARPS, LDX = C + 8, NC = NCI, LDW = NC + 8, KS = C / 16;   // NC: weight columns a stage
   extern __shared__ __align__(16) unsigned char smem[];
-  // stage 0 of Wst sits at smem[0 .. C*LDW); Xs sits right after stage 0 during the prologue (aliasing stage 1 of Wst + YsBase,
+  // stage 0 of Wst sits at smem[0 .. WSTG); Xs sits right after stage 0 during the prologue (aliasing stage 1 of Wst + YsBase,
   // which are only written after every warp has loaded its xa fragments from Xs), shrinking 4-warp NC=32 smem to 27.0 KB (2 blocks/SM on 64 KB T4)
-  half* Wst = (half*)smem;                                         // two stages of [C][LDW]
-  half* Xs = Wst + C * LDW;                                        // [XR][LDX] in prologue
-  half* YsBase = Wst + 2 * C * LDW;                                // [WARPS * 16][LDW] in chunk loop
+  // (on a Volta the stages are [NC][C], k contiguous - m8n8k4's B layout - rather than [C][LDW]; that is a little
+  // smaller either way, so gridInSmem's arithmetic, which __launch_bounds__ needs at compile time, is left as the bound)
+#if LF_M8N8K4
+  constexpr size_t WSTG = (size_t)NC * C;
+#else
+  constexpr size_t WSTG = (size_t)C * LDW;
+#endif
+  half* Wst = (half*)smem;                                         // two stages of [C][LDW] ([NC][C] on a Volta)
+  half* Xs = Wst + WSTG;                                           // [XR][LDX] in prologue
+  half* YsBase = Wst + 2 * WSTG;                                   // [WARPS * 16][LDW] in chunk loop
   half* Wbs = Wst;                                                 // [C][24], the bias projection (reuses Wst after chunks)
   int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
   size_t row0 = (size_t)blockIdx.x * R;
+#if LF_M8N8K4
+  // (Wq is gridInTilesT's transpose of the weight here: a chunk's NC*C halves are contiguous in it, so a stage is one
+  // plain run - a thread's 16 bytes, ITER times - and a fragment's B one 8-byte read of the row it lands in)
+  constexpr int ITER = (NC * C / 8 + NTH - 1) / NTH;
+  const int wOff0 = (int)threadIdx.x * 8;
+  auto stage = [&](int j, int st, auto&& op) {
+    half* w = Wst + st * WSTG + wOff0;
+    const half* s = Wq + (size_t)j * WSTG + wOff0;
+#pragma unroll
+    for (int it = 0; it < ITER; ++it) {
+      if ((NC * C / 8) % NTH != 0 && (it * NTH + (int)threadIdx.x) * 8 >= NC * C) break;
+      op(it, w + it * NTH * 8, s + (size_t)it * NTH * 8);
+    }
+  };
+#else
   constexpr int ITER = (C * (NC / 8) + NTH - 1) / NTH;
   const int k0 = (int)threadIdx.x / (NC / 8), c0 = ((int)threadIdx.x % (NC / 8)) * 8;
   const int wOff0 = k0 * LDW + c0;
@@ -1047,12 +1323,17 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
       op(it, w + it * (NTH / (NC / 8)) * LDW, s + (size_t)it * (NTH / (NC / 8)) * NQ);
     }
   };
+#endif
   auto issue = [&](int j, int st) { stage(j, st, [](int, half* d, const half* s) { cpAsync16(d, s, true); }); cpCommit(); };
 #if LF_REG_STAGES
   RegStage<ITER> next;                // (sm_75: the next chunk's weights held in registers across this chunk)
 #endif
   issue(0, 0);
+#if LF_M8N8K4
+  uint32_t xa[MT][C / 4][2];
+#else
   uint32_t xa[MT][KS][4];
+#endif
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt) {
     if (mt > 0) __syncthreads();
@@ -1070,8 +1351,20 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
 #endif
     }
     __syncthreads();
+#if LF_M8N8K4
+    // (the m8n8k4 A layout: a thread's row 8*rb + (lane&3) + 4*hi, four k a register pair - Xs is the weights'
+    // prologue aliasing space and the Ys scratch after it, so these stay in registers)
+    const int arow = 8 * ((lane >> 2) & 1) + (lane & 3) + 4 * (lane >> 4);
+    const half* ar = Xs + (warp * 16 + arow) * LDX;
+#pragma unroll
+    for (int kb = 0; kb < C / 4; ++kb) {
+      const uint2 t = *reinterpret_cast<const uint2*>(ar + 4 * kb);
+      xa[mt][kb][0] = t.x; xa[mt][kb][1] = t.y;
+    }
+#else
 #pragma unroll
     for (int ks = 0; ks < KS; ++ks) ldsm4(xa[mt][ks], Xs + (warp * 16 + (lane & 15)) * LDX + ks * 16 + (lane >> 4) * 8);
+#endif
   }
   __syncthreads();
   const int chunks = NQ / NC;
@@ -1081,10 +1374,14 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
     if (!bias) return;
     cpWait<0>();
     __syncthreads();
+#if LF_M8N8K4
+    for (int t = threadIdx.x; t * 8 < C * 16; t += NTH) cpAsync16(Wbs + t * 8, Wb + t * 8, true);
+#else
     for (int t = threadIdx.x; t < C * 2; t += NTH) {
       int k = t / 2, c = (t % 2) * 8;
       cpAsync16(Wbs + k * 24 + c, Wb + (size_t)k * 16 + c, true);
     }
+#endif
     cpCommit();
     goto biasOnly;
   }
@@ -1132,8 +1429,37 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
       }
     }
 #endif
-    const half* w = Wst + st * C * LDW;
+    const half* w = Wst + st * WSTG;
     float acc[MT][NC / 8][4] = {};
+#if LF_M8N8K4
+    {
+      // a 16-column block of the stage at a time: its own 16 columns of B, one 8-byte read a lane a 4-k chunk and
+      // shared by every row tile (MT), accumulated over C/4 of them into one 16x16 grid m8Retile puts back
+      const int brow = 8 * (((lane >> 2) >> 1) & 1) + (lane & 3) + 4 * (lane >> 4);
+      const int swb = (brow & (C / 8 - 1)) << 3;
+      float d8[MT][8];
+#pragma unroll
+      for (int cb = 0; cb < NC / 16; ++cb) {
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+          for (int i = 0; i < 8; ++i) d8[mt][i] = 0.f;
+        const half* r0 = w + (cb * 16 + brow) * C;
+#pragma unroll
+        for (int kb = 0; kb < C / 4; ++kb) {
+          const uint2 bb = *reinterpret_cast<const uint2*>(r0 + (4 * kb ^ swb));
+#pragma unroll
+          for (int mt = 0; mt < MT; ++mt) mmaM8N8K4(d8[mt], xa[mt][kb][0], xa[mt][kb][1], bb.x, bb.y);
+        }
+        float s4[4];
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+          m8Retile(d8[mt], 0, s4); for (int i = 0; i < 4; ++i) acc[mt][2 * cb][i] = s4[i];
+          m8Retile(d8[mt], 1, s4); for (int i = 0; i < 4; ++i) acc[mt][2 * cb + 1][i] = s4[i];
+        }
+      }
+    }
+#else
     const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
     uint32_t f[2][4];
     ldsm4t(f[0], w + kl * LDW + cl);
@@ -1151,6 +1477,7 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
         }
       }
     }
+#endif
     if (qb && j * NC >= 3 * (NQ / 4)) {
 #pragma unroll
       for (int nt = 0; nt < NC / 8; ++nt) {
@@ -1226,10 +1553,15 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
   if (bias) {
 #if LF_REG_STAGES
     if (row0 < wlo + wRows && row0 + R > wlo) {     // (a block outside the window loaded it already)
+#if LF_M8N8K4
+      // (Wb is gridInTilesT's transpose of the bias projection here too: [16][C], contiguous, swizzled)
+      for (int t = threadIdx.x; t * 8 < C * 16; t += NTH) cpAsync16(Wbs + t * 8, Wb + t * 8, true);
+#else
       for (int t = threadIdx.x; t < C * 2; t += NTH) {
         int k = t / 2, c = (t % 2) * 8;
         cpAsync16(Wbs + k * 24 + c, Wb + (size_t)k * 16 + c, true);
       }
+#endif
       cpCommit();
     }
 #endif
@@ -1237,6 +1569,31 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
     cpWait<0>();
     __syncthreads();
     float acc[MT][2][4] = {};
+#if LF_M8N8K4
+    {
+      // (16 output columns: one 16-column block, the same m8n8k4 - both halves retiled, `heads <= 8` uses the first)
+      const int brow = 8 * (((lane >> 2) >> 1) & 1) + (lane & 3) + 4 * (lane >> 4);
+      const int swb = (brow & (C / 8 - 1)) << 3;
+      const half* r0 = Wbs + brow * C;
+      float d8[MT][8];
+#pragma unroll
+      for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) d8[mt][i] = 0.f;
+#pragma unroll
+      for (int kb = 0; kb < C / 4; ++kb) {
+        const uint2 bb = *reinterpret_cast<const uint2*>(r0 + (4 * kb ^ swb));
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) mmaM8N8K4(d8[mt], xa[mt][kb][0], xa[mt][kb][1], bb.x, bb.y);
+      }
+      float s4[4];
+#pragma unroll
+      for (int mt = 0; mt < MT; ++mt) {
+        m8Retile(d8[mt], 0, s4); for (int i = 0; i < 4; ++i) acc[mt][0][i] = s4[i];
+        m8Retile(d8[mt], 1, s4); for (int i = 0; i < 4; ++i) acc[mt][1][i] = s4[i];
+      }
+    }
+#else
     const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
     uint32_t f[2][4];
     ldsm4t(f[0], Wbs + kl * 24 + cl);
@@ -1260,6 +1617,7 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
         }
       }
     }
+#endif
     if (swap == tr) {
       half* Ys = YsBase + warp * 16 * 20;
 #pragma unroll
@@ -1396,6 +1754,55 @@ gridOutK(const half* __restrict__ gathered, const half* __restrict__ Wout,
   };
   if constexpr (WQ > 1) loadQ(0);
 #endif
+#if LF_M8N8K4
+  // a V100 (sm_70): Volta's own tensor core on 16 x 16 output blocks over four of k. The weight arrives in
+  // gridInTilesT's [n][k] layout, where the WQ quarters split the OUTPUT COLUMNS - 32 contiguous n a quarter, one
+  // contiguous copy - so each quarter accumulates over every k and A stays resident in Xs throughout, read WQ times.
+  if constexpr (PF) {
+    constexpr int QB = C / WQ / 16;
+    static_assert(C / WQ % 16 == 0 && QB * WQ * 2 == NT, "a quarter is whole 16-column blocks of the output");
+    const int arow = 8 * ((lane >> 2) & 1) + (lane & 3) + 4 * (lane >> 4);
+    const int brow = 8 * (((lane >> 2) >> 1) & 1) + (lane & 3) + 4 * (lane >> 4);
+    const int swb = (brow & (WD / 8 - 1)) << 3;
+    const half* ar = Xs + (warp * 16 + arow) * LDX;
+    const half* br = Ws + brow * WD;
+    float s4[4];
+#pragma unroll
+    for (int q = 0; q < WQ; ++q) {
+      if (q) __syncthreads();                  // every warp done with the quarter the one buffer holds
+      for (int t = (int)threadIdx.x; t < (C / WQ) * (WD / 8); t += NTH) {
+        int nq = t / (WD / 8), k8 = (t % (WD / 8)) * 8;
+        cpAsync16(Ws + (size_t)nq * WD + k8, Wout + (size_t)(q * (C / WQ) + nq) * WD + k8, true);
+      }
+      cpCommit(); cpWait<0>();
+      __syncthreads();
+      float d8[QB][8];
+#pragma unroll
+      for (int cb = 0; cb < QB; ++cb)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) d8[cb][i] = 0.f;
+      // the whole of this quarter's columns over every k: A one 8-byte read a 4-k chunk, shared by the QB blocks
+#pragma unroll
+      for (int kb = 0; kb < WD / 4; ++kb) {
+        const uint2 aa = *reinterpret_cast<const uint2*>(ar + 4 * kb);
+        const int o = 4 * kb ^ swb;
+#pragma unroll
+        for (int cb = 0; cb < QB; ++cb) {
+          const uint2 bb = *reinterpret_cast<const uint2*>(br + cb * 16 * WD + o);
+          mmaM8N8K4(d8[cb], aa.x, aa.y, bb.x, bb.y);
+        }
+      }
+#pragma unroll
+      for (int cb = 0; cb < QB; ++cb) {
+        m8Retile(d8[cb], 0, s4); for (int i = 0; i < 4; ++i) acc[2 * (q * QB + cb)][i] = s4[i];
+        m8Retile(d8[cb], 1, s4); for (int i = 0; i < 4; ++i) acc[2 * (q * QB + cb) + 1][i] = s4[i];
+      }
+    }
+  } else
+#endif
+  // (braced, as this file's own note at :1686 asks: an `else` that a #pragma'd loop follows directly is the
+  // wrong-code pattern that cost two builds. The brace stays in both preprocessor states.)
+  {
 #pragma unroll
   for (int q = 0; q < WQ; ++q) {
     if constexpr (WQ > 1) {        // this quarter's weight rows into the one buffer, every warp done with the last quarter's
@@ -1432,6 +1839,7 @@ gridOutK(const half* __restrict__ gathered, const half* __restrict__ Wout,
         else { mma16816(acc[et], xa[xcur], f[cur][0], f[cur][1]); mma16816(acc[et + 1], xa[xcur], f[cur][2], f[cur][3]); }
       }
     }
+  }
   }
   // the accumulators through the warp's own Xs rows (only it read them), 64 f32 columns at a time
   float* Ys = reinterpret_cast<float*>(Xs + warp * 16 * LDX);
@@ -1863,11 +2271,14 @@ void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, co
               uint8_t* kv8 = nullptr, uint8_t* vt8 = nullptr, size_t wlo = 0, size_t whi = SIZE_MAX) {
   constexpr int NQ = 4 * C, R = 16 * WARPS * MT;
   size_t smem = gridInSmem(WARPS, NCI, C);
+  // a Volta: the kernel reads its weights from gridInTilesT's transposed stage layout (once a weight, cached)
+  const half* WqT = m8Runnable() ? gridInTilesT(Wq, C, NQ, NQ, NCI) : Wq;
+  const half* WbT = (m8Runnable() && Wb) ? gridInTilesT(Wb, C, 16, 16, 16) : Wb;
   WITH_PAIR_T(
     static LF_TLS bool attr = false;
     if (!attr) { smemAttr((gridInK<C, NQ, WARPS, PT, NCI, MT>), (int)smem); attr = true; }
     gridInK<C, NQ, WARPS, PT, NCI, MT><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
-      pair, lnScale, lnOffset, Wq, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, qb, kv8, vt8, wlo, whi));
+      pair, lnScale, lnOffset, WqT, out, n, q0, rows, tr, WbT, bias, heads, stride, swap, qb, kv8, vt8, wlo, whi));
 }
 inline size_t gridOutSmem(int warps, int C = 128) { return (size_t)C * (C + 8) * 2 + (size_t)16 * warps * (C + 8) * 2; }
 inline bool gridFusedFits(int C = 128) { return fitsSmem(gridInSmem(2, 64, C)) && fitsSmem(gridOutSmem(2, C)); }
@@ -1912,9 +2323,11 @@ void gridOutAt(const half* gathered, const half* Wout, const float* ob, float* p
   constexpr int WD = C, R = 16 * WARPS;
   size_t smem = (size_t)WD / WQ * (C + 8) * 2 + (size_t)R * (WD + 8) * 2;
   WITH_PAIR_T(
+    // a Volta: the kernel reads this weight from gridInTilesT's [n][k] stage layout (once a weight, cached)
+    const half* WoutT = (m8Runnable() && std::is_same_v<PT, float>) ? gridInTilesT(Wout, WD, C, C, C) : Wout;
     static LF_TLS bool attr = false;
     if (!attr) { smemAttr((gridOutK<C, WD, WARPS, PT, WQ>), (int)smem); attr = true; }
-    gridOutK<C, WD, WARPS, PT, WQ><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(gathered, Wout, pair, n, q0, rows, tr, ob));
+    gridOutK<C, WD, WARPS, PT, WQ><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(gathered, WoutT, pair, n, q0, rows, tr, ob));
 }
 // a small pair, a 64-row block an SM: two warp sets (gridOutSK). false: not taken
 template <int C = 128>

@@ -1702,7 +1702,7 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
       static LF_TLS bool attr = false;
       if (!attr) { smemAttr((triIn256K<64, 4, half, 1, true, PT, 2>), (int)smem); attr = true; }
       triIn256K<64, 4, half, 1, true, PT, 2><<<(unsigned)((plane + 127) / 128), 128, smem, STREAM>>>(
-        pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk), w.wt, a, b, t2, L, Lp, plane, w.bias));
+        pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk), w.wt, a, b, t2, L, Lp, plane, w.bias, {}, w.wtInM8));
     float* prod = scratch<float>("ftri.prod", plane * C);
     const float one = 1.f, zero = 0.f;
     if (outgoing)
@@ -1712,7 +1712,8 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
       CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_T, Lp, Lp, Lp, &one, a, CUDA_R_16F, Lp, plane, b, CUDA_R_16F, Lp,
                                     plane, &zero, prod, CUDA_R_32F, Lp, plane, C, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     triangleOutRun<64, 4, float>(prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
-                                 PH(T + "/output_projection/weights", blk), t2, dst, L, Lp, P(T + "/output_projection/bias", blk), {}, w.wout);
+                                 PH(T + "/output_projection/weights", blk), t2, dst, L, Lp,
+                                 P(T + "/output_projection/bias", blk), {}, w.wout, true, w.woutM8);
     return;
   }
   if (FAST && C == 128 && triFusedFits<__nv_bfloat16>()) {

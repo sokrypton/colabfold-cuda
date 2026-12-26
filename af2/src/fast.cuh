@@ -239,16 +239,60 @@ inline void layerNormH(const float* x, half* y, size_t rows, int C, const std::s
 // memory and held as A fragments, W (tileColumns' 16-column tiles) streamed through two stages; columns [0, split) to
 // out0 (rows of split), the rest to out1 (rows of N - split) - the outer product mean's left and right projections in
 // one pass over the MSA
+// Wt's 16-column tiles transposed for m8n8k4's B fragments: [tile][n][C k] with k contiguous and the 8-k group XOR,
+// so a fragment is one uint2 read. Wt itself is [tile][C k][NC n]; a thread one 16-byte piece, eight k of one column.
+__global__ void tileWtM8K(const half* __restrict__ W, int C, int NC, int tiles, half* __restrict__ out) {
+  const size_t e = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 8;
+  if (e >= (size_t)tiles * NC * C) return;
+  const int j = (int)(e / ((size_t)NC * C)), rem = (int)(e - (size_t)j * NC * C);
+  const int n = rem / C, o = rem - n * C, k0 = o ^ ((n & (C / 8 - 1)) << 3);
+  const half* p = W + ((size_t)j * C + k0) * NC + n;
+  half h[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) h[i] = p[(size_t)i * NC];
+  *reinterpret_cast<uint4*>(out + e) = *reinterpret_cast<const uint4*>(h);
+}
+inline const half* lnGemmWtM8(const half* Wt, int C, int tiles) {
+  static LF_TLS std::map<std::tuple<const half*, int, int>, half*> made;
+  static LF_TLS std::vector<half*> chunks; static LF_TLS size_t used = 0, have = 0;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] { for (half* p : chunks) CK(cudaFreeAsync(p, STREAM)); chunks.clear(); made.clear(); used = have = 0; });
+    hooked = true;
+  }
+  auto key = std::make_tuple(Wt, C, tiles);
+  auto it = made.find(key);
+  if (it != made.end()) return it->second;
+  const size_t n = ((size_t)tiles * 16 * C + 127) / 128 * 128;
+  if (used + n > have) {
+    have = std::max<size_t>(n, (size_t)8 << 20);
+    chunks.push_back(poolAllocT<half>(have)); used = 0;
+  }
+  half* out = chunks.back() + used; used += n;
+  const size_t threads = (((size_t)tiles * 16 * C / 8) + 255) / 256;
+  tileWtM8K<<<(unsigned)threads, 256, 0, STREAM>>>(Wt, C, 16, tiles, out);
+  return made[key] = out;
+}
 template <int C, int WARPS, int MT, class PT = float>
 __global__ void __launch_bounds__(WARPS * 32) lnGemmK(const float* __restrict__ x, size_t rows, const float* __restrict__ lnS,
     const float* __restrict__ lnO, const half* __restrict__ Wt, const float* __restrict__ bias, int N, int split,
     half* __restrict__ out0, half* __restrict__ out1, const float* __restrict__ mask = nullptr) {
   constexpr int NC = 16, R = 16 * WARPS * MT, LDX = C + 8, KS = C / 16, NTH = 32 * WARPS;
   constexpr size_t STAGE = (size_t)C * NC * 2;
+#if LF_M8N8K4
+  // a V100 (sm_70): an m8n8k4 A fragment is redundant (each element sits in four lanes' registers), so holding all
+  // of C for a 16-row tile is 2 registers a 4-k chunk - twice the m16n8k8 fragments - and A is read out of Xs on
+  // demand instead. Xs must then outlive the weight stages, so neither stage 1 nor Ys may sit inside it.
+#else
   static_assert(STAGE + (size_t)WARPS * (16 * MT) * NC * 2 <= (size_t)R * LDX * 2, "stage 1 and Ys fit in Xs");
+#endif
   extern __shared__ __align__(16) unsigned char smem[];
   half* Xs = (half*)smem;
+#if LF_M8N8K4
+  auto Ws = [&](int st) { return (half*)(smem + (size_t)R * LDX * 2 + (size_t)st * STAGE); };
+#else
   auto Ws = [&](int st) { return (half*)(smem + (st == 0 ? (size_t)R * LDX * 2 : 0)); };
+#endif
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
   const size_t row0 = (size_t)blockIdx.x * R;
   constexpr int ITER = (C * (NC / 8) + NTH - 1) / NTH;
@@ -258,8 +302,12 @@ __global__ void __launch_bounds__(WARPS * 32) lnGemmK(const float* __restrict__ 
     for (int it = 0; it < ITER; ++it) {
       const int t = it * NTH + (int)threadIdx.x;
       if ((C * (NC / 8)) % NTH != 0 && t >= C * (NC / 8)) break;
+#if LF_M8N8K4
+      cpAsync16(w + (size_t)t * 8, Wt + (size_t)n * NC * C + (size_t)t * 8, true);
+#else
       int k = t / (NC / 8), c = (t % (NC / 8)) * 8;
       cpAsync16(w + stageSw<NC>(k, c), Wt + ((size_t)n * C + k) * NC + c, true);
+#endif
     }
     cpCommit();
   };
@@ -273,12 +321,16 @@ __global__ void __launch_bounds__(WARPS * 32) lnGemmK(const float* __restrict__ 
   cpWait<0>();
 #endif
   __syncthreads();
+#if LF_M8N8K4
+  uint32_t xa[1][1][4];                              // unused: the m8 path reads A from Xs
+#else
   uint32_t xa[MT][KS][4];
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt) {
 #pragma unroll
     for (int ks = 0; ks < KS; ++ks) ldsm4(xa[mt][ks], Xs + ((warp * MT + mt) * 16 + (lane & 15)) * LDX + ks * 16 + (lane >> 4) * 8);
   }
+#endif
   __syncthreads();                                   // every warp has its fragments: stage 1 and Ys take Xs's memory
 #if LF_REG_STAGES
   // (sm_75, no cp.async - cpAsync16 a load and a store: the next tile loaded into registers before this tile's MMAs,
@@ -289,7 +341,11 @@ __global__ void __launch_bounds__(WARPS * 32) lnGemmK(const float* __restrict__ 
     for (int it = 0; it < ITER; ++it) {
       const int t = it * NTH + (int)threadIdx.x;
       if ((C * (NC / 8)) % NTH != 0 && t >= C * (NC / 8)) break;
+#if LF_M8N8K4
+      next.load(it, Wt + (size_t)n * NC * C + (size_t)t * 8);
+#else
       next.load(it, Wt + ((size_t)n * C + t / (NC / 8)) * NC + (t % (NC / 8)) * 8);
+#endif
     }
   };
   auto storeR = [&](int st) {
@@ -298,7 +354,11 @@ __global__ void __launch_bounds__(WARPS * 32) lnGemmK(const float* __restrict__ 
     for (int it = 0; it < ITER; ++it) {
       const int t = it * NTH + (int)threadIdx.x;
       if ((C * (NC / 8)) % NTH != 0 && t >= C * (NC / 8)) break;
+#if LF_M8N8K4
+      next.store(it, w + (size_t)t * 8);
+#else
       next.store(it, w + stageSw<NC>(t / (NC / 8), (t % (NC / 8)) * 8));
+#endif
     }
   };
   loadR(0); storeR(0);
@@ -312,7 +372,11 @@ __global__ void __launch_bounds__(WARPS * 32) lnGemmK(const float* __restrict__ 
     ma[mt] = mask && ra < rows ? __ldg(mask + ra) : 1.f;
     mb[mt] = mask && rb < rows ? __ldg(mask + rb) : 1.f;
   }
+#if LF_M8N8K4
+  half* Ys = (half*)(smem + (size_t)R * LDX * 2 + 2 * STAGE) + warp * (16 * MT) * NC;
+#else
   half* Ys = (half*)(smem + STAGE) + warp * (16 * MT) * NC;
+#endif
   const int r_ep = lane >> 1, c_ep = (lane & 1) * 8;
   for (int n = 0; n < tiles; ++n) {
     int st = n & 1;
@@ -328,6 +392,36 @@ __global__ void __launch_bounds__(WARPS * 32) lnGemmK(const float* __restrict__ 
 #endif
     const half* w = Ws(st);
     float acc[MT][2][4] = {};
+#if LF_M8N8K4
+    // A from the LN'd rows, B from the transposed weight: 16 output columns over all of C, one m8n8k4 an instruction
+    {
+      const int arow = 8 * ((lane >> 2) & 1) + (lane & 3) + 4 * (lane >> 4);
+      const int brow = 8 * (((lane >> 2) >> 1) & 1) + (lane & 3) + 4 * (lane >> 4);
+      const int swb = (brow & (C / 8 - 1)) << 3;
+      const half* br = w + brow * C;
+      float d8[MT][8];
+#pragma unroll
+      for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) d8[mt][i] = 0.f;
+#pragma unroll
+      for (int kb = 0; kb < C / 4; ++kb) {
+        const uint2 bb = *reinterpret_cast<const uint2*>(br + (4 * kb ^ swb));
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+          const half* ar = Xs + ((warp * MT + mt) * 16 + arow) * LDX;
+          const uint2 aa = *reinterpret_cast<const uint2*>(ar + 4 * kb);
+          mmaM8N8K4(d8[mt], aa.x, aa.y, bb.x, bb.y);
+        }
+      }
+      float s4[4];
+#pragma unroll
+      for (int mt = 0; mt < MT; ++mt) {
+        m8Retile(d8[mt], 0, s4); for (int i = 0; i < 4; ++i) acc[mt][0][i] = s4[i];
+        m8Retile(d8[mt], 1, s4); for (int i = 0; i < 4; ++i) acc[mt][1][i] = s4[i];
+      }
+    }
+#else
     const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
     uint32_t f[2][4];
     ldsm4t(f[0], w + stageSw<NC>(kl, cl));
@@ -338,6 +432,7 @@ __global__ void __launch_bounds__(WARPS * 32) lnGemmK(const float* __restrict__ 
 #pragma unroll
       for (int mt = 0; mt < MT; ++mt) { mma16816(acc[mt][0], xa[mt][ks], f[cur][0], f[cur][1]); mma16816(acc[mt][1], xa[mt][ks], f[cur][2], f[cur][3]); }
     }
+#endif
     auto pack = [&](float v0, float v1, float m) {
       half2 h = __floats2half2_rn(v0, v1);
       if (!mask) return h;
@@ -380,21 +475,27 @@ inline void lnGemm(const float* x, size_t rows, const float* lnS, const float* l
                    int split, half* out0, half* out1, const float* mask = nullptr) {
   if (rows <= 4096) {
     constexpr int WARPS = 2, MT = 1, R = 16 * WARPS * MT;
-    constexpr size_t smem = (size_t)R * (C + 8) * 2 + (size_t)C * 16 * 2;
-    lnGemmK<C, WARPS, MT, PT><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(x, rows, lnS, lnO, Wt, bias, N, split, out0, out1, mask);
+    const size_t smem = (size_t)R * (C + 8) * 2 + (m8Runnable() ? 2 * (size_t)C * 16 * 2 + (size_t)WARPS * 16 * MT * 16 * 2
+                                                           : (size_t)C * 16 * 2);
+    const half* w8 = m8Runnable() ? lnGemmWtM8(Wt, C, N / 16) : Wt;
+    lnGemmK<C, WARPS, MT, PT><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(x, rows, lnS, lnO, w8, bias, N, split, out0, out1, mask);
     return;
   }
   constexpr int WARPS = 4;
   auto at = [&](auto mt) {
     constexpr int MT = decltype(mt)::value, R = 16 * WARPS * MT;
-    constexpr size_t smem = (size_t)R * (C + 8) * 2 + (size_t)C * 16 * 2;
+    const size_t smem = (size_t)R * (C + 8) * 2 + (m8Runnable() ? 2 * (size_t)C * 16 * 2 + (size_t)WARPS * 16 * MT * 16 * 2
+                                                           : (size_t)C * 16 * 2);
+    const half* w8 = m8Runnable() ? lnGemmWtM8(Wt, C, N / 16) : Wt;
     static LF_TLS bool attr = false;
     if (!attr) { smemAttr((lnGemmK<C, WARPS, MT, PT>), (int)smem); attr = true; }
-    lnGemmK<C, WARPS, MT, PT><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(x, rows, lnS, lnO, Wt, bias, N, split, out0, out1, mask);
+    lnGemmK<C, WARPS, MT, PT><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(x, rows, lnS, lnO, w8, bias, N, split, out0, out1, mask);
   };
   // two row tiles a warp, else one where 128 rows do not fit (a T4's 64 KB at 256 channels: 66 KB) - each output's sum
   // the same either way
-  if (fitsSmem((size_t)16 * WARPS * 2 * (C + 8) * 2 + (size_t)C * 16 * 2)) at(std::integral_constant<int, 2>{});
+  const size_t smem2 = (size_t)16 * WARPS * 2 * (C + 8) * 2 +
+                       (m8Runnable() ? 2 * (size_t)C * 16 * 2 + (size_t)WARPS * 16 * 2 * 16 * 2 : (size_t)C * 16 * 2);
+  if (fitsSmem(smem2)) at(std::integral_constant<int, 2>{});
   else at(std::integral_constant<int, 1>{});
 }
 // out [rows] of a [Bt, n, ...] attention -> y[...] += out transposed back ([n, Bt] -> [Bt, n])
@@ -484,7 +585,7 @@ __global__ void interleaveTriK(const float* proj, const float* gate, const float
     else bias[t] = lb[col - 4 * C];
   }
 }
-struct TriFused { const half* wpg; const float* bias; const half* wt; const half* wout; };
+struct TriFused { const half* wpg; const float* bias; const half* wt; const half* wout; bool woutM8; bool wtInM8; };
 inline TriFused triFusedWeights(const std::string& T, int blk, int C) {
   static LF_TLS std::map<std::pair<std::string, int>, TriFused> cache;
   auto it = cache.find({T, blk});
@@ -493,10 +594,20 @@ inline TriFused triFusedWeights(const std::string& T, int blk, int C) {
   half* wt = wpool<half>(triInTileHalves(C)); half* wout = wpool<half>((size_t)C * C);
   interleaveTriK<<<blocks((size_t)C * 4 * C), 256, 0, STREAM>>>(P(T + "/projection/weights", blk), P(T + "/gate/weights", blk),
     P(T + "/projection/bias", blk), P(T + "/gate/bias", blk), P(T + "/gating_linear/bias", blk), w, b, C);
-  tileTriIn(w, PH(T + "/gating_linear/weights", blk), C, 16, wt);
+  // Volta: triIn256K's m8 arm reads one output column a lane too, so its tiles are laid [col][k] by tileTriInM8 -
+  // same rule as Wout below, the flag travels with the pointer (host and kernel disagreeing about the layout read
+  // the fold 0.24 A wrong, silently).
+  const bool wtInM8 = C == 64 && m8Runnable();
+  if (wtInM8) tileTriInM8(w, PH(T + "/gating_linear/weights", blk), C, 16, wt);
+  else tileTriIn(w, PH(T + "/gating_linear/weights", blk), C, 16, wt);
   int outNc = (C == 64 || ccMajor() < 8) ? 32 : 16;
-  tileColumns(PH(T + "/output_projection/weights", blk), C, C, 0, C, outNc, wout);
-  return cache[{T, blk}] = TriFused{w, b, wt, wout};
+  // Volta: triangleOutK's m8 arm reads one output column a lane, so its tile is laid [col][k] by tileRowsM8 - and the
+  // flag travels WITH the pointer, so the kernel is told the same bool rather than re-deriving it (the host took the
+  // old [k][NC] tile through triangleOutRun's wtIn path while the kernel read [col][k], 0.24 A wrong).
+  const bool woutM8 = C == 64 && outNc == 32 && m8Runnable();
+  if (woutM8) tileRowsM8(PH(T + "/output_projection/weights", blk), C, C, 0, C, outNc, wout);
+  else tileColumns(PH(T + "/output_projection/weights", blk), C, C, 0, C, outNc, wout);
+  return cache[{T, blk}] = TriFused{w, b, wt, wout, woutM8, wtInM8};
 }
 
 // ---------------------------------------------------------------- a bias carried by the product

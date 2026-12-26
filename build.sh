@@ -62,11 +62,29 @@ cupti=(); nvcc_bin="$(command -v nvcc 2>/dev/null || true)"
 for root in "$cuda_home" "${nvcc_bin:+$(dirname "$(dirname "$nvcc_bin")")}"; do
   [ -n "$root" ] && [ -f "$root/extras/CUPTI/include/cupti.h" ] && { cupti=(-I"$root/extras/CUPTI/include"); break; }
 done
-# nvcc's own optimiser in one piece: with --split-compile 0 it is cut in as many as the machine has cores, and the same source
-# gives other machine code on another machine
+# nvcc's own optimiser in one piece: with --split-compile 0 the module is cut in as many pieces as the machine has cores, so
+# the same source gives other machine code on another machine, and the count is part of a port's stamp (upstream 12b69d66).
+# The count asked for is fixed at 1 rather than left to the machine.
 nvccsplit=1
 command -v g++ >/dev/null || { echo "g++ not found: install a C++17 compiler (g++ 9 or newer)" >&2; exit 1; }
 marker=/tmp/localfold-cuda-build log=/tmp/localfold-cuda-build.log
+# That flag reaches the device backend as -split-compile=<N>, which some toolkits' llc refuses: CUDA 12.4's prints "Unknown
+# command line argument" and then compiles anyway, so no exit code separates an accepted flag from a refused one. Ask the
+# toolkit with a three-line translation unit - the flag goes on only where it compiles AND the backend stays quiet -
+# instead of keeping a table of versions. A refusing toolkit never sees the flag, so its stamp says splitnone: a tree built
+# there is built again on a machine that would honour it, rather than keeping machine code nobody asked for.
+# The probe compiles for the architectures this build targets ($archflags, decided above), NOT a hard-coded sm_70: a
+# toolkit that no longer compiles Volta (CUDA 13) would then fail the probe and every T4+ build would silently lose the
+# flag, which is the opposite of what the probe is for.
+splitc=() splitstamp=splitnone
+if [ -n "$nvcc_bin" ]; then
+  printf '__global__ void scProbe() {}\n' > "$marker.sc.cu"
+  if [ -z "$("$nvcc_bin" $archflags --split-compile "$nvccsplit" -c "$marker.sc.cu" -o "$marker.sc.o" 2>&1 | grep -i split-compile)" ] &&
+     [ -f "$marker.sc.o" ]; then
+    splitc=(--split-compile "$nvccsplit") splitstamp="split$nvccsplit"
+  fi
+  rm -f "$marker.sc.cu" "$marker.sc.o"
+fi
 echo $$ > "$marker"; trap 'rm -f "$marker"' EXIT
 : > "$log"
 pids=()
@@ -161,7 +179,7 @@ for port in "${ports[@]}"; do
   [ "$port" != rfd4p ] || { extra=("$here"/ef2/src/*.cuh "$here"/cpp/rfd4p/src/*.h "$here"/cpp/rfd4p/featurise/*.cpp \
     "$here"/cpp/rfd4p/featurise/*.h "$here"/cpp/rfd4p/featurise/*.inc); \
     link=("$here/cpp/rfd4p/featurise/featurise.o"); linkstamp="$rfbin.stamp"; linkwant="$rfstamp"; }
-  stamp="$arch split$nvccsplit $rpath_dir ${cupti[*]} ${defines[*]+${defines[*]}} $(cat "$here/$port"/src/*.cu* "${extra[@]}" "$here"/ef2/src/*.inc "$here"/af3/src/*.cuh "$here"/cpp/*.h "$here"/cpp/af3/src/*.cuh "$here"/cpp/bioemu2/src/*.h "$here"/plm/*.cuh "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "$here"/cpp/featurise/*.cpp | sha256sum | cut -c1-16)"
+  stamp="$arch $splitstamp $rpath_dir ${cupti[*]} ${defines[*]+${defines[*]}} $(cat "$here/$port"/src/*.cu* ${extra[@]+"${extra[@]}"} "$here"/ef2/src/*.inc "$here"/af3/src/*.cuh "$here"/cpp/*.h "$here"/cpp/af3/src/*.cuh "$here"/cpp/bioemu2/src/*.h "$here"/plm/*.cuh "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "$here"/cpp/featurise/*.cpp | sha256sum | cut -c1-16)"
   if [ -x "$out" ] && [ "$(cat "$out.arch" 2>/dev/null)" = "$stamp" ]; then ready+=("./cf-$port"); continue; fi
   if [ -z "$nvcc_bin" ]; then for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid"; done
     echo "nvcc not found: install the CUDA toolkit (12.x or 13.x, with cuBLAS) and put its bin/ on PATH" >&2; exit 1; fi
@@ -177,16 +195,16 @@ for port in "${ports[@]}"; do
   # (af2 links omm's relax - AlphaFold2's amber relax, cf-af2 --relax - as a unit of its own: the CUDA backend in
   # omm/relax, the shared code in cpp/relax, both on its include path)
   [ "$port" != af2 ] || others+=("$here/omm/relax/relax_lib.cu")
-  ( cd "$here/$port" && $prio nvcc -O1 -std=c++17 $archflags --split-compile $nvccsplit --default-stream per-thread $fast "${cupti[@]}" ${defines[@]+"${defines[@]}"} -c src/$port.cu \
+  ( cd "$here/$port" && $prio nvcc -O1 -std=c++17 $archflags ${splitc[@]+"${splitc[@]}"} --default-stream per-thread $fast ${cupti[@]+"${cupti[@]}"} ${defines[@]+"${defines[@]}"} -c src/$port.cu \
       -o "$out.o" >> "$log" 2>&1 \
     && for x in ${others[@]+"${others[@]}"}; do inc=(); [ "$(basename "$x")" != relax_lib.cu ] || inc=(-I"$here/omm/relax" -I"$here/cpp/relax"); \
-         $prio nvcc -O1 -std=c++17 $archflags --split-compile $nvccsplit --default-stream per-thread $fast "${cupti[@]}" \
+         $prio nvcc -O1 -std=c++17 $archflags ${splitc[@]+"${splitc[@]}"} --default-stream per-thread $fast ${cupti[@]+"${cupti[@]}"} \
          ${defines[@]+"${defines[@]}"} ${inc[@]+"${inc[@]}"} -c "$x" -o "$out.$(basename "$x" .cu).o" >> "$log" 2>&1 || exit 1; done \
     && until [ ${#link[@]} = 0 ] || [ "$(cat "$linkstamp" 2>/dev/null)" = "$linkwant" ]; do
          [ "$(cat "$linkstamp" 2>/dev/null)" != failed ] || { echo "FAILED $port: no featuriser object" >> "$log"; exit 1; }
          grep -q "FAILED rfd4p-featurise" "$log" 2>/dev/null && [ "$port" = rfd4p ] && { echo "FAILED $port: no featuriser object" >> "$log"; exit 1; }
          sleep 1; done \
-    && nvcc ${archflags/--threads 0/} "$out.o" $(for x in ${others[@]+"${others[@]}"}; do printf '%s ' "$out.$(basename "$x" .cu).o"; done) "${link[@]}" -lcublas -lcublasLt -ldl "${rpath[@]}" -o "$out.building" >> "$log" 2>&1 \
+    && nvcc ${archflags/--threads 0/} "$out.o" $(for x in ${others[@]+"${others[@]}"}; do printf '%s ' "$out.$(basename "$x" .cu).o"; done) ${link[@]+"${link[@]}"} -lcublas -lcublasLt -ldl ${rpath[@]+"${rpath[@]}"} -o "$out.building" >> "$log" 2>&1 \
     && rm -f "$out.o" "$out".*.o && mv "$out.building" "$out" && echo "$stamp" > "$out.arch" && echo "built $port for $arch" >> "$log" \
     || { echo "FAILED $port for $arch" >> "$log"; exit 1; } ) &
   pids+=($!)
