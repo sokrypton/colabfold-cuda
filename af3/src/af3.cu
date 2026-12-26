@@ -353,7 +353,7 @@ static int foldMain(int argc, char** argv) {
     try { lf::standalone::affinityFeaturise(inputs[which], "", affinityChain); }
     catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 1; }
   }
-  holdFiles(inputs[which], {"template.pdb", "components.txt"});     // (read again when the structure is written: structure.h)
+  holdFiles(inputs[which], {"template.pdb", "components.txt", "chain_ids.txt"});     // (read again when the structure is written: structure.h)
   const bool hadTemplate = heldFiles().count(inputs[which] + "/template.pdb") > 0;
   M.load(inputs[which]);
   if (!hadTemplate && access((inputs[which] + "/model.idx").c_str(), R_OK) != 0) {
