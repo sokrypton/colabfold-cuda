@@ -273,11 +273,12 @@ inline bool blk32kOnlyEnv() { static const bool v = !(getenv("AF3_BLK32K_ONLY") 
 // 8-bit at level 2 also goes to 2,048 (with more headroom above 1,400: fl195Max8 below).
 // 1,401..1,408 (Fable's map: +41% 8a2 trunk at 1,408 against 1,400) have 1,400's 22 tiles and padded span: both bounds start
 // at 1,408 at every level. AF3_FL_FAST_MAX8=1400 AF3_FL_FAST_MAX16=1400: exactly C158 (the clamps are 1,400); MAX8 above 1,408 scans
+// 16-bit at level >= 1 (allowApprox) goes to 2,048; 8-bit goes to 2,048 at level 2 (allowApprox2).
 inline int flFastMax(bool k8) {
   static const int e8 = getenv("AF3_FL_FAST_MAX8") ? std::max(1400, atoi(getenv("AF3_FL_FAST_MAX8"))) : -1;
   static const int e16 = getenv("AF3_FL_FAST_MAX16") ? std::max(1400, atoi(getenv("AF3_FL_FAST_MAX16"))) : -1;
   const int e = k8 ? e8 : e16;
-  return e > 0 ? e : (lfmath::allowApprox2() ? 2048 : 1408);
+  return e > 0 ? e : ((k8 ? lfmath::allowApprox2() : lfmath::allowApprox()) ? 2048 : 1408);
 }
 // The 8-bit bound of #195 and the V^T-only tiles (one number for both: flash90 pvHaccPlan, v8tWindow): at level 2 the
 // fast bound (2,048), with the PV8 steps above 1,400 refreshing at c + 4.5, not c + 5.5 (flash90 p.pv8Th, half O and l), and
