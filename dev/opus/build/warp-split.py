@@ -218,6 +218,7 @@ def frontend(work, flags, folder):
             time.sleep(1)
         ensure(proc.poll() in (None, 0), "Front end failed. See " + str(folder / "fe.log"))
         shutil.copyfile(stub, folder / "stub.c")
+        (folder / "af3.gpu.sha256").write_text(normalized_gpu_sha256(gpu) + "\n")
     pins["registered"](folder / "stub.c")
 
 
@@ -534,16 +535,43 @@ def host_only_build(src, root, previous):
     prev_sp, owners, _, _, _ = pins["inventory"](previous)
     n = len(owners) - 1
     prev_p0_stub = prev_sp / "p0.stub.c"
-    prev_p0_sha_file = prev_sp / "p0.gpu.sha256"
+    prev_full_sha_file = prev_sp / "af3.gpu.sha256"
     ensure(
-        prev_p0_stub.is_file() and prev_p0_sha_file.is_file(),
-        "Reference split lacks p0.stub.c / p0.gpu.sha256 (build it with this warp-split.py first)",
+        prev_p0_stub.is_file() and prev_full_sha_file.is_file(),
+        "Reference split lacks p0.stub.c / af3.gpu.sha256 (build it with this warp-split.py first)",
     )
-    prev_fp8 = previous / "af3" / "src" / "fp8pair.cu"
-    cur_fp8 = src.resolve(strict=True) / "af3" / "src" / "fp8pair.cu"
+    target = ["-gencode", "arch=compute_90a,code=sm_90a"]
+    base_nvcc = [
+        str(nvcc),
+        "-O1",
+        "-std=c++17",
+        *target,
+        "--default-stream",
+        "per-thread",
+        "--use_fast_math",
+        "-I" + str(nvcc.parent.parent / "extras/CUPTI/include"),
+        "-diag-suppress",
+        "20279",
+    ]
+
+    def preprocessed_sha256(cu_dir, cu_rel):
+        r = sp.run(
+            [*base_nvcc, "-E", "-I" + str(cu_dir / "src"), cu_rel],
+            cwd=cu_dir, stdout=sp.PIPE, stderr=sp.PIPE,
+        )
+        ensure(r.returncode == 0, f"Preprocessing {cu_rel} failed: {r.stderr.decode(errors='replace')[-500:]}")
+        h = hashlib.sha256()
+        for line in r.stdout.splitlines(keepends=True):
+            if line.startswith(b"# ") or line.startswith(b"#line "):
+                continue
+            h.update(line)
+        return h.hexdigest()
+
+    prev_fp8_sha = preprocessed_sha256(previous / "af3", "src/fp8pair.cu")
+    cur_fp8_sha = preprocessed_sha256(src.resolve(strict=True) / "af3", "src/fp8pair.cu")
     ensure(
-        prev_fp8.read_bytes() == cur_fp8.read_bytes(),
-        "af3/src/fp8pair.cu changed; run a full split build instead of --host-only",
+        prev_fp8_sha == cur_fp8_sha,
+        "af3/src/fp8pair.cu (or its included headers) changed; run a full split build instead of --host-only",
     )
 
     prepare(src, root, previous)
@@ -556,7 +584,7 @@ def host_only_build(src, root, previous):
 
     # Copy split metadata and side objects from the verified previous split.
     shutil.copyfile(previous / ".sp-pin", root / ".sp-pin")
-    for name in ("stub.c", "p0.stub.c", "p0.gpu.sha256", "newpin", "fp8pair.o"):
+    for name in ("stub.c", "p0.stub.c", "af3.gpu.sha256", "newpin", "fp8pair.o"):
         shutil.copyfile(prev_sp / name, folder / name)
     for i in range(n + 1):
         for ext in ("inc", "syms"):
@@ -565,12 +593,14 @@ def host_only_build(src, root, previous):
             shutil.copyfile(prev_sp / f"p{i}.o", folder / f"p{i}.o")
             shutil.copyfile(prev_sp / f"p{i}.gl", folder / f"p{i}.gl")
 
-    # Extract cached .nv_fatbin from previous p0.o and wrap it with .incbin.
+    # Extract cached .nv_fatbin from previous p0.o without modifying previous/.sp/p0.o.
     fatbin_raw = hr / "p0.fatbin"
+    discard_obj = hr / "p0.discard.o"
     sp.run(
-        ["objcopy", "--dump-section", f".nv_fatbin={fatbin_raw}", str(prev_sp / "p0.o")],
+        ["objcopy", "--dump-section", f".nv_fatbin={fatbin_raw}", str(prev_sp / "p0.o"), str(discard_obj)],
         check=True,
     )
+    discard_obj.unlink(missing_ok=True)
     fatbin_c = hr / "p0.fatbin.c"
     fatbin_c.write_text(
         '#include "fatbinary_section.h"\n'
@@ -590,27 +620,14 @@ def host_only_build(src, root, previous):
 
     wrapper = folder / "af3_sp.cu"
     wrapper.write_text(f'#include "{root}/af3/src/af3.cu"\n#include SP_LIST\n')
-    target = ["-gencode", "arch=compute_90a,code=sm_90a"]
-    flags = [
-        str(nvcc),
-        "-O1",
-        "-std=c++17",
-        *target,
-        "--default-stream",
-        "per-thread",
-        "--use_fast_math",
-        "-I" + str(nvcc.parent.parent / "extras/CUPTI/include"),
-        "-diag-suppress",
-        "20279",
-        "-I" + str(work / "src"),
-        f'-DSP_LIST="{folder / "part0.inc"}"',
-    ]
+    flags = [*base_nvcc]
     if "--static-global-template-stub" in sp.check_output([nvcc, "--help"], text=True):
         flags.append("-static-global-template-stub=false")
+    p0_flags = [*flags, "-I" + str(work / "src"), f'-DSP_LIST="{folder / "part0.inc"}"']
 
     p0_obj = folder / "p0.o"
     dry = sp.run(
-        [*flags, "--dryrun", "-c", str(wrapper), "-o", str(p0_obj)],
+        [*p0_flags, "--dryrun", "-c", str(wrapper), "-o", str(p0_obj)],
         cwd=work, stdout=sp.PIPE, stderr=sp.STDOUT, text=True, check=True,
     )
     dry_cmds = [ln[3:].strip() for ln in dry.stdout.splitlines() if ln.startswith("#$ ")]
@@ -677,21 +694,27 @@ def host_only_build(src, root, previous):
         run_stage("cudafe_host", cudafe_host)
 
     t_fe0 = time.monotonic()
-    # Run host pass first so module_id_file exists before cicc reads it.
+    # Verify unpartitioned src/af3.cu device IR (covers all side-owned template specializations),
+    # then run part 0's host/stub front-end pass sequentially to avoid peak-RAM contention.
+    frontend(work, flags, folder)
     run_host_pass()
     run_dev_gpu_pass()
     t_fe = time.monotonic() - t_fe0
 
-    # Fail closed if any device IR or registered kernel set changed.
-    prev_sha = prev_p0_sha_file.read_text().strip()
-    cur_sha = normalized_gpu_sha256(gpu_out)
+    # Fail closed if any unpartitioned device IR or registered kernel set changed (p0 or side parts).
+    prev_full_sha = prev_full_sha_file.read_text().strip()
+    cur_full_sha = (folder / "af3.gpu.sha256").read_text().strip()
     ensure(
-        cur_sha == prev_sha,
-        f"Device IR changed ({prev_sha[:12]} -> {cur_sha[:12]}); run a full split or warp-quick.py instead",
+        cur_full_sha == prev_full_sha,
+        f"Device IR changed ({prev_full_sha[:12]} -> {cur_full_sha[:12]}); run a full split or warp-quick.py instead",
+    )
+    ensure(
+        pins["registered"](folder / "stub.c") == pins["registered"](prev_sp / "stub.c"),
+        "Registered kernel set changed; run a full split build instead of --host-only",
     )
     ensure(
         pins["registered"](dev_stub) == pins["registered"](prev_p0_stub),
-        "Registered kernel set changed; run a full split build instead of --host-only",
+        "Part 0 registered kernel set changed; run a full split build instead of --host-only",
     )
 
     # Splice cached .nv_fatbin wrapper into this slot's verified stub and compile host C++ only.
@@ -726,7 +749,7 @@ def host_only_build(src, root, previous):
     print(
         f"Host-only built {target_file} in {time.monotonic() - start:.1f} s "
         f"(front-end {t_fe:.1f}s, g++ {t_gxx:.1f}s, link {t_link:.1f}s; "
-        f"device IR SHA256 {cur_sha[:12]} verified). No GPU execution.",
+        f"unpartitioned device IR SHA256 {cur_full_sha[:12]} verified). No GPU execution.",
         flush=True,
     )
 
