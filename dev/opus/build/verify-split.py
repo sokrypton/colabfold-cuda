@@ -273,7 +273,9 @@ def test():
             (d / "empty.h").write_text("#pragma once\n")
         host = src / "cpp/featurise/standalone.cpp"
         host.write_text("int host_value(int a){return a+1;}\n")
-        (p / "fp8pair.cu").write_text("int unused_peer(int i){return i*5;}\n")
+        fp8_hdr = p / "fp8_extra.cuh"
+        fp8_hdr.write_text("#pragma once\n")
+        (p / "fp8pair.cu").write_text('#include "fp8_extra.cuh"\nint unused_peer(int i){return i*5;}\n')
         code = """#include <cuda_runtime.h>
 __device__ int counter;
 struct Param { int* p; };
@@ -514,36 +516,38 @@ void update(int s, const int* t) {
         call("--replay", new, expected=False)
 
         # Verify --host-only fast relink: positive host edit + mtime preservation + fail-closed checks.
-        host.write_text("int ext(int i){return i;}\n")
-        (p / "af3.cu").write_text(code.replace("return 0;", "return 1;"))
+        host.write_bytes((base / "cpp/featurise/standalone.cpp").read_bytes())
+        (p / "af3.cu").write_text(code + 'extern "C" int host_only_sentinel_1(){return 1;}\n')
         p0_mtime_before = (base / ".sp/p0.o").stat().st_mtime_ns
         ho_ok = tmp / "host-only-ok"
         ho_out = call("--src", src, "--slot", ho_ok, "--previous", base, "--host-only")
         if "Host-only built" not in ho_out or (base / ".sp/p0.o").stat().st_mtime_ns != p0_mtime_before:
             raise RuntimeError("Host-only relink failed or modified previous p0.o")
+        if "host_only_sentinel_1" not in sp.check_output(["nm", str(ho_ok / "cf-af3-sp")], text=True):
+            raise RuntimeError("Host-only relink did not link updated host code")
         if instructions(ho_ok) != instructions(base):
             raise RuntimeError("Host-only relink changed linked device instructions")
         # Chained --host-only on top of a host-only slot.
-        (p / "af3.cu").write_text(code.replace("return 0;", "return 2;"))
+        (p / "af3.cu").write_text(code + 'extern "C" int host_only_sentinel_2(){return 2;}\n')
         ho_chain = tmp / "host-only-chain"
         call("--src", src, "--slot", ho_chain, "--previous", ho_ok, "--host-only")
+        chain_nm = sp.check_output(["nm", str(ho_chain / "cf-af3-sp")], text=True)
+        if "host_only_sentinel_2" not in chain_nm or "host_only_sentinel_1" in chain_nm:
+            raise RuntimeError("Chained host-only relink did not update host code")
         if instructions(ho_chain) != instructions(base):
             raise RuntimeError("Chained host-only relink changed linked device instructions")
         # Fail-closed: side-owned template specialization edit via if constexpr.
         (p / "af3.cu").write_text(code.replace("a.p[threadIdx.x]=C;", "int v=C; if constexpr(C==8) v+=1; a.p[threadIdx.x]=v;"))
         call("--src", src, "--slot", tmp / "host-only-side-dev", "--previous", base, "--host-only", expected=False)
         (p / "af3.cu").write_text(code)
-        # Fresh auxiliary rebuild: #ifndef __CUDA_ARCH__ host-only header edit in fp8pair.cu is rebuilt and linked.
-        fp8_hdr = p / "fp8_extra.cuh"
-        fp8_hdr.write_text('#ifndef __CUDA_ARCH__\nextern "C" int verify_fp8_host_sentinel() { return 42; }\n#endif\n')
-        pair.write_bytes(b'#include "fp8_extra.cuh"\n' + original)
+        # Fresh auxiliary rebuild: #ifndef __CUDA_ARCH__ host-only header edit in fp8_extra.cuh (leaving fp8pair.cu untouched).
+        fp8_hdr.write_text('#pragma once\n#ifndef __CUDA_ARCH__\nextern "C" int verify_fp8_host_sentinel() { return 42; }\n#endif\n')
         ho_fp8 = tmp / "host-only-fp8-hdr"
         call("--src", src, "--slot", ho_fp8, "--previous", base, "--host-only")
         nm_out = sp.check_output(["nm", str(ho_fp8 / "cf-af3-sp")], text=True)
         if "verify_fp8_host_sentinel" not in nm_out:
             raise RuntimeError("Host-only relink did not rebuild fp8pair.o with updated host header")
-        fp8_hdr.unlink()
-        pair.write_bytes(original)
+        fp8_hdr.write_text("#pragma once\n")
         print(
             "Split, worker limits, seeded build, overlap, assignment change, global change, invalid source, auxiliary failure, host-input check, host-only relink and replay passed."
         )
