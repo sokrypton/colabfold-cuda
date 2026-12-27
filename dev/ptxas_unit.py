@@ -6,6 +6,8 @@ target, and prints a compact sorted table of registers, stack frame, spill store
 memory, and ptxas warnings (e.g. C7520 / C7512). Supports JSON export and before/after diffs.
 """
 
+from __future__ import annotations
+
 import argparse
 import json
 import os
@@ -63,6 +65,8 @@ def detect_arch() -> str:
 
 
 def detect_port(repo_root: Path, unit: Path) -> str:
+    if unit.name == "relax_lib.cu":
+        return "af2"
     try:
         rel = unit.resolve().relative_to(repo_root.resolve())
         if rel.parts:
@@ -154,7 +158,7 @@ def parse_ptxas_output(text: str) -> tuple[list[dict], list[str]]:
     """Parse nvcc -Xptxas -v stderr/stdout into per-kernel resource dicts and warnings."""
     kernels: list[dict] = []
     warnings: list[str] = []
-    orphan_warnings: list[str] = []
+    named_warnings: list[tuple[str, str]] = []
     cur: dict | None = None
     pending_props_for: str | None = None
 
@@ -164,10 +168,11 @@ def parse_ptxas_output(text: str) -> tuple[list[dict], list[str]]:
         if wm:
             msg = (wm.group(1) or wm.group(2)).strip()
             warnings.append(msg)
-            if cur is not None:
+            fm = _WARN_FUNC_RE.search(msg)
+            if fm:
+                named_warnings.append((fm.group(1), msg))
+            elif cur is not None:
                 cur["warnings"].append(msg)
-            else:
-                orphan_warnings.append(msg)
             continue
 
         cm = _COMPILING_RE.search(line)
@@ -226,12 +231,8 @@ def parse_ptxas_output(text: str) -> tuple[list[dict], list[str]]:
     if cur is not None:
         kernels.append(cur)
 
-    # Associate pre-entry diagnostics (e.g. C7520 on a kernel or its nested lambda) with their entry kernel.
-    for msg in orphan_warnings:
-        fm = _WARN_FUNC_RE.search(msg)
-        if not fm:
-            continue
-        fn = fm.group(1)
+    # Associate explicitly named diagnostics (e.g. C7520 on a kernel or nested lambda) with their entry kernel.
+    for fn, msg in named_warnings:
         for k in kernels:
             mangled = k["mangled"]
             if fn == mangled or (mangled.startswith("_Z") and fn.startswith("_ZZ" + mangled[2:] + "E")):
@@ -273,34 +274,63 @@ def format_table(kernels: list[dict], top: int | None = None) -> str:
     return "\n".join(lines)
 
 
-def format_diff(base_kernels: list[dict], cur_kernels: list[dict]) -> str:
+def filter_kernels(kernels: list[dict], pat: re.Pattern[str] | None) -> list[dict]:
+    if pat is None:
+        return kernels
+    return [k for k in kernels if pat.search(k.get("name", "")) or pat.search(k.get("mangled", ""))]
+
+
+def compute_diff(base_kernels: list[dict], cur_kernels: list[dict]) -> dict:
     base_by = {k["mangled"]: k for k in base_kernels}
     cur_by = {k["mangled"]: k for k in cur_kernels}
-    lines = []
-    added = [cur_by[m] for m in sorted(cur_by.keys() - base_by.keys())]
-    removed = [base_by[m] for m in sorted(base_by.keys() - cur_by.keys())]
+    added = [
+        {
+            "mangled": k["mangled"],
+            "name": k.get("name", k["mangled"]),
+            "regs": k["regs"],
+            "stack": k["stack"],
+            "spill_stores": k["spill_stores"],
+            "spill_loads": k["spill_loads"],
+            "smem": k["smem"],
+        }
+        for k in (cur_by[m] for m in sorted(cur_by.keys() - base_by.keys()))
+    ]
+    removed = [
+        {"mangled": k["mangled"], "name": k.get("name", k["mangled"])}
+        for k in (base_by[m] for m in sorted(base_by.keys() - cur_by.keys()))
+    ]
     changed = []
     for m in sorted(base_by.keys() & cur_by.keys()):
         b, c = base_by[m], cur_by[m]
-        diffs = []
+        deltas = {}
         for fld in ("regs", "stack", "spill_stores", "spill_loads", "smem"):
             if b[fld] != c[fld]:
-                diffs.append(f"{fld}:{b[fld]}->{c[fld]}({c[fld]-b[fld]:+d})")
-        if diffs:
-            changed.append((c["name"], ", ".join(diffs)))
-    if not added and not removed and not changed:
+                deltas[fld] = {"before": b[fld], "after": c[fld], "delta": c[fld] - b[fld]}
+        if deltas:
+            changed.append({"mangled": m, "name": c.get("name", m), "deltas": deltas})
+    return {"changed": changed, "added": added, "removed": removed}
+
+
+def format_diff(base_kernels: list[dict], cur_kernels: list[dict]) -> str:
+    diff = compute_diff(base_kernels, cur_kernels)
+    lines = []
+    if not diff["added"] and not diff["removed"] and not diff["changed"]:
         return "Diff: 0 kernel resource changes."
-    if changed:
-        lines.append(f"Changed ({len(changed)}):")
-        for name, d in changed:
-            lines.append(f"  ~ {name}: {d}")
-    if added:
-        lines.append(f"Added ({len(added)}):")
-        for k in added:
+    if diff["changed"]:
+        lines.append(f"Changed ({len(diff['changed'])}):")
+        for item in diff["changed"]:
+            parts = [
+                f"{fld}:{d['before']}->{d['after']}({d['delta']:+d})"
+                for fld, d in item["deltas"].items()
+            ]
+            lines.append(f"  ~ {item['name']}: {', '.join(parts)}")
+    if diff["added"]:
+        lines.append(f"Added ({len(diff['added'])}):")
+        for k in diff["added"]:
             lines.append(f"  + {k['name']} (regs={k['regs']} stack={k['stack']} spill={k['spill_stores']}/{k['spill_loads']})")
-    if removed:
-        lines.append(f"Removed ({len(removed)}):")
-        for k in removed:
+    if diff["removed"]:
+        lines.append(f"Removed ({len(diff['removed'])}):")
+        for k in diff["removed"]:
             lines.append(f"  - {k['name']}")
     return "\n".join(lines)
 
@@ -371,9 +401,13 @@ def main(argv: list[str] | None = None) -> int:
         return r.returncode
 
     kernels, warnings = parse_ptxas_output(r.stdout)
-    if filter_pat is not None:
-        kernels = [k for k in kernels if filter_pat.search(k["name"]) or filter_pat.search(k["mangled"])]
-    kernels = sort_kernels(kernels, args.sort)
+    kernels = sort_kernels(filter_kernels(kernels, filter_pat), args.sort)
+
+    diff_kernels_base = None
+    diff_obj = None
+    if diff_base is not None:
+        diff_kernels_base = filter_kernels(diff_base.get("kernels", []), filter_pat)
+        diff_obj = compute_diff(diff_kernels_base, kernels)
 
     payload = {
         "unit": str(unit),
@@ -385,6 +419,8 @@ def main(argv: list[str] | None = None) -> int:
         "warnings": warnings,
         "kernels": kernels,
     }
+    if diff_obj is not None:
+        payload["diff"] = diff_obj
     if args.save_json:
         args.save_json.write_text(json.dumps(payload, indent=2) + "\n")
 
@@ -402,8 +438,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"\nptxas warnings ({len(warnings)}):")
             for w in warnings[:20]:
                 print(f"  ! {w}")
-        if diff_base is not None:
-            print("\n" + format_diff(diff_base.get("kernels", []), kernels))
+        if diff_kernels_base is not None:
+            print("\n" + format_diff(diff_kernels_base, kernels))
     return 0
 
 
