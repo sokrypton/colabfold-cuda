@@ -410,10 +410,8 @@ def split_build(
                 ensure(proc.returncode == 0, f"Part {i} failed. See {log}")
         if keep_dir is not None:
             p0_stub = keep_dir / "af3_sp.cudafe1.stub.c"
-            p0_gpu = keep_dir / "af3_sp.cudafe1.gpu"
-            if p0_stub.is_file() and p0_gpu.is_file():
+            if p0_stub.is_file():
                 shutil.copyfile(p0_stub, folder / "p0.stub.c")
-                (folder / "p0.gpu.sha256").write_text(normalized_gpu_sha256(p0_gpu) + "\n")
             shutil.rmtree(keep_dir, ignore_errors=True)
         print("Probed part" if probe else "Compiled part", i, flush=True)
 
@@ -562,29 +560,9 @@ def host_only_build(src, root, previous):
     hr = folder / "host_relink"
     hr.mkdir()
 
-    def preprocessed_sha256(cu_dir, cu_rel):
-        r = sp.run(
-            [*base_nvcc, "-E", "-I" + str(cu_dir / "src"), cu_rel],
-            cwd=cu_dir, stdout=sp.PIPE, stderr=sp.PIPE,
-        )
-        ensure(r.returncode == 0, f"Preprocessing {cu_rel} failed: {r.stderr.decode(errors='replace')[-500:]}")
-        h = hashlib.sha256()
-        for line in r.stdout.splitlines(keepends=True):
-            if line.startswith(b"# ") or line.startswith(b"#line "):
-                continue
-            h.update(line)
-        return h.hexdigest()
-
-    prev_fp8_sha = preprocessed_sha256(previous / "af3", "src/fp8pair.cu")
-    cur_fp8_sha = preprocessed_sha256(work, "src/fp8pair.cu")
-    ensure(
-        prev_fp8_sha == cur_fp8_sha,
-        "af3/src/fp8pair.cu (or its included headers) changed; run a full split build instead of --host-only",
-    )
-
-    # Copy split metadata and side objects from the verified previous split.
+    # Copy split metadata and side objects from the verified previous split (fp8pair.o is rebuilt fresh).
     shutil.copyfile(previous / ".sp-pin", root / ".sp-pin")
-    for name in ("stub.c", "p0.stub.c", "af3.gpu.sha256", "newpin", "fp8pair.o"):
+    for name in ("stub.c", "p0.stub.c", "af3.gpu.sha256", "newpin"):
         shutil.copyfile(prev_sp / name, folder / name)
     for i in range(n + 1):
         for ext in ("inc", "syms"):
@@ -727,7 +705,16 @@ def host_only_build(src, root, previous):
             stub_txt = f'#include "{fatbin_c}"\n' + stub_txt
         stub_c.write_text(stub_txt)
 
-        t_gxx = run_stage("gxx", gxx_cmd)
+        # Rebuild fp8pair.o fresh from staged sources in parallel with host g++ so host/device
+        # edits in fp8pair.cu or its included headers (including #ifndef __CUDA_ARCH__) never go stale.
+        def build_fp8pair():
+            run([*base_nvcc, "-c", "src/fp8pair.cu", "-o", str(folder / "fp8pair.o")], work, folder / "fp8.log")
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_fp8 = pool.submit(build_fp8pair)
+            f_gxx = pool.submit(run_stage, "gxx", gxx_cmd)
+            f_fp8.result()
+            t_gxx = f_gxx.result()
     finally:
         shutil.rmtree(keep_tmp, ignore_errors=True)
     objects = [folder / f"p{i}.o" for i in range(n + 1)]
