@@ -75,9 +75,13 @@ class TestPtxasUnit(unittest.TestCase):
         cur = json.loads(json.dumps(base))
         cur[1]["regs"] = 144
         cur[1]["spill_stores"] = 0
+        cur[1]["barriers"] = 5
+        cur[1]["cmem0"] = 640
         diff = pu.format_diff(base, cur)
         self.assertIn("regs:168->144(-24)", diff)
+        self.assertIn("barriers:3->5(+2)", diff)
         self.assertIn("spill_stores:16->0(-16)", diff)
+        self.assertIn("cmem0:512->640(+128)", diff)
         self.assertEqual(pu.format_diff(base, base), "Diff: 0 kernel resource changes.")
 
     def test_interleaved_warning_attribution(self):
@@ -120,6 +124,26 @@ ptxas info    : Used 168 registers, used 3 barriers
             self.assertEqual(payload["kernel_count"], 1)
             self.assertIn("diff", payload)
             self.assertEqual(payload["diff"], {"changed": [], "added": [], "removed": []})
+
+            # Save a filtered baseline, then diff an unfiltered run against it -> 0 false additions.
+            filt_json = td_path / "filt_base.json"
+            with mock.patch("shutil.which", return_value="/usr/local/cuda/bin/nvcc"), \
+                 mock.patch.object(pu, "ptxas_supports_split_compile", return_value=True), \
+                 mock.patch("subprocess.run", return_value=fake_proc), \
+                 mock.patch("sys.stdout", io.StringIO()):
+                rc_save = pu.main([str(dummy), "--arch", "90a", "--filter", "kernB", "--save-json", str(filt_json)])
+            self.assertEqual(rc_save, 0)
+
+            buf2 = io.StringIO()
+            with mock.patch("shutil.which", return_value="/usr/local/cuda/bin/nvcc"), \
+                 mock.patch.object(pu, "ptxas_supports_split_compile", return_value=True), \
+                 mock.patch("subprocess.run", return_value=fake_proc), \
+                 mock.patch("sys.stdout", buf2):
+                rc_diff = pu.main([str(dummy), "--arch", "90a", "--diff", str(filt_json), "--json"])
+            self.assertEqual(rc_diff, 0)
+            payload2 = json.loads(buf2.getvalue())
+            self.assertEqual(payload2["kernel_count"], 2)
+            self.assertEqual(payload2["diff"], {"changed": [], "added": [], "removed": []})
 
     def test_build_cmd(self):
         root = Path("/tmp/repo")

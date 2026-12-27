@@ -303,9 +303,11 @@ def compute_diff(base_kernels: list[dict], cur_kernels: list[dict]) -> dict:
     for m in sorted(base_by.keys() & cur_by.keys()):
         b, c = base_by[m], cur_by[m]
         deltas = {}
-        for fld in ("regs", "stack", "spill_stores", "spill_loads", "smem"):
-            if b[fld] != c[fld]:
-                deltas[fld] = {"before": b[fld], "after": c[fld], "delta": c[fld] - b[fld]}
+        for fld in ("regs", "barriers", "stack", "spill_stores", "spill_loads", "smem", "cmem0"):
+            bv = b.get(fld, 0)
+            cv = c.get(fld, 0)
+            if bv != cv:
+                deltas[fld] = {"before": bv, "after": cv, "delta": cv - bv}
         if deltas:
             changed.append({"mangled": m, "name": c.get("name", m), "deltas": deltas})
     return {"changed": changed, "added": added, "removed": removed}
@@ -363,12 +365,20 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
     diff_base = None
+    base_filter_pat = None
     if args.diff:
         try:
             diff_base = json.loads(args.diff.read_text())
         except (OSError, json.JSONDecodeError) as exc:
             print(f"ERROR: failed to read --diff {args.diff}: {exc}", file=sys.stderr)
             return 1
+        base_filter = diff_base.get("filter")
+        if base_filter:
+            try:
+                base_filter_pat = re.compile(base_filter)
+            except re.error as exc:
+                print(f"ERROR: invalid filter regex in --diff {args.diff}: {exc}", file=sys.stderr)
+                return 1
 
     repo_root = Path(__file__).resolve().parent.parent
     unit = args.unit.resolve()
@@ -404,15 +414,18 @@ def main(argv: list[str] | None = None) -> int:
     kernels = sort_kernels(filter_kernels(kernels, filter_pat), args.sort)
 
     diff_kernels_base = None
+    diff_kernels_cur = None
     diff_obj = None
     if diff_base is not None:
         diff_kernels_base = filter_kernels(diff_base.get("kernels", []), filter_pat)
-        diff_obj = compute_diff(diff_kernels_base, kernels)
+        diff_kernels_cur = filter_kernels(kernels, base_filter_pat)
+        diff_obj = compute_diff(diff_kernels_base, diff_kernels_cur)
 
     payload = {
         "unit": str(unit),
         "arch": f"sm_{arch}",
         "defines": args.define,
+        "filter": args.filter,
         "wall_s": round(wall_s, 3),
         "kernel_count": len(kernels),
         "warning_count": len(warnings),
@@ -438,8 +451,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"\nptxas warnings ({len(warnings)}):")
             for w in warnings[:20]:
                 print(f"  ! {w}")
-        if diff_kernels_base is not None:
-            print("\n" + format_diff(diff_kernels_base, kernels))
+        if diff_kernels_base is not None and diff_kernels_cur is not None:
+            print("\n" + format_diff(diff_kernels_base, diff_kernels_cur))
     return 0
 
 
