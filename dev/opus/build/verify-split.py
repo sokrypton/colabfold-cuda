@@ -538,7 +538,12 @@ void update(int s, const int* t) {
             raise RuntimeError("Chained host-only relink changed linked device instructions")
         # Fail-closed: side-owned template specialization edit via if constexpr.
         (p / "af3.cu").write_text(code.replace("a.p[threadIdx.x]=C;", "int v=C; if constexpr(C==8) v+=1; a.p[threadIdx.x]=v;"))
-        call("--src", src, "--slot", tmp / "host-only-side-dev", "--previous", base, "--host-only", expected=False)
+        side_fail = sp.run(
+            [sys.executable, "-B", str(script), "--src", src, "--slot", tmp / "host-only-side-dev", "--previous", base, "--host-only"],
+            capture_output=True, text=True,
+        )
+        if side_fail.returncode == 0 or "Device IR changed" not in side_fail.stderr:
+            raise RuntimeError(f"Expected Device IR changed rejection, got rc={side_fail.returncode}: {side_fail.stderr}")
         (p / "af3.cu").write_text(code)
         # Fresh auxiliary rebuild: #ifndef __CUDA_ARCH__ host-only header edit in fp8_extra.cuh (leaving fp8pair.cu untouched).
         fp8_hdr.write_text('#pragma once\n#ifndef __CUDA_ARCH__\nextern "C" int verify_fp8_host_sentinel() { return 42; }\n#endif\n')
