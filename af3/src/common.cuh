@@ -469,10 +469,10 @@ inline unsigned s8Q4Mask() { static const unsigned v = getenv("AF3_S8_Q4") ? (un
 // stream form, 321 / 329 / 336 +1.4 / +3.0 / +3.0 %); 16-bit wins there from 321 on (-11 %).
 inline int streamLowMin() { static const int v = getenv("AF3_STREAM_LOW") ? atoi(getenv("AF3_STREAM_LOW")) : 273; return v; }
 inline bool streamLow(int n) { return streamLowMin() > 0 && n >= std::max(257, streamLowMin()) && n <= 384 && lfmath::allowApprox(); }
-inline bool streamLow8(int n) { return lfmath::allowApprox2() && streamLow(n) && ((n - 1) & 63) >= 16; }
-inline bool s8NewRange(int n) { return streamLow8(n) || (lfmath::allowApprox2() && n >= s8StreamLo() && n <= 768 && !(n >= 577 && n <= 640) && !(n <= 448 && (n & 3) == 0)); }
+inline bool streamLow8(int n) { return lfmath::allowApprox() && streamLow(n) && ((n - 1) & 63) >= 16; }
+inline bool s8NewRange(int n) { return streamLow8(n) || (lfmath::allowApprox() && n >= s8StreamLo() && n <= 768 && !(n >= 577 && n <= 640) && !(n <= 448 && (n & 3) == 0)); }
 inline bool s8New4(int n) { return s8NewRange(n) && (streamLow8(n) ? n >= 321 : n >= s8Lo4()); }
-inline bool s8Q4(int n) { return lfmath::allowApprox2() && n >= 769 && n <= flFastMax(true) && (n + 63) / 64 < 32 && ((s8Q4Mask() >> ((n + 63) / 64)) & 1u); }   // (qt < 32: ChatGPT, the 32-bit mask)
+inline bool s8Q4(int n) { return lfmath::allowApprox() && n >= 769 && n <= flFastMax(true) && (n + 63) / 64 < 32 && ((s8Q4Mask() >> ((n + 63) / 64)) & 1u); }   // (qt < 32: ChatGPT, the 32-bit mask)
 inline bool v8tWindow(int n, int pv8) {
   if (n > fl195Max8()) return false;   // (ChatGPT 02:28: above fl195Max8 flash runs without #195, so armV8T cannot take V^T-only tiles)
   const int qt = (n + 63) / 64;
