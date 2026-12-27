@@ -403,7 +403,79 @@ __global__ void msaEmbedK(const int* rows, const float* deletion, const float* W
 
 // chai-1's rows a pass: its whole alignment, to chai-lab's FULL_DEPTH (data/dataset/msas/preprocess.py)
 constexpr int CHAI_MSA_DEPTH = 16384;
+// Optional OpenBind-0 approximation. Calibrate on two full recycles within
+// this seed. Only store the span endpoints and interior single-track
+// biases if every four-block group is stable. All MSA draws and single updates still run.
+#ifndef LF_OB_REUSE
+#define LF_OB_REUSE 0
+#endif
+#if LF_OB_REUSE
+namespace obreuse {
+constexpr int sampleRows = 1024, C = 128;
+constexpr int first = 2, last = 46, group = 4, groups = (last - first) / group;
+struct Projection {
+  float* values = nullptr;
+  bool fp16 = false;
+  size_t stride = 0;
+};
+struct State {
+  enum Mode { Dense, Sample, Compare, Record, Reuse } mode = Dense;
+  Projection memo[last]{};
+  int stop = 0;
+  size_t elems = 0;
+  P16 *data = nullptr, *samples = nullptr;
+  float* drift = nullptr;
+
+  static P16* reserve(size_t bytes) {
+    size_t avail, total;
+    deviceMemInfo(&avail, &total);
+    if (bytes + spareKept(total, 8) > avail || bytes > total / 2) return nullptr;
+    P16* ptr = nullptr;
+    const cudaError_t allocated = cudaMallocFromPoolAsync((void**)&ptr, bytes, heldPool(), STREAM);
+    if (allocated == cudaErrorMemoryAllocation) { cudaGetLastError(); return nullptr; }
+    CK(allocated);
+    ++MEM_GEN;
+    return ptr;
+  }
+  void init(int n, int finalPass) {
+    // At most three passes of reuse, always followed by four full passes.
+    stop = std::min(7, finalPass - 3);
+    if (stop <= 4 || !M.has("trunk.pairformerBlocks.47.singleChannels") ||
+        M.has("trunk.pairformerBlocks.48.singleChannels") || M.flag("trunk.dialect.parallelPairformer")) return;
+    for (int k = first; k < last; ++k) {
+      const std::string key = "trunk.pairformerBlocks." + std::to_string(k) + ".singleAttention.heads";
+      if (!M.has(key) || M.meta(key) != 16) return;
+    }
+    elems = (size_t)n * n * C;
+    constexpr size_t words = 2 * (groups + 1) * sampleRows * C;
+    samples = reserve(words * sizeof(P16) + groups * sampleRows * sizeof(float));
+    if (samples) drift = reinterpret_cast<float*>(samples + words);
+  }
+  void store() {
+    const size_t stride = (elems / C + 7) & ~size_t(7);
+    const size_t bytes = 2 * elems * sizeof(P16) + (last - first - 1) * 16 * stride * sizeof(float);
+    data = reserve(bytes);
+    if (!data) return;
+    auto* logits = reinterpret_cast<float*>(data + 2 * elems);
+    for (int k = first; k + 1 < last; ++k) memo[k].values = logits + (k - first) * 16 * stride;
+  }
+  void set(int pass) {
+    mode = samples ? (pass == 1 ? Sample : Compare) :
+           !data ? Dense : pass == 3 ? Record : pass < stop ? Reuse : Dense;
+  }
+  void finish() {
+    if (samples) { CK(cudaFreeAsync(samples, STREAM)); ++MEM_GEN; }
+    if (data) { CK(cudaFreeAsync(data, STREAM)); ++MEM_GEN; }
+    samples = data = nullptr;
+  }
+};
+} // namespace obreuse
+#endif
+
 struct Trunk {
+#if LF_OB_REUSE
+  obreuse::State rr;
+#endif
   int n, S;                 // tokens, MSA rows used
   int C, Cs, Cm, F;         // pair, single, msa channels, target-feature width
   float *pair, *single, *msa, *targetFeat, *pairMask, *seqMask, *msaMask;
@@ -930,6 +1002,9 @@ inline void mcDropout(const Trunk& t, float* x, size_t rows, int C, size_t row0)
 }
 
 inline void freeTrunk(Trunk& t) {
+#if LF_OB_REUSE
+  t.rr.finish();
+#endif
   if (t.prevPair) { CK(cudaFreeAsync(t.prevPair, STREAM)); ++MEM_GEN; }
   if (t.drawDone) {     // (the trunk's own MSA rows and their staging: makeTrunk)
     CK(cudaEventSynchronize(t.drawDone)); CK(cudaEventDestroy(t.drawDone));
@@ -4130,7 +4205,11 @@ inline bool st90Eligible(bool pair16, int n, int C, int heads, int d, const floa
 // form's two halves, for the trunk's second stream (pairformerBlockAt)
 template <class T>
 float* singleTrack(float* single, const float* pair, const float* seqMask, int n, int C, int Cs,
-                 const std::string& B, const float* extraBias = nullptr, int shardLo = -1, int phase = 0, float* plGiven = nullptr) {
+                 const std::string& B, const float* extraBias = nullptr, int shardLo = -1, int phase = 0, float* plGiven = nullptr
+#if LF_OB_REUSE
+                 , obreuse::Projection* memo = nullptr
+#endif
+                 ) {
   // shardLo >= 0: several GPUs on a sharded pair (sharded.cuh) - `pair` is this rank's slab, rows from shardLo; the
   // query-row blocks are this rank's rows, their outputs all-gathered
   // a bf16 pair (PAIR16) is read here only for the pair logits; everything else is the f32 single
@@ -4253,7 +4332,16 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
   static const bool stForkLong = true;
   const bool ownLogits = stForkLong && (phase == 1 || phase == 3) && sharedFamily("st.pl", plElemsF32 * sizeof(float));
   const bool made12 = TRANS_HEADS.made && phase < 2;      // (this block's transition wrote them, in a buffer phase 3 chose)
-  float* pl = phase == 2 ? plGiven : made12 ? TRANS_HEADS.out : ownLogits ? scratchNamed<float>("st.pl.side", plElemsF32)
+#if LF_OB_REUSE
+  if (memo && phase == 2) {
+    stPl16 = memo->fp16;
+    stPlStride = memo->stride;
+  }
+  float* pl = memo ? memo->values :
+#else
+  float* pl =
+#endif
+      phase == 2 ? plGiven : made12 ? TRANS_HEADS.out : ownLogits ? scratchNamed<float>("st.pl.side", plElemsF32)
                                                : scratch<float>("st.pl", plElemsF32);
   if (phase == 3) {
     stPlStride = plStride == pairs ? 0 : plStride;
@@ -4306,6 +4394,12 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
   }
   if (extraBias && !extraFused) addBiasHeadsK<<<blocks((pairs & 3) == 0 ? (pairs >> 2) : pairs), 256, 0, STREAM>>>(pl, extraBias, pairs, heads);
   }
+#if LF_OB_REUSE
+  if (memo && phase != 2) {
+    memo->fp16 = stPl16;
+    memo->stride = stPlStride;
+  }
+#endif
   if (phase == 1) return pl;
   // the scores' and probabilities' rows padded to a multiple of 8 in f16, and P V's K with them (P's padded columns
   // and qkvg's padded rows zero): at a token count that is not one, cuBLAS took both GEMMs on its align-1 kernels
@@ -4845,6 +4939,64 @@ inline std::vector<float> contactProbabilitiesSharded(Trunk& t) {
   return out;
 }
 
+#if LF_OB_REUSE
+namespace obreuse {
+__global__ void sampleK(const P16* z, P16* saved, size_t n2) {
+  const size_t i = blockIdx.x, a = i * n2 / sampleRows, b = (i + 1) * n2 / sampleRows;
+  const size_t row = a + (((size_t)lfMix32(i) * (b - a)) >> 32);
+  saved[i * C + threadIdx.x] = z[row * C + threadIdx.x];
+}
+__global__ void driftK(const P16* record, const P16* older, float* result) {
+  const size_t i = blockIdx.x, pos = i * C + threadIdx.x;
+  const float out = p1f(record[sampleRows * C + pos]);
+  const float change = (out - p1f(record[pos])) - (p1f(older[sampleRows * C + pos]) - p1f(older[pos]));
+  float num = change * change, den = out * out;
+  for (int s = 16; s; s >>= 1) {
+    num += __shfl_down_sync(~0u, num, s);
+    den += __shfl_down_sync(~0u, den, s);
+  }
+  __shared__ float2 parts[4];
+  if (!(threadIdx.x & 31)) parts[threadIdx.x >> 5] = make_float2(num, den);
+  __syncthreads();
+  if (!threadIdx.x) {
+    for (int w = 1; w < 4; ++w) { num += parts[w].x; den += parts[w].y; }
+    result[i] = den > 0.f && isfinite(den) && isfinite(num) ? num / den : 1.e30f;
+  }
+}
+__global__ void replayK(P16* __restrict__ z, const P16* __restrict__ prev, size_t count) {
+  const size_t at = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 4;
+  if (at >= count) return;
+  const float4 a = pairLd4<P16>((const float*)z, at);
+  const float4 b = pairLd4<P16>((const float*)prev, at);
+  const float4 c = pairLd4<P16>((const float*)(prev + count), at);
+  // Dampen changes in the incoming pair to limit drift over consecutive reuses.
+  pairSt4<P16>((float*)z, at, make_float4(c.x + 0.5f * (a.x - b.x), c.y + 0.5f * (a.y - b.y),
+                                          c.z + 0.5f * (a.z - b.z), c.w + 0.5f * (a.w - b.w)));
+}
+inline void boundary(State& r, int k, P16* z) {
+  const int i = (k - first) / group;
+  constexpr int words = sampleRows * C;
+  const bool compare = r.mode == State::Compare;
+  P16* slot = r.samples + ((compare ? groups + 1 : 0) + i) * words;
+  sampleK<<<sampleRows,C,0,STREAM>>>(z, slot, r.elems / C);
+  if (i && compare)
+    driftK<<<sampleRows,C,0,STREAM>>>(slot - words, r.samples + (i - 1) * words, r.drift + (i - 1) * sampleRows);
+}
+inline void select(State& r) {
+  const auto host = download(r.drift, (size_t)groups * sampleRows);
+  int hits = 0;
+  for (int g = 0; g < groups; ++g) {
+    double sum = 0;
+    for (int j = 0; j < sampleRows; ++j) sum += host[g * sampleRows + j];
+    if (sum < 0.05 * 0.05 * sampleRows) ++hits;
+  }
+  r.finish();
+  if (hits == groups) r.store();
+  fprintf(stderr, "OB_REUSE %d/%d stable, active=%d, passes=[4,%d)\n", hits, groups, !!r.data, r.stop);
+}
+} // namespace obreuse
+#endif
+
 // The whole trunk pass. `onSeam(name, ptr, n)` sees the oracle's seams.
 template <class T>
 void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size_t)>& onSeam) {
@@ -5007,6 +5159,46 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
       singleTrackJoin();
     }
   }
+#if LF_OB_REUSE
+  if constexpr (std::is_same_v<T, half>) {
+    auto& r = t.rr;
+    if (r.mode != obreuse::State::Dense && k == 0 && !tight && t.p16 && t.C == obreuse::C && blocks_ == 48) {
+      for (; k < obreuse::first; ++k) pairformerBlock<T>(t, k);
+      auto* z = reinterpret_cast<P16*>(t.pair);
+      if (r.mode == obreuse::State::Sample || r.mode == obreuse::State::Compare) {
+        obreuse::boundary(r, k, z);
+        while (k < obreuse::last) {
+          for (int j = 0; j < obreuse::group; ++j) pairformerBlock<T>(t, k++);
+          obreuse::boundary(r, k, z);
+        }
+        if (r.mode == obreuse::State::Compare) obreuse::select(r);
+      } else {
+        const bool replay = r.mode == obreuse::State::Reuse;
+        singleTrackJoin();
+        if (replay)
+          obreuse::replayK<<<blocks(r.elems / 4), 256, 0, STREAM>>>(z, r.data, r.elems);
+        else
+          CK(cudaMemcpyAsync(r.data, z, r.elems * sizeof(P16), cudaMemcpyDeviceToDevice, STREAM));
+        // Pair updates do not read the single. Re-evaluate every single update
+        // with the saved interior biases, then project the current end point.
+        for (; k + 1 < obreuse::last; ++k) {
+          const std::string B = "trunk.pairformerBlocks." + std::to_string(k);
+          if (!replay) pairUpdates<T>(t.pair, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4, false);
+          singleTrack<T>(t.single, t.pair, t.seqMask, t.n, t.C, t.Cs, B,
+                         nullptr, -1, replay ? 2 : 0, nullptr, &r.memo[k]);
+        }
+        if (replay) {
+          scheduleSingleTrack<T>(t.pair, t.single, t.seqMask, t.n, t.C, t.Cs,
+                                  "trunk.pairformerBlocks." + std::to_string(k), nullptr);
+        } else {
+          pairformerBlock<T>(t, k);
+          CK(cudaMemcpyAsync(r.data + r.elems, z, r.elems * sizeof(P16), cudaMemcpyDeviceToDevice, STREAM));
+        }
+        ++k;
+      }
+    }
+  }
+#endif
   for (; k < blocks_; ++k) pairformerBlock<T>(t, k);
   if (tin90::LNH.want) tin90::lnhStandalone();
   ST_FORK = false; singleTrackJoin();

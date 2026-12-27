@@ -217,6 +217,32 @@ If a later `--profile` table looks surprising, repeat that input in a fresh proc
 that rebuilt conditional graphs, the table sometimes showed kernel names from earlier calls even when
 the total launch count was correct.
 
+### Experimental OpenBind-0 recycle reuse
+
+This option changes the math and may move predictions and rankings. It is off by default.
+Build with `bash build.sh af3 --define=LF_OB_REUSE=1` and run with
+`--family=openbind0 --no-fp8 --approx=2 --recycles=10` on one SM 8.0 card.
+
+During recycles 1 and 2, sample 1,024 pair positions at each boundary of eleven groups
+of four Pairformer blocks. For each group, compare the two residuals, each defined as
+output minus input. At each position divide the norm of their difference by the norm of
+the second output. The RMS of those ratios must be below 5% in every group. Calibration
+uses about 6 MiB. A failed check leaves the remaining passes dense.
+
+If the check passes and there is room, recycle 3 records the input to block 2, the output
+of block 45 and 43 intermediate pair biases for the single track. Recycles 4 through 6
+use the recorded output plus half the difference between the new and recorded inputs.
+The factor of one half limits the influence of changes fed back into later recycles. Each single update still runs,
+using the saved biases for blocks 2 through 44 and a fresh projection at block 45. Each
+pass makes its own MSA draw. The last four passes run fully. The diffusion sampler,
+confidence head, step count and sample count are unchanged.
+
+Storage for an active fold is about 3,264 bytes per token pair, or 3.3 GB at 1,000
+tokens. No pair state is shared between seeds or requests. Look for `OB_REUSE` in stderr.
+An `active=0` result means the fold used the dense path. Other models, cards, short-memory
+paths, inputs outside 64–2,048 tokens, fewer than eight recycles, frame output, stage
+timers and early-convergence requests retain their original behavior.
+
 ### Many folds
 
 `--batch`, `--serve` and `--server` work as for every port ([Many folds](../README.md#many-folds)).

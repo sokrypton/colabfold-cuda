@@ -964,6 +964,15 @@ static int foldMain(int argc, char** argv) {
       // 10-pass fold all read pass 3's 1,280 rows). Every fold that recycles through the graph (>= 7 recycles or >= 200
       // tokens) lost its later passes' fresh MSA draws; against genuine OpenDDE on CASP17 30zr seed 106 (same draws,
       // fp32) the trunk was 1e-6 through pass 4 and 7.5e-2 at pass 5 (2026-12-05)
+#if LF_OB_REUSE
+      if (pass == 0) t.rr = {};
+      if (pass == 1 && recycleTolerance == 0 && framesDir.empty() && fast && approxAllowed(2) && t.p16 && t.C == 128 && mg::WORLD == 1 &&
+          t.n >= 64 && t.n <= 2048 && !t.native && !t.mcOn && MASK_ALL_ONES && !STAGES && !trunkOracle &&
+          !sharded(t) && !shortPair(pairs, t.C) && ccOf() == 80 && !fp8Tensor() && !int8Asked() && !family.empty() &&
+          lf::weights::dialectNamed(family).t->name == "openbind0")
+        t.rr.init(t.n, lastPass);
+      t.rr.set(pass);
+#endif
       t.pass = pass;
       opm0::pass(t, pass, lastPass);
       drawMsa(t);                   // (this pass's MSA rows, before - never inside - the captured graph)
@@ -984,6 +993,16 @@ static int foldMain(int argc, char** argv) {
       // cannot do
       // (several GPUs on a sharded pair: the pass captured too - its fences count their generations on the device - where
       // the ranks have a GPU each; a rank's kernels are an eighth as long, so the launches are a larger share)
+#if LF_OB_REUSE
+      // Only the reuse passes share a graph. Calibration and the dense
+      // final passes execute eagerly so none consumes stale captured state.
+      if ((t.rr.samples || t.rr.data) && t.rr.mode != obreuse::State::Reuse) {
+        SCRATCH_ASKED.clear();
+        recyclePass();
+        afterPass(pass); if (converged(pass)) break;
+        continue;
+      }
+#endif
       const bool shardGraph = sharded(t);
       // (nor protenix's: its MSA's row count and its dropout's key change pass to pass, which a replayed graph would fix)
       if (!(GRAPHS || shardGraph) || STAGES || !(lastPass >= 7 || t.n >= 200) || shortPair((size_t)t.n * t.n, t.C) || t.native || t.mcOn ||
@@ -1011,6 +1030,9 @@ static int foldMain(int argc, char** argv) {
     }
     TRI_PROD8.end();
     if (trunkGraph) CK(cudaGraphExecDestroy(trunkGraph));
+#if LF_OB_REUSE
+    t.rr.finish();
+#endif
     CK(cudaDeviceSynchronize());
     if (t.opm0Have || t.opm0U) { releaseScratch({ "keep894." }); SCRATCH_ASKED.erase("keep894.u"); SCRATCH_ASKED.erase("keep894.ln"); t.opm0U = nullptr; t.opm0Ln = nullptr; opm0::reset(t); }
     // the trunk's scratch, given back where its MSA outweighs the pair: chai-1 reads its whole alignment (up to 16,384
