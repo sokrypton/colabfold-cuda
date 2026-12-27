@@ -279,7 +279,7 @@ inline int flFastMax(bool k8) {
   static const int e8 = getenv("AF3_FL_FAST_MAX8") ? std::max(1400, atoi(getenv("AF3_FL_FAST_MAX8"))) : -1;
   static const int e16 = getenv("AF3_FL_FAST_MAX16") ? std::max(1400, atoi(getenv("AF3_FL_FAST_MAX16"))) : -1;
   const int e = k8 ? e8 : e16;
-  return e > 0 ? e : ((k8 ? lfmath::allowApprox2() : lfmath::allowApprox()) ? 2048 : 1408);
+  return e > 0 ? e : (lfmath::allowApprox() ? 2048 : 1408);
 }
 // The 8-bit bound of #195 and the V^T-only tiles (one number for both: flash90 pvHaccPlan, v8tWindow): at level 2 the
 // fast bound (2,048), with the PV8 steps above 1,400 refreshing at c + 4.5, not c + 5.5 (flash90 p.pv8Th, half O and l), and
@@ -472,7 +472,7 @@ inline bool streamLow(int n) { return streamLowMin() > 0 && n >= std::max(257, s
 inline bool streamLow8(int n) { return lfmath::allowApprox2() && streamLow(n) && ((n - 1) & 63) >= 16; }
 inline bool s8NewRange(int n) { return streamLow8(n) || (lfmath::allowApprox2() && n >= s8StreamLo() && n <= 768 && !(n >= 577 && n <= 640) && !(n <= 448 && (n & 3) == 0)); }
 inline bool s8New4(int n) { return s8NewRange(n) && (streamLow8(n) ? n >= 321 : n >= s8Lo4()); }
-inline bool s8Q4(int n) { return lfmath::allowApprox2() && n >= 769 && n <= flFastMax(true) && (n + 63) / 64 < 32 && ((s8Q4Mask() >> ((n + 63) / 64)) & 1u); }   // (qt < 32: ChatGPT, the 32-bit mask)
+inline bool s8Q4(int n) { return (lfmath::allowApprox2() || (lfmath::allowApprox() && n > 1408)) && n >= 769 && n <= flFastMax(true) && (n + 63) / 64 < 32 && ((s8Q4Mask() >> ((n + 63) / 64)) & 1u); }   // (qt < 32: ChatGPT, the 32-bit mask)
 inline bool v8tWindow(int n, int pv8) {
   if (n > fl195Max8()) return false;   // (ChatGPT 02:28: above fl195Max8 flash runs without #195, so armV8T cannot take V^T-only tiles)
   const int qt = (n + 63) / 64;
