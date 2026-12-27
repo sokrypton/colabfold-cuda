@@ -1680,9 +1680,14 @@ inline const uint8_t* tinE8Weight(const half* w) {
     long diff = 0; double b0 = 0, b1 = 0;
     for (int n = 0; n < 512; ++n) {
       int ti[C]; double wv[C], dl[C], S = 0;
-      for (int k = 0; k < C; ++k) { wv[k] = __half2float(hw[(size_t)n * C + k]); ti[k] = tinE8Idx(__nv_fp8_e4m3((float)wv[k])); dl[k] = tinE8Val(ti[k]) - wv[k]; S += dl[k]; }
+      for (int k = 0; k < C; ++k) {
+        wv[k] = __half2float(hw[(size_t)n * C + k]);
+        __nv_fp8_e4m3 e;
+        e.__x = e4m3TrimBits((float)wv[k], tr);
+        ti[k] = tinE8Idx(e); dl[k] = tinE8Val(ti[k]) - wv[k]; S += dl[k];
+      }
       b0 += S * S;
-      tinE8Greedy(ti, wv, dl, S);
+      tinE8Greedy(ti, wv, dl, S, tr);
       b1 += S * S;
       for (int k = 0; k < C; ++k) { const int ch = (k & ~15) + 8 * ((k & 3) >> 1) + 2 * ((k >> 2) & 3) + (k & 1); diff += dev[(size_t)n * C + k] != tinE8Code(ti[ch]); }
     }

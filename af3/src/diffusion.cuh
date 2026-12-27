@@ -5822,8 +5822,8 @@ struct DiffusionFold {
   const float *trunkSingle, *trunkPair, *targetFeat, *seqMask;
   int n;
   EncoderOut enc; DecoderCache dec;
-  cudaGraphExec_t graph = nullptr; const float* graphInput = nullptr; int calls = 0, graphNs = 0; bool graphLate1A = false;
-  const float* eagerInput = nullptr; int eagerNs = 0; bool eagerLate1A = false;   // the shape the last eager (allocating) call ran at
+  cudaGraphExec_t graph = nullptr; const float* graphInput = nullptr; int calls = 0, graphNs = 0; bool graphLate1A = false, graphTrimLate = false;
+  const float* eagerInput = nullptr; int eagerNs = 0; bool eagerLate1A = false, eagerTrimLate = false;   // the shape the last eager (allocating) call ran at
   // every step's single conditioning and its embedding projection, computed in one batch before
   // sampling (precomputeConditioning) - a step only copies its slices in
   std::vector<float> preLevels; float *preSingle = nullptr, *preSnProj = nullptr; bool usePre = false;
@@ -7157,13 +7157,15 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
   // A shape's first call runs eagerly and allocates; only a shape that has run so is captured, since a capture can
   // neither grow a buffer nor make one (12 samples over three seeds came as batches of two sizes, and the second
   // size's capture died asking for dn.scaled)
-  const bool late1A = lfmath::DIFF_LATE_1A;
-  const bool newShape = positionsNoisy != f.eagerInput || NS != f.eagerNs || late1A != f.eagerLate1A;
-  if (!GRAPHS || STAGES || f.calls++ == 0 || (newShape && (!f.graph || positionsNoisy != f.graphInput || NS != f.graphNs || late1A != f.graphLate1A))) {
-    f.eagerInput = positionsNoisy; f.eagerNs = NS; f.eagerLate1A = late1A;
+  // The graph captures packed weight pointers and trim arguments. Their phase can change before the atom phase.
+  const bool late1A = lfmath::DIFF_LATE_1A, trimLate = lfmath::DTRIM_LATE;
+  const bool newShape = positionsNoisy != f.eagerInput || NS != f.eagerNs || late1A != f.eagerLate1A || trimLate != f.eagerTrimLate;
+  const bool needGraph = !f.graph || positionsNoisy != f.graphInput || NS != f.graphNs || late1A != f.graphLate1A || trimLate != f.graphTrimLate;
+  if (!GRAPHS || STAGES || f.calls++ == 0 || (newShape && needGraph)) {
+    f.eagerInput = positionsNoisy; f.eagerNs = NS; f.eagerLate1A = late1A; f.eagerTrimLate = trimLate;
     return denoiseCore(f, positionsNoisy, noiseLevel);
   }
-  if (!f.graph || positionsNoisy != f.graphInput || NS != f.graphNs || late1A != f.graphLate1A) {     // (a batch of another size or phase: its own graph)
+  if (needGraph) {     // (a batch of another size or phase: its own graph)
     if (f.graph) CK(cudaGraphExecDestroy(f.graph));
     cudaGraph_t g;
     CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
@@ -7171,7 +7173,7 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
     CK(cudaStreamEndCapture(STREAM, &g));
     CK(cudaGraphInstantiate(&f.graph, g, 0));
     CK(cudaGraphDestroy(g));
-    f.graphInput = positionsNoisy; f.graphNs = NS; f.graphLate1A = late1A;
+    f.graphInput = positionsNoisy; f.graphNs = NS; f.graphLate1A = late1A; f.graphTrimLate = trimLate;
   }
   CK(cudaGraphLaunch(f.graph, STREAM));
   return scratch<float>("dn.out", (size_t)f.n * (int)M.meta("batch.dense") * 3 * NS);
