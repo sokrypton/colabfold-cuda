@@ -28,6 +28,7 @@
 #include <functional>
 #include <initializer_list>
 #include <array>
+#include <limits>
 #include <map>
 #include <deque>
 #include <tuple>
@@ -3021,10 +3022,22 @@ inline const half* covRound(CovTmp& tmp, const char* site, int b, const half* w,
       const float* l = L + (size_t)o[j] * R; double den = D[o[j]];
       for (int r = 0; r < R; ++r) { v[r] = 0.; for (int c = 0; c < R; ++c) v[r] += P[r * R + c] * l[c]; }
       for (int r = 0; r < R; ++r) den += l[r] * v[r];
-      if (den > 0.) {
+      // A finite positive pivot can still give a gain outside float range.
+      // Reject the row as a whole, leaving P unchanged for smaller j.
+      bool usable = den > 0. && std::isfinite(den);
+      double gain[R];
+      for (int r = 0; r < R && usable; ++r) {
+        gain[r] = v[r] / den;
+        usable = std::abs(gain[r]) <= std::numeric_limits<float>::max();
+      }
+      if (usable) {
         for (int r = 0; r < R; ++r) for (int c = 0; c < R; ++c) P[r * R + c] -= v[r] * v[c] / den;
       }
-      ho[j] = o[j]; for (int r = 0; r < R; ++r) { hL[(size_t)j * R + r] = l[r]; hG[(size_t)j * R + r] = den > 0. ? (float)(v[r] / den) : 0.f; }      // (P after the update times l / D = v / den)
+      ho[j] = o[j];
+      for (int r = 0; r < R; ++r) {
+        hL[(size_t)j * R + r] = l[r];
+        hG[(size_t)j * R + r] = usable ? (float)gain[r] : 0.f;
+      }
     }
     CK(cudaMalloc(&s.dev, h.size())); CK(cudaMemcpy(s.dev, h.data(), h.size(), cudaMemcpyHostToDevice));
   }

@@ -4445,8 +4445,10 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
   W8 w8;
   if (e8) {
     const int trT = covTrim("tr1.", COV_BLOCK, C, w8TrimE8(1));
-    const int cvKey = (covHas("tr1.", COV_BLOCK, C) || covHas("tr2.", COV_BLOCK, tr90::I)) ? 8 : 0;
-    W8& m = w8made[std::make_pair(ft.W1, trT + cvKey)];
+    const int trT2 = covTrim("tr2.", COV_BLOCK, tr90::I, w8TrimE8(1));
+    // Defensively key both two-bit trims and both sites, even when the trim is zero.
+    const int cvKey = (covHas("tr1.", COV_BLOCK, C) ? 16 : 0) + (covHas("tr2.", COV_BLOCK, tr90::I) ? 32 : 0);
+    W8& m = w8made[std::make_pair(ft.W1, trT + 4 * trT2 + cvKey)];
     if (!m.w1) {
       const int n1 = 2 * tr90::I, NH = tr90::I / tr90::BH;
       const half* k1 = ptc::kMajor(ft.W1, C, n1); const half* k2 = ptc::kMajor(ft.W2, tr90::I, C);
@@ -4460,7 +4462,9 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
       };
       m.s1 = scaleOf(k1, (size_t)n1 * C); m.s2 = scaleOf(k2, (size_t)C * tr90::I);
       CK(cudaMalloc(&m.w1, (size_t)n1 * C)); CK(cudaMalloc(&m.w2, (size_t)(NH / 2) * C * 128));
-      CovTmp cv1, cv2; k1 = covRound(cv1, "tr1.", COV_BLOCK, k1, 1, C, C, n1, m.s1, trT, STREAM); k2 = covRound(cv2, "tr2.", COV_BLOCK, k2, 1, tr90::I, tr90::I, C, m.s2, trT, STREAM);
+      CovTmp cv1, cv2;
+      k1 = covRound(cv1, "tr1.", COV_BLOCK, k1, 1, C, C, n1, m.s1, trT, STREAM);
+      k2 = covRound(cv2, "tr2.", COV_BLOCK, k2, 1, tr90::I, tr90::I, C, m.s2, trT2, STREAM);
       packMark();
       packE8K<<<(unsigned)(((size_t)n1 * C + 255) / 256), 256, 0, STREAM>>>(k1, m.w1, m.s1, n1, C, C, 0, C, trT);
       // (goutTrans3K AB: row 64 b + 32 u + t <- W1 row u * I + 32 b + t, gate u = 0, up u = 1)
@@ -4469,10 +4473,10 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
         for (int u = 0; u < 2; ++u)
           packE8K<<<(unsigned)((32 * C + 255) / 256), 256, 0, STREAM>>>(k1 + ((size_t)u * tr90::I + 32 * b) * C, m.w1p + ((size_t)64 * b + 32 * u) * C, m.s1, 32, C, C, 0, C, trT);
       for (int j = 0; j < NH / 2; ++j)      // (step j: [C outputs][the step's 128 hidden])
-        packE8K<<<(unsigned)(((size_t)C * 128 + 255) / 256), 256, 0, STREAM>>>(k2, m.w2 + (size_t)j * C * 128, m.s2, C, 128, tr90::I, 128 * j, 128, trT);
+        packE8K<<<(unsigned)(((size_t)C * 128 + 255) / 256), 256, 0, STREAM>>>(k2, m.w2 + (size_t)j * C * 128, m.s2, C, 128, tr90::I, 128 * j, 128, trT2);
       CK(cudaMalloc(&m.w2q, (size_t)(NH / 2) * C * 128));
       for (int j = 0; j < NH / 2; ++j)      // (the same at s2 / 4: goutTrans3K HACC_ALL)
-        packE8K<<<(unsigned)(((size_t)C * 128 + 255) / 256), 256, 0, STREAM>>>(k2, m.w2q + (size_t)j * C * 128, 0.25f * m.s2, C, 128, tr90::I, 128 * j, 128, trT);
+        packE8K<<<(unsigned)(((size_t)C * 128 + 255) / 256), 256, 0, STREAM>>>(k2, m.w2q + (size_t)j * C * 128, 0.25f * m.s2, C, 128, tr90::I, 128 * j, 128, trT2);
     }
     w8 = m;
   }
