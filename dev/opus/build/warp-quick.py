@@ -1201,11 +1201,15 @@ def tt8_pinned_stubs(p0, specs):
 
 def ln_trim_device(files, code):
     """Only the 16-bit projection variants consume this piece of common.cuh."""
+    mark = "#include <cstdint>\n"
+    if "trimOverflow16<" in code:
+        require(mark in code, "Missing type header for trimOverflow16")
+        guard = block(get(files, "common"), "template <bool ON>\n__device__ __forceinline__ uint32_t trimOverflow16(", "\n}")
+        code = code.replace(mark, mark + guard, 1)
     fxq = any(sym in code for sym in ("lnR<", "lnM<", "lnQ16<"))
     if not fxq and "lnTr16<" not in code:
         return code
     c = get(files, "common")
-    mark = "#include <cstdint>\n"
     require(mark in code, "Missing type header for LNTRIM16")
     deps = block(c, "#ifndef AF3_LNTRIM16_T", "#endif")
     if "AF3_LNTRIM16_KV" in code:

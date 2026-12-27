@@ -2153,7 +2153,9 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
         const float qhsEff = (KVRND && !K8) ? (sQhs * 1.09039f) : sQhs;
         const uint32_t qhH = qh ? packH(qhsEff, qhsEff) : 0x3c003c00u;
         auto xformW = [&](uint32_t w) -> uint32_t {
+          const uint32_t src = w;
           if (scaleV) asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(w) : "r"(w), "r"(vsH));
+          w = trimOverflow16<KVRND && !K8 && blk == 2>(src, w);
           if (qh)     asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(w) : "r"(w), "r"(qhH));
           if constexpr (KVRND && !K8 && blk == 1) return w & 0xff80ff80u;
           else if constexpr (KVRND && !K8 && blk == 2) return w & 0xff00ff00u;
@@ -4704,7 +4706,6 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
         const uint32_t mrow = lane & 7, mch = mrow >> 1;
         const uint8_t ptB = PTRIM ? p.ptrimBits : 0u;
         const float ptSc = (ptB == 6u) ? 1.1815f : (ptB == 5u) ? 1.0904f : (ptB == 4u) ? 1.045f : (ptB == 3u) ? 1.022f : 1.f;
-        const uint32_t ptMask = (ptB == 6u) ? 0xffc0ffc0u : (ptB == 5u) ? 0xffe0ffe0u : (ptB == 4u) ? 0xfff0fff0u : 0xfff8fff8u;
         const uint32_t hmA = packH(0.5f * ptSc * mA, 0.5f * ptSc * mA), hmB = packH(0.5f * ptSc * mB, 0.5f * ptSc * mB);
         uint32_t pA[4], pB[4];
         auto gate2H = [](uint32_t p2, uint32_t g2, uint32_t hm) {
@@ -4712,6 +4713,7 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
           asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(tv) : "r"(g2));
           asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(tv) : "r"(tv), "r"(hm));
           asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r) : "r"(p2), "r"(tv));
+          r = trimOverflow16<PTRIM>(p2, r);
           const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&r));
           return packB(f.x, f.y);
         };
@@ -4720,6 +4722,7 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
           pA[m] = gate2H(hacc[2 * m],     hacc[2 * (m + 4)],     hmA);
           pB[m] = gate2H(hacc[2 * m + 1], hacc[2 * (m + 4) + 1], hmB);
           if constexpr (PTRIM) {
+            const uint32_t ptMask = (ptB == 6u) ? 0xffc0ffc0u : (ptB == 5u) ? 0xffe0ffe0u : (ptB == 4u) ? 0xfff0fff0u : 0xfff8fff8u;
             pA[m] &= ptMask;
             pB[m] &= ptMask;
           }
@@ -5159,6 +5162,7 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WgPb8(const
           asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(tv) : "r"(g2));
           asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(tv) : "r"(tv), "r"(hm));
           asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r) : "r"(p2), "r"(tv));
+          r = trimOverflow16<true>(p2, r);
           const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&r));
           return packB(f.x, f.y);
         };

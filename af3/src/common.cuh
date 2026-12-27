@@ -2898,6 +2898,16 @@ inline bool lnTrim16On(int n) {
   static const bool on = !(getenv("AF3_LNTRIM16") && !atoi(getenv("AF3_LNTRIM16")));
   return on && AF3_LNTRIM16_T > 0 && n >= rnd16Min() && !fp8TriHopper() && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
 }
+// Clamp only finite inputs that overflowed during gain compensation, before trimming.
+// Subtract one from each such infinity encoding (no borrow across half lanes).
+template <bool ON>
+__device__ __forceinline__ uint32_t trimOverflow16(uint32_t src, uint32_t scaled) {
+  if constexpr (!ON) return scaled;
+  const __half2 inf = __half2half2(__ushort_as_half(0x7c00u));
+  const uint32_t finite = __hlt2_mask(__habs2(*reinterpret_cast<const __half2*>(&src)), inf);
+  const uint32_t overflow = __heq2_mask(__habs2(*reinterpret_cast<const __half2*>(&scaled)), inf);
+  return scaled - (finite & overflow & 0x00010001u);
+}
 template <bool ON>
 __device__ __forceinline__ uint32_t lnTr16(uint32_t w) {
   if constexpr (!ON || AF3_LNTRIM16_T <= 0) return w;

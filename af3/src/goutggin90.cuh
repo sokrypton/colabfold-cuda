@@ -1808,7 +1808,9 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
             if constexpr (!K8 && KVRND) return w & 0xff80ff80u;
             else return w;
           } else {
+            const uint32_t src = w;
             if (vsOn) asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(w) : "r"(w), "r"(vsH));
+            w = trimOverflow16<KVRND && !K8 && blk == 2>(src, w);
             if constexpr (!K8 && KVRND) return w & 0xff00ff00u;
             else return w;
           }

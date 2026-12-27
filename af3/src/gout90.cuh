@@ -3912,8 +3912,8 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
         for (int nb = 0; nb < 16; ++nb) {
           const __half2 h0 = __hmul2(*reinterpret_cast<const __half2*>(&xa[nb]), hh), h1 = __hmul2(*reinterpret_cast<const __half2*>(&xb[nb]), hh);
           const __half2 g0 = __hfma2(h0, *reinterpret_cast<const __half2*>(&accH[2 * nb]), h0), g1 = __hfma2(h1, *reinterpret_cast<const __half2*>(&accH[2 * nb + 1]), h1);
-          af[nb >> 1][(nb & 1) * 2] = lnTr16<LNTR>(*reinterpret_cast<const uint32_t*>(&g0));
-          af[nb >> 1][(nb & 1) * 2 + 1] = lnTr16<LNTR>(*reinterpret_cast<const uint32_t*>(&g1));
+          af[nb >> 1][(nb & 1) * 2] = lnTr16<LNTR>(trimOverflow16<LNTR>(xa[nb], *reinterpret_cast<const uint32_t*>(&g0)));
+          af[nb >> 1][(nb & 1) * 2 + 1] = lnTr16<LNTR>(trimOverflow16<LNTR>(xb[nb], *reinterpret_cast<const uint32_t*>(&g1)));
         }
       } else {
         barWait(xFull + cw, it & 1);
@@ -3934,8 +3934,8 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
           asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t1) : "r"(v1));
           const __half2 h0 = __hmul2(*reinterpret_cast<const __half2*>(&xa[nb]), hh), h1 = __hmul2(*reinterpret_cast<const __half2*>(&xb[nb]), hh);
           const __half2 g0 = __hfma2(h0, *reinterpret_cast<const __half2*>(&t0), h0), g1 = __hfma2(h1, *reinterpret_cast<const __half2*>(&t1), h1);
-          af[nb >> 1][(nb & 1) * 2] = lnTr16<LNTR>(*reinterpret_cast<const uint32_t*>(&g0));
-          af[nb >> 1][(nb & 1) * 2 + 1] = lnTr16<LNTR>(*reinterpret_cast<const uint32_t*>(&g1));
+          af[nb >> 1][(nb & 1) * 2] = lnTr16<LNTR>(trimOverflow16<LNTR>(xa[nb], *reinterpret_cast<const uint32_t*>(&g0)));
+          af[nb >> 1][(nb & 1) * 2 + 1] = lnTr16<LNTR>(trimOverflow16<LNTR>(xb[nb], *reinterpret_cast<const uint32_t*>(&g1)));
         }
       }
     }
