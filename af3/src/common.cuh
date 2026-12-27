@@ -274,7 +274,7 @@ inline bool blk32kOnlyEnv() { static const bool v = !(getenv("AF3_BLK32K_ONLY") 
 // 8-bit at level 2 also goes to 2,048 (with more headroom above 1,400: fl195Max8 below).
 // 1,401..1,408 (Fable's map: +41% 8a2 trunk at 1,408 against 1,400) have 1,400's 22 tiles and padded span: both bounds start
 // at 1,408 at every level. AF3_FL_FAST_MAX8=1400 AF3_FL_FAST_MAX16=1400: exactly C158 (the clamps are 1,400); MAX8 above 1,408 scans
-// 16-bit at level >= 1 (allowApprox) goes to 2,048; 8-bit goes to 2,048 at level 2 (allowApprox2).
+// 16-bit and 8-bit at level >= 1 (allowApprox) go to 2,048 (with qt 25/29 4x4 above 1,408 for 8-bit).
 inline int flFastMax(bool k8) {
   static const int e8 = getenv("AF3_FL_FAST_MAX8") ? std::max(1400, atoi(getenv("AF3_FL_FAST_MAX8"))) : -1;
   static const int e16 = getenv("AF3_FL_FAST_MAX16") ? std::max(1400, atoi(getenv("AF3_FL_FAST_MAX16"))) : -1;
