@@ -450,8 +450,7 @@ inline bool flS8_4x4_600() { static const bool v = !(getenv("AF3_FL_S8_4X4_600")
 //   AF3_S8_LO4 (401)      from here to 768 tokens the form is the 4x4 one on V^T (769: the 4x2 form there)
 //   AF3_S8_Q4  (0x22C000) tile counts qt = ceil(n / 64) >= 13 that take the 4x4 V^T form besides the old rule: 14, 15, 17, 21
 //                         (at 14 the bytes are those of the 4x2 V^T form it replaces, and the kernel is 12% shorter)
-// Level 2 only (--approx=2, the arms these were measured in: asked at every dispatch, the level is a job's): plain and
-// --approx=1 jobs keep the old dispatch and bytes at every length. 577..640 keeps its own switches (AF3_FL_600_4X2,
+// Level >= 1 (--approx=1 / --approx=2; plain keeps the old dispatch and bytes at every length). 577..640 keeps its own switches (AF3_FL_600_4X2,
 // AF3_FL_S8_4X4_600, AF3_FL_MED8). The old dispatch is AF3_S8_LO=769 AF3_S8_Q4=0. The seven benchmark lengths (qt 4, 7, 10,
 // 13, 16, 19, 22) are outside every new term: their dispatch and bytes are unchanged.
 inline int s8StreamLo() { static const int v = std::max(401, getenv("AF3_S8_LO") ? atoi(getenv("AF3_S8_LO")) : 401); return v; }
@@ -462,8 +461,8 @@ inline unsigned s8Q4Mask() { static const unsigned v = getenv("AF3_S8_Q4") ? (un
 // 2-pass trunk ms, ABAB: 401 79.6 -> 70.8 (-11%), 403 80.0 -> 70.9, 418 86.3 -> 75.4 (-13%), 430 86.3 -> 77.9, 447 91.9 -> 80.2
 // (-13%); 400 / 420 / 448 the same bytes. Not below 401: at 385..400 the tail is 1..16 columns, the edge forms run and the swap
 // is level (386 / 390: +0.5..+1.0%))
-// (#819, claude) The stream forms below the 385..400 window as well: from AF3_STREAM_LOW (273) to 384 tokens (16-bit at
-// level >= 1, 8-bit at level 2; =0: the resident / mixed forms, as before). 8-bit: the 4x4 V^T form from 321; at five query tiles (257..320) the 4x2
+// (#819, claude) The stream forms below the 385..400 window as well: from AF3_STREAM_LOW (273) to 384 tokens (16-bit and
+// 8-bit at level >= 1; =0: the resident / mixed forms, as before). 8-bit: the 4x4 V^T form from 321; at five query tiles (257..320) the 4x2
 // form, because the 4x4 deal of qt % 4 == 1 is three triples + quads, and three triples need nine tiles. Not in 8-bit where the last
 // tile holds 1..16 columns: the short-tail forms of flash90K are faster there (GH200: 257 / 266 +2.4 / +3.8 % trunk with the
 // stream form, 321 / 329 / 336 +1.4 / +3.0 / +3.0 %); 16-bit wins there from 321 on (-11 %).
