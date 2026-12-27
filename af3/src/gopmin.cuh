@@ -250,7 +250,8 @@ inK16TiledTrans(const float* __restrict__ msa,
                 half* __restrict__ lnAtt, const float* __restrict__ lnS1, const float* __restrict__ lnO1,
                 const half* __restrict__ wl, const half* __restrict__ wr, const float* __restrict__ mask,
                 half* __restrict__ Lcg, half* __restrict__ Rt,
-                int S, int Sp, int n, int nPad8, float scaleL = 1.f, float scaleR = 1.f) {
+                int S, int Sp, int n, int nPad8, float scaleL = 1.f, float scaleR = 1.f,
+                uint32_t fxqL = 0u, uint32_t fxqR = 0u) {
   constexpr int O = 32, NC = 64, LDB = NC * 2 + 16, BT = 4;
   const int tok0 = (int)blockIdx.x * BT, s0 = (int)blockIdx.y * R;
 
@@ -383,7 +384,21 @@ inK16TiledTrans(const float* __restrict__ msa,
     }
     __syncthreads();
     if (t + 1 == ntok) PDL_TRIGGER();
-    auto trimU4 = [](uint4 v) -> uint4 {
+    auto trimU4 = [](uint4 v, uint32_t cFxq) -> uint4 {
+      if (cFxq) {
+        auto fx = [&](uint32_t w) -> uint32_t {
+          uint32_t r;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+          asm("add.rn.f16x2 %0, %1, %2;\n sub.rn.f16x2 %0, %0, %2;\n" : "=r"(r) : "r"(w), "r"(cFxq));
+#else
+          const __half2 cc = *reinterpret_cast<const __half2*>(&cFxq);
+          const __half2 d = __hsub2(__hadd2(*reinterpret_cast<const __half2*>(&w), cc), cc);
+          r = *reinterpret_cast<const uint32_t*>(&d);
+#endif
+          return r;
+        };
+        return make_uint4(fx(v.x), fx(v.y), fx(v.z), fx(v.w));
+      }
       if constexpr (!MID5) return v;
       auto opmMid5 = [](uint32_t w) -> uint32_t {
         // SWAR (ChatGPT-verified over all 65,536 half patterns): matches 5-bit midpoint on all finite
@@ -402,9 +417,9 @@ inK16TiledTrans(const float* __restrict__ msa,
       const int cg = col >> 3, cl = col & 7;
       const int rowL = (tok >> 3) * 64 + cl * 8 + (tok & 7);
       *reinterpret_cast<uint4*>(Lcg + ((size_t)cg * nPad8 * 8 + rowL) * Sp + s0 + seg) =
-          trimU4(*reinterpret_cast<const uint4*>(sT + col * TSTR16 + seg));
+          trimU4(*reinterpret_cast<const uint4*>(sT + col * TSTR16 + seg), fxqL);
       *reinterpret_cast<uint4*>(Rt + (size_t)(tok * O + col) * Sp + s0 + seg) =
-          trimU4(*reinterpret_cast<const uint4*>(sT + (O + col) * TSTR16 + seg));
+          trimU4(*reinterpret_cast<const uint4*>(sT + (O + col) * TSTR16 + seg), fxqR);
     }
     if (t + 1 < ntok) __syncthreads();
   }
@@ -414,14 +429,15 @@ inline void runPlain16Trans(const float* msa, const float* lnS0, const float* ln
                             half* lnAtt, const float* lnS1, const float* lnO1,
                             const half* wl, const half* wr, const float* mask,
                             half* Lcg, half* Rt, int S, int Sp, int n, int nPad8,
-                            float scaleL = 1.f, float scaleR = 1.f, bool mid5 = false) {
+                            float scaleL = 1.f, float scaleR = 1.f, bool mid5 = false,
+                            uint32_t fxqL = 0u, uint32_t fxqR = 0u) {
   const dim3 grid((unsigned)((nPad8 + 3) / 4), (unsigned)(Sp / 64));
   if (mid5) {
-    if (lnAtt) pdlLaunch(inK16TiledTrans<true, true>,  grid, dim3(128), SMEM16_TRANS, msa, lnS0, lnO0, lnAtt, lnS1, lnO1, wl, wr, mask, Lcg, Rt, S, Sp, n, nPad8, scaleL, scaleR);
-    else       pdlLaunch(inK16TiledTrans<false, true>, grid, dim3(128), SMEM16_TRANS, msa, lnS0, lnO0, nullptr, nullptr, nullptr, wl, wr, mask, Lcg, Rt, S, Sp, n, nPad8, scaleL, scaleR);
+    if (lnAtt) pdlLaunch(inK16TiledTrans<true, true>,  grid, dim3(128), SMEM16_TRANS, msa, lnS0, lnO0, lnAtt, lnS1, lnO1, wl, wr, mask, Lcg, Rt, S, Sp, n, nPad8, scaleL, scaleR, fxqL, fxqR);
+    else       pdlLaunch(inK16TiledTrans<false, true>, grid, dim3(128), SMEM16_TRANS, msa, lnS0, lnO0, nullptr, nullptr, nullptr, wl, wr, mask, Lcg, Rt, S, Sp, n, nPad8, scaleL, scaleR, fxqL, fxqR);
   } else {
-    if (lnAtt) pdlLaunch(inK16TiledTrans<true, false>,  grid, dim3(128), SMEM16_TRANS, msa, lnS0, lnO0, lnAtt, lnS1, lnO1, wl, wr, mask, Lcg, Rt, S, Sp, n, nPad8, scaleL, scaleR);
-    else       pdlLaunch(inK16TiledTrans<false, false>, grid, dim3(128), SMEM16_TRANS, msa, lnS0, lnO0, nullptr, nullptr, nullptr, wl, wr, mask, Lcg, Rt, S, Sp, n, nPad8, scaleL, scaleR);
+    if (lnAtt) pdlLaunch(inK16TiledTrans<true, false>,  grid, dim3(128), SMEM16_TRANS, msa, lnS0, lnO0, lnAtt, lnS1, lnO1, wl, wr, mask, Lcg, Rt, S, Sp, n, nPad8, scaleL, scaleR, fxqL, fxqR);
+    else       pdlLaunch(inK16TiledTrans<false, false>, grid, dim3(128), SMEM16_TRANS, msa, lnS0, lnO0, nullptr, nullptr, nullptr, wl, wr, mask, Lcg, Rt, S, Sp, n, nPad8, scaleL, scaleR, fxqL, fxqR);
   }
   CK(cudaGetLastError());
 }

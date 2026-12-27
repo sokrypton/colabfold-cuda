@@ -4337,6 +4337,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   const float one = 1.f, zero = 0.f;
   auto algo = std::is_same_v<T, float> ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
   uint8_t* o8 = nullptr;       // (the attention's output e4m3, where the FP8 output projection takes it)
+  const float o8Sc = ADA_RAW ? 2.f : exp2f(1.f - (float)diffO8Sh());
   bool prevFused = false;      // (the previous block's down projection already added its residual and made this block's x: ctln90)
   bool prevResFused = false;   // (the previous block's ZeroY down projection already added its gated residual into FP16 act)
   static LF_TLS const unsigned long long* dtOffPtr = nullptr;
@@ -4561,8 +4562,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                 for (int q = 0; q < 4; ++q) {
                   const float mx = tri90::absMaxH(km + q * e, e);
                   const float sc = mx > 0 ? exp2f(floorf(log2f(topQ / mx))) : 1.f;
-                  const float x8ScQa = (!vg8 && !ADA_RAW && qkvg8Mode == 6) ? exp2f(4.f - (float)diffX8Sh()) : 16.f;
-                  e8.a[q] = 1.f / (x8ScQa * sc); CovTmp cv; const half* const cw = covRound(cv, "dtq.", covQ, km + q * e, 1, C, C, Wd, sc, tr, STREAM);
+                  e8.a[q] = 1.f / sc; CovTmp cv; const half* const cw = covRound(cv, "dtq.", covQ, km + q * e, 1, C, C, Wd, sc, tr, STREAM);
                   packMark();
                   tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(cw, e8.w + q * e, sc, e, tr);
                 }
@@ -4570,7 +4570,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
               return e8;
             };
             if (const int lt = w8TrimDiffPrimeLate(trQ); lt >= 0) (void)getQ8(lt);
-            auto& w8 = getQ8(trQ);
+            auto w8 = getQ8(trQ);
+            const float x8ScQa = (!vg8 && !ADA_RAW && qkvg8Mode == 6) ? exp2f(4.f - (float)diffX8Sh()) : 16.f;
+            const float x8InvQa = 1.f / x8ScQa;
+            for (int q = 0; q < 4; ++q) w8.a[q] *= x8InvQa;
             // (the grid: 192 x 192 tiles unless 192 x 256 fills one wave that 192 x 192 would overflow - 400 tokens, 11 x 12 = 132 CTAs.
             //  Before either (fable 12-19): 128-row tiles where they fit one wave - 128 x 192 (1,000 rows = 200 tokens: 8 x 16 = 128
             //  CTAs and 1,024 rows computed, where 192-row tiles compute 1,152; GH200 OB0 8a2 200: diffusion 183.5 -> 177.5 ms), else
@@ -4931,7 +4934,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if (useO8) {
         o8 = scratch<uint8_t>("dt.o8", prows * Wd);
         zeroOnce(o8, prows * Wd);
-        tk90::TOK90_E8 = 2.f; tk90::TOK90_RAN = false; tk90::TOK90_V256 = tokV256;
+        tk90::TOK90_E8 = o8Sc; tk90::TOK90_RAN = false; tk90::TOK90_V256 = tokV256;
         // (the bias made before the steps - not refreshed by this block: its tiles may be asked for before the wait. Only behind
         // our QKV kernel: behind the library's - 522 tokens - +6 ms on an SXM)
         tk90::TOK90_BIASPRE = qkvEarly && !shardedQ && !(tc.pn16 && (tc.oneBlock || b / perSuper >= tc.kept));
@@ -5012,7 +5015,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           };
           if (const int lt = w8TrimDiffPrimeLate(trO); lt >= 0) (void)getO8(lt);
           auto& w8 = getO8(trO);
-          const float outAlpha = (ADA_RAW ? 2.f : 1.f) / (2.f * w8.second);
+          const float outAlpha = (ADA_RAW ? 2.f : 1.f) / (o8Sc * w8.second);
           static const bool up8OnChk = fp8TriHopper() && !(getenv("AF3_UP8") && !atoi(getenv("AF3_UP8")));
           if (fuseZyRes && up8OnChk && DT_ACT_F16 && DT_ACT_BF16 && !tok && !noResidual && !ADA_RAW && C == 768 &&
               krows == 5 * n && krows >= 64 && (ldr & 7) == 0 && (ldn & 7) == 0 &&
@@ -5042,7 +5045,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           };
           if (const int lt = w8TrimDiffPrimeLate(trO); lt >= 0) (void)getO8f(lt);
           auto& w8 = getO8f(trO);
-          const float outAlpha = (ADA_RAW ? 2.f : 1.f) / (2.f * w8.second);
+          const float outAlpha = (ADA_RAW ? 2.f : 1.f) / (o8Sc * w8.second);
           if (dgemm90::useFp8Out((int)grows, Wd, C))
             dgemm90::runFp8Out(o8, w8.first, att, (int)grows, outAlpha);
           else

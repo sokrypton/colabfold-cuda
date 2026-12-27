@@ -1055,7 +1055,8 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   };
   // (#1131: the first step of the finer operand rounding; levels fall, so the first below the bound is the cut)
   int trimCut = steps + 1;
-  if (dTrim16(31) > dTrimLateT() || (wRound16(8) && wRoundEarlyT(0)) || (w8TrimDiffEarly() != w8TrimDiffLate()))
+  if (dTrim16(31) > dTrimLateT() || (wRound16(8) && wRoundEarlyT(0)) || (w8TrimDiffEarly() != w8TrimDiffLate()) ||
+      (diffX8ShEarly() != diffX8ShLate()) || (diffH8ShEarly() != diffH8ShLate()) || (diffO8ShEarly() != diffO8ShLate()))
     for (int step = 1; step <= steps; ++step) if (levels[step] < dTrimSigma()) { trimCut = step; break; }
   int cutStep = steps + 1;
   for (int step = 1; step <= steps; ++step) {

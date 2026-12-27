@@ -2149,13 +2149,27 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
         const float vs = blk == 2 ? (p.vs * ((KVRND && !K8) ? 1.09039f : 1.f)) : 1.f;
         const bool scaleV = (blk == 2 && vs != 1.f);
         const uint32_t vsH = scaleV ? packH(vs, vs) : 0x3c003c00u;
+        constexpr bool trimV = KVRND && !K8 && blk == 2;
+        if constexpr (trimV) {
+          // V is complete. Scale once for both store layouts, branching on the shared half gain.
+          auto scaleTile = [&](auto check) {
+#pragma unroll
+            for (int j = 0; j < 32; ++j) {
+              const uint32_t src = accH[j];
+              uint32_t w;
+              asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(w) : "r"(src), "r"(vsH));
+              accH[j] = trimOverflow16<decltype(check)::value>(src, w);
+            }
+          };
+          // With |gain| <= 1 even the largest finite half stays finite.
+          if ((vsH & 0x7fffu) > 0x3c00u) scaleTile(std::true_type{});
+          else if (scaleV) scaleTile(std::false_type{});
+        }
         const bool qh = (!K8 && blk == 0 && sQhs > 0.f);
         const float qhsEff = (KVRND && !K8) ? (sQhs * 1.09039f) : sQhs;
         const uint32_t qhH = qh ? packH(qhsEff, qhsEff) : 0x3c003c00u;
         auto xformW = [&](uint32_t w) -> uint32_t {
-          const uint32_t src = w;
-          if (scaleV) asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(w) : "r"(w), "r"(vsH));
-          w = trimOverflow16<KVRND && !K8 && blk == 2>(src, w);
+          if (!trimV && scaleV) asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(w) : "r"(w), "r"(vsH));
           if (qh)     asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(w) : "r"(w), "r"(qhH));
           if constexpr (KVRND && !K8 && blk == 1) return w & 0xff80ff80u;
           else if constexpr (KVRND && !K8 && blk == 2) return w & 0xff00ff00u;
@@ -4704,23 +4718,29 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
           barSync(1 + wg);
         }
         const uint32_t mrow = lane & 7, mch = mrow >> 1;
-        const uint8_t ptB = PTRIM ? p.ptrimBits : 0u;
+        const uint8_t ptB = PTRIM ? (uint8_t)(p.ptrimBits & 7u) : (uint8_t)0u;
+        const uint32_t ptFx = PTRIM ? pTrim16FxC(p.ptrimBits) : 0u;   // (#1181)
         const float ptSc = (ptB == 6u) ? 1.1815f : (ptB == 5u) ? 1.0904f : (ptB == 4u) ? 1.045f : (ptB == 3u) ? 1.022f : 1.f;
         const uint32_t hmA = packH(0.5f * ptSc * mA, 0.5f * ptSc * mA), hmB = packH(0.5f * ptSc * mB, 0.5f * ptSc * mB);
         uint32_t pA[4], pB[4];
-        auto gate2H = [](uint32_t p2, uint32_t g2, uint32_t hm) {
+        auto gate2H = [](uint32_t p2, uint32_t g2, uint32_t hm, uint32_t fx) {
           uint32_t tv, r;
           asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(tv) : "r"(g2));
           asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(tv) : "r"(tv), "r"(hm));
-          asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r) : "r"(p2), "r"(tv));
+          if (fx) {
+            asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(r) : "r"(p2), "r"(tv), "r"(fx));
+            asm("sub.rn.f16x2 %0, %1, %2;\n" : "=r"(r) : "r"(r), "r"(fx));
+          } else {
+            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r) : "r"(p2), "r"(tv));
+          }
           r = trimOverflow16<PTRIM>(p2, r);
           const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&r));
           return packB(f.x, f.y);
         };
 #pragma unroll
         for (int m = 0; m < 4; ++m) {
-          pA[m] = gate2H(hacc[2 * m],     hacc[2 * (m + 4)],     hmA);
-          pB[m] = gate2H(hacc[2 * m + 1], hacc[2 * (m + 4) + 1], hmB);
+          pA[m] = gate2H(hacc[2 * m],     hacc[2 * (m + 4)],     hmA, ptFx);
+          pB[m] = gate2H(hacc[2 * m + 1], hacc[2 * (m + 4) + 1], hmB, ptFx);
           if constexpr (PTRIM) {
             const uint32_t ptMask = (ptB == 6u) ? 0xffc0ffc0u : (ptB == 5u) ? 0xffe0ffe0u : (ptB == 4u) ? 0xfff0fff0u : 0xfff8fff8u;
             pA[m] &= ptMask;
@@ -5152,24 +5172,30 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WgPb8(const
           barSync(1 + wg);
         }
         const uint32_t mrow = lane & 7, mch = mrow >> 1;
-        const uint8_t ptB = p.ptrimBits;
+        const uint8_t ptB = (uint8_t)(p.ptrimBits & 7u);
+        const uint32_t ptFx = pTrim16FxC(p.ptrimBits);   // (#1181)
         const float ptSc = (ptB == 6u) ? 1.1815f : (ptB == 5u) ? 1.0904f : (ptB == 4u) ? 1.045f : (ptB == 3u) ? 1.022f : 1.f;
         const uint32_t ptMask = (ptB == 6u) ? 0xffc0ffc0u : (ptB == 5u) ? 0xffe0ffe0u : (ptB == 4u) ? 0xfff0fff0u : 0xfff8fff8u;
         const uint32_t hmA = packH(0.5f * ptSc * mA, 0.5f * ptSc * mA), hmB = packH(0.5f * ptSc * mB, 0.5f * ptSc * mB);
         uint32_t pA[4], pB[4];
-        auto gate2H = [](uint32_t p2, uint32_t g2, uint32_t hm) {
+        auto gate2H = [](uint32_t p2, uint32_t g2, uint32_t hm, uint32_t fx) {
           uint32_t tv, r;
           asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(tv) : "r"(g2));
           asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(tv) : "r"(tv), "r"(hm));
-          asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r) : "r"(p2), "r"(tv));
+          if (fx) {
+            asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(r) : "r"(p2), "r"(tv), "r"(fx));
+            asm("sub.rn.f16x2 %0, %1, %2;\n" : "=r"(r) : "r"(r), "r"(fx));
+          } else {
+            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r) : "r"(p2), "r"(tv));
+          }
           r = trimOverflow16<true>(p2, r);
           const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&r));
           return packB(f.x, f.y);
         };
 #pragma unroll
         for (int m = 0; m < 4; ++m) {
-          pA[m] = gate2H(hacc[2 * m], hacc[2 * (m + 4)], hmA);
-          pB[m] = gate2H(hacc[2 * m + 1], hacc[2 * (m + 4) + 1], hmB);
+          pA[m] = gate2H(hacc[2 * m], hacc[2 * (m + 4)], hmA, ptFx);
+          pB[m] = gate2H(hacc[2 * m + 1], hacc[2 * (m + 4) + 1], hmB, ptFx);
           pA[m] &= ptMask;
           pB[m] &= ptMask;
         }

@@ -2761,9 +2761,15 @@ inline void pass(Trunk& t, int pass, int lastPass) { if (pass == 0) reset(t); t.
 }  // namespace opm0
 inline int opm8Room(int n) {
   static const int env = getenv("AF3_OPM8_ROOM") ? std::min(30, std::max(0, atoi(getenv("AF3_OPM8_ROOM")))) : -1;
-  return env >= 0 ? env : n > 1408 ? 1 : 0;
+  if (env >= 0) return env;
+  if (lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) return 16;
+  return n > 1408 ? 1 : 0;
 }
-inline int opm8Extra(int shift, int n) { return std::min(shift, std::max(0, shift - 5) + opm8Room(n)); }
+inline int opm8Extra(int shift, int n) {
+  const bool approx2Room = lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+  const int cap = (shift > 0 && (getenv("AF3_OPM8_ROOM") || approx2Room)) ? (shift + 16) : shift;
+  return std::min(cap, std::max(0, shift - 5) + opm8Room(n));
+}
 template <class T>
 void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
                       T* lnAttOut = nullptr, const std::string& attLnScale = "", const std::string& attLnOffset = "",
@@ -2861,16 +2867,25 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
       if (opm16Fused) {
         const bool opm3Wg = opm16Fused90::canRun3Wg();
         float scL = 1.f, scR = 1.f;
+        int shL = 0, shR = 0;
         if (opm3Wg) {
           const int shift = (S > 32) ? (int)std::ceil(std::log2((double)S / 32)) : 0;
-          const int shL = shift / 2, shR = shift - shL;
+          shL = shift / 2; shR = shift - shL;
           scL = std::ldexp(1.f, -shL); scR = std::ldexp(1.f, -shR);
         }
         static const bool opm16Mid5Env = !(getenv("AF3_OPM16_MID5") && !atoi(getenv("AF3_OPM16_MID5")));
+        static const int opm16FxqE = getenv("AF3_OPM16_FXQ_E") ? std::clamp(atoi(getenv("AF3_OPM16_FXQ_E")), 0, 10) : 9;
         const bool opmMid5 = opm3Wg && opm16Mid5Env && n >= rnd16Min() && !fp8TriHopper() && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+        auto mkFxqC = [](int eEff) -> uint32_t {
+          const int be = std::clamp(eEff + 15, 1, 30);
+          const uint32_t ch = ((uint32_t)be << 10) | 0x200u;
+          return ch | (ch << 16);
+        };
+        const uint32_t fxqL = (opmMid5 && opm16FxqE > 0) ? mkFxqC(opm16FxqE - shL) : 0u;
+        const uint32_t fxqR = (opmMid5 && opm16FxqE > 0) ? mkFxqC(opm16FxqE - shR) : 0u;
         gopm::runPlain16Trans(t.msa, W(pre + ".layerNormInputScale"), W(pre + ".layerNormInputOffset"),
                               lnAttOut, lnAttOut ? W(attLnScale) : nullptr, lnAttOut ? W(attLnOffset) : nullptr,
-                              Wh(w), Wh(w) + (size_t)Cm * O, t.msaMask, L, R, S, Sp16, n, nPad8, scL, scR, opmMid5);
+                              Wh(w), Wh(w) + (size_t)Cm * O, t.msaMask, L, R, S, Sp16, n, nPad8, scL, scR, opmMid5, fxqL, fxqR);
       } else if (opm16FuseOn) {
         gopm::runPlainDual(t.msa, W(pre + ".layerNormInputScale"), W(pre + ".layerNormInputOffset"),
                            lnAttOut, lnAttOut ? W(attLnScale) : nullptr, lnAttOut ? W(attLnOffset) : nullptr,

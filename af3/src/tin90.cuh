@@ -744,17 +744,23 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
             barSync(1 + wg);
           }
           const uint32_t mrow = lane & 7, mch = mrow >> 1;
-          const uint8_t ptB = (PTRIM && !F16OUT) ? p.ptrimBits : 0u;
+          const uint8_t ptB = (PTRIM && !F16OUT) ? (uint8_t)(p.ptrimBits & 7u) : (uint8_t)0u;
+          const uint32_t ptFx = (PTRIM && !F16OUT) ? pTrim16FxC(p.ptrimBits) : 0u;   // (#1181)
           const float ptSc = (ptB == 6u) ? 1.1815f : (ptB == 5u) ? 1.0904f : (ptB == 4u) ? 1.045f : (ptB == 3u) ? 1.022f : 1.f;
           const uint32_t hmA = packH(0.5f * ptSc * mA, 0.5f * ptSc * mA), hmB = packH(0.5f * ptSc * mB, 0.5f * ptSc * mB);
           uint32_t pA[4], pB[4];
-          auto gate2H = [](uint32_t p2, uint32_t g2, uint32_t hm) {
+          auto gate2H = [](uint32_t p2, uint32_t g2, uint32_t hm, uint32_t fx) {
             uint32_t h, t, r;
             if constexpr (HALF_G) h = g2;
             else asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h) : "r"(g2), "r"(0x38003800u));
             asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t) : "r"(h));
             asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(t) : "r"(t), "r"(hm));
-            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r) : "r"(p2), "r"(t));
+            if (fx) {
+              asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(r) : "r"(p2), "r"(t), "r"(fx));
+              asm("sub.rn.f16x2 %0, %1, %2;\n" : "=r"(r) : "r"(r), "r"(fx));
+            } else {
+              asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r) : "r"(p2), "r"(t));
+            }
             if constexpr (F16OUT) return r;
             r = trimOverflow16<PTRIM>(p2, r);
             const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&r));
@@ -763,8 +769,8 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
 #pragma unroll
           for (int m = 0; m < 4; ++m) {
             const int nb = m, ng = m + 4;
-            pA[m] = gate2H(acc[2 * nb],     acc[2 * ng],     hmA);
-            pB[m] = gate2H(acc[2 * nb + 1], acc[2 * ng + 1], hmB);
+            pA[m] = gate2H(acc[2 * nb],     acc[2 * ng],     hmA, ptFx);
+            pB[m] = gate2H(acc[2 * nb + 1], acc[2 * ng + 1], hmB, ptFx);
             if constexpr (PTRIM && !F16OUT) {
               // (#1171: 1-op magnitude truncation; nonfinites stay nonfinite, LN_c absorbs any common gain)
               const uint32_t ptMask = (ptB == 6u) ? 0xffc0ffc0u : (ptB == 5u) ? 0xffe0ffe0u : (ptB == 4u) ? 0xfff0fff0u : 0xfff8fff8u;

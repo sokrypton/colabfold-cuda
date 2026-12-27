@@ -347,6 +347,24 @@ class ProfileTest(unittest.TestCase):
             out = self.profile(rows, "--seq", name, count)
             self.assertEqual([float(t) for t in re.findall(r"\+\s*([0-9.]+)", out)], added)
 
+    def test_sequence_repeated_name_after_many_distinct_launches(self):
+        # An offscreen launch covers both context rows and most of the
+        # middle match. Keep its end even across a long nested prefix.
+        rows = [(0, 2000, "outer"), (2, 3, "target")]
+        rows.extend((i, i + 1, f"k{i}") for i in range(3, 1053))
+        rows.extend([(1205, 2003, "target"), (2006, 2008, "target")])
+        out = self.profile(rows, "--seq", "target", "2", processes=[9999] * len(rows))
+        self.assertEqual(re.findall(r"\+\s*([0-9.]+)\s+(\w+)", out),
+                         [("0.0", "k1051"), ("0.0", "k1052"),
+                          ("3000.0", "target"), ("2000.0", "target")])
+        self.assertTrue(all(line.endswith("(1, 1, 1)") for line in out.splitlines()))
+
+    def test_sequence_checks_sources_before_marker(self):
+        rows = [(1, 10, "old"), (5, 7, "mark"), (6, 9, "target")]
+        with self.assertRaises(subprocess.CalledProcessError) as err:
+            self.profile(rows, "--last-from", "mark", "--seq", "target", processes=[2, 3, 3])
+        self.assertEqual(err.exception.output.strip(), "expected one non-null globalPid in selected kernel intervals")
+
     def test_simultaneous_start(self):
         out = self.profile([(1, 3, "short"), (1, 6, "long")], "--seq", "long")
         self.assertEqual(re.findall(r"\+\s*([0-9.]+)\s+(\w+)", out),

@@ -2865,9 +2865,21 @@ inline bool pTrim16On(int n) {
 // (#1171) 16a2 PTRIM16 1-op scaled truncation on BF16 triangle planes (tin90K / toutgTin90K16_3WG / toutgTin90K16_3WgPb8):
 // AF3_PTRIM16_T in 3..6 (default 6 = 1 kept bf16 mantissa bit, & 0xffc0ffc0u, 1.1815x; 5 = 2 bits 1.0904x; 4 = 3 bits 1.045x; 3 = 4 bits 1.022x).
 // 1-op AND cannot carry or turn NaN/Inf finite; LN_c absorbs any common residual gain.
+// (#1181) uniform-step rounding of the same planes before the mask: AF3_PFX16_E = E in 0..8 turns the gate product
+// p * sigmoid into fma(p, sigmoid, C) - C with C = 1.5 * 2^E (packed f16): the product lands on a 2^(E-10) grid in the binade of C,
+// so |product| <= 2^(E-11) becomes an exact zero (ties to even) and the triangle contraction gets zero operands, as the 8-bit
+// codes do after #1174. NaN / Inf pass; a product within C of 65504 would overflow in the add, so E stays <= 8 (C <= 384).
+// Carried as (E + 1) << 3 in the upper bits of ptrimBits (no Params change); default E = 6, negative = off.
 inline uint8_t pTrim16Bits(int n) {
   static const int t = getenv("AF3_PTRIM16_T") ? std::clamp(atoi(getenv("AF3_PTRIM16_T")), 3, 6) : 6;
-  return pTrim16On(n) ? (uint8_t)t : 0u;
+  static const int e = getenv("AF3_PFX16_E") ? atoi(getenv("AF3_PFX16_E")) : 6;
+  static const uint8_t fx = (e >= 0 && e <= 8) ? (uint8_t)((e + 1) << 3) : (uint8_t)0u;
+  return pTrim16On(n) ? (uint8_t)(t | fx) : 0u;
+}
+// (#1181) packed f16x2 constant C = 1.5 * 2^E from the ptrimBits byte, 0 = off
+__device__ __forceinline__ uint32_t pTrim16FxC(uint8_t bits) {
+  const uint32_t c = (uint32_t)bits >> 3;
+  return c ? ((((c + 14u) << 10) | 0x200u) * 0x10001u) : 0u;
 }
 // (#1174v2, ChatGPT 1-FMA exact-zero/symmetric-endpoint s8 bit-trimming for 8a2 tci8 contraction):
 // T=2^t (t=2/3/4 -> 6/5/4-bit s8), A=256-2T, B=1536-A/2, OR disjoint (dS>>(4*m))&[0..T-1] into B,
@@ -3045,9 +3057,16 @@ struct DTrim16 {
     return (w + add) & mask;
   }
 };
-// (#1176-diff) Zero-instruction 8a2 diffusion E4M3 subnormal deadzone (host scales only; default X8=6, H8=7; 0 = bit-exact off)
-inline int diffX8Sh() { static const int v = getenv("AF3_DIFF_X8_SH") ? std::clamp(atoi(getenv("AF3_DIFF_X8_SH")), 0, 12) : 6; return (fp8TriHopper() && lfmath::allowApprox2()) ? v : 0; }
-inline int diffH8Sh() { static const int v = getenv("AF3_DIFF_H8_SH") ? std::clamp(atoi(getenv("AF3_DIFF_H8_SH")), 0, 12) : 7; return (fp8TriHopper() && lfmath::allowApprox2()) ? v : 0; }
+// (#1176-diff / #1184) Zero-instruction 8a2 diffusion E4M3 subnormal deadzone (host scales only, early/late DTRIM_LATE split; default X8=8/6, H8=8/7, O8=6; 0 = bit-exact off)
+inline int diffX8ShEarly() { static const int v = getenv("AF3_DIFF_X8_SH") ? std::clamp(atoi(getenv("AF3_DIFF_X8_SH")), 0, 12) : 8; return (fp8TriHopper() && lfmath::allowApprox2()) ? v : 0; }
+inline int diffX8ShLate()  { static const int v = getenv("AF3_DIFF_X8_SH_LATE") ? std::clamp(atoi(getenv("AF3_DIFF_X8_SH_LATE")), 0, 12) : (getenv("AF3_DIFF_X8_SH") ? -1 : 6); if (v < 0) return diffX8ShEarly(); return (fp8TriHopper() && lfmath::allowApprox2()) ? v : 0; }
+inline int diffX8Sh()      { return lfmath::DTRIM_LATE ? diffX8ShLate() : diffX8ShEarly(); }
+inline int diffH8ShEarly() { static const int v = getenv("AF3_DIFF_H8_SH") ? std::clamp(atoi(getenv("AF3_DIFF_H8_SH")), 0, 12) : 8; return (fp8TriHopper() && lfmath::allowApprox2()) ? v : 0; }
+inline int diffH8ShLate()  { static const int v = getenv("AF3_DIFF_H8_SH_LATE") ? std::clamp(atoi(getenv("AF3_DIFF_H8_SH_LATE")), 0, 12) : (getenv("AF3_DIFF_H8_SH") ? -1 : 7); if (v < 0) return diffH8ShEarly(); return (fp8TriHopper() && lfmath::allowApprox2()) ? v : 0; }
+inline int diffH8Sh()      { return lfmath::DTRIM_LATE ? diffH8ShLate() : diffH8ShEarly(); }
+inline int diffO8ShEarly() { static const int v = getenv("AF3_DIFF_O8_SH") ? std::clamp(atoi(getenv("AF3_DIFF_O8_SH")), 0, 12) : 6; return (fp8TriHopper() && lfmath::allowApprox2()) ? v : 0; }
+inline int diffO8ShLate()  { static const int v = getenv("AF3_DIFF_O8_SH_LATE") ? std::clamp(atoi(getenv("AF3_DIFF_O8_SH_LATE")), 0, 12) : -1; if (v < 0) return diffO8ShEarly(); return (fp8TriHopper() && lfmath::allowApprox2()) ? v : 0; }
+inline int diffO8Sh()      { return lfmath::DTRIM_LATE ? diffO8ShLate() : diffO8ShEarly(); }
 inline int wRoundEarlyT(int t) { static const int v = getenv("AF3_WROUND16_EARLY") ? std::clamp(atoi(getenv("AF3_WROUND16_EARLY")), 0, 8) : 8; return v ? v : t; }
 // (the late packs made beside the early ones by the eager first step: a pack made inside the captured loop would be replayed with it)
 inline int wRoundPrimeLate(int rnd) {

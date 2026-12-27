@@ -51,6 +51,7 @@ def summarize(stream, dram_only=False):
     read_origin = fields("Process ID", "Process Name", "Host Name", "Device", "Device ID", "Device UUID", "CC")
     read_identity = fields("Kernel Name", "Context", "Stream", "Block Size", "Grid Size")
     launches = {}
+    identities = {}
     parsed_values = {}
     source = None
     for row in rows:
@@ -69,16 +70,23 @@ def summarize(stream, dram_only=False):
         # A known ID with unchanged origin and identity already passed validation.
         # For any mismatch, invalid fields take precedence over source and ID errors.
         if mixed_source or identity != previous:
+            known = identities.get(identity)
             name = identity[0]
+            valid_name = known is not None or (name and name == name.strip() and name.isprintable())
             if (not IDENTIFIER.fullmatch(launch_id) or not IDENTIFIER.fullmatch(pid)
-                    or not device.strip() or name != name.strip()
-                    or not name or not name.isprintable()):
+                    or not device.strip() or not valid_name):
                 raise ValueError(f"missing or invalid launch fields at line {rows.line_num}")
             if mixed_source:
                 raise ValueError(f"mixed device, process or host at line {rows.line_num}")
             if previous is not None:
                 raise ValueError(f"ambiguous launch ID at line {rows.line_num}")
             source = origin
+            # Replayed kernels often have identical names, streams and shapes.
+            # Share only validated tuples. Metric slots still belong to each ID.
+            if known is not None:
+                identity = known
+            elif len(identities) < 1024:
+                identities[identity] = identity
             values = []
             launches[launch_id] = (identity, values)
         slot = slots.get(metric)

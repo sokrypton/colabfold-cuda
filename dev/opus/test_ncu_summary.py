@@ -152,6 +152,34 @@ class SummaryTest(unittest.TestCase):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, f"{error} at line 9$"):
                 summarize(capture(rows, header), dram_only=True)
 
+    def test_interleaved_launches_share_identity_only(self):
+        first, second = launch(0), launch(1, ns="7,000")
+        rows = [r for pair in zip(first, second) for r in pair]
+        table, *stats = summarize(capture(rows))
+        self.assertIn(A + " n=  2     4.0 us", table)
+        self.assertEqual(stats, [0, 0, 2])
+        for key, value, error in [("ID", "01", "missing or invalid launch fields"),
+                                  ("Process ID", "75", "mixed device, process or host"),
+                                  ("Grid Size", "(6, 1, 1)", "ambiguous launch ID")]:
+            # Use the same full identity under ID 2 before changing ID 1.
+            changed = launch(1)[0]
+            changed[HEADER.index(key)] = value
+            prefix = launch(2)
+            if key == "Grid Size":
+                for row in prefix:
+                    row[HEADER.index(key)] = value
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, error + " at line 21$"):
+                summarize(capture(rows + prefix + [changed]))
+
+    def test_many_identities_keep_full_names_and_launch_counts(self):
+        rows = [r for i in range(1025) for r in launch(i, f"kernel{i}")[:3]]
+        rows.extend(launch(1025, "kernel0", "5,000")[:3])
+        rows.extend(launch(1026, "kernel1024", "7,000")[:3])
+        table, *stats = summarize(capture(rows), dram_only=True)
+        self.assertEqual(stats, [0, 0, 1027])
+        self.assertIn("n=  2     3.0 us", table.splitlines()[0])
+        self.assertIn("n=  2     4.0 us", table.splitlines()[-1])
+
     def test_repeated_value_validation(self):
         # An earlier valid value cannot excuse bad grouping or the wrong unit.
         first = launch(0, ns="1000")

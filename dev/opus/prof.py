@@ -41,13 +41,18 @@ import sys
 from pathlib import Path
 
 
-def coverage(rows):
-    # A shorter, nested kernel can end before an earlier one.
+def coverage(rows, first):
+    # Prefix launches can cover the displayed rows. Only their furthest
+    # end matters, even when the immediately preceding launch was shorter.
     end = rows[0][0]
     for i, r in enumerate(rows):
         start, stop = r[0], r[1]
-        yield i, max(0, start - end), max(0, stop - max(start, end))
-        end = max(end, stop)
+        # Keep the original arithmetic on malformed SQLite values so
+        # skipping a prefix cannot suppress a timestamp error.
+        if i >= first or not isinstance(start, (int, float)):
+            yield i, max(0, start - end), max(0, stop - max(start, end))
+        if stop > end:
+            end = stop
 
 
 class JointCoverage:
@@ -89,6 +94,7 @@ class JointCoverage:
 def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, joint=None):
     # Each new marker or largest gap replaces the candidate. Validate even discarded rows.
     rows = []
+    short_names = {}
     first = None
     automatic = select_fold and last_from is None
     if top_window:
@@ -199,7 +205,15 @@ def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, 
             else:
                 add(row)
                 continue
-        rows.append(row)
+        # Source IDs are checked above. Retain just the six display fields
+        # and share repeated kernel names without indexing an unbounded trace.
+        nm = row[2]
+        if isinstance(nm, str):
+            if len(short_names) < 1024:
+                nm = short_names.setdefault(nm, nm)
+            else:
+                nm = short_names.get(nm, nm)
+        rows.append((start, stop, nm, row[3], row[4], row[5]))
     if first is None:
         sys.exit("no kernel intervals found")
     # A different source can bridge a gap, even if the last group has only one.
@@ -281,9 +295,7 @@ if args.seq:
     i = idx[len(idx) // 2]
     first = max(0, i - 2)
     t0 = rows[first][0]
-    for j, _, added in coverage(rows):
-        if j < first:
-            continue
+    for j, _, added in coverage(rows, first):
         if j >= i + n:
             break
         r = rows[j]
