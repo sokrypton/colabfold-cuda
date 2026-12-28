@@ -619,7 +619,7 @@ void CalcOmmNonbondedKernel::evaluate(cudaStream_t st, bool rebuild, bool energy
         if (waitOut) CK(cudaStreamWaitEvent(st, waitOut, 0));
         cudaStreamCaptureStatus cs; CK(cudaStreamIsCapturing(st, &cs));
         const bool canReorder = cu.getNonbondedUtilities().getUseCutoff();
-        if (!multiDevice && !cu.getUseDoublePrecision() && n <= DIRECT_ORDER_MAX) {
+        if (!multiDevice && !nb->prm.dbl && n <= DIRECT_ORDER_MAX) {
             if (cs == cudaStreamCaptureStatusNone && (orderIdentity < 0 || cu.getAtomsWereReordered())) {
                 std::vector<int> ix(n); CK(cudaMemcpyAsync(ix.data(), atomIndex, n * 4, cudaMemcpyDeviceToHost, st)); CK(cudaStreamSynchronize(st));
                 orderIdentity = 1; for (int k = 0; k < n; k++) if (ix[k] != k) { orderIdentity = 0; break; }

@@ -1062,10 +1062,9 @@ int main(int argc, char** argv) {
       writeNpy(out + "/pair.npy", download(pairF32(z, P * C), P * C), { (size_t)L, (size_t)L, (size_t)C });
     }
     if (!subsample.empty()) {
-      FILE* f = fopen((out + "/subsample.a3m").c_str(), "w");
-      if (!f) { fprintf(stderr, "cannot write %s/subsample.a3m\n", out.c_str()); return 1; }
+      FILE* f = openOut(out + "/subsample.a3m", "w");
       for (size_t k = 0; k < subsample.size(); ++k) fprintf(f, ">%zu\n%s\n", k, subsample[k].c_str());
-      fclose(f);
+      closeOut(f, out + "/subsample.a3m");
     }
     printf("msap: wrote %s\n", out.c_str());
   }

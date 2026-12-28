@@ -9,7 +9,7 @@
 #include <chrono>
 #include <cstring>
 using namespace omm_relax;
-int main(int argc, char** argv) {
+static int run(int argc, char** argv) {
     std::string in, out; RelaxOptions opt;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i]; auto val = [&](const char* k) { size_t m = strlen(k); return a.compare(0, m, k) == 0 ? a.substr(m) : std::string(); };
@@ -28,7 +28,15 @@ int main(int argc, char** argv) {
     auto t0 = std::chrono::steady_clock::now();
     RelaxResult r = relaxProtein(readPdb(text), opt);
     const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    std::ofstream(out) << writePdb(r.relaxed);
+    // (checked, as --pdb is above: an unwritable --out printed the energies and exited 0 with no file)
+    std::ofstream o(out); o << writePdb(r.relaxed); o.close();
+    if (!o) throw std::runtime_error("cannot write " + out);
     printf("{\"initial_energy\": %.4f, \"final_energy\": %.4f, \"rmsd\": %.4f, \"passes\": %d, \"evaluations\": %d, \"residues_with_violations\": %d, \"excluded\": %d, \"seconds\": %.3f}\n",
            r.einit, r.efinal, r.rmsd, r.passes, r.evaluations, r.violatingResidues, r.excluded, dt);
+    return 0;
+}
+
+int main(int argc, char** argv) {   // (the engine's errors are exceptions, as omm-md's and cf-plm's main: stop with the message)
+    try { return run(argc, argv); } catch (const std::exception& e) { fprintf(stderr, "omm-relax: %s\n", e.what()); return 1; }
+    catch (...) { fprintf(stderr, "omm-relax: unknown error\n"); return 1; }
 }

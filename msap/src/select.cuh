@@ -7,11 +7,15 @@
 // (msap.cu, greedyRows on the device).
 #pragma once
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -28,7 +32,8 @@ inline int msapToken(char c) {
 inline Alignment readA3m(const std::string& path) {
   std::ifstream in(path);
   if (!in) { fprintf(stderr, "cannot read %s\n", path.c_str()); lfExit(1); }
-  Alignment a; std::string line, cur; bool inRecord = false;
+  Alignment a; std::string line, cur; bool inRecord = false, sawHeader = false;
+  std::vector<int> lens, cards;
   auto flush = [&]() {
     if (!inRecord) return;
     if (!a.rows.empty() && cur.size() != a.rows[0].size()) {
@@ -41,24 +46,82 @@ inline Alignment readA3m(const std::string& path) {
     line.erase(std::remove(line.begin(), line.end(), '\0'), line.end());     // (MMseqs2 ends an alignment with a NUL)
     if (!line.empty() && line.back() == '\r') line.pop_back();
     if (line.empty()) continue;
-    if (line[0] == '#') {               // ColabFold's paired header: "#len1,len2 card1,card2"
-      if (a.rows.empty() && !inRecord) {
-        int at = 0; const char* p = line.c_str() + 1;
-        while (*p && *p != ' ' && *p != '\t') {
-          int n = (int)strtol(p, (char**)&p, 10);
-          if (at > 0) a.chainBreaks.push_back(at);
-          at += n;
-          if (*p == ',') ++p; else break;
+    if (line[0] == '#') {               // ColabFold's paired header: "#len1,len2[\t ]card1,card2"
+      if (a.rows.empty() && !inRecord && !sawHeader) {
+        sawHeader = true;
+        auto parsePosList = [](const char*& p, std::vector<int>& out) -> bool {
+          out.clear();
+          for (;;) {
+            if (*p < '0' || *p > '9') return false;
+            errno = 0;
+            char* end = nullptr;
+            long val = strtol(p, &end, 10);
+            if (end == p || errno == ERANGE || val <= 0 || val > INT_MAX) return false;
+            out.push_back((int)val);
+            p = end;
+            if (*p == ',') { ++p; continue; }
+            return *p == '\0' || *p == ' ' || *p == '\t';
+          }
+        };
+        const char* p = line.c_str() + 1;
+        bool ok = parsePosList(p, lens);
+        if (ok) {
+          while (*p == ' ' || *p == '\t') ++p;
+          if (*p) {
+            ok = parsePosList(p, cards) && cards.size() == lens.size();
+            while (ok && (*p == ' ' || *p == '\t')) ++p;
+            if (*p) ok = false;
+          }
         }
+        if (!ok) { lens.clear(); cards.clear(); }
       }
       continue;
     }
     if (line[0] == '>') { flush(); inRecord = true; continue; }
     if (!inRecord) continue;
-    for (char c : line) if (!(c >= 'a' && c <= 'z') && c != '.' && c != '*') cur.push_back((char)toupper(c));
+    for (char c : line)
+      if (!(c >= 'a' && c <= 'z') && c != '.' && c != '*' && !std::isspace((unsigned char)c))
+        cur.push_back((char)toupper((unsigned char)c));
   }
   flush();
   if (a.rows.empty() || a.rows[0].empty()) { fprintf(stderr, "%s holds no non-empty query sequence\n", path.c_str()); lfExit(1); }
+  // Where each chain after the first starts. ColabFold's own rows hold every distinct chain once whatever the header's copies
+  // say (msa_to_str); an alignment written out copy by copy is told by its length
+  const size_t L = a.rows[0].size();
+  if (!lens.empty()) {
+    auto checkedAdd = [](size_t& acc, size_t v) {
+      if (v > std::numeric_limits<size_t>::max() - acc) return false;
+      acc += v;
+      return true;
+    };
+    auto checkedMul = [](size_t x, size_t y, size_t& out) {
+      if (x != 0 && y > std::numeric_limits<size_t>::max() / x) return false;
+      out = x * y;
+      return true;
+    };
+    size_t singleSum = 0, whole = 0;
+    bool singleOk = true, wholeOk = !cards.empty();
+    for (size_t i = 0; i < lens.size(); ++i) {
+      const size_t len = (size_t)lens[i];
+      singleOk = singleOk && checkedAdd(singleSum, len);
+      if (wholeOk) {
+        size_t prod = 0;
+        wholeOk = checkedMul(len, (size_t)cards[i], prod) && checkedAdd(whole, prod);
+      }
+    }
+    const bool copied = wholeOk && whole == L;
+    const bool distinct = singleOk && singleSum == L;
+    if (copied || distinct) {
+      size_t at = 0;
+      for (size_t i = 0; i < lens.size(); ++i) {
+        const int reps = copied ? cards[i] : 1;
+        for (int k = 0; k < reps; ++k) {
+          if (at > 0 && at < L && at <= (size_t)INT_MAX) a.chainBreaks.push_back((int)at);
+          at += (size_t)lens[i];
+        }
+      }
+    }
+  }
   return a;
 }
 
