@@ -188,9 +188,9 @@ inline void gemmTN(const float* A, const float* B, float* C, int m, int n, int k
 }
 
 // ---------------------------------------------------------------- LayerNorm (torch: biased variance, eps 1e-5)
-// y = (x - mean) rsqrt(var + eps) (* w) (+ b); a warp a row
+// y = (x - mean) rsqrt(var + eps) (* w) (+ b); a warp a row (some calls are in place: x and y may be one array)
 template <class TI, class TO>
-__global__ void lnK(const TI* __restrict__ x, TO* __restrict__ y, size_t rows, int C, int ldx, int ldy,
+__global__ void lnK(const TI* x, TO* y, size_t rows, int C, int ldx, int ldy,
                     const float* __restrict__ w, const float* __restrict__ b, float eps) {
   size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   int lane = threadIdx.x & 31;
