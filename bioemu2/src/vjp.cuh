@@ -108,10 +108,22 @@ __global__ void gatherK(const float* x, float* y, const int* index, size_t rows,
 }
 // the rows of d summed into the rows of g they came from, the same bits from run to run: 64-bit integers at 2^-40 of the largest
 // |d| (float atomicAdd rounds in the order the threads arrive, and one seed's edm_fkc samples were not the same twice)
-__global__ void absMaxK(const float* d, size_t n, unsigned* top) {
+__global__ void absMaxK(const float* d, size_t n, unsigned* top, const int* index, int C) {
   unsigned m = 0;
-  for (size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x; t < n; t += (size_t)gridDim.x * blockDim.x) m = max(m, (unsigned)__float_as_int(d[t]) & 0x7FFFFFFFu);
-  atomicMax(top, m);
+  for (size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x; t < n; t += (size_t)gridDim.x * blockDim.x) {
+    // Only finite, mapped values use the fixed-point sum. Other entries
+    // must not reduce the precision of an unrelated destination.
+    const unsigned mag = (unsigned)__float_as_int(d[t]) & 0x7FFFFFFFu;
+    if (mag > m && mag < 0x7F800000u && index[t / C] >= 0) m = mag;
+  }
+  // All 256 threads reach this point. An empty lane contributes zero.
+  // Reduce unsigned magnitudes within each warp before updating the one shared maximum.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  m = __reduce_max_sync(0xffffffffu, m);
+#else
+  for (int step = 16; step; step >>= 1) m = max(m, __shfl_down_sync(0xffffffffu, m, step));
+#endif
+  if ((threadIdx.x & 31) == 0 && m) atomicMax(top, m);
 }
 __device__ __forceinline__ int fixedShift(unsigned top) { return 40 - ((int)(top >> 23) - 127); }     // (a subnormal top: the smallest exponent)
 __global__ void scatterFixedK(float* g, long long* sum, const float* d, const int* index, size_t rows, int C, const unsigned* top) {
@@ -422,7 +434,7 @@ class Tape {
       unsigned* top = (unsigned*)ARENA.get(1);
       long long* sum = (long long*)ARENA.get(2 * x->n());
       CK(cudaMemsetAsync(top, 0, 4, STREAM)); CK(cudaMemsetAsync(sum, 0, x->n() * 8, STREAM));
-      absMaxK<<<std::min<unsigned>(blocks(y->n()), 1024), 256, 0, STREAM>>>(y->g, y->n(), top);
+      absMaxK<<<std::min<unsigned>(blocks(y->n()), 1024), 256, 0, STREAM>>>(y->g, y->n(), top, index, (int)x->cols);
       scatterFixedK<<<blocks(y->n()), 256, 0, STREAM>>>(g, sum, y->g, index, rows, (int)x->cols, top);
       accFixedK<<<blocks(x->n()), 256, 0, STREAM>>>(g, sum, x->n(), top);
     });
