@@ -1143,7 +1143,7 @@ static int foldMain(int argc, char** argv) {
     const double tolerance0 = TOLERANCE; const bool raw0 = RAW_CONFIDENCES, relax0 = RELAX, distogram0 = saveDistogram;
     serveJobs(serveDir, "af2", [&](const std::string& input, const std::vector<std::string>& flags) {
       DropoutOptions jobDropout{dropout.enabled};
-      std::string jobOut = "fold.pdb"; int jobRecycles = -1; TOLERANCE = tolerance0; RAW_CONFIDENCES = raw0; RELAX = relax0; saveDistogram = distogram0; FRAMES_DIR.clear();
+      std::string jobOut = "fold.pdb"; int jobRecycles = recycles; TOLERANCE = tolerance0; RAW_CONFIDENCES = raw0; RELAX = relax0; saveDistogram = distogram0; FRAMES_DIR.clear();
       for (auto& f : flags) {
         if (!f.compare(0, 6, "--out=")) jobOut = f.substr(6);
         else if (!f.compare(0, 11, "--recycles=")) jobRecycles = atoi(f.c_str() + 11);

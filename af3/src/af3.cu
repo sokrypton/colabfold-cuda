@@ -280,16 +280,16 @@ static int foldMain(int argc, char** argv) {
   bool seedGiven = false;
   for (int i = 2; i < argc; ++i) if (!strncmp(argv[i], "--seed=", 7)) seedGiven = true;
   const bool keep16 = fast && ptc::ready();   // (pairStays16)
+  bool cmdSetR = false, cmdSetS = false, cmdSetSteps = false;
+  for (int i = 2; i < argc; ++i) {
+    cmdSetR |= !strncmp(argv[i], "--recycles=", 11);
+    cmdSetS |= !strncmp(argv[i], "--samples=", 10);
+    cmdSetSteps |= !strncmp(argv[i], "--steps=", 8);
+  }
   if (af3Defaults && modelDefaults) { fprintf(stderr, "--af3-defaults and --defaults are two settings: give one\n"); return 1; }
   if (af3Defaults || modelDefaults) {
-    bool setR = false, setS = false, setSteps = false;
-    for (int i = 2; i < argc; ++i) {
-      setR |= !strncmp(argv[i], "--recycles=", 11);
-      setS |= !strncmp(argv[i], "--samples=", 10);
-      setSteps |= !strncmp(argv[i], "--steps=", 8);
-    }
-    if (modelDefaults) { if (!applyRunDefaults(family, setR, setS, setSteps, recycles, samples, steps)) return 1; }
-    else { if (!setR) recycles = 10; if (!setS) samples = 5; }
+    if (modelDefaults) { if (!applyRunDefaults(family, cmdSetR, cmdSetS, cmdSetSteps, recycles, samples, steps)) return 1; }
+    else { if (!cmdSetR) recycles = 10; if (!cmdSetS) samples = 5; }
   }
   if (embeddingsOnly && samples != 1) {
     fprintf(stderr, "--embeddings-only requires one sample (use --samples=1 with multi-sample defaults)\n"); return 1;
@@ -1614,8 +1614,8 @@ static int foldMain(int argc, char** argv) {
         }
       }
       if (jobDefaults && jobModelDefaults) { fprintf(stderr, "--af3-defaults and --defaults are two settings: give one\n"); return 1; }
-      if (jobDefaults) { if (!setR) recycles = 10; if (!setS) samples = 5; }     // (as --af3-defaults does a cold fold)
-      if (jobModelDefaults && !applyRunDefaults(family, setR, setS, setSteps, recycles, samples, steps)) return 1;
+      if (jobDefaults) { if (!(setR || cmdSetR)) recycles = 10; if (!(setS || cmdSetS)) samples = 5; }     // (as --af3-defaults does a cold fold)
+      if (jobModelDefaults && !applyRunDefaults(family, setR || cmdSetR, setS || cmdSetS, setSteps || cmdSetSteps, recycles, samples, steps)) return 1;
       if (!framesDir.empty() && !framesDirReady(framesDir)) return 1;
       if (jobSeed && !jobSeeds) seedsArg.clear();      // (a job's --seed over the server's --seeds; both on the job: --seeds, as a cold fold has it)
       seedGiven = jobSeed || seedGiven0; seedNow = jobSeed ? seed : seedArg;
