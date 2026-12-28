@@ -4,9 +4,9 @@ check every fold tool here asserts (consecutive CA about 3.8 A).
     python3 af3/score.py <predicted.pdb> [reference.pdb] [reference chain]
     python3 af3/score.py <predicted.pdb> <reference.pdb> A,D    # a complex
 
-For a complex the predicted chains A, B, ... pair with the listed reference chains in order, one
-superposition over all of them (two chains can each be right and placed wrongly), each chain
-also re-fitted alone.
+For a complex, pair predicted chains in order of first CA appearance with the listed reference
+chains. Fit all of them together (two chains can each be right and placed wrongly), then fit
+each chain alone. Only the first model in each file is used.
 """
 import math
 import sys
@@ -73,28 +73,38 @@ def _steps(order):
     return [math.dist(order[i], order[i + 1]) for i in range(len(order) - 1)]
 
 
+def _ca_chains(path):
+    """CA records by chain in order of first appearance, from the first model only."""
+    chains = {}
+    with open(path) as f:
+        for line in f:
+            if line.startswith("ENDMDL"):
+                break
+            if not line.startswith("ATOM") or line[12:16].strip() != "CA":
+                continue
+            out = chains.setdefault(line[21], {})
+            number = int(line[22:26])
+            key = (number, line[26]) if line[26] != " " else number
+            if key in out:
+                continue          # an alternate location: the first one counts
+            out[key] = (line[17:20], [float(line[30:38]), float(line[38:46]), float(line[46:54])])
+    return chains
+
+
 def ca(path, chain=None):
-    """{residue number: (name, xyz)} for one chain (the first one by default)."""
-    out = {}
-    for line in open(path):
-        if not line.startswith("ATOM") or line[12:16].strip() != "CA":
-            continue
-        if chain is None:
-            chain = line[21]
-        if line[21] != chain:
-            continue
-        number = int(line[22:26])
-        if number in out:
-            continue          # an alternate location: the first one counts
-        out[number] = (line[17:20], [float(line[30:38]), float(line[38:46]), float(line[46:54])])
-    return out
+    """{residue number (with insertion code if present): (name, xyz)} for one chain."""
+    chains = _ca_chains(path)
+    return next(iter(chains.values()), {}) if chain is None else chains.get(chain, {})
 
 
 def paired(pred, ref):
     """CA pairs by aligning the two chains' residue-name sequences (a gap or a numbering jump in
     the reference shifts no residue), and the predicted chain's CAs in order."""
     import difflib
-    pk, rk = sorted(pred), sorted(ref)
+    # Stable sort keeps insertions at the same number in file order.
+    def number(k):
+        return k[0] if isinstance(k, tuple) else k
+    pk, rk = sorted(pred, key=number), sorted(ref, key=number)
     match = difflib.SequenceMatcher(None, [pred[k][0] for k in pk], [ref[k][0] for k in rk], autojunk=False)
     pairs = [(pk[a + i], rk[b + i]) for a, b, size in match.get_matching_blocks() for i in range(size)]
     p = [pred[i][1] for i, _ in pairs]
@@ -139,11 +149,18 @@ def kabsch_rmsd(p, q):
 def main():
     refChains = sys.argv[3].split(",") if len(sys.argv) > 3 else [None]
     if len(refChains) > 1:
+        pred = _ca_chains(sys.argv[1])
+        ref = _ca_chains(sys.argv[2])
+        if len(pred) < len(refChains):
+            raise ValueError(f"predicted PDB has {len(pred)} CA chains, fewer than {len(refChains)} requested")
         ps, rs, alone = [], [], []
-        for k, rc in enumerate(refChains):
-            pk, rk, order = paired(ca(sys.argv[1], "ABCDEFGHIJKLMNOPQRSTUVWXYZ"[k]), ca(sys.argv[2], rc))
+        for chain, rc in zip(pred.values(), refChains):
+            if rc not in ref:
+                raise ValueError(f"no CA records for reference chain {rc!r} in the first model")
+            pk, rk, order = paired(chain, ref[rc])
             steps = _steps(order)
-            alone.append(f"{rc} {kabsch_rmsd(pk, rk):.3f} A over {len(pk)} (CA-CA median {_median(steps):.3f})")
+            median = f"{_median(steps):.3f}" if steps else "-"
+            alone.append(f"{rc} {kabsch_rmsd(pk, rk):.3f} A over {len(pk)} (CA-CA median {median})")
             ps.append(pk); rs.append(rk)
         cat = (lambda xs: np.concatenate(xs)) if np is not None else (lambda xs: [r for x in xs for r in x])
         print(f"complex CA RMSD {kabsch_rmsd(cat(ps), cat(rs)):.3f} A over "
@@ -152,8 +169,8 @@ def main():
     p, r, chainOrder = paired(ca(sys.argv[1]), ca(sys.argv[2] if len(sys.argv) > 2 else "fixtures/6mrr-crystal.pdb",
                                                   refChains[0]))
     steps = _steps(chainOrder)
-    print(f"CA RMSD {kabsch_rmsd(p, r):.3f} A over {len(p)}   "
-          f"CA-CA median {_median(steps):.3f} min {min(steps):.3f} max {max(steps):.3f}")
+    stats = f"{_median(steps):.3f} min {min(steps):.3f} max {max(steps):.3f}" if steps else "- min - max -"
+    print(f"CA RMSD {kabsch_rmsd(p, r):.3f} A over {len(p)}   CA-CA median {stats}")
 
 
 if __name__ == "__main__":
