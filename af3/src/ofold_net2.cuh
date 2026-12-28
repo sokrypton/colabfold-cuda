@@ -18,17 +18,13 @@ __global__ void msaEmbedK(float* m, const float* W, const int* tok, const int* d
 __global__ void rowGateK(const float* hid, const int* tok, const int* del, const int* qtok, const float* scoreCol,
                          const float* tokMask, int S, int T, int H, const float* Ws, const float* bs, float* score) {
   const int s = blockIdx.x;
-  __shared__ float red[8][64];
-  __shared__ int cnt[5];
-  __shared__ float dsum;
-  if (threadIdx.x < 5) cnt[threadIdx.x] = 0;
-  if (threadIdx.x == 0) dsum = 0.f;
-  __syncthreads();
-  // statistics: valid (scoring), covered (non-gap), comparable, matches, columns (token mask . scoring column)
-  int v = 0, cov = 0, cmp = 0, mat = 0, cols = 0; float ds = 0.f;
+  __shared__ float red[4][64];
+  __shared__ int4 counts[8];
+  __shared__ float dels[8];
+  // Both valid and columns count exactly the positions where scoreCol is set.
+  int v = 0, cov = 0, cmp = 0, mat = 0; float ds = 0.f;
   for (int t = threadIdx.x; t < T; t += blockDim.x) {
     const bool sc = scoreCol[t] != 0.f;
-    cols += sc ? 1 : 0;                 // (token_mask here is polymer & token mask: the scoring columns)
     if (!sc) continue;
     const int k = tok[(size_t)s * T + t];
     v += 1;
@@ -39,8 +35,22 @@ __global__ void rowGateK(const float* hid, const int* tok, const int* del, const
       if (qtok[t] != GAP) { cmp += 1; mat += k == qtok[t] ? 1 : 0; }
     }
   }
-  atomicAdd(&cnt[0], v); atomicAdd(&cnt[1], cov); atomicAdd(&cnt[2], cmp); atomicAdd(&cnt[3], mat); atomicAdd(&cnt[4], cols);
-  atomicAdd(&dsum, ds);
+  // All 256 threads participate, including lanes with no scoring columns.
+  // Sum deletion features in a fixed order so warp scheduling cannot change a row's score.
+  auto count = [](int x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return __reduce_add_sync(0xffffffffu, x);
+#else
+    for (int d = 16; d; d >>= 1) x += __shfl_down_sync(0xffffffffu, x, d);
+    return x;
+#endif
+  };
+  v = count(v); cov = count(cov); cmp = count(cmp); mat = count(mat);
+  for (int d = 16; d; d >>= 1) ds += __shfl_down_sync(0xffffffffu, ds, d);
+  if ((threadIdx.x & 31) == 0) {
+    counts[threadIdx.x >> 5] = make_int4(v, cov, cmp, mat);
+    dels[threadIdx.x >> 5] = ds;
+  }
   // pooled: thread (h, part)
   const int h = threadIdx.x % 64, part = threadIdx.x / 64;     // 256 threads: 4 parts
   float acc = 0.f;
@@ -49,14 +59,21 @@ __global__ void rowGateK(const float* hid, const int* tok, const int* del, const
   red[part][h] = acc;
   __syncthreads();
   if (threadIdx.x == 0) {
-    const float valid = (float)cnt[0], covered = (float)cnt[1];
-    const float columns = fmaxf((float)cnt[4], 1.f);
+    int4 cnt = counts[0];
+    float dsum = dels[0];
+    for (int w = 1; w < 8; ++w) {
+      const int4 a = counts[w];
+      cnt.x += a.x; cnt.y += a.y; cnt.z += a.z; cnt.w += a.w;
+      dsum += dels[w];
+    }
+    const float valid = (float)cnt.x, covered = (float)cnt.y;
+    const float columns = fmaxf(valid, 1.f);
     float out = bs[0];
     for (int k = 0; k < H; ++k) {
       float pooled = (red[0][k] + red[1][k] + red[2][k] + red[3][k]) / fmaxf(valid, 1.f);
       out += Ws[k] * pooled;
     }
-    const float identity = (float)cnt[3] / fmaxf((float)cnt[2], 1.f);
+    const float identity = (float)cnt.w / fmaxf((float)cnt.z, 1.f);
     const float coverage = covered / columns;
     const float gapf = (valid - covered) / fmaxf(valid, 1.f);
     const float dele = dsum / fmaxf(covered, 1.f);
