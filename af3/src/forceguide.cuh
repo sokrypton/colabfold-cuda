@@ -519,6 +519,7 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
     if ((size_t)c.a[k] >= atoms || (size_t)c.b[k] >= atoms) lfFailJob("physical guidance: a bond lies outside the sampler's atoms");
 
   const size_t n3 = atoms * 3, all3 = n3 * (size_t)ns, np = p.a.size();
+  const auto tg0 = std::chrono::steady_clock::now();
   float* g = scratch<float>("sample.guided", all3);
   std::vector<float> host(all3);
   CK(cudaMemcpyAsync(host.data(), d, all3 * 4, cudaMemcpyDeviceToHost, STREAM));
@@ -654,6 +655,13 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
               grad[(size_t)q[v] * 3 + cc] += guide().stereoWeight * dE * flip * g[v * 3 + cc];
         }
       // steric overlap: every cross-chain pair that is too close, found on a uniform grid
+      //
+      // Timed because the measurements point here, not at the projection I expected. protenix2's
+      // whole guidance costs 1.6-1.9x at 400 to 800 residues and the projection is about 5 points
+      // of that; this term runs every iteration for protenix2 where Boltz runs it every fifth, over
+      // every pair the cell grid holds. PLUMB asked for the host-to-card move before any new term,
+      // and this is the term that move is for.
+      const auto tv0 = std::chrono::steady_clock::now();
       if (vdwIt) {
         const size_t nl = vd.live.size();
         double lo[3] = {1e30, 1e30, 1e30}, hi[3] = {-1e30, -1e30, -1e30};
@@ -741,6 +749,16 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
           }
         }
       }
+      {
+        static double stericSpent = 0.0;
+        static long stericCalls = 0;
+        if (vdwIt) {
+          stericSpent += std::chrono::duration<double>(std::chrono::steady_clock::now() - tv0).count();
+          if (++stericCalls % 200 == 0)
+            std::fprintf(stderr, "[guide] steric: %ld pass(es), %.2f s, %zu live atom(s)\n",
+                         stericCalls, stericSpent, vd.live.size());
+        }
+      }
       if (!contactIt) {
         for (size_t i = 0; i < n3; ++i) upd[i] -= grad[i];
         continue;
@@ -809,6 +827,12 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
   }
 
   CK(cudaMemcpyAsync(g, host.data(), all3 * 4, cudaMemcpyHostToDevice, STREAM));
+  {
+    static double spent = 0.0; static long calls = 0;
+    spent += std::chrono::duration<double>(std::chrono::steady_clock::now() - tg0).count();
+    if (++calls % 100 == 0)
+      std::fprintf(stderr, "[guide] whole guidance step: %ld call(s), %.2f s total\n", calls, spent);
+  }
   CK(cudaStreamSynchronize(STREAM));
   return g;
 }
