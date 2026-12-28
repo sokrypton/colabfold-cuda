@@ -1,4 +1,5 @@
-"""Score a run (run.py) with FoldBench's own evaluation, unchanged: its evaluate.py (OpenStructure 2.8 and DockQ v2 on
+"""Score a run (run.py) with FoldBench's own evaluation: its evaluate.py, with one later correction of FoldBench's
+(foldbench_eval.py: each interface gets its own DockQ) (OpenStructure 2.8 and DockQ v2 on
 every sample against the ground truth) and task_score_summary.py (each target's top-ranked sample: success rate for an
 interface - DockQ >= 0.23, or ligand RMSD < 2 A with lDDT-PLI > 0.8 - and mean lDDT for a monomer).
 
@@ -24,6 +25,8 @@ import subprocess
 import sys
 
 import biotite.structure.io.pdbx as pdbx
+
+from foldbench_eval import LOOKUP
 
 TASKS = ["interface_protein_protein", "interface_antibody_antigen", "interface_protein_ligand", "interface_protein_peptide",
          "interface_protein_dna", "interface_protein_rna", "monomer_protein", "monomer_dna", "monomer_rna"]
@@ -110,14 +113,18 @@ for task in TASKS:
 
 if not present:
     sys.exit("no task has a scored target")
+if os.path.isfile(os.path.join(ev, "lookup.txt")):      # (written again only when the new tables are complete)
+    os.remove(os.path.join(ev, "lookup.txt"))
 env = {**os.environ, "PATH": args.ost + os.pathsep + os.environ["PATH"]}
 py = os.path.join(args.ost, "python")
-r = subprocess.run([py, "evaluate.py", "--targets_dir", tdir, "--evaluation_dir", ev, "--algorithm_name", NAME,
+r = subprocess.run([py, os.path.join(os.path.dirname(os.path.abspath(__file__)), "foldbench_eval.py"), "--targets_dir", tdir, "--evaluation_dir", ev, "--algorithm_name", NAME,
                     "--ground_truth_dir", os.path.abspath(args.truth), "--targets", *present],
                    cwd=fb, env=env, capture_output=True, text=True)
 open(os.path.join(ev, "evaluate.log"), "w").write(r.stdout + r.stderr)
 if r.returncode:
     sys.exit(f"evaluate.py failed (exit {r.returncode}): see {ev}/evaluate.log")
+with open(os.path.join(ev, "lookup.txt"), "w") as f:
+    f.write(LOOKUP + "\n")
 
 # coverage: each task's interfaces (or chains) with a score at their top-ranked sample, of those the subset asks for
 def as_predicted(src, dst):
@@ -237,7 +244,7 @@ if missing:
     for path in expected:
         if os.path.isfile(path):
             os.remove(path)
-    r = subprocess.run([py, "evaluate.py", "--targets_dir", os.path.join(selfev, "targets"), "--evaluation_dir", selfev,
+    r = subprocess.run([py, os.path.join(os.path.dirname(os.path.abspath(__file__)), "foldbench_eval.py"), "--targets_dir", os.path.join(selfev, "targets"), "--evaluation_dir", selfev,
                         "--algorithm_name", NAME, "--ground_truth_dir", os.path.abspath(args.truth),
                         "--targets", *missing], cwd=fb, env=env, capture_output=True, text=True)
     open(os.path.join(selfev, "evaluate.log"), "w").write(r.stdout + r.stderr)
