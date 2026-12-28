@@ -743,7 +743,8 @@ static int foldMain(int argc, char** argv) {
     // --frames: each pass's contact map too (the page shows the trunk's after every recycle, before the
     // sampler has a structure), computed on the device, quantised to a byte a pair and tapped (AsyncTap):
     // contacts-PP-of-NN.u8, n*n bytes, probability * 255
-    const bool tapContacts = !framesDir.empty() && M.has("batch.contactClasses");
+    // The structure frames follow the first seed. Later trunks would replace its maps under the same names.
+    const bool tapContacts = gi == 0 && !framesDir.empty() && M.has("batch.contactClasses");
     struct ContactGuard {
       bool active;
       ~ContactGuard() { if (active) try { TAP().drain(); } catch (...) {} }
