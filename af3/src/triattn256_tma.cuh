@@ -770,7 +770,7 @@ __global__ void __launch_bounds__(288, 1) fusedTriAttn256Tma_rr2K(
       q_reg[1][2] = unpack_e4m3x2((uint16_t)(qa2 >> 16));
       q_reg[1][3] = unpack_e4m3x2((uint16_t)(qa3 >> 16));
 
-      uint32_t o_acc[4][2] = {{0}};
+      float o_acc[4][4] = {{0}};
       float m_lo = -1e30f, m_hi = -1e30f;
       float l_lo = 0.0f,   l_hi = 0.0f;
 
@@ -849,11 +849,10 @@ __global__ void __launch_bounds__(288, 1) fusedTriAttn256Tma_rr2K(
             float c0 = exp2f(m_lo - n0);
             float c1 = exp2f(m_hi - n1);
             m_lo = n0; m_hi = n1;
-            __half2 hc0 = __float2half2_rn(c0), hc1 = __float2half2_rn(c1);
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
-              o_acc[j][0] = h2u(__hmul2(u2h2(o_acc[j][0]), hc0));
-              o_acc[j][1] = h2u(__hmul2(u2h2(o_acc[j][1]), hc1));
+              o_acc[j][0] *= c0; o_acc[j][1] *= c0;
+              o_acc[j][2] *= c1; o_acc[j][3] *= c1;
             }
             l_lo *= c0;
             l_hi *= c1;
@@ -882,14 +881,14 @@ __global__ void __launch_bounds__(288, 1) fusedTriAttn256Tma_rr2K(
           uint32_t p1 = __byte_perm(v0, v1, 0x7531u);
           uint32_t p2 = __byte_perm(v2, v3, 0x6420u);
           uint32_t p3 = __byte_perm(v2, v3, 0x7531u);
-          mma_f16h_k16(o_acc[0][0], o_acc[0][1], p_reg[p][0], p_reg[p][1], p_reg[p][2], p_reg[p][3],
-                       unpack_e4m3x2((uint16_t)(p0 & 0xFFFFu)), unpack_e4m3x2((uint16_t)(p0 >> 16)));
-          mma_f16h_k16(o_acc[1][0], o_acc[1][1], p_reg[p][0], p_reg[p][1], p_reg[p][2], p_reg[p][3],
-                       unpack_e4m3x2((uint16_t)(p1 & 0xFFFFu)), unpack_e4m3x2((uint16_t)(p1 >> 16)));
-          mma_f16h_k16(o_acc[2][0], o_acc[2][1], p_reg[p][0], p_reg[p][1], p_reg[p][2], p_reg[p][3],
-                       unpack_e4m3x2((uint16_t)(p2 & 0xFFFFu)), unpack_e4m3x2((uint16_t)(p2 >> 16)));
-          mma_f16h_k16(o_acc[3][0], o_acc[3][1], p_reg[p][0], p_reg[p][1], p_reg[p][2], p_reg[p][3],
-                       unpack_e4m3x2((uint16_t)(p3 & 0xFFFFu)), unpack_e4m3x2((uint16_t)(p3 >> 16)));
+          mma_f16_k16(o_acc[0][0], o_acc[0][1], o_acc[0][2], o_acc[0][3], p_reg[p][0], p_reg[p][1], p_reg[p][2], p_reg[p][3],
+                      unpack_e4m3x2((uint16_t)(p0 & 0xFFFFu)), unpack_e4m3x2((uint16_t)(p0 >> 16)));
+          mma_f16_k16(o_acc[1][0], o_acc[1][1], o_acc[1][2], o_acc[1][3], p_reg[p][0], p_reg[p][1], p_reg[p][2], p_reg[p][3],
+                      unpack_e4m3x2((uint16_t)(p1 & 0xFFFFu)), unpack_e4m3x2((uint16_t)(p1 >> 16)));
+          mma_f16_k16(o_acc[2][0], o_acc[2][1], o_acc[2][2], o_acc[2][3], p_reg[p][0], p_reg[p][1], p_reg[p][2], p_reg[p][3],
+                      unpack_e4m3x2((uint16_t)(p2 & 0xFFFFu)), unpack_e4m3x2((uint16_t)(p2 >> 16)));
+          mma_f16_k16(o_acc[3][0], o_acc[3][1], o_acc[3][2], o_acc[3][3], p_reg[p][0], p_reg[p][1], p_reg[p][2], p_reg[p][3],
+                      unpack_e4m3x2((uint16_t)(p3 & 0xFFFFu)), unpack_e4m3x2((uint16_t)(p3 >> 16)));
         }
 
         barArrive(&consumed[cur_st]);
@@ -912,12 +911,10 @@ __global__ void __launch_bounds__(288, 1) fusedTriAttn256Tma_rr2K(
         uint32_t wh = gh[j >> 1] >> ((j & 1) * 16);
         float s0l = (float)(wl & 255u) * inv_l_lo, s1l = (float)((wl >> 8) & 255u) * inv_l_lo;
         float s0h = (float)(wh & 255u) * inv_l_hi, s1h = (float)((wh >> 8) & 255u) * inv_l_hi;
-        float2 olo = __half22float2(u2h2(o_acc[j][0]));
-        float2 ohi = __half22float2(u2h2(o_acc[j][1]));
         *reinterpret_cast<__half2*>(O_h + swz64B(my_row0 + g,     j) + t * 2) =
-            __floats2half2_rn(olo.x * s0l, olo.y * s1l);
+            __floats2half2_rn(o_acc[j][0] * s0l, o_acc[j][1] * s1l);
         *reinterpret_cast<__half2*>(O_h + swz64B(my_row0 + g + 8, j) + t * 2) =
-            __floats2half2_rn(ohi.x * s0h, ohi.y * s1h);
+            __floats2half2_rn(o_acc[j][2] * s0h, o_acc[j][3] * s1h);
       }
     }
   }
