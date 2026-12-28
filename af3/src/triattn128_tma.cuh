@@ -1850,7 +1850,7 @@ __global__ void __launch_bounds__(416, 1) fusedTriAttn128Tma_rr3K(
           }
         }
 
-        // Per-32-key (tk=0,1) maxima for exact online BK=32 P*V skip
+        // Per-32-key (tk=0,1) maxima for optional online BK=32 P*V skip
         __half2 mxa0 = __hmax2(__hmax2(u2h2(sh[0][0]), u2h2(sh[1][0])), __hmax2(u2h2(sh[2][0]), u2h2(sh[3][0])));
         __half2 mxa1 = __hmax2(__hmax2(u2h2(sh[0][1]), u2h2(sh[1][1])), __hmax2(u2h2(sh[2][1]), u2h2(sh[3][1])));
         __half2 mxb0 = __hmax2(__hmax2(u2h2(sh[4][0]), u2h2(sh[5][0])), __hmax2(u2h2(sh[6][0]), u2h2(sh[7][0])));
@@ -2022,7 +2022,7 @@ __global__ void __launch_bounds__(416, 1) fusedTriAttn128Tma_rr3K(
           }
         }
 
-        // Per-16-key (p=0..3) maxima for exact online BK=16 P*V skip
+        // Per-16-key (p=0..3) maxima for optional online BK=16 P*V skip
         float sp0[4], sp1[4];
         #pragma unroll
         for (int p = 0; p < 4; ++p) {
@@ -2332,7 +2332,7 @@ inline void runT(const PairT* pair_in, PairT* pair_out, const float* ln_s, const
       dim3 grid3((unsigned)(nq * GRP3), (unsigned)n_grp3);
       static const float triSkip = [] {
         if (const char* e = getenv("AF3_TRI128_SKIP")) return (float)atof(e);
-        return 11.0f;
+        return 0.0f;
       }();
       if (use_fp8_mma) {
         fusedTriAttn128Tma_rr3K<PairT, true><<<grid3, 416, 91136, STREAM>>>(

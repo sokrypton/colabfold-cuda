@@ -3,10 +3,10 @@
 //   - 100% FP16 Tensor Core MMA (exact accuracy, matching flashGridHalf / tok90) with hardware
 //     ldmatrix.x4.trans for V (zero transpose overhead, zero bank conflicts via LDK=56, LDB=40)
 //     and 1-cycle SFU ex2.approx.f32.
-//   - Diagonal-first tile traversal + per-16-key-subtile exact online (m + log2(l) - T) P*V skip
-//     (~50-65% of all P*V MMAs and ex2 skipped at T=11 with < 1e-3 relRMS!).
+//   - Diagonal-first tile traversal + optional per-16-key-subtile online (m + log2(l) - T) P*V skip.
+//     Score-only skipping can discard high-V contributions; enable only after accuracy validation.
 //   - Templated <bool E8>: writes e4m3 output at scale e8=2.0f directly for AF3_OUT8 (fp8GemmTN).
-//   - Opt-out via AF3_TOK120=0; threshold via AF3_TOK120_SKIP (default 11.0, 0 = disable skip).
+//   - Opt-out via AF3_TOK120=0; threshold via AF3_TOK120_SKIP (default 0.0, skip disabled).
 #pragma once
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -328,7 +328,7 @@ inline void run(const half* qkvg, const half* bias, int biasStride, void* outPtr
   }
   static const float skipThresh = [] {
     if (const char* e = getenv("AF3_TOK120_SKIP")) return (float)atof(e);
-    return 11.0f;
+    return 0.0f;
   }();
   dim3 grid((unsigned)((n + 63) / 64), (unsigned)(heads * rows));
   tok120F16K<E8><<<grid, 128, SMEM, STREAM>>>(qkvg, bias, biasStride, outPtr, n, heads, rows, scale, qBias, e8Scale, skipThresh);
