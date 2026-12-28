@@ -416,18 +416,59 @@ FL90_DEVI void loadBias4x4(int tq, int s, uint32_t bBase0, uint32_t bBase1, uint
   if constexpr (N >= 48) { ld(bBase2 + bStg); S[8] = r4[0]; S[9] = r4[1]; S[10] = r4[2]; S[11] = r4[3]; }
   if constexpr (N >= 64) { ld(bBase3 + bStg); S[12] = r4[0]; S[13] = r4[1]; S[14] = r4[2]; S[15] = r4[3]; }
 }
+// Balanced binary tree for FP16x2 row-max reduction over N/8 pairs (depth 7 -> 3 for N=64,
+// 5 -> 3 for N=48, 3 -> 2 for N=32). Bit-identical to the linear chain for both __hmax2 and __hmax2_nan.
+template <int N, bool NAN_PROP>
+FL90_DEVI void rowMax4x4(const uint32_t (&S)[16], __half2& x0, __half2& x1) {
+  static_assert(N == 16 || N == 32 || N == 48 || N == 64, "rowMax4x4 N");
+  auto mx = [](__half2 a, __half2 b) __attribute__((always_inline)) -> __half2 {
+    if constexpr (NAN_PROP) {
+      return __hmax2_nan(a, b);
+    } else {
+      return __hmax2(a, b);
+    }
+  };
+  if constexpr (N == 16) {
+    x0 = mx(asH2(S[0]), asH2(S[2]));
+    x1 = mx(asH2(S[1]), asH2(S[3]));
+  } else if constexpr (N == 32) {
+    const __half2 a0 = mx(asH2(S[0]), asH2(S[2]));
+    const __half2 b0 = mx(asH2(S[4]), asH2(S[6]));
+    const __half2 a1 = mx(asH2(S[1]), asH2(S[3]));
+    const __half2 b1 = mx(asH2(S[5]), asH2(S[7]));
+    x0 = mx(a0, b0);
+    x1 = mx(a1, b1);
+  } else if constexpr (N == 48) {
+    const __half2 a0 = mx(asH2(S[0]), asH2(S[2]));
+    const __half2 b0 = mx(asH2(S[4]), asH2(S[6]));
+    const __half2 c0 = mx(asH2(S[8]), asH2(S[10]));
+    const __half2 a1 = mx(asH2(S[1]), asH2(S[3]));
+    const __half2 b1 = mx(asH2(S[5]), asH2(S[7]));
+    const __half2 c1 = mx(asH2(S[9]), asH2(S[11]));
+    x0 = mx(mx(a0, b0), c0);
+    x1 = mx(mx(a1, b1), c1);
+  } else {
+    const __half2 a0 = mx(asH2(S[0]),  asH2(S[2]));
+    const __half2 b0 = mx(asH2(S[4]),  asH2(S[6]));
+    const __half2 c0 = mx(asH2(S[8]),  asH2(S[10]));
+    const __half2 d0 = mx(asH2(S[12]), asH2(S[14]));
+    const __half2 a1 = mx(asH2(S[1]),  asH2(S[3]));
+    const __half2 b1 = mx(asH2(S[5]),  asH2(S[7]));
+    const __half2 c1 = mx(asH2(S[9]),  asH2(S[11]));
+    const __half2 d1 = mx(asH2(S[13]), asH2(S[15]));
+    x0 = mx(mx(a0, b0), mx(c0, d0));
+    x1 = mx(mx(a1, b1), mx(c1, d1));
+  }
+}
+
 template <int N, bool IS_FIRST, bool APPROX, int FENCE_MODE = 0, int PRE_TQ = 0, int STG = 0, bool BIAS_T = false, int P_SH = 4>
 FL90_DEVI void softmaxPV_4x4_vd(int s, uint64_t vdLast,
                                 uint32_t (&S)[16], PVAcc4x4& acc, __half2& peaks, __half2& threshold,
                                 uint32_t& bFold, uint32_t& ovfMask, uint32_t ovfBitLo,
                                 uint32_t (&nextS)[16], uint32_t bBase0 = 0u, uint32_t bBase1 = 0u, uint32_t bBase2 = 0u, uint32_t bBase3 = 0u,
                                 int preTq = PRE_TQ) {
-  __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
-#pragma unroll
-  for (int nb = 1; nb < N / 8; ++nb) {
-    if constexpr (APPROX) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
-    else                  { x0 = __hmax2(x0, asH2(S[2 * nb]));     x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
-  }
+  __half2 x0, x1;
+  rowMax4x4<N, APPROX>(S, x0, x1);
   if constexpr (APPROX) {
     constexpr float TH_OFF = (P_SH > 4) ? (float)LF_FL16_P6_TH : 7.f;
     constexpr uint32_t NEG_M = (P_SH == 9) ? 0x80028002u : (P_SH == 8) ? 0x80048004u : (P_SH == 6) ? 0x80108010u : 0x80408040u;
@@ -592,12 +633,8 @@ FL90_DEVI void softmaxPV8_4x4(uint32_t (&S)[16], PVAcc4x4& acc, __half2& thresho
                               uint32_t& bFold, uint32_t& ovfMask, uint32_t ovfBitLo, uint64_t vd0,
                               uint32_t (&nextS)[16], int curS = 0,
                               uint32_t bBase0 = 0, uint32_t bBase1 = 0, uint32_t bBase2 = 0, uint32_t bBase3 = 0) {
-  __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
-#pragma unroll
-  for (int nb = 1; nb < N / 8; ++nb) {
-    x0 = __hmax2_nan(x0, asH2(S[2 * nb]));
-    x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1]));
-  }
+  __half2 x0, x1;
+  rowMax4x4<N, true>(S, x0, x1);
   if (IS_FIRST || __any_sync(~0u, __hgtu2_mask(x0, __low2half2(threshold)) | __hgtu2_mask(x1, __high2half2(threshold)))) {
     __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
     both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
@@ -784,12 +821,8 @@ FL90_DEVI void softmaxPV8_4x4_qwg(int t, int tq, int curS, int n, int tig,
                                   uint32_t (&S)[16], PVAcc4x4& acc, __half2& threshold,
                                   uint32_t& bFold, uint32_t& ovfMask, uint32_t ovfBitLo, uint64_t vd0,
                                   uint32_t (&nextS)[16], uint32_t bBase0 = 0u, uint32_t bBase1 = 0u) {
-  __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
-#pragma unroll
-  for (int nb = 1; nb < N / 8; ++nb) {
-    x0 = __hmax2_nan(x0, asH2(S[2 * nb]));
-    x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1]));
-  }
+  __half2 x0, x1;
+  rowMax4x4<N, true>(S, x0, x1);
   if (IS_FIRST || __any_sync(~0u, __hgtu2_mask(x0, __low2half2(threshold)) | __hgtu2_mask(x1, __high2half2(threshold)))) {
     __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
     both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
@@ -872,12 +905,8 @@ FL90_DEVI void softmaxPV8_4x4_qwg_next(int tNext, int tq, int nxtS, uint32_t nxt
                                        uint32_t (&B8)[8], uint32_t (&S)[16], PVAcc4x4& acc, __half2& threshold,
                                        uint32_t& bFold, uint32_t& ovfMask, uint32_t ovfBitLo, uint64_t vd0,
                                        uint32_t (&nextS)[16]) {
-  __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
-#pragma unroll
-  for (int nb = 1; nb < N / 8; ++nb) {
-    x0 = __hmax2_nan(x0, asH2(S[2 * nb]));
-    x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1]));
-  }
+  __half2 x0, x1;
+  rowMax4x4<N, true>(S, x0, x1);
   if (IS_FIRST || __any_sync(~0u, __hgtu2_mask(x0, __low2half2(threshold)) | __hgtu2_mask(x1, __high2half2(threshold)))) {
     __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
     both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
@@ -960,12 +989,8 @@ FL90_DEVI void softmaxPV16_T1F(int tIdx, int s, int n, int tig, uint32_t bBase0,
                                uint32_t (&S)[16], uint32_t (&C)[16], PVAcc4x4& accPrev, PVAcc4x4& acc,
                                __half2& peaks, __half2& threshold, uint32_t& bFold, uint32_t& ovfMask, uint32_t ovfBitLo) {
   constexpr int N = 64;
-  __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
-#pragma unroll
-  for (int nb = 1; nb < N / 8; ++nb) {
-    if constexpr (APPROX) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
-    else                  { x0 = __hmax2(x0, asH2(S[2 * nb]));     x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
-  }
+  __half2 x0, x1;
+  rowMax4x4<N, APPROX>(S, x0, x1);
   if constexpr (APPROX) {
     constexpr float TH_OFF = (P_SH > 4) ? (float)LF_FL16_P6_TH : 7.f;
     constexpr uint32_t NEG_M = (P_SH == 9) ? 0x80028002u : (P_SH == 8) ? 0x80048004u : (P_SH == 6) ? 0x80108010u : 0x80408040u;
