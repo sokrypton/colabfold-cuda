@@ -382,9 +382,42 @@ inline const Chirals& chirals() {
   const ModelGuidance& G = guide();
 #if LF_PHYS_GUIDE
   if (held.any && G.chiralProject) {
-    if (!M.has("batch.asymId") || !held.projection.init(held.q, (int)M.meta("batch.dense"),
+    // protenix2's pairwise distances are projected in the same pass, so they share this layout:
+    // the same atoms, numbered the same way, which is what lets the two terms interleave as
+    // engine.py interleaves them. The pair atoms go into the slot set or the compaction would
+    // place them nowhere.
+    std::vector<int> pairSlots;
+    std::vector<int> isBond, isAngle;
+    lf::pxproject::PairBounds pb;
+    if (M.has("batch.pairwiseIndex") && M.len("batch.pairwiseIndex") >= 2) {
+      const size_t two = (size_t)M.len("batch.pairwiseIndex"), m = two / 2;
+      const float* ix = M.f("batch.pairwiseIndex");
+      const float* lo = M.f("batch.pairwiseLower");
+      const float* up = M.f("batch.pairwiseUpper");
+      const float* ib = M.f("batch.pairwiseIsBond");
+      const float* ia = M.f("batch.pairwiseIsAngle");
+      pairSlots.resize(two);
+      for (size_t k = 0; k < two; ++k) pairSlots[k] = (int)ix[k];
+      isBond.resize(m); isAngle.resize(m);
+      pb.lower.resize(m); pb.upper.resize(m); pb.state.resize(m);
+      for (size_t k = 0; k < m; ++k) {
+        isBond[k] = ib[k] > 0.5f;
+        isAngle[k] = ia[k] > 0.5f;
+        pb.lower[k] = (double)lo[k];
+        // a clash pair has no ceiling; INFINITY does not survive a float table, so it is rebuilt
+        pb.upper[k] = (isBond[k] || isAngle[k]) ? (double)up[k] : INFINITY;
+        pb.state[k] = (isBond[k] ? 1 : 0) + (isAngle[k] ? 2 : 0);
+      }
+    }
+    if (!M.has("batch.asymId") || !held.projection.init(held.q, pairSlots, (int)M.meta("batch.dense"),
                                                       M.i("batch.asymId"), M.len("batch.asymId")))
       lfFailJob("chirality: missing chain assignment for a projected atom");
+    held.projection.pairIsBond = std::move(isBond);
+    held.projection.pairIsAngle = std::move(isAngle);
+    held.projection.pairBounds = std::move(pb);
+    if (held.projection.pairs)
+      printf("pairwise distances: %zu pair(s) projected with the centres (protenix2)\n",
+             held.projection.pairIdx.size() / 2);
   }
 #endif
   seen = id;
