@@ -42,7 +42,9 @@ Without --a3m-dir or --search every chain folds from its own sequence (an empty 
 chain's as its UniProt hits, paired across chains by species; --search lets the featuriser run its MMseqs2 search (alignments and template hits).
 """
 import argparse
+import datetime
 import json
+import math
 import os
 import re
 import string
@@ -55,6 +57,23 @@ from rdkit import Chem, RDLogger
 RDLogger.DisableLog("rdApp.*")
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def earliest_release_date(values):
+    valid = []
+    for v in values:
+        s = str(v).strip().strip("'\"")
+        if not _ISO_DATE_RE.match(s):
+            continue
+        try:
+            datetime.date.fromisoformat(s)
+        except ValueError:
+            continue
+        valid.append(s)
+    return min(valid) if valid else None
 
 
 def chain_ids():
@@ -437,10 +456,10 @@ def main():
     # (--rcsb-templates: the cutoff, the entry's first release less 60 days)
     tmpl_before, entry_id = None, os.path.basename(a.cif).split(".")[0]
     if a.rcsb_templates:
-        import datetime
         dates = gemmi.cif.read(a.cif).sole_block().find_values("_pdbx_audit_revision_history.revision_date")
-        if not dates: sys.exit(f"{a.cif}: no release date, so no template cutoff")
-        tmpl_before = (datetime.date.fromisoformat(min(dates)) - datetime.timedelta(days=60)).isoformat()
+        first_date = earliest_release_date(dates)
+        if first_date is None: sys.exit(f"{a.cif}: no release date, so no template cutoff")
+        tmpl_before = (datetime.date.fromisoformat(first_date) - datetime.timedelta(days=60)).isoformat()
         tmpl_raw = os.path.join(a.out, "templates-raw"); os.makedirs(tmpl_raw, exist_ok=True)
     st.setup_entities()
     st.remove_hydrogens()
@@ -651,7 +670,8 @@ def main():
     method = str(methods[0]).strip("'\"").lower().replace(" ", "_") if methods and not a.distillation else ""
     # the resolution, which gates the confidence losses (OpenFold3: 0.1 to 4.0 A, none outside or without one; none
     # for a distillation model)
-    res = st.resolution if st.resolution and st.resolution > 0 and not a.distillation else None
+    res = (st.resolution if st.resolution is not None and math.isfinite(st.resolution)
+           and st.resolution > 0 and not a.distillation else None)
     # the datapoints (AF3 SI 2.5.1, OpenFold3's WeightedPDBDataset): every chain, and every pair of chains with heavy
     # atoms within 5 A, each weighted (w_type / N_clust) (3 n_prot + 3 n_nuc + 1 n_ligand) and preferred by the crop
     import numpy as np

@@ -81,6 +81,8 @@ struct Truth {
   std::vector<double> pseudoBeta, pseudoBetaMask;                // [L,3], [L]
 };
 
+inline int clampAa(int a) { return a < 0 || a > 20 ? 20 : a; }
+
 inline Truth makeTruth(int L, const std::vector<int>& aatype, const std::vector<double>& residueIndex,
                        const std::vector<double>& pos37, const std::vector<double>& mask37, double resolution) {
   Truth T;
@@ -93,7 +95,7 @@ inline Truth makeTruth(int L, const std::vector<int>& aatype, const std::vector<
   T.chi.assign((size_t)L * 8, 0); T.chiMask.assign((size_t)L * 4, 0);
   T.pseudoBeta.assign((size_t)L * 3, 0); T.pseudoBetaMask.assign(L, 0);
   for (int i = 0; i < L; ++i) {
-    const int a = std::min(aatype[i], 20);
+    const int a = clampAa(aatype[i]);
     const double* p = &pos37[(size_t)i * 111];
     const double* m = &mask37[(size_t)i * 37];
     // atom14 (make_atom14_masks / make_atom14_positions / get_alt_atom14)
@@ -103,7 +105,7 @@ inline Truth makeTruth(int L, const std::vector<int>& aatype, const std::vector<
       T.atomExists14[i * 14 + k] = ex;
       T.ambiguous14[i * 14 + k] = AF2T_AMBIGUOUS14[a * 14 + k];
       T.exists14[i * 14 + k] = ex * m[at];
-      for (int c = 0; c < 3; ++c) T.pos14[(size_t)i * 42 + k * 3 + c] = p[at * 3 + c] * T.exists14[i * 14 + k];
+      for (int c = 0; c < 3; ++c) T.pos14[(size_t)i * 42 + k * 3 + c] = T.exists14[i * 14 + k] != 0 ? p[at * 3 + c] * T.exists14[i * 14 + k] : 0.0;
     }
     for (int k = 0; k < 14; ++k) {                    // the renaming is a permutation: alt[k] = gt[swap[k]]
       const int s = AF2T_SWAP14[a * 14 + k];
@@ -114,9 +116,10 @@ inline Truth makeTruth(int L, const std::vector<int>& aatype, const std::vector<
     // the rigid groups (atom37_to_frames)
     for (int g = 0; g < 8; ++g) {
       const int* b = &AF2T_GROUP_BASE37[(a * 8 + g) * 3];
+      T.frameExists[i * 8 + g] = std::min(m[b[0]], std::min(m[b[1]], m[b[2]])) * AF2T_GROUP_MASK[a * 8 + g];
+      if (T.frameExists[i * 8 + g] == 0) continue;
       double* r = &T.gtFrames[(size_t)i * 96 + g * 12];
       frameFrom3(p + b[0] * 3, p + b[1] * 3, p + b[2] * 3, r);
-      T.frameExists[i * 8 + g] = std::min(m[b[0]], std::min(m[b[1]], m[b[2]])) * AF2T_GROUP_MASK[a * 8 + g];
       if (g == 0) rotDiag(r, -1, 1, -1);
       double* q = &T.altFrames[(size_t)i * 96 + g * 12];
       std::copy(r, r + 12, q);
@@ -125,13 +128,14 @@ inline Truth makeTruth(int L, const std::vector<int>& aatype, const std::vector<
     // the chi angles (atom37_to_torsion_angles' last four; the pipeline keeps them as angles, so a unit (sin, cos))
     for (int c = 0; c < 4; ++c) {
       const int* at = &AF2T_CHI_ATOMS37[(a * 4 + c) * 4];
+      T.chiMask[i * 4 + c] = AF2T_CHI_MASK[a * 4 + c] * m[at[0]] * m[at[1]] * m[at[2]] * m[at[3]];
+      if (T.chiMask[i * 4 + c] == 0) { T.chi[(size_t)i * 8 + c * 2] = 0; T.chi[(size_t)i * 8 + c * 2 + 1] = 1; continue; }
       double r[12], f[3];
       frameFrom3(p + at[1] * 3, p + at[2] * 3, p + at[0] * 3, r);
       toLocal(r, p + at[3] * 3, f);
       const double n = std::sqrt(f[2] * f[2] + f[1] * f[1]);
       T.chi[(size_t)i * 8 + c * 2] = n > 0 ? f[2] / n : 0;
       T.chi[(size_t)i * 8 + c * 2 + 1] = n > 0 ? f[1] / n : 1;
-      T.chiMask[i * 4 + c] = AF2T_CHI_MASK[a * 4 + c] * m[at[0]] * m[at[1]] * m[at[2]] * m[at[3]];
     }
     // the pseudo-beta (make_pseudo_beta): CA for glycine, CB otherwise
     const int pb = aatype[i] == GLY ? 1 : 3;
@@ -227,13 +231,18 @@ inline double fape(int nF, const double* F, const double* Ft, const double* fm, 
 
 // the softmax cross-entropy of one row, its gradient (softmax - one hot, times `scale`) into g
 inline double softmaxXent(const double* logits, int K, int label, double scale, double* g) {
-  double mx = logits[0];
-  for (int k = 1; k < K; ++k) mx = std::max(mx, logits[k]);
-  double z = 0;
-  for (int k = 0; k < K; ++k) z += std::exp(logits[k] - mx);
-  const double lse = mx + std::log(z);
-  if (g) for (int k = 0; k < K; ++k) g[k] += scale * (std::exp(logits[k] - lse) - (k == label ? 1 : 0));
-  return lse - logits[label];
+  int peak = 0;
+  for (int k = 1; k < K; ++k) if (logits[k] > logits[peak]) peak = k;
+  // Stay in shifted coordinates and keep the peak's unit mass separate from small tails.
+  const double mx = logits[peak];
+  double tail = 0;
+  for (int k = 0; k < K; ++k) if (k != peak) tail += std::exp(logits[k] - mx);
+  const double logZ = std::log1p(tail);
+  if (g) for (int k = 0; k < K; ++k) {
+    const double logp = (logits[k] - mx) - logZ;
+    g[k] += scale * (k == label ? std::expm1(logp) : std::exp(logp));
+  }
+  return (mx - logits[label]) + logZ;
 }
 inline bool resolutionOk(const Truth& T, const Weights& W) { return T.resolution >= W.minResolution && T.resolution <= W.maxResolution; }
 
@@ -261,55 +270,80 @@ inline double violationLoss(const Truth& T, const double* x, double scale, doubl
   const double tol = 12;
   for (int i = 0; i + 1 < L; ++i) {
     const double gap = (T.residueIndex[i + 1] - T.residueIndex[i]) == 1.0 ? 1 : 0;
+    mkCN[i] = ex[i * 14 + 2] * ex[(i + 1) * 14 + 0] * gap;
+    mkCACN[i] = ex[i * 14 + 1] * ex[i * 14 + 2] * ex[(i + 1) * 14 + 0] * gap;
+    mkCNCA[i] = ex[i * 14 + 2] * ex[(i + 1) * 14 + 0] * ex[(i + 1) * 14 + 1] * gap;
+    if (mkCN[i] == 0 && mkCACN[i] == 0 && mkCNCA[i] == 0) continue;
     const bool pro = T.aatype[i + 1] == AF2T_PRO;
     const double* ca = P(i, 1); const double* c = P(i, 2); const double* n = P(i + 1, 0); const double* ca2 = P(i + 1, 1);
-    lenCN[i] = dist(c, n, 1e-6); lenCAC[i] = dist(ca, c, 1e-6); lenNCA[i] = dist(n, ca2, 1e-6);
-    gtL[i] = pro ? AF2T_CN_LENGTH[1] : AF2T_CN_LENGTH[0]; sdL[i] = pro ? AF2T_CN_STDDEV[1] : AF2T_CN_STDDEV[0];
-    errCN[i] = std::sqrt(1e-6 + (lenCN[i] - gtL[i]) * (lenCN[i] - gtL[i]));
-    mkCN[i] = ex[i * 14 + 2] * ex[(i + 1) * 14 + 0] * gap;
-    sCN += mkCN[i] * std::max(0.0, errCN[i] - tol * sdL[i]); mCN += mkCN[i];
-    double u1[3], u2[3], u3[3];
-    for (int k = 0; k < 3; ++k) { u1[k] = (ca[k] - c[k]) / lenCAC[i]; u2[k] = (n[k] - c[k]) / lenCN[i]; u3[k] = (ca2[k] - n[k]) / lenNCA[i]; }
-    cos1[i] = u1[0] * u2[0] + u1[1] * u2[1] + u1[2] * u2[2];
-    errCACN[i] = std::sqrt(1e-6 + (cos1[i] - AF2T_COS_CA_C_N[0]) * (cos1[i] - AF2T_COS_CA_C_N[0]));
-    mkCACN[i] = ex[i * 14 + 1] * ex[i * 14 + 2] * ex[(i + 1) * 14 + 0] * gap;
-    sCACN += mkCACN[i] * std::max(0.0, errCACN[i] - tol * AF2T_CN_STDDEV[0]); mCACN += mkCACN[i];   // (AF2's stddev, as written)
-    cos2[i] = -(u2[0] * u3[0] + u2[1] * u3[1] + u2[2] * u3[2]);
-    errCNCA[i] = std::sqrt(1e-6 + (cos2[i] - AF2T_COS_C_N_CA[0]) * (cos2[i] - AF2T_COS_C_N_CA[0]));
-    mkCNCA[i] = ex[i * 14 + 2] * ex[(i + 1) * 14 + 0] * ex[(i + 1) * 14 + 1] * gap;
-    sCNCA += mkCNCA[i] * std::max(0.0, errCNCA[i] - tol * AF2T_COS_C_N_CA[1]); mCNCA += mkCNCA[i];
+    lenCN[i] = dist(c, n, 1e-6);
+    double u2[3];
+    for (int k = 0; k < 3; ++k) u2[k] = (n[k] - c[k]) / lenCN[i];
+    if (mkCN[i] > 0) {
+      gtL[i] = pro ? AF2T_CN_LENGTH[1] : AF2T_CN_LENGTH[0]; sdL[i] = pro ? AF2T_CN_STDDEV[1] : AF2T_CN_STDDEV[0];
+      errCN[i] = std::sqrt(1e-6 + (lenCN[i] - gtL[i]) * (lenCN[i] - gtL[i]));
+      sCN += mkCN[i] * std::max(0.0, errCN[i] - tol * sdL[i]); mCN += mkCN[i];
+    }
+    if (mkCACN[i] > 0) {
+      lenCAC[i] = dist(ca, c, 1e-6);
+      double u1[3];
+      for (int k = 0; k < 3; ++k) u1[k] = (ca[k] - c[k]) / lenCAC[i];
+      cos1[i] = u1[0] * u2[0] + u1[1] * u2[1] + u1[2] * u2[2];
+      errCACN[i] = std::sqrt(1e-6 + (cos1[i] - AF2T_COS_CA_C_N[0]) * (cos1[i] - AF2T_COS_CA_C_N[0]));
+      sCACN += mkCACN[i] * std::max(0.0, errCACN[i] - tol * AF2T_CN_STDDEV[0]); mCACN += mkCACN[i];   // (AF2's stddev, as written)
+    }
+    if (mkCNCA[i] > 0) {
+      lenNCA[i] = dist(n, ca2, 1e-6);
+      double u3[3];
+      for (int k = 0; k < 3; ++k) u3[k] = (ca2[k] - n[k]) / lenNCA[i];
+      cos2[i] = -(u2[0] * u3[0] + u2[1] * u3[1] + u2[2] * u3[2]);
+      errCNCA[i] = std::sqrt(1e-6 + (cos2[i] - AF2T_COS_C_N_CA[0]) * (cos2[i] - AF2T_COS_C_N_CA[0]));
+      sCNCA += mkCNCA[i] * std::max(0.0, errCNCA[i] - tol * AF2T_COS_C_N_CA[1]); mCNCA += mkCNCA[i];
+    }
   }
   out.bondCN = sCN / (mCN + 1e-6); out.angleCACN = sCACN / (mCACN + 1e-6); out.angleCNCA = sCNCA / (mCNCA + 1e-6);
   if (dx) {
     for (int i = 0; i + 1 < L; ++i) {
+      if (mkCN[i] == 0 && mkCACN[i] == 0 && mkCNCA[i] == 0) continue;
       const double* ca = P(i, 1); const double* c = P(i, 2); const double* n = P(i + 1, 0); const double* ca2 = P(i + 1, 1);
-      double vCN[3], vCAC[3], vNCA[3];
-      for (int k = 0; k < 3; ++k) { vCN[k] = n[k] - c[k]; vCAC[k] = ca[k] - c[k]; vNCA[k] = ca2[k] - n[k]; }
+      double vCN[3], vCAC[3] = {0, 0, 0}, vNCA[3] = {0, 0, 0};
+      for (int k = 0; k < 3; ++k) vCN[k] = n[k] - c[k];
       double gLenCN = 0;                                    // d / d lenCN, then the unit vectors' cotangents
       double gU1[3] = {0, 0, 0}, gU2[3] = {0, 0, 0}, gU3[3] = {0, 0, 0};
+      bool hasU1 = false, hasU2 = false, hasU3 = false;
       if (mkCN[i] > 0 && errCN[i] - tol * sdL[i] > 0) gLenCN += scale * mkCN[i] / (mCN + 1e-6) * (lenCN[i] - gtL[i]) / errCN[i];
       if (mkCACN[i] > 0 && errCACN[i] - tol * AF2T_CN_STDDEV[0] > 0) {
         const double g = scale * mkCACN[i] / (mCACN + 1e-6) * (cos1[i] - AF2T_COS_CA_C_N[0]) / errCACN[i];
-        for (int k = 0; k < 3; ++k) { gU1[k] += g * vCN[k] / lenCN[i]; gU2[k] += g * vCAC[k] / lenCAC[i]; }
+        for (int k = 0; k < 3; ++k) { vCAC[k] = ca[k] - c[k]; gU1[k] += g * vCN[k] / lenCN[i]; gU2[k] += g * vCAC[k] / lenCAC[i]; }
+        hasU1 = hasU2 = true;
       }
       if (mkCNCA[i] > 0 && errCNCA[i] - tol * AF2T_COS_C_N_CA[1] > 0) {
         const double g = scale * mkCNCA[i] / (mCNCA + 1e-6) * (cos2[i] - AF2T_COS_C_N_CA[0]) / errCNCA[i];
-        for (int k = 0; k < 3; ++k) { gU2[k] -= g * vNCA[k] / lenNCA[i]; gU3[k] -= g * vCN[k] / lenCN[i]; }
+        for (int k = 0; k < 3; ++k) { vNCA[k] = ca2[k] - n[k]; gU2[k] -= g * vNCA[k] / lenNCA[i]; gU3[k] -= g * vCN[k] / lenCN[i]; }
+        hasU2 = hasU3 = true;
       }
-      double a[3], b[3], cc[3];
-      unitBack(vCAC, lenCAC[i], gU1, a); unitBack(vCN, lenCN[i], gU2, b); unitBack(vNCA, lenNCA[i], gU3, cc);
-      for (int k = 0; k < 3; ++k) {
-        const double gCN = gLenCN * vCN[k] / lenCN[i] + b[k];        // d / d vCN
-        D(i + 1, 0)[k] += gCN; D(i, 2)[k] -= gCN;
-        D(i, 1)[k] += a[k]; D(i, 2)[k] -= a[k];
-        D(i + 1, 1)[k] += cc[k]; D(i + 1, 0)[k] -= cc[k];
+      if (gLenCN != 0 || hasU2) {
+        double b[3] = {0, 0, 0};
+        if (hasU2) unitBack(vCN, lenCN[i], gU2, b);
+        for (int k = 0; k < 3; ++k) {
+          const double gCN = (gLenCN != 0 ? gLenCN * vCN[k] / lenCN[i] : 0.0) + b[k];        // d / d vCN
+          D(i + 1, 0)[k] += gCN; D(i, 2)[k] -= gCN;
+        }
+      }
+      if (hasU1) {
+        double a[3]; unitBack(vCAC, lenCAC[i], gU1, a);
+        for (int k = 0; k < 3; ++k) { D(i, 1)[k] += a[k]; D(i, 2)[k] -= a[k]; }
+      }
+      if (hasU3) {
+        double cc[3]; unitBack(vNCA, lenNCA[i], gU3, cc);
+        for (int k = 0; k < 3; ++k) { D(i + 1, 1)[k] += cc[k]; D(i + 1, 0)[k] -= cc[k]; }
       }
     }
   }
   // between_residue_clash_loss (per-atom sums count each clashing pair twice) and within_residue_violations
   std::vector<double> radius((size_t)L * 14);
   for (int i = 0; i < L; ++i)
-    for (int k = 0; k < 14; ++k) radius[i * 14 + k] = ex[i * 14 + k] * AF2T_VDW37[AF2T_ATOM14_TO_37[std::min(T.aatype[i], 20) * 14 + k]];
+    for (int k = 0; k < 14; ++k) radius[i * 14 + k] = ex[i * 14 + k] * AF2T_VDW37[AF2T_ATOM14_TO_37[clampAa(T.aatype[i]) * 14 + k]];
   const double clashScale = 2 / (1e-6 + numAtoms);
   const int W = workers(L);
   std::vector<double> part(W, 0);
@@ -345,7 +379,7 @@ inline double violationLoss(const Truth& T, const double* x, double scale, doubl
   if (dx) for (auto& b : dxw) for (size_t k = 0; k < b.size(); ++k) dx[k] += b[k];
   double within = 0;
   for (int i = 0; i < L; ++i) {
-    const int t = std::min(T.aatype[i], 20);
+    const int t = clampAa(T.aatype[i]);
     for (int a = 0; a < 14; ++a)
       for (int b = 0; b < 14; ++b) {
         if (a == b || ex[i * 14 + a] == 0 || ex[i * 14 + b] == 0) continue;
@@ -402,11 +436,11 @@ inline std::vector<double> lddtCa(const Truth& T, const double* x14) {
     double num = 0, den = 0;
     const double mi = T.mask37[(size_t)i * 37 + 1];
     double pi[3], ti[3];
-    for (int k = 0; k < 3; ++k) { pi[k] = x14[(size_t)i * 42 + 3 + k] * AF2T_ATOM37_MASK[std::min(T.aatype[i], 20) * 37 + 1]; ti[k] = T.pos37[(size_t)i * 111 + 3 + k]; }
+    for (int k = 0; k < 3; ++k) { pi[k] = x14[(size_t)i * 42 + 3 + k] * AF2T_ATOM37_MASK[clampAa(T.aatype[i]) * 37 + 1]; ti[k] = T.pos37[(size_t)i * 111 + 3 + k]; }
     for (int j = 0; j < L; ++j) {
       if (j == i) continue;
       double pj[3], tj[3];
-      for (int k = 0; k < 3; ++k) { pj[k] = x14[(size_t)j * 42 + 3 + k] * AF2T_ATOM37_MASK[std::min(T.aatype[j], 20) * 37 + 1]; tj[k] = T.pos37[(size_t)j * 111 + 3 + k]; }
+      for (int k = 0; k < 3; ++k) { pj[k] = x14[(size_t)j * 42 + 3 + k] * AF2T_ATOM37_MASK[clampAa(T.aatype[j]) * 37 + 1]; tj[k] = T.pos37[(size_t)j * 111 + 3 + k]; }
       const double dt = dist(ti, tj, 1e-10), dp = dist(pi, pj, 1e-10);
       const double w = (dt < 15 ? 1 : 0) * mi * T.mask37[(size_t)j * 37 + 1];
       const double l1 = std::fabs(dt - dp);
@@ -421,51 +455,54 @@ inline std::vector<double> lddtCa(const Truth& T, const double* x14) {
 // --------------------------------------------------------------------------------------------------- the whole loss
 inline Terms af2Loss(const Truth& T, const Pred& P, const Weights& W, Grads& G) {
   const int L = T.L, NL = P.layers;
+  const size_t nLayers = NL > 0 ? (size_t)NL : 0;
   Terms out;
   auto zeros = [](std::vector<double>& v, size_t n) { v.assign(n, 0); };
-  zeros(G.traj, (size_t)NL * L * 12); zeros(G.scFrames, (size_t)L * 96); zeros(G.pos14, (size_t)L * 42);
-  zeros(G.angles, (size_t)NL * L * 14); zeros(G.unnormAngles, (size_t)NL * L * 14);
+  zeros(G.traj, nLayers * L * 12); zeros(G.scFrames, (size_t)L * 96); zeros(G.pos14, (size_t)L * 42);
+  zeros(G.angles, nLayers * L * 14); zeros(G.unnormAngles, nLayers * L * 14);
   // the structure module: backbone FAPE over every iteration (clamped or not, by the example), averaged
   std::vector<double> bbMask(L), gtBb((size_t)L * 12);
   for (int i = 0; i < L; ++i) { bbMask[i] = T.frameExists[i * 8]; std::copy(&T.gtFrames[(size_t)i * 96], &T.gtFrames[(size_t)i * 96] + 12, &gtBb[(size_t)i * 12]); }
   std::vector<double> gtT((size_t)L * 3);
   for (int i = 0; i < L; ++i) for (int c = 0; c < 3; ++c) gtT[i * 3 + c] = gtBb[(size_t)i * 12 + 9 + c];
-  const double wBb = W.structure * (1 - W.sidechainFrac) / NL;
-  for (int l = 0; l < NL; ++l) {
-    const double* F = P.traj + (size_t)l * L * 12;
-    std::vector<double> X((size_t)L * 3), dX((size_t)L * 3, 0);
-    for (int i = 0; i < L; ++i) for (int c = 0; c < 3; ++c) X[i * 3 + c] = F[(size_t)i * 12 + 9 + c];
-    double* dF = &G.traj[(size_t)l * L * 12];
-    const double u = T.useClampedFape;
-    double v = 0;
-    if (u != 0) v += u * fape(L, F, gtBb.data(), bbMask.data(), L, X.data(), gtT.data(), bbMask.data(), W.fapeScale, W.fapeClamp, wBb * u, dF, dX.data());
-    if (u != 1) v += (1 - u) * fape(L, F, gtBb.data(), bbMask.data(), L, X.data(), gtT.data(), bbMask.data(), W.fapeScale, 0, wBb * (1 - u), dF, dX.data());
-    for (int i = 0; i < L; ++i) for (int c = 0; c < 3; ++c) dF[(size_t)i * 12 + 9 + c] += dX[i * 3 + c];
-    out.bbFape += v / NL;
-    if (l == NL - 1) out.bbFapeLast = v;
+  if (NL > 0) {
+    const double wBb = W.structure * (1 - W.sidechainFrac) / NL;
+    for (int l = 0; l < NL; ++l) {
+      const double* F = P.traj + (size_t)l * L * 12;
+      std::vector<double> X((size_t)L * 3), dX((size_t)L * 3, 0);
+      for (int i = 0; i < L; ++i) for (int c = 0; c < 3; ++c) X[i * 3 + c] = F[(size_t)i * 12 + 9 + c];
+      double* dF = &G.traj[(size_t)l * L * 12];
+      const double u = T.useClampedFape;
+      double v = 0;
+      if (u != 0) v += u * fape(L, F, gtBb.data(), bbMask.data(), L, X.data(), gtT.data(), bbMask.data(), W.fapeScale, W.fapeClamp, wBb * u, dF, dX.data());
+      if (u != 1) v += (1 - u) * fape(L, F, gtBb.data(), bbMask.data(), L, X.data(), gtT.data(), bbMask.data(), W.fapeScale, 0, wBb * (1 - u), dF, dX.data());
+      for (int i = 0; i < L; ++i) for (int c = 0; c < 3; ++c) dF[(size_t)i * 12 + 9 + c] += dX[i * 3 + c];
+      out.bbFape += v / NL;
+      if (l == NL - 1) out.bbFapeLast = v;
+    }
   }
   // the side chains: all-atom FAPE on the last iteration against the renamed truth
   out.altNamingIsBetter = optimalRenaming(T, P.pos14);
   {
     std::vector<double> gtF((size_t)L * 96), gtX((size_t)L * 42), gtM((size_t)L * 14);
     for (int i = 0; i < L; ++i) {
-      const double a = out.altNamingIsBetter[i];
-      for (int k = 0; k < 96; ++k) gtF[(size_t)i * 96 + k] = (1 - a) * T.gtFrames[(size_t)i * 96 + k] + a * T.altFrames[(size_t)i * 96 + k];
-      for (int k = 0; k < 42; ++k) gtX[(size_t)i * 42 + k] = (1 - a) * T.pos14[(size_t)i * 42 + k] + a * T.altPos14[(size_t)i * 42 + k];
-      for (int k = 0; k < 14; ++k) gtM[(size_t)i * 14 + k] = (1 - a) * T.exists14[i * 14 + k] + a * T.altExists14[i * 14 + k];
+      const bool alt = out.altNamingIsBetter[i] > 0.5;
+      for (int k = 0; k < 96; ++k) gtF[(size_t)i * 96 + k] = alt ? T.altFrames[(size_t)i * 96 + k] : T.gtFrames[(size_t)i * 96 + k];
+      for (int k = 0; k < 42; ++k) gtX[(size_t)i * 42 + k] = alt ? T.altPos14[(size_t)i * 42 + k] : T.pos14[(size_t)i * 42 + k];
+      for (int k = 0; k < 14; ++k) gtM[(size_t)i * 14 + k] = alt ? T.altExists14[i * 14 + k] : T.exists14[i * 14 + k];
     }
     out.scFape = fape(L * 8, P.scFrames, gtF.data(), T.frameExists.data(), L * 14, P.pos14, gtX.data(), gtM.data(),
                       W.scScale, W.scClamp, W.structure * W.sidechainFrac, G.scFrames.data(), G.pos14.data());
   }
   // supervised chi and the angle norm, every iteration
-  {
+  if (NL > 0) {
     double chiDen = 0, seqDen = 0;
     for (int i = 0; i < L; ++i) { for (int c = 0; c < 4; ++c) chiDen += T.chiMask[i * 4 + c]; seqDen += T.seqMask[i]; }
     chiDen = chiDen * NL + 1e-10; seqDen = seqDen * NL * 7 + 1e-10;
     double chi = 0, nrm = 0;
     for (int l = 0; l < NL; ++l)
       for (int i = 0; i < L; ++i) {
-        const int a = std::min(T.aatype[i], 20);
+        const int a = clampAa(T.aatype[i]);
         for (int c = 0; c < 4; ++c) {
           const double m = T.chiMask[i * 4 + c];
           if (m == 0) continue;
@@ -496,27 +533,29 @@ inline Terms af2Loss(const Truth& T, const Pred& P, const Weights& W, Grads& G) 
   out.structure = (1 - W.sidechainFrac) * out.bbFape + W.sidechainFrac * out.scFape + W.chi * out.chi +
                   W.angleNorm * out.angleNorm + W.violation * out.violation;
   out.total = W.structure * out.structure;
+  // Clear missing heads on reuse. Resolution-filtered heads keep their full gradient shape.
   // the distogram: the pseudo-beta's distance in 64 bins (63 breaks from 2.3125 to 21.6875 A)
-  if (P.distogram) {
-    zeros(G.distogram, (size_t)L * L * 64);
+  zeros(G.distogram, P.distogram ? (size_t)L * L * 64 : 0);
+  if (!G.distogram.empty()) {
     double den = 1e-6, s = 0;
     for (int i = 0; i < L; ++i) for (int j = 0; j < L; ++j) den += T.pseudoBetaMask[i] * T.pseudoBetaMask[j];
     for (int i = 0; i < L; ++i)
       for (int j = 0; j < L; ++j) {
         const double m = T.pseudoBetaMask[i] * T.pseudoBetaMask[j];
+        if (m == 0) continue;
         double d2 = 0;
         for (int c = 0; c < 3; ++c) d2 += (T.pseudoBeta[i * 3 + c] - T.pseudoBeta[j * 3 + c]) * (T.pseudoBeta[i * 3 + c] - T.pseudoBeta[j * 3 + c]);
         int bin = 0;
         for (int b = 0; b < 63; ++b) { const double br = 2.3125 + (21.6875 - 2.3125) * b / 62; if (d2 > br * br) ++bin; }
         const size_t o = ((size_t)i * L + j) * 64;
-        s += m * softmaxXent(P.distogram + o, 64, bin, W.distogram * m / den, m != 0 ? &G.distogram[o] : nullptr);
+        s += m * softmaxXent(P.distogram + o, 64, bin, W.distogram * m / den, &G.distogram[o]);
       }
     out.distogram = s / den; out.total += W.distogram * out.distogram;
   }
   // the masked MSA: 23 classes, on the BERT-masked positions
-  if (P.maskedMsa) {
-    const size_t R = (size_t)P.msaRows * L;
-    zeros(G.maskedMsa, R * 23);
+  const size_t R = P.maskedMsa ? (size_t)P.msaRows * L : 0;
+  zeros(G.maskedMsa, R * 23);
+  if (R > 0) {
     double den = 1e-8, s = 0;
     for (size_t r = 0; r < R; ++r) den += P.bertMask[r];
     for (size_t r = 0; r < R; ++r) {
@@ -526,52 +565,56 @@ inline Terms af2Loss(const Truth& T, const Pred& P, const Weights& W, Grads& G) 
     }
     out.maskedMsa = s / den; out.total += W.maskedMsa * out.maskedMsa;
   }
-  const double resOk = resolutionOk(T, W) ? 1 : 0;
+  const bool resOk = resolutionOk(T, W);
   // pLDDT: the per-residue CA lDDT of the final structure (no gradient), in 50 bins
   out.lddtCa = lddtCa(T, P.pos14);
-  if (P.plddt) {
-    zeros(G.plddt, (size_t)L * 50);
+  zeros(G.plddt, P.plddt ? (size_t)L * 50 : 0);
+  if (resOk && !G.plddt.empty()) {
     double den = 1e-8, s = 0;
     for (int i = 0; i < L; ++i) den += T.mask37[(size_t)i * 37 + 1];
     for (int i = 0; i < L; ++i) {
       const double m = T.mask37[(size_t)i * 37 + 1];
+      if (m == 0) continue;
       const int bin = std::min((int)std::floor(out.lddtCa[i] * 50), 49);
-      s += m * softmaxXent(P.plddt + (size_t)i * 50, 50, bin, W.plddt * resOk * m / den, m != 0 ? &G.plddt[(size_t)i * 50] : nullptr);
+      s += m * softmaxXent(P.plddt + (size_t)i * 50, 50, bin, W.plddt * m / den, &G.plddt[(size_t)i * 50]);
     }
-    out.plddt = resOk * s / den; out.total += W.plddt * out.plddt;
+    out.plddt = s / den; out.total += W.plddt * out.plddt;
   }
   // experimentally resolved: per atom37 slot the residue type has, a sigmoid cross-entropy against the truth's mask
-  if (P.resolved) {
-    zeros(G.resolved, (size_t)L * 37);
+  zeros(G.resolved, P.resolved ? (size_t)L * 37 : 0);
+  if (resOk && !G.resolved.empty()) {
     double den = 1e-8, s = 0;
     for (int k = 0; k < L * 37; ++k) den += T.atomExists37[k];
     for (int k = 0; k < L * 37; ++k) {
-      const double z = P.resolved[k], y = T.mask37[k], e = T.atomExists37[k];
-      const double lp = -std::log1p(std::exp(-std::fabs(z))) + std::min(z, 0.0);       // log sigmoid(z)
-      const double lq = lp - z;                                                       // log sigmoid(-z)
-      s += e * (-y * lp - (1 - y) * lq);
-      G.resolved[k] += W.resolved * resOk * e / den * (1 / (1 + std::exp(-z)) - y);
+      const double e = T.atomExists37[k];
+      if (e == 0) continue;
+      const double z = P.resolved[k], y = T.mask37[k];
+      // Evaluate the smaller sigmoid directly to retain the gradient at large margins.
+      const double t = std::exp(-std::fabs(z)), tail = t / (1 + t);
+      s += e * (std::log1p(t) + (z >= 0 ? (1 - y) * z : -y * z));
+      G.resolved[k] += W.resolved * e / den * (z >= 0 ? (1 - y) - tail : tail - y);
     }
-    out.resolved = resOk * s / den; out.total += W.resolved * out.resolved;
+    out.resolved = s / den; out.total += W.resolved * out.resolved;
   }
   // PAE: the final backbone's aligned error (no gradient), in 64 bins (63 breaks from 0 to 31 A)
-  if (P.pae) {
-    zeros(G.pae, (size_t)L * L * 64);
+  zeros(G.pae, P.pae && NL > 0 ? (size_t)L * L * 64 : 0);
+  if (resOk && !G.pae.empty()) {
     const double* F = P.traj + (size_t)(NL - 1) * L * 12;
     double den = 1e-8, s = 0;
     for (int i = 0; i < L; ++i) for (int j = 0; j < L; ++j) den += bbMask[i] * bbMask[j];
     for (int i = 0; i < L; ++i)
       for (int j = 0; j < L; ++j) {
         const double m = bbMask[i] * bbMask[j];
+        if (m == 0) continue;
         double a[3], b[3];
         toLocal(F + (size_t)i * 12, F + (size_t)j * 12 + 9, a); toLocal(&gtBb[(size_t)i * 12], &gtBb[(size_t)j * 12 + 9], b);
         const double e2 = (a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]);
         int bin = 0;
         for (int k = 0; k < 63; ++k) { const double br = 31.0 * k / 62; if (e2 > br * br) ++bin; }
         const size_t o = ((size_t)i * L + j) * 64;
-        s += m * softmaxXent(P.pae + o, 64, bin, W.pae * resOk * m / den, m != 0 ? &G.pae[o] : nullptr);
+        s += m * softmaxXent(P.pae + o, 64, bin, W.pae * m / den, &G.pae[o]);
       }
-    out.pae = resOk * s / den; out.total += W.pae * out.pae;
+    out.pae = s / den; out.total += W.pae * out.pae;
   }
   return out;
 }

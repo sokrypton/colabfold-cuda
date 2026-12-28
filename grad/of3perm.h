@@ -174,6 +174,7 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
         for (int k : ks) if (pdCentre[k]) pdAt[P.molTok[keep[k]]] = *pdCentre[k];
         double bd = BIG; int bs = -1; bool first = true;
         for (auto& [gs, ts] : gtSyms) {
+          if (used.count(gs)) continue;
           // the truth copy's centroid over its resolved centres at these positions, and the prediction's over the same
           double gc[3] = {0, 0, 0}, pc[3] = {0, 0, 0}, cnt = 0;
           for (int t : ts) {
@@ -185,8 +186,7 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
           }
           double d2 = BIG;
           if (cnt > 0) { d2 = 0; for (int q = 0; q < 3; ++q) { const double v = pc[q] / (cnt + 1e-4) - gc[q] / (cnt + 1e-4); d2 += v * v; } }
-          if (used.count(gs)) d2 = std::numeric_limits<double>::infinity();
-          if (first || d2 < bd) { bd = d2; bs = gs; first = false; }
+          if (first || (std::isfinite(d2) && (!std::isfinite(bd) || d2 < bd))) { bd = d2; bs = gs; first = false; }
         }
         used.insert(bs); perm[{e, s}] = bs; dists.push_back(bd);
       }
@@ -195,7 +195,7 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
     for (double v : dists) if (v != BIG && std::isfinite(v)) { maxRes = std::max(maxRes, v); anyRes = true; }
     double sum = 0; for (double v : dists) sum += (v == BIG || !std::isfinite(v)) ? (anyRes ? maxRes + 1 : 1) : v;
     const double rmsd = std::sqrt(sum / std::max<size_t>(1, dists.size()));
-    if (rmsd < bestRmsd) { bestRmsd = rmsd; best = perm; }
+    if (best.empty() || rmsd < bestRmsd) { bestRmsd = rmsd; best = perm; }
   }
   // ---- the crop's tokens in the matched truth copies, and the prediction aligned onto them
   std::map<std::tuple<int, int, int>, int> gtTok;   // (entity, sym, position) -> token
@@ -215,30 +215,41 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
   }
   // ---- each component's naming: the automorphism nearest the aligned prediction over the resolved atoms
   xtOut.assign((size_t)m * D * 3, 0); gmOut.assign((size_t)m * D, 0);
-  std::map<std::pair<int, int>, std::vector<int>> comps;   // a predicted component (asym, residue) -> crop tokens
-  for (int k = 0; k < m; ++k) comps[{P.asym[keep[k]], P.ri[keep[k]]}].push_back(k);
+  // The featuriser can move a residue to another chain. Truth atoms and perms.txt use its original chain.
+  const auto& chain = P.keyAsym.size() == (size_t)P.n ? P.keyAsym : P.asym;
+  auto component = [&](int t) { return std::make_pair(chain[t], P.ri[t]); };
+  std::map<std::pair<int, int>, std::vector<int>> comps;
+  for (int k = 0; k < m; ++k) comps[component(keep[k])].push_back(k);
   for (auto& [key, ks] : comps) {
     // the predicted atoms by name, and the matched truth component's atoms by name
     std::map<std::string, int> pdSlot, gtSlot;
     for (int k : ks) for (int s = 0; s < D; ++s) { const auto& nm = P.name[(size_t)keep[k] * D + s]; if (!nm.empty()) pdSlot[nm] = k * D + s; }
     std::set<int> gtToks; for (int k : ks) gtToks.insert(toGt[k]);
-    // (an atomised component spans tokens the crop may have cut: the truth's whole component, by its asym and residue)
-    const int gAsym = P.asym[toGt[ks[0]]], gRi = P.ri[toGt[ks[0]]];
-    for (int t = 0; t < P.n; ++t) if (P.asym[t] == gAsym && P.ri[t] == gRi)
+    // An atomised component can span tokens outside the crop. Use the matched copy's file key.
+    const auto gtKey = component(toGt[ks[0]]);
+    for (int t = 0; t < P.n; ++t) if (component(t) == gtKey)
       for (int s = 0; s < D; ++s) { const auto& nm = P.name[(size_t)t * D + s]; if (!nm.empty()) gtSlot[nm] = t * D + s; }
     // the candidate namings: the identity, and each automorphism defined on every predicted atom and onto truth atoms
     std::vector<std::map<std::string, std::string>> namings(1);
     for (auto& [nm, sl] : pdSlot) namings[0][nm] = nm;
-    auto pit = P.perms.find({gAsym, gRi});
+    auto pit = P.perms.find(gtKey);
     if (pit != P.perms.end() && !pit->second.empty()) {
       const auto& base = pit->second[0];
+      // Check bijectivity on the full naming before projecting onto the crop.
+      // Mark targets by row so the same index can be reused across alternatives.
+      std::map<std::string, size_t> seen;
+      for (const auto& nm : base) seen.emplace(nm, 0);
       for (size_t q = 1; q < pit->second.size(); ++q) {
-        if (pit->second[q].size() != base.size()) continue;
+        const auto& alt = pit->second[q];
+        if (seen.size() != base.size() || alt.size() != base.size()) continue;
         std::map<std::string, std::string> nmap; bool ok = true;
         for (size_t i = 0; i < base.size(); ++i) {
+          auto target = seen.find(alt[i]);
+          if (target == seen.end() || target->second == q) { ok = false; break; }
+          target->second = q;
           if (!pdSlot.count(base[i])) continue;
-          if (!gtSlot.count(pit->second[q][i])) { ok = false; break; }
-          nmap[base[i]] = pit->second[q][i];
+          if (!gtSlot.count(alt[i])) { ok = false; break; }
+          nmap[base[i]] = alt[i];
         }
         if (ok && nmap.size() == pdSlot.size()) namings.push_back(nmap);
       }

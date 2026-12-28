@@ -130,6 +130,8 @@ inline SymReport symmetryTruth(const of3::PermInput& P, const std::vector<int>& 
   std::vector<size_t> src(A);
   for (size_t i = 0; i < A; ++i) src[i] = source(atoms[i], atoms[i].chain);
   fill(src);
+  std::map<int, int> bestTo;
+  for (int c : cropChains) bestTo[c] = c;
   std::vector<double> xc(A * 3), gc(A);
   for (size_t ci = 0; ci < combos.size(); ++ci) {
     std::map<int, int> to; for (size_t i = 0; i < cropChains.size(); ++i) to[cropChains[i]] = combos[ci][i];
@@ -148,7 +150,7 @@ inline SymReport symmetryTruth(const of3::PermInput& P, const std::vector<int>& 
       return std::pair<double, double>{s, c};
     });
     const double l = (1e-10 + sc.first) / (1e-10 + sc.second);
-    if (l > rep.lddt && resolved > 3) { rep.lddt = l; rep.chosen = (int)ci; xt = xc; gm = gc; }
+    if (l > rep.lddt && resolved > 3) { rep.lddt = l; rep.chosen = (int)ci; xt = xc; gm = gc; bestTo = std::move(to); }
   }
   // the atom swaps: each a list of alternatives, an alternative a list of (i, j) - atom i takes atom j's truth
   using Alt = std::vector<std::pair<size_t, size_t>>;
@@ -185,29 +187,55 @@ inline SymReport symmetryTruth(const of3::PermInput& P, const std::vector<int>& 
   }
   // the ligands and modified residues: a molecule (asym, residue) a group, first appearance in the crop's order; an
   // alternative's atom pairs where every alternative names an atom the crop has (slice_valid_index)
+  // The featuriser can move a residue to another chain. Truth atoms and perms.txt use its original chain.
+  const auto& chainKey = P.keyAsym.size() == (size_t)P.n ? P.keyAsym : P.asym;
+  auto component = [&](int t) { return std::make_pair(chainKey[t], P.ri[t]); };
   std::set<std::pair<int, int>> done;
   for (int k = 0; k < m; ++k) {
     const int t = keep[k];
-    const std::pair<int, int> mol{P.asym[t], P.ri[t]};
+    const auto mol = component(t);
     if (!standard[k].empty() || done.count(mol)) continue;
     done.insert(mol);
-    auto pit = P.perms.find(mol);
-    if (pit == P.perms.end()) continue;
     std::map<std::string, size_t> byName;     // the molecule's atoms in the crop
+    int gtTok = -1;
     for (int k2 = k; k2 < m; ++k2) {
-      if (P.asym[keep[k2]] != mol.first || P.ri[keep[k2]] != mol.second) continue;
-      for (size_t i = tokenStart[k2]; i < tokenStart[k2 + 1]; ++i) byName[P.name[(size_t)keep[k2] * D + atoms[i].s]] = i;
+      if (component(keep[k2]) != mol) continue;
+      for (size_t i = tokenStart[k2]; i < tokenStart[k2 + 1]; ++i) {
+        const size_t sa = source(atoms[i], bestTo.at(atoms[i].chain));
+        if (gtTok < 0) gtTok = (int)(sa / D);
+        byName[P.name[sa]] = i;
+      }
     }
+    if (gtTok < 0) continue;
+    auto pit = P.perms.find(component(gtTok));
+    if (pit == P.perms.end()) continue;
     const auto& namings = pit->second;
+    if (namings.empty() || namings[0].empty()) continue;
+    // Reject malformed rows before they can remove columns from valid alternatives.
+    const auto& ref = namings[0];
+    const size_t width = ref.size();
+    std::vector<std::string> names = ref, sorted;
+    std::sort(names.begin(), names.end());
+    if (std::adjacent_find(names.begin(), names.end()) != names.end()) continue;
+    std::vector<const std::vector<std::string>*> valid{&ref};
+    for (size_t r = 1; r < namings.size(); ++r) {
+      if (namings[r].size() != width) continue;
+      sorted = namings[r];
+      std::sort(sorted.begin(), sorted.end());
+      if (sorted == names) valid.push_back(&namings[r]);
+    }
     std::vector<size_t> cols;
-    for (size_t q = 0; q < namings[0].size(); ++q) {
+    std::set<std::string> retained;
+    for (size_t q = 0; q < width; ++q) {
       bool all = true;
-      for (const auto& nm : namings) all = all && byName.count(nm[q]);
-      if (all) cols.push_back(q);
+      for (const auto* nm : valid) all = all && byName.count((*nm)[q]);
+      if (all) { cols.push_back(q); retained.insert(ref[q]); }
     }
     std::vector<Alt> alts;
-    for (const auto& nm : namings) {
-      Alt a; for (size_t q : cols) a.push_back({byName[namings[0][q]], byName[nm[q]]});
+    for (const auto* nm : valid) {
+      // A full permutation is still one on the crop only if every source is also a destination.
+      if (!std::all_of(cols.begin(), cols.end(), [&](size_t q) { return retained.count((*nm)[q]); })) continue;
+      Alt a; for (size_t q : cols) a.push_back({byName.at(ref[q]), byName.at((*nm)[q])});
       alts.push_back(a);
     }
     if (!cols.empty()) groups.push_back(alts);

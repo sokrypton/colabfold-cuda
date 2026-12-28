@@ -82,9 +82,10 @@ struct Rf3Recipe : Of3Recipe {
   // (the confidence stage's truth: RF3's subunit, then residue, symmetry resolution on the sample - rf3sym.h)
   void confidenceTruth(Ex&, const of3::PermInput& P, const std::vector<int>& keep, const std::vector<double>& xp, Example& e,
                        std::mt19937_64&) const {
-    rf3sym::subunits(P, keep, xp, e.xt, e.gm);
+    std::map<int, int> assigned;
+    rf3sym::subunits(P, keep, xp, e.xt, e.gm, &assigned);
     std::vector<char> ex(e.atoms()); for (size_t i = 0; i < ex.size(); ++i) ex[i] = e.predMask[i] > 0;
-    rf3sym::residues(rf3sym::groups(P, keep), ex, xp, e.xt, e.gm);
+    rf3sym::residues(rf3sym::groups(P, keep, &assigned), ex, xp, e.xt, e.gm);
   }
   void confidenceLosses(const Ex&, const Example& e, const of3::Layout& Lay, const g::af3::ConfidenceHead& ch,
                         const std::vector<double>& xp, const g::real* const lg[4], double w, std::vector<double>* const gr[4], Losses& L) const {

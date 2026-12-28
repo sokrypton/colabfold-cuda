@@ -148,10 +148,22 @@ inline Frames frames(const of3::Layout& L, const int* names, const float* refPos
     const int b = L.start[t]; F.centre[t] = b;
     if (b < 0) continue;
     const auto& g = space[uid[b]];
-    if (g.size() < 3) { F.f[t] = {-1, b, -1}; continue; }
+    F.f[t] = {-1, b, -1};
+    // Keep NaNs out of the distance ordering. A finite masked neighbour still vetoes the frame below.
+    auto finitePos = [&](size_t i) {
+      const float* p = refPos + i * 3;
+      return std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]);
+    };
+    if (g.size() < 3 || !finitePos(b)) continue;
     // (the KD-tree's three nearest to b's reference position: b itself first)
     std::vector<std::pair<double, int>> d;
-    for (int i : g) { double s2 = 0; for (int q = 0; q < 3; ++q) { const double e = (double)refPos[i * 3 + q] - refPos[b * 3 + q]; s2 += e * e; } d.push_back({s2, i}); }
+    for (int i : g) {
+      if (!finitePos(i)) continue;
+      double s2 = 0;
+      for (int q = 0; q < 3; ++q) { const double e = (double)refPos[i * 3 + q] - refPos[b * 3 + q]; s2 += e * e; }
+      d.push_back({s2, i});
+    }
+    if (d.size() < 3) continue;
     std::partial_sort(d.begin(), d.begin() + 3, d.end());
     const std::array<int, 3> fr = {d[1].second, b, d[2].second};
     F.f[t] = fr;
@@ -172,10 +184,22 @@ inline Frames frames(const of3::Layout& L, const int* names, const float* refPos
 // logits [n * n * K], i the frame token; g += scale * d(loss)/d(logits)
 template <class R> inline double paeLoss(const Frames& F, int n, const std::vector<double>& x, const std::vector<double>& xt,
                                          const std::vector<double>& gm, const R* logits, int K, double scale, double* g) {
+  if (n <= 0 || K <= 0 || !logits) return 0.0;
+  auto finiteXYZ = [](const std::vector<double>& xyz, size_t atom) {
+    if (atom >= xyz.size() / 3) return false;
+    const size_t i = atom * 3;
+    return std::isfinite(xyz[i]) && std::isfinite(xyz[i + 1]) && std::isfinite(xyz[i + 2]);
+  };
+  auto usable = [&](int atom) {
+    return atom >= 0 && (size_t)atom < gm.size() && gm[(size_t)atom] > 0 &&
+           finiteXYZ(xt, (size_t)atom) && finiteXYZ(x, (size_t)atom);
+  };
   std::vector<char> fi(n, 0), tj(n, 0);
+  // Exclude unusable frames and targets before counting pairs. A NaN error would land in bin zero.
   for (int t = 0; t < n; ++t) {
-    fi[t] = F.has[t] && gm[F.f[t][0]] > 0 && gm[F.f[t][1]] > 0 && gm[F.f[t][2]] > 0;
-    tj[t] = F.centre[t] >= 0 && gm[F.centre[t]] > 0;
+    fi[t] = (size_t)t < F.has.size() && (size_t)t < F.f.size() && F.has[t] &&
+            usable(F.f[t][0]) && usable(F.f[t][1]) && usable(F.f[t][2]);
+    tj[t] = (size_t)t < F.centre.size() && usable(F.centre[t]);
   }
   double cnt = 0;
   for (int i = 0; i < n; ++i) for (int j = 0; j < n; ++j) cnt += fi[i] && tj[j];

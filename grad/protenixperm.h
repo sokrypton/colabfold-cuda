@@ -54,11 +54,17 @@ struct Rigid { double R[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}, t[3] = {0, 0,
 inline Rigid kabsch(const std::vector<V3>& a, const std::vector<V3>& b, const std::vector<double>& w) {
   Rigid r;
   double ca[3] = {0, 0, 0}, cb[3] = {0, 0, 0}, sw = 0;
-  for (size_t i = 0; i < a.size(); ++i) { sw += w[i]; for (int c = 0; c < 3; ++c) { ca[c] += w[i] * a[i][c]; cb[c] += w[i] * b[i][c]; } }
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (!(w[i] > 0)) continue;
+    sw += w[i]; for (int c = 0; c < 3; ++c) { ca[c] += w[i] * a[i][c]; cb[c] += w[i] * b[i][c]; }
+  }
+  if (!(sw > 0)) return r;
   for (int c = 0; c < 3; ++c) { ca[c] /= sw; cb[c] /= sw; }
   double S[3][3] = {{0}};
-  for (size_t i = 0; i < a.size(); ++i)
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (!(w[i] > 0)) continue;
     for (int p = 0; p < 3; ++p) for (int q = 0; q < 3; ++q) S[p][q] += w[i] * (a[i][p] - ca[p]) * (b[i][q] - cb[q]);
+  }
   double A[4][4] = {{S[0][0] + S[1][1] + S[2][2], S[1][2] - S[2][1], S[2][0] - S[0][2], S[0][1] - S[1][0]},
                     {S[1][2] - S[2][1], S[0][0] - S[1][1] - S[2][2], S[0][1] + S[1][0], S[2][0] + S[0][2]},
                     {S[2][0] - S[0][2], S[0][1] + S[1][0], -S[0][0] + S[1][1] - S[2][2], S[1][2] + S[2][1]},
@@ -95,7 +101,7 @@ inline double alignedRmsd(const std::vector<V3>& pd, const std::vector<V3>& gt, 
   double sw = 0; for (double v : mask) sw += v;
   if (!(sw > 0)) return std::numeric_limits<double>::quiet_NaN();
   const Rigid r = kabsch(pd, gt, mask);
-  double s = 0; for (size_t i = 0; i < pd.size(); ++i) s += mask[i] * d2(applyRigid(r, pd[i]), gt[i]);
+  double s = 0; for (size_t i = 0; i < pd.size(); ++i) if (mask[i] > 0) s += mask[i] * d2(applyRigid(r, pd[i]), gt[i]);
   return std::sqrt(s / sw + eps);
 }
 
@@ -188,22 +194,53 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
   // ---- the crop's atoms (crop slot), each with its truth token's slot offset; tokens by centre
   auto gtAt = [&](int t, int s) { const size_t i = (size_t)t * D + s; return V3{P.xt[i * 3], P.xt[i * 3 + 1], P.xt[i * 3 + 2]}; };
   auto pdAt = [&](int k, int s) { const size_t i = (size_t)k * D + s; return V3{xp[i * 3], xp[i * 3 + 1], xp[i * 3 + 2]}; };
-  auto centreSlot = [&](int t) { return P.centre[t] < 0 ? -1 : P.centre[t] - t * D; };
-  auto gtResolved = [&](int t) { return P.centre[t] >= 0 && P.gm[P.centre[t]] > 0; };
+  auto hasCentre = [&](int t) {
+    return D > 0 && t >= 0 && (size_t)t < P.centre.size() && P.centre[t] >= 0 &&
+           P.centre[t] / D == t && (size_t)P.centre[t] < P.gm.size() &&
+           (size_t)P.centre[t] < P.xt.size() / 3;
+  };
+  auto centreSlot = [&](int t) { return hasCentre(t) ? P.centre[t] - t * D : -1; };
+  auto gtResolved = [&](int t) { return hasCentre(t) && P.gm[P.centre[t]] > 0; };
+  // truthOf copies by slot. Require the same token positions and atom names
+  // (including padding), but let the resolved masks differ between copies.
+  std::vector<int> ent(P.n);
+  {
+    using Tokens = std::vector<int>;
+    std::map<std::pair<int, int>, Tokens> copies;
+    for (int t = 0; t < P.n; ++t) copies[{P.ent[t], P.asym[t]}].push_back(t);
+    const size_t namedTokens = D > 0 ? P.name.size() / D : 0;
+    auto tokenLess = [&](int t, int u) {
+      const auto a = std::tie(P.ent[t], P.molTok[t], P.ri[t]);
+      const auto b = std::tie(P.ent[u], P.molTok[u], P.ri[u]);
+      if (a != b) return a < b;
+      // An out-of-crop token without a complete row cannot establish a match.
+      if ((size_t)std::max(t, u) >= namedTokens) return t < u;
+      const auto x = P.name.begin() + (size_t)t * D, y = P.name.begin() + (size_t)u * D;
+      return std::lexicographical_compare(x, x + D, y, y + D);
+    };
+    auto copyLess = [&](const Tokens& a, const Tokens& b) {
+      return std::lexicographical_compare(a.begin(), a.end(), b.begin(), b.end(), tokenLess);
+    };
+    std::map<Tokens, int, decltype(copyLess)> kinds(copyLess);
+    for (const auto& [copy, toks] : copies) {
+      const int kind = kinds.try_emplace(toks, (int)kinds.size() + 1).first->second;
+      for (int t : toks) ent[t] = kind;
+    }
+  }
   // ---- the label (get_gt_full_complex_features): the crop's entities at the positions any copy holds
   std::set<int> cropAsym;
   std::map<int, std::set<int>> posOf;   // entity -> positions (molTok) the crop holds
-  for (int k = 0; k < m; ++k) { const int t = keep[k]; cropAsym.insert(P.asym[t]); posOf[P.ent[t]].insert(P.molTok[t]); }
+  for (int k = 0; k < m; ++k) { const int t = keep[k]; cropAsym.insert(P.asym[t]); posOf[ent[t]].insert(P.molTok[t]); }
   std::vector<char> inLabel(P.n, 0);
   for (int t = 0; t < P.n; ++t) {
-    auto it = posOf.find(P.ent[t]);
+    auto it = posOf.find(ent[t]);
     if (it == posOf.end() || !it->second.count(P.molTok[t])) continue;
     if (spatial && !cropAsym.count(P.asym[t])) continue;
     inLabel[t] = 1;
   }
   std::map<int, int> entOfAsym;                         // label molecules
   std::map<int, std::vector<int>> labelEntAsyms;        // label entity -> its molecules, ascending
-  for (int t = 0; t < P.n; ++t) if (inLabel[t]) entOfAsym[P.asym[t]] = P.ent[t];
+  for (int t = 0; t < P.n; ++t) if (inLabel[t]) entOfAsym[P.asym[t]] = ent[t];
   for (auto& [a, e] : entOfAsym) labelEntAsyms[e].push_back(a);
   // (asym, position) -> the label token
   std::map<std::pair<int, int>, int> labelTok;
@@ -212,7 +249,12 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
   std::map<int, std::vector<int>> pdRep;                // asym -> crop tokens with a centre
   std::map<int, int> pdEntOf;
   std::map<int, std::vector<int>> pdEntAsyms;
-  for (int k = 0; k < m; ++k) { const int t = keep[k]; pdEntOf[P.asym[t]] = P.ent[t]; if (P.centre[t] >= 0) pdRep[P.asym[t]].push_back(k); }
+  for (int k = 0; k < m; ++k) {
+    const int t = keep[k];
+    pdEntOf[P.asym[t]] = ent[t];
+    const int cs = centreSlot(t);
+    if (cs >= 0 && (size_t)k * D + cs < xp.size() / 3) pdRep[P.asym[t]].push_back(k);
+  }
   for (auto& [a, e] : pdEntOf) pdEntAsyms[e].push_back(a);
   std::map<int, int> identity; for (auto& [a, e] : pdEntOf) identity[a] = a;
   std::map<int, int> best = identity;
@@ -270,7 +312,7 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
         if (a.empty()) continue;
         const Rigid T = kabsch(a, b, w);
         aligned.clear();
-        for (int t = 0; t < P.n; ++t) if (inLabel[t] && P.centre[t] >= 0) aligned[t] = applyRigid(T, gtAt(t, centreSlot(t)));
+        for (int t = 0; t < P.n; ++t) if (inLabel[t] && hasCentre(t)) aligned[t] = applyRigid(T, gtAt(t, centreSlot(t)));
         std::map<int, int> matched{{pa, ga}};
         std::vector<int> todo; for (auto& [a2, e] : pdEntOf) if (a2 != pa) todo.push_back(a2);
         std::stable_sort(todo.begin(), todo.end(), [&](int x, int y) { return pdRep[x].size() > pdRep[y].size(); });
@@ -298,6 +340,12 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
           matched[a2] = bg; free.erase(std::find(free.begin(), free.end(), bg));
         }
         if (matched.size() != pdEntOf.size() || (!P.bonds.empty() && !bonds.preserves(matched))) continue;
+        bool tokensCovered = true;
+        for (int k = 0; k < m && tokensCovered; ++k) {
+          const int t = keep[k], g = matched.at(P.asym[t]);
+          if (g != P.asym[t] && !labelTok.count({g, P.molTok[t]})) tokensCovered = false;
+        }
+        if (!tokensCovered) continue;
         double total = 0;
         for (auto& [a2, g] : matched) {
           const auto gt = sel(g, a2);
@@ -335,9 +383,13 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
   }
   R.match = best;
   // ---- the atoms (AtomPermutation): residues by reference space, in the crop's order
-  // For bonded inputs use the same file keys as the bond resolver. Keep the legacy unbonded path unchanged.
-  const auto& chainKey = P.bonds.empty() || P.keyAsym.empty() ? P.asym : P.keyAsym;
+  // The featuriser can move a residue to another chain. Truth atoms and perms.txt use its original chain.
+  const auto& chainKey = P.keyAsym.size() == (size_t)P.n ? P.keyAsym : P.asym;
   auto component = [&](int t) { return std::make_pair(chainKey[t], P.ri[t]); };
+  auto matchedTok = [&](int t) {
+    const int g = best.at(P.asym[t]);
+    return g == P.asym[t] ? t : labelTok.at({g, P.molTok[t]});
+  };
   std::vector<std::pair<size_t, size_t>> res;
   for (size_t i = 0; i < A; ++i) {
     const int t = keep[atoms[i].k];
@@ -350,30 +402,39 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
     const int n = (int)(hi - lo);
     int resolved = 0; for (size_t i = lo; i < hi; ++i) resolved += gm[i] > 0;
     if (resolved < 3) continue;
-    const int t0 = keep[atoms[lo].k];
+    const int t0 = matchedTok(keep[atoms[lo].k]);
     auto pit = P.perms.find(component(t0));
     if (pit == P.perms.end() || pit->second.empty()) continue;
     std::map<std::string, int> idx;
     for (size_t i = lo; i < hi; ++i) idx[P.name[(size_t)keep[atoms[i].k] * D + atoms[i].s]] = (int)(i - lo);
     std::set<std::vector<int>> uniq;
     const auto& base = pit->second[0];
-    for (const auto& nm : pit->second) {
-      if (nm.size() != base.size()) continue;
-      std::vector<int> p(n); for (int i = 0; i < n; ++i) p[i] = i;
-      bool ok = true;
-      for (size_t q = 0; q < base.size() && ok; ++q) {
-        auto a = idx.find(base[q]);
-        if (a == idx.end()) continue;
-        auto b = idx.find(nm[q]);
-        if (b == idx.end()) { ok = false; break; }
-        const Atom& atom = atoms[lo + a->second];
-        if (a->second != b->second && bonds.pinned.count(keep[atom.k] * D + atom.s)) { ok = false; break; }
-        p[a->second] = b->second;
+    // Validate full-row bijectivity on the component naming before projecting onto crop slots.
+    std::map<std::string, size_t> seen;
+    for (const auto& name : base) seen.emplace(name, 0);
+    if (seen.size() == base.size()) {
+      for (size_t row = 1; row < pit->second.size(); ++row) {
+        const auto& nm = pit->second[row];
+        if (nm.size() != base.size()) continue;
+        std::vector<int> p(n); for (int i = 0; i < n; ++i) p[i] = i;
+        bool ok = true;
+        for (size_t q = 0; q < base.size() && ok; ++q) {
+          auto target = seen.find(nm[q]);
+          if (target == seen.end() || target->second == row) { ok = false; break; }
+          target->second = row;
+          auto a = idx.find(base[q]);
+          if (a == idx.end()) continue;
+          auto b = idx.find(nm[q]);
+          if (b == idx.end()) { ok = false; break; }
+          const Atom& atom = atoms[lo + a->second];
+          if (a->second != b->second && bonds.pinned.count(matchedTok(keep[atom.k]) * D + atom.s)) { ok = false; break; }
+          p[a->second] = b->second;
+        }
+        if (!ok) continue;
+        std::vector<char> hit(n, 0); for (int v : p) hit[v] = 1;
+        if (std::count(hit.begin(), hit.end(), 1) != n) continue;
+        uniq.insert(p);
       }
-      if (!ok) continue;
-      std::vector<char> hit(n, 0); for (int v : p) hit[v] = 1;
-      if (std::count(hit.begin(), hit.end(), 1) != n) continue;
-      uniq.insert(p);
     }
     Sym S{lo, hi, {}};
     std::vector<int> id(n); for (int i = 0; i < n; ++i) id[i] = i;
@@ -396,6 +457,7 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
         double s = 0, c = 0;
         for (int i = 0; i < n; ++i) {
           const size_t j = S.lo + S.perms[q][i];
+          if (!(gm[j] > 0)) continue;
           s += d2(applyRigid(T, pd[S.lo + i]), xt[j]) * gm[j]; c += gm[j];
         }
         const double r = std::sqrt(s / c + 1e-8);

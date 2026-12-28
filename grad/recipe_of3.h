@@ -98,8 +98,10 @@ struct Of3Recipe {
     int paired = 0; while (paired < e.P && e.msaPaired[paired]) ++paired;
     const int lim = std::max(0, 16384 - paired);
     std::vector<int> chains; for (int t = 0; t < n; ++t) if (!std::count(chains.begin(), chains.end(), e.asym[t])) chains.push_back(e.asym[t]);
-    std::vector<char> keep(e.P, 0); for (int r = 0; r < paired; ++r) keep[r] = 1;
-    for (int c : chains) {
+    std::vector<std::vector<int>> chainKept(chains.size());
+    int maxUnpaired = 0;
+    for (size_t ci = 0; ci < chains.size(); ++ci) {
+      const int c = chains[ci];
       std::vector<int> rows;
       for (int r = paired; r < e.P; ++r) {
         bool own = false;
@@ -111,10 +113,36 @@ struct Of3Recipe {
       std::vector<int> idx(rows.size()); for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int)i;
       for (int i = 0; i < k; ++i) std::swap(idx[i], idx[std::uniform_int_distribution<int>(i, (int)idx.size() - 1)(gen)]);
       idx.resize(k); std::sort(idx.begin(), idx.end()); if ((int)idx.size() > lim) idx.resize(lim);
-      for (int i : idx) keep[rows[i]] = 1;
+      chainKept[ci].reserve(idx.size());
+      for (int i : idx) chainKept[ci].push_back(rows[i]);
+      maxUnpaired = std::max(maxUnpaired, (int)chainKept[ci].size());
     }
-    std::vector<int> rows; for (int r = 0; r < e.P; ++r) if (keep[r]) rows.push_back(r);
-    keepMsaRows(e, rows);
+    const int newP = paired + maxUnpaired;
+    std::vector<int> code((size_t)newP * n, 21);
+    std::vector<float> del((size_t)newP * n, 0.f), mask((size_t)newP * n, 0.f);
+    std::vector<char> pr((size_t)newP, 0);
+    std::vector<unsigned char> cell(e.msaPairedCell.empty() ? 0 : (size_t)newP * n, 0);
+    for (int r = 0; r < paired; ++r) {
+      pr[r] = e.msaPaired[r];
+      std::copy_n(&e.msaCode[(size_t)r * n], n, &code[(size_t)r * n]);
+      std::copy_n(&e.msaDel[(size_t)r * n], n, &del[(size_t)r * n]);
+      std::copy_n(&e.msaMask[(size_t)r * n], n, &mask[(size_t)r * n]);
+      if (!cell.empty()) std::copy_n(&e.msaPairedCell[(size_t)r * n], n, &cell[(size_t)r * n]);
+    }
+    for (size_t ci = 0; ci < chains.size(); ++ci) {
+      const int c = chains[ci];
+      for (size_t j = 0; j < chainKept[ci].size(); ++j) {
+        const int srcR = chainKept[ci][j], dstR = paired + (int)j;
+        for (int t = 0; t < n; ++t) {
+          if (e.asym[t] != c) continue;
+          code[(size_t)dstR * n + t] = e.msaCode[(size_t)srcR * n + t];
+          del[(size_t)dstR * n + t] = e.msaDel[(size_t)srcR * n + t];
+          mask[(size_t)dstR * n + t] = e.msaMask[(size_t)srcR * n + t];
+          if (!cell.empty()) cell[(size_t)dstR * n + t] = e.msaPairedCell[(size_t)srcR * n + t];
+        }
+      }
+    }
+    e.msaCode.swap(code); e.msaDel.swap(del); e.msaMask.swap(mask); e.msaPaired.swap(pr); e.msaPairedCell.swap(cell); e.P = newP;
   }
   std::vector<int> cycleRows(const Example& e, std::mt19937_64& gen, int S) const { return subsampleAllMsa(e, gen, S); }
 

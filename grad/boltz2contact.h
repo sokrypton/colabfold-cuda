@@ -71,7 +71,7 @@ inline Rng engineRng(std::mt19937_64& g) {
   Rng r;
   r.random = [&g] { return std::uniform_real_distribution<double>(0, 1)(g); };
   r.pick = [&g](int n) { return std::uniform_int_distribution<int>(0, n - 1)(g); };
-  r.geometric = [&g](double p) { return (long)std::geometric_distribution<long>(p)(g) + 1; };
+  r.geometric = [&g](double p) { return p == 1.0 ? 1L : (long)std::geometric_distribution<long>(p)(g) + 1; };
   r.sample = [&g](int n, int k) {
     std::vector<int> a(n); for (int i = 0; i < n; ++i) a[i] = i;
     for (int i = 0; i < k; ++i) std::swap(a[i], a[std::uniform_int_distribution<int>(i, n - 1)(g)]);
@@ -103,7 +103,11 @@ inline double dist64(const std::array<float, 3>& p, const std::array<float, 3>& 
 inline bool within64(const std::vector<std::array<float, 3>>& A, const std::vector<std::array<float, 3>>& B, double cutoff) {
   if (A.empty() || B.empty()) throw std::runtime_error("zero-size array to reduction operation minimum which has no identity");
   double m = INFINITY;
-  for (const auto& a : A) for (const auto& b : B) m = std::min(m, dist64(a, b));
+  for (const auto& a : A) for (const auto& b : B) {
+    const double d = dist64(a, b);
+    if (std::isnan(d)) return false;
+    if (d < m) m = d;
+  }
   return m < cutoff;
 }
 
@@ -120,6 +124,7 @@ inline std::vector<std::array<float, 3>> chainAtoms(const std::vector<Token>& T,
 // The conditioning for one (cropped) example. Throws where Boltz raises.
 inline Conditioning sample(const std::vector<Token>& T, const Options& o, const Rng& r) {
   const int n = (int)T.size();
+  if (o.contactProp >= 1.0) throw std::invalid_argument("b2contact::sample: contactProp must be below 1");
   Conditioning C; C.n = n;
   C.cls.assign((size_t)n * n, UNSELECTED);
   std::vector<double> thr((size_t)n * n, 0.0);
@@ -140,8 +145,13 @@ inline Conditioning sample(const std::vector<Token>& T, const Options& o, const 
         if (t.mol == NONPOLYMER || t.asym == pocketAsym || !t.resolved) continue;
         if (t.atoms.empty() || bx.empty()) throw std::runtime_error("zero-size array to reduction operation minimum which has no identity");
         float m = INFINITY;
-        for (const auto& a : t.atoms) for (const auto& b : bx) m = std::min(m, dist32(a, b));
-        if ((double)m < cutoff) { pocket[i] = 1; ++count; }
+        bool hasNan = false;
+        for (const auto& a : t.atoms) for (const auto& b : bx) {
+          const float d = dist32(a, b);
+          hasNan |= std::isnan(d);
+          if (d < m) m = d;
+        }
+        if (!hasNan && (double)m < cutoff) { pocket[i] = 1; ++count; }
       }
       if (!count) continue;
       if (o.geometricP > 0) {    // select_subset_from_mask
