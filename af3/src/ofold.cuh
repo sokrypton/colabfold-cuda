@@ -317,6 +317,63 @@ struct OfoldOut {
   Json ref; std::vector<ScoreAtom> atoms; std::vector<ScoreChain> chains;
   std::vector<int> isLigand; std::vector<char> frame; std::vector<float> live, contact; ptm::Layout L;
 };
+
+// For CIF use confidence.template.json directly. The PDB template has already
+// shortened chain IDs, CCD codes and atom names and wrapped the serials.
+struct OfoldWriter {
+  std::string stem, tmpl;
+  bool cif;
+  const std::vector<ScoreAtom>& atoms;
+  std::vector<std::pair<size_t, size_t>> links;
+
+  OfoldWriter(const Opts& o, OfoldOut& oo)
+      : stem(stemOf(o.out)), tmpl(o.dir + "/pdb.template"), cif(cifPath(o.out)), atoms(oo.atoms) {
+    if (!cif) return;
+    // The exporter left-pads nucleotide names for PDB. Keep res (used
+    // for scoring) intact. Only comp goes into the CIF categories.
+    for (auto& a : oo.atoms) {
+      if (a.slot >= atoms.size()) lfFailJob("ofold: bad atom slot in confidence.template.json");
+      a.comp.erase(0, a.comp.find_first_not_of(' '));
+    }
+    const Json* bonds = oo.ref.get("bonds");
+    if (!bonds || bonds->arr.empty()) return;
+    // Bonds name dense slots, whereas writeCif takes atom row indices.
+    std::vector<size_t> row(atoms.size(), atoms.size());
+    for (size_t i = 0; i < atoms.size(); ++i) row[atoms[i].slot] = i;
+    auto endpoint = [&](const Json& v) {
+      if (v.t != Json::NUM || !(v.num >= 0 && v.num < row.size()) || v.num != (size_t)v.num ||
+          row[(size_t)v.num] == atoms.size()) lfFailJob("ofold: bad bond atom in confidence.template.json");
+      return row[(size_t)v.num];
+    };
+    for (const auto& b : bonds->arr) {
+      if (b.arr.size() != 2) lfFailJob("ofold: bad bond in confidence.template.json");
+      links.emplace_back(endpoint(b.arr[0]), endpoint(b.arr[1]));
+    }
+  }
+
+  std::string samplePath(int s) const {
+    return stem + "_sample" + std::to_string(s) + (cif ? ".cif" : ".pdb");
+  }
+
+  void write(const std::string& path, const float* xs, const std::vector<float>& plddt) const {
+    if (!cif) return writeOfoldPdb(tmpl, path, xs, plddt);
+    try {
+      // xs points into one padded sample. Only the real atom slots are needed.
+      writeCif(path, std::vector<float>(xs, xs + 3 * atoms.size()), plddt.data(), atoms, links);
+    } catch (const std::exception& e) { lfFailJob(std::string("Error: ") + e.what()); }
+  }
+
+  void writeRanking(uint64_t seed, const std::vector<double>& scores) const {
+    if (scores.size() < 2) return;
+    const std::string path = stem + "_ranking_scores.csv";
+    FILE* f = openOut(path, "w");
+    fprintf(f, "seed,sample,ranking_score\n");
+    for (size_t s = 0; s < scores.size(); ++s)
+      fprintf(f, "%llu,%zu,%.17g\n", (unsigned long long)seed, s, scores[s]);
+    closeOut(f, path);
+  }
+};
+
 inline OfoldOut ofoldOutputs(const Host& h, const std::string& dir, const std::vector<float>& dist) {
   OfoldOut o; const int T = h.T;
   std::ifstream in(dir + "/confidence.template.json");
@@ -630,9 +687,9 @@ inline int foldOne(const Opts& o) {
   for (void* q : {(void*)d.pair, (void*)d.tokBias, (void*)d.tokBiasH, (void*)d.encBias, (void*)d.decBias, t.zInit}) freeOwned(q);
   d.pair = nullptr; d.tokBias = nullptr; d.tokBiasH = nullptr; d.encBias = d.decBias = nullptr; t.zInit = nullptr;
   // confidence, per sample; the best by AF3's ranking score written as the fold, every sample beside it
-  const std::string stem = stemOf(o.out);
-  const std::string tmpl = o.dir + "/pdb.template";
-  const OfoldOut oo = ofoldOutputs(h, o.dir, dist);
+  OfoldOut oo = ofoldOutputs(h, o.dir, dist);
+  const OfoldWriter writer(o, oo);
+  std::vector<double> ranking;
   int best = 0; double bestScore = -INFINITY; OfoldScores bestR;
   for (int s = 0; s < o.samples; ++s) {
     const float* xs = x.data() + (size_t)s * c.AP * 3;
@@ -644,16 +701,18 @@ inline int foldOne(const Opts& o) {
            std::isfinite(r.iptm) ? (" ipTM " + std::to_string(r.iptm).substr(0, 5)).c_str() : "", r.ranking);
     if (r.ranking > bestScore) { bestScore = r.ranking; best = s; bestR = r; }
     if (o.samples > 1 && o.out != "/dev/null") {
-      char name[64]; snprintf(name, sizeof name, "_sample%d.pdb", s);
-      writeOfoldPdb(tmpl, stem + name, xs, r.plddt);
-      writeOfoldConfidences(stem + name, h, oo, r);
+      ranking.push_back(r.ranking);
+      const std::string outPath = writer.samplePath(s);
+      writer.write(outPath, xs, r.plddt);
+      writeOfoldConfidences(outPath, h, oo, r);
     }
   }
   if (!std::isfinite(bestScore)) lfFailJob("ofold: no sample has a finite ranking score (the fold is not finite)");
   if (o.out != "/dev/null") {
-    writeOfoldPdb(tmpl, o.out, x.data() + (size_t)best * c.AP * 3, bestR.plddt);
+    writer.write(o.out, x.data() + (size_t)best * c.AP * 3, bestR.plddt);
     writeOfoldConfidences(o.out, h, oo, bestR);
   }
+  writer.writeRanking(o.seed, ranking);
   {
     char ip[32] = ""; if (std::isfinite(bestR.iptm)) snprintf(ip, sizeof ip, "  ipTM %.4f", bestR.iptm);
     if (o.samples > 1) printf("  best: sample %d\n", best);
