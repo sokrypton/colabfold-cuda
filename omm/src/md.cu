@@ -199,15 +199,20 @@ static int run(int argc, char** argv) {
         nb.gather(posq, st);
         nb.forces(withEnergy, st);
         const TermSet& T = tsAll;
-        if (withEnergy) { CK(cudaMemsetAsync(bondedE, 0, 8, st)); termForces<true><<<(T.nTerms + 255) / 256, 256, 0, st>>>(T.TB, dB, dA, dT, T.x, T.tl, posq, T.slot, bondedE); }
-        else termForces<false><<<(T.nTerms + 255) / 256, 256, 0, st>>>(T.TB, dB, dA, dT, T.x, T.tl, posq, T.slot, nullptr);
-        CK(cudaMemsetAsync(f, 0, n * sizeof(float4), st)); sumSlotsChunk<<<((T.nSlots + SCH - 1) / SCH * 32 + 127) / 128, 128, 0, st>>>(T.nSlots, T.slot, f);
+        if (withEnergy) {
+            CK(cudaMemsetAsync(bondedE, 0, 8, st));
+            if (T.nTerms > 0) termForces<true><<<(T.nTerms + 255) / 256, 256, 0, st>>>(T.TB, dB, dA, dT, T.x, T.tl, posq, T.slot, bondedE);
+        } else if (T.nTerms > 0) {
+            termForces<false><<<(T.nTerms + 255) / 256, 256, 0, st>>>(T.TB, dB, dA, dT, T.x, T.tl, posq, T.slot, nullptr);
+        }
+        CK(cudaMemsetAsync(f, 0, n * sizeof(float4), st));
+        if (T.nSlots > 0) sumSlotsChunk<<<((T.nSlots + SCH - 1) / SCH * 32 + 127) / 128, 128, 0, st>>>(T.nSlots, T.slot, f);
         nb.addForces(f, st);
     };
     double* bondedE; CK(cudaMalloc(&bondedE, 8));
     nb.rebuild(posq, st);
     // the starting velocities obey the constraints
-    constrainVelocities<<<gC, B, 0, st>>>(nCl, dC, x, dinvm, v);
+    if (gC > 0) constrainVelocities<<<gC, B, 0, st>>>(nCl, dC, x, dinvm, v);
 
     bool checkDynamics = false;
     if (check) {
@@ -217,7 +222,7 @@ static int run(int argc, char** argv) {
         en += nb.eSelf + nb.eBg;
         // the bonded terms alone (the old by-term kernel), against OpenMM's all-force minus its nonbonded
         CK(cudaMemset(f, 0, n * sizeof(float4)));
-        bondedForces<false><<<gBd, B>>>(nB, dB, nA, dA, nT, dT, posq, f, nullptr);
+        if (gBd > 0) bondedForces<false><<<gBd, B>>>(nB, dB, nA, dA, nT, dT, posq, f, nullptr);
         std::vector<float4> hfb(n); CK(cudaMemcpy(hfb.data(), f, n * sizeof(float4), cudaMemcpyDeviceToHost));
         double s1 = 0, s2 = 0, b1 = 0, b2 = 0;
         for (int i = 0; i < n; i++) {
@@ -254,9 +259,11 @@ static int run(int argc, char** argv) {
         nb.gatherAndClear(posq, f, n, st, StepStart{mine, step, P, nullptr, P + 3, bwork});
         if (s > 0 && !nb.sorted) nb.beforePairs = [&](cudaStream_t s1) { nb.relist(posq, s1, seen, nrebuild); };
         nb.extra = [&](cudaStream_t s2) { const TermSet& T = tsDyn;
-                                          const int plain = (T.nTerms + 255) / 256; const bool persistent = plain > 16 * nSM;   // (bonded.cuh: where the plain grid is many times what the device holds)
-                                          termForces<false><<<persistent ? nSM : plain, 256, 0, s2>>>(T.TB, dB, dA, dT, T.x, T.tl, posq, T.slot, nullptr, persistent ? bwork : nullptr);
-                                          sumSlotsChunk<<<((T.nSlots + SCH - 1) / SCH * 32 + 127) / 128, 128, 0, s2>>>(T.nSlots, T.slot, f); };
+                                          if (T.nTerms > 0) {
+                                              const int plain = (T.nTerms + 255) / 256; const bool persistent = plain > 16 * nSM;   // (bonded.cuh: where the plain grid is many times what the device holds)
+                                              termForces<false><<<persistent ? nSM : plain, 256, 0, s2>>>(T.TB, dB, dA, dT, T.x, T.tl, posq, T.slot, nullptr, persistent ? bwork : nullptr);
+                                          }
+                                          if (T.nSlots > 0) sumSlotsChunk<<<((T.nSlots + SCH - 1) / SCH * 32 + 127) / 128, 128, 0, s2>>>(T.nSlots, T.slot, f); };
         nb.overflow = s > 0 && nb.ovCap > 0 ? seen : nullptr;     // (a graph starts with a rebuild: nothing overflows)
         nb.forces(false, st, true);
         nb.extra = nullptr; nb.beforePairs = nullptr; nb.overflow = nullptr;
@@ -360,7 +367,7 @@ static int run(int argc, char** argv) {
         tMeasure += std::chrono::duration<double>(std::chrono::steady_clock::now() - m0).count();
         sumPE += pe; sumT += temp; nrep++;
         unsigned* cerr; static unsigned* cerrd = nullptr; if (!cerrd) CK(cudaMalloc(&cerrd, 4)); cerr = cerrd;
-        CK(cudaMemset(cerr, 0, 4)); constraintError<<<gC, B>>>(nCl, dC, x, cerr); unsigned ce; CK(cudaMemcpy(&ce, cerr, 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemset(cerr, 0, 4)); if (gC > 0) constraintError<<<gC, B>>>(nCl, dC, x, cerr); unsigned ce; CK(cudaMemcpy(&ce, cerr, 4, cudaMemcpyDeviceToHost));
         float cef; memcpy(&cef, &ce, 4);
         printf("step %lld  t %.1f ps  potential %.1f kJ/mol  temperature %.2f K  total %.1f kJ/mol  worst constraint %.1e\n", done, done * dt, pe, temp, pe + 0.5 * dof * kB * temp, cef);
         fflush(stdout);
