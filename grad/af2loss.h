@@ -117,7 +117,10 @@ inline Truth makeTruth(int L, const std::vector<int>& aatype, const std::vector<
     for (int g = 0; g < 8; ++g) {
       const int* b = &AF2T_GROUP_BASE37[(a * 8 + g) * 3];
       T.frameExists[i * 8 + g] = std::min(m[b[0]], std::min(m[b[1]], m[b[2]])) * AF2T_GROUP_MASK[a * 8 + g];
-      if (T.frameExists[i * 8 + g] == 0) continue;
+      // (a masked group keeps the frame DeepMind's atom37_to_frames gives it; only non-finite positions leave it zero)
+      bool finite = true;
+      for (int k = 0; k < 3; ++k) for (int c = 0; c < 3; ++c) finite &= std::isfinite(p[b[k] * 3 + c]);
+      if (T.frameExists[i * 8 + g] == 0 && !finite) continue;
       double* r = &T.gtFrames[(size_t)i * 96 + g * 12];
       frameFrom3(p + b[0] * 3, p + b[1] * 3, p + b[2] * 3, r);
       if (g == 0) rotDiag(r, -1, 1, -1);
