@@ -204,10 +204,23 @@ static lf::Batch windows(const Example& e, bool padded, bool qblock) {
 // `batch.`, `template.` and `job.` keys - a key one input has and the next lacks must not survive), then its arrays
 // a line's own fields (resolution, weight, preferred, perms, set) onto an example
 static void applyFields(Example& e, const std::string& line) {
+  e.line = line;
+  e.resolution = -1;
+  e.weight = 1;
+  e.preferred.clear();
+  e.permsPath.clear();
+  e.confsPath.clear();
+  e.bondsPath.clear();
+  e.featArgs.clear();
+  e.mirrorPath.clear();
+  e.chiralsPath.clear();
+  e.set = "pdb";
+  e.copies = 1;
+  e.ion = false;
+  e.method.clear();
   std::istringstream ls(line);
   std::string skip, kv;
   ls >> skip >> skip;
-  e.preferred.clear();
   while (ls >> kv) {
     const size_t eq = kv.find('=');
     const std::string k = kv.substr(0, eq), v = eq == std::string::npos ? "" : kv.substr(eq + 1);
@@ -1318,9 +1331,12 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     for (size_t j = 0; j < examples.size(); ++j) if (examples[j].input == in && examples[j].truthPath == tr) { same = j; break; }
     if (same == examples.size()) { examples.push_back(loadExample(lines[k], padded, qblock)); continue; }
     Example e = examples[same];
-    const std::string oldPerms = e.permsPath;
+    const std::string oldPerms = e.permsPath, oldConfs = e.confsPath, oldBonds = e.bondsPath, oldChirals = e.chiralsPath;
     applyFields(e, lines[k]);
     if (e.permsPath != oldPerms) { fprintf(stderr, "%s: one input, two perms files\n", in.c_str()); return 1; }
+    if (e.confsPath != oldConfs) { fprintf(stderr, "%s: one input, two conformers files\n", in.c_str()); return 1; }
+    if (e.bondsPath != oldBonds) { fprintf(stderr, "%s: one input, two bonds files\n", in.c_str()); return 1; }
+    if (e.chiralsPath != oldChirals) { fprintf(stderr, "%s: one input, two chirals files\n", in.c_str()); return 1; }
     examples.push_back(std::move(e));
   }
   printf("every example's atom windows rebuilt as the featuriser built them\n");
