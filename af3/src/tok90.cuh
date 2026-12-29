@@ -8437,7 +8437,8 @@ __global__ void __launch_bounds__(Lay7WgVT::THREADS, 1) tok90_7wg600_pv8tK(const
       return __half22float2(asH2(h2));
     };
     const int rBeg = qt * BQ, rEnd = (rBeg + BQ < n) ? (rBeg + BQ) : n;
-    for (int r = rBeg + 4; r < rEnd; r += 8) {
+    const int rStart = (rBeg + 4 < rEnd) ? (rBeg + 4) : ((rBeg + rEnd) >> 1);
+    for (int r = rStart; r < rEnd; r += 8) {
       float q0 = 0.f, q1 = 0.f;
       if (qk8 && lane < 24) {
         const uint16_t qp = *reinterpret_cast<const uint16_t*>(qk8 + (size_t)r * 2048u + (size_t)h0 * 64u + (size_t)lane * 2u);
@@ -8449,8 +8450,9 @@ __global__ void __launch_bounds__(Lay7WgVT::THREADS, 1) tok90_7wg600_pv8tK(const
       float rowLse[32];
       for (int t = 0; t < tiles; ++t) {
         const int cBeg = t * BK, cEnd = (cBeg + BK < n) ? (cBeg + BK) : n;
+        const int cStart = (cBeg + 8 < cEnd) ? (cBeg + 8) : ((cBeg + cEnd) >> 1);
         float tmx = -1e30f;
-        for (int c = cBeg + 8; c < cEnd; c += 16) {
+        for (int c = cStart; c < cEnd; c += 16) {
           float dot = 0.f;
           if (qk8 && lane < 24) {
             const uint16_t kp = *reinterpret_cast<const uint16_t*>(qk8 + (size_t)c * 2048u + 1024u + (size_t)h0 * 64u + (size_t)lane * 2u);
@@ -10280,8 +10282,9 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
           return __half22float2(asH2(h2));
         };
         const int rBeg = qt * BQ, rEnd = (rBeg + BQ < n) ? (rBeg + BQ) : n;
-        // Sample 8 query rows per tile (stride 8) across sample 0
-        for (int r = rBeg + 4; r < rEnd; r += 8) {
+        // Sample 8 query rows per tile (stride 8) across sample 0; clamp probe for 1..4-token final tiles
+        const int rStart = (rBeg + 4 < rEnd) ? (rBeg + 4) : ((rBeg + rEnd) >> 1);
+        for (int r = rStart; r < rEnd; r += 8) {
           // Load Q[r, h, 0..47] into registers (24 pairs = 48 floats, each lane holds full Q? Better: lane 0..23 holds Q[2*lane..2*lane+1])
           float q0 = 0.f, q1 = 0.f;
           if (qk8 && lane < 24) {
@@ -10296,8 +10299,9 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
           float rowLse[32];
           for (int t = 0; t < tiles; ++t) {
             const int cBeg = t * BK, cEnd = (cBeg + BK < n) ? (cBeg + BK) : n;
+            const int cStart = (cBeg + 8 < cEnd) ? (cBeg + 8) : ((cBeg + cEnd) >> 1);
             float tmx = -1e30f;
-            for (int c = cBeg + 8; c < cEnd; c += 16) {
+            for (int c = cStart; c < cEnd; c += 16) {
               float dot = 0.f;
               if (qk8 && lane < 24) {
                 const uint16_t kp = *reinterpret_cast<const uint16_t*>(qk8 + (size_t)c * 2048u + 1024u + (size_t)h * 64u + (size_t)lane * 2u);
@@ -12205,7 +12209,8 @@ __global__ void __launch_bounds__(Lay6Wg2qVT::THREADS, 1) tok90_6wg2q_pv8tK(cons
       return __half22float2(asH2(h2));
     };
     const int rBeg = qt * BQ, rEnd = (rBeg + BQ < n) ? (rBeg + BQ) : n;
-    for (int r = rBeg + 4; r < rEnd; r += 8) {
+    const int rStart = (rBeg + 4 < rEnd) ? (rBeg + 4) : ((rBeg + rEnd) >> 1);
+    for (int r = rStart; r < rEnd; r += 8) {
       float q0 = 0.f, q1 = 0.f;
       if (qk8 && lane < 24) {
         const uint16_t qp = *reinterpret_cast<const uint16_t*>(qk8 + (size_t)r * 2048u + (size_t)h * 64u + (size_t)lane * 2u);
@@ -12217,8 +12222,9 @@ __global__ void __launch_bounds__(Lay6Wg2qVT::THREADS, 1) tok90_6wg2q_pv8tK(cons
       float rowLse[32];
       for (int t = 0; t < tiles; ++t) {
         const int cBeg = t * BK, cEnd = (cBeg + BK < n) ? (cBeg + BK) : n;
+        const int cStart = (cBeg + 8 < cEnd) ? (cBeg + 8) : ((cBeg + cEnd) >> 1);
         float tmx = -1e30f;
-        for (int c = cBeg + 8; c < cEnd; c += 16) {
+        for (int c = cStart; c < cEnd; c += 16) {
           float dot = 0.f;
           if (qk8 && lane < 24) {
             const uint16_t kp = *reinterpret_cast<const uint16_t*>(qk8 + (size_t)c * 2048u + 1024u + (size_t)h * 64u + (size_t)lane * 2u);
@@ -12829,28 +12835,22 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       static const int tokSpMinN7v = getenv("AF3_TOK_SP_MINN") ? atoi(getenv("AF3_TOK_SP_MINN")) : 577;
       static const float tokSpTau7v = getenv("AF3_TOK_SP_TAU") ? (float)atof(getenv("AF3_TOK_SP_TAU")) : 0.92f;
       static const int tokSpDiag7v = getenv("AF3_TOK_SP_DIAG") ? atoi(getenv("AF3_TOK_SP_DIAG")) : -1;
-      static const int tokSpMinK7v = getenv("AF3_TOK_SP_MINK") ? atoi(getenv("AF3_TOK_SP_MINK")) : 4;
+      static const int tokSpMinK7v = std::max(3, getenv("AF3_TOK_SP_MINK") ? atoi(getenv("AF3_TOK_SP_MINK")) : 4);
       auto go7v = [&](auto e8Tag, auto lwTag, auto qk8Tag, auto e5Tag) {
         auto kernel = tok90_7wg600_pv8tK<decltype(e8Tag)::value, decltype(lwTag)::value, decltype(qk8Tag)::value, decltype(e5Tag)::value>;
         static LF_TLS bool ready = false;
         if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay7WgVT::BYTES)); ready = true; }
         if (tokSpEnv7v > 0 && decltype(qk8Tag)::value && (decltype(lwTag)::value >= 100) && n >= tokSpMinN7v && QT <= 32) {
-          struct SpEnt { const half* k; uint32_t* v; };
+          struct SpEnt { const half* k; int n; uint32_t* v; };
           static LF_TLS SpEnt spEnts[64];
           static LF_TLS int spCnt = 0;
-          static LF_TLS int spMapN = 0;
-          if (spMapN != n) {
-            for (int i = 0; i < spCnt; ++i) cudaFree(spEnts[i].v);
-            spCnt = 0;
-            spMapN = n;
-          }
           cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
           cudaStreamIsCapturing(STREAM, &cap);
           uint32_t* mask = nullptr;
-          for (int i = 0; i < spCnt; ++i) if (spEnts[i].k == bias) { mask = spEnts[i].v; break; }
+          for (int i = 0; i < spCnt; ++i) if (spEnts[i].k == bias && spEnts[i].n == n) { mask = spEnts[i].v; break; }
           if (!mask && cap == cudaStreamCaptureStatusNone && spCnt < 64) {
-            CK(cudaMalloc(&mask, (size_t)heads * QT * sizeof(uint32_t)));
-            spEnts[spCnt++] = { bias, mask };
+            CK(cudaMalloc(&mask, (size_t)heads * 32u * sizeof(uint32_t)));
+            spEnts[spCnt++] = { bias, n, mask };
           }
           if (mask) {
             if (cap == cudaStreamCaptureStatusNone) {
@@ -12898,28 +12898,22 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       static const int tokSpMinN62 = getenv("AF3_TOK_SP_MINN") ? atoi(getenv("AF3_TOK_SP_MINN")) : 577;
       static const float tokSpTau62 = getenv("AF3_TOK_SP_TAU") ? (float)atof(getenv("AF3_TOK_SP_TAU")) : 0.92f;
       static const int tokSpDiag62 = getenv("AF3_TOK_SP_DIAG") ? atoi(getenv("AF3_TOK_SP_DIAG")) : -1;
-      static const int tokSpMinK62 = getenv("AF3_TOK_SP_MINK") ? atoi(getenv("AF3_TOK_SP_MINK")) : 4;
+      static const int tokSpMinK62 = std::max(3, getenv("AF3_TOK_SP_MINK") ? atoi(getenv("AF3_TOK_SP_MINK")) : 4);
       auto go62v = [&](auto lwTag, auto e5Tag) {
         auto kernel = tok90_6wg2q_pv8tK<decltype(lwTag)::value, decltype(e5Tag)::value>;
         static LF_TLS bool ready = false;
         if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay6Wg2qVT::BYTES)); ready = true; }
         if (tokSpEnv62 > 0 && (decltype(lwTag)::value >= 100) && n >= tokSpMinN62 && QT <= 32) {
-          struct SpEnt { const half* k; uint32_t* v; };
+          struct SpEnt { const half* k; int n; uint32_t* v; };
           static LF_TLS SpEnt spEnts[64];
           static LF_TLS int spCnt = 0;
-          static LF_TLS int spMapN = 0;
-          if (spMapN != n) {
-            for (int i = 0; i < spCnt; ++i) cudaFree(spEnts[i].v);
-            spCnt = 0;
-            spMapN = n;
-          }
           cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
           cudaStreamIsCapturing(STREAM, &cap);
           uint32_t* mask = nullptr;
-          for (int i = 0; i < spCnt; ++i) if (spEnts[i].k == bias) { mask = spEnts[i].v; break; }
+          for (int i = 0; i < spCnt; ++i) if (spEnts[i].k == bias && spEnts[i].n == n) { mask = spEnts[i].v; break; }
           if (!mask && cap == cudaStreamCaptureStatusNone && spCnt < 64) {
-            CK(cudaMalloc(&mask, (size_t)heads * QT * sizeof(uint32_t)));
-            spEnts[spCnt++] = { bias, mask };
+            CK(cudaMalloc(&mask, (size_t)heads * 32u * sizeof(uint32_t)));
+            spEnts[spCnt++] = { bias, n, mask };
           }
           if (mask) {
             if (cap == cudaStreamCaptureStatusNone) {
@@ -12976,29 +12970,23 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       static const int tokSpMinN = getenv("AF3_TOK_SP_MINN") ? atoi(getenv("AF3_TOK_SP_MINN")) : 577;
       static const float tokSpTau = getenv("AF3_TOK_SP_TAU") ? (float)atof(getenv("AF3_TOK_SP_TAU")) : 0.92f;
       static const int tokSpDiag = getenv("AF3_TOK_SP_DIAG") ? atoi(getenv("AF3_TOK_SP_DIAG")) : -1;
-      static const int tokSpMinK = getenv("AF3_TOK_SP_MINK") ? atoi(getenv("AF3_TOK_SP_MINK")) : 4;
+      static const int tokSpMinK = std::max(3, getenv("AF3_TOK_SP_MINK") ? atoi(getenv("AF3_TOK_SP_MINK")) : 4);
       auto go5s3 = [&](auto e8Tag, auto lwTag, auto w4Tag, auto qk8Tag, auto e5Tag) {
         constexpr bool Q8 = decltype(qk8Tag)::value;
         auto kernel = tok90_5s3q_pv8tK<decltype(e8Tag)::value, decltype(lwTag)::value, decltype(w4Tag)::value, Q8, decltype(e5Tag)::value>;
         static LF_TLS bool ready = false;
         if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay5s3qVT<Q8>::BYTES)); ready = true; }
         if (tokSpEnv > 0 && Q8 && (decltype(lwTag)::value >= 100) && n >= tokSpMinN && QT <= 32) {
-          struct SpEnt { const half* k; uint32_t* v; };
+          struct SpEnt { const half* k; int n; uint32_t* v; };
           static LF_TLS SpEnt spEnts[64];
           static LF_TLS int spCnt = 0;
-          static LF_TLS int spMapN = 0;
-          if (spMapN != n) {
-            for (int i = 0; i < spCnt; ++i) cudaFree(spEnts[i].v);
-            spCnt = 0;
-            spMapN = n;
-          }
           cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
           cudaStreamIsCapturing(STREAM, &cap);
           uint32_t* mask = nullptr;
-          for (int i = 0; i < spCnt; ++i) if (spEnts[i].k == bias) { mask = spEnts[i].v; break; }
+          for (int i = 0; i < spCnt; ++i) if (spEnts[i].k == bias && spEnts[i].n == n) { mask = spEnts[i].v; break; }
           if (!mask && cap == cudaStreamCaptureStatusNone && spCnt < 64) {
-            CK(cudaMalloc(&mask, (size_t)heads * QT * sizeof(uint32_t)));
-            spEnts[spCnt++] = { bias, mask };
+            CK(cudaMalloc(&mask, (size_t)heads * 32u * sizeof(uint32_t)));
+            spEnts[spCnt++] = { bias, n, mask };
           }
           if (mask && cap == cudaStreamCaptureStatusNone) {
             VtParams pm = pv;
