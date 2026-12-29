@@ -95,7 +95,7 @@ inline void barrier() {
 }
 
 // the GPUs this process may use, counted without the CUDA runtime (which must not start before the fork):
-// CUDA_VISIBLE_DEVICES's entries where it is set, else the driver's /proc entries
+// CUDA_VISIBLE_DEVICES's entries where it is set, else the driver's /proc entries, else its device files
 inline int visibleGpus() {
   if (const char* v = getenv("CUDA_VISIBLE_DEVICES")) {
     int k = 0; for (const char* s = v; *s; ++s) if (*s != ',' && (s == v || s[-1] == ',')) ++k;
@@ -104,6 +104,16 @@ inline int visibleGpus() {
   int k = 0;
   if (DIR* d = opendir("/proc/driver/nvidia/gpus")) {
     while (dirent* e = readdir(d)) if (e->d_name[0] != '.') ++k;
+    closedir(d);
+  }
+  // a container may hide /proc/driver (gVisor does) and still hand the process its device files, /dev/nvidia0 and up
+  if (!k) if (DIR* d = opendir("/dev")) {
+    while (dirent* e = readdir(d)) {
+      const char* s = e->d_name;
+      if (strncmp(s, "nvidia", 6) || !s[6]) continue;
+      for (s += 6; *s >= '0' && *s <= '9'; ++s) {}
+      if (!*s) ++k;
+    }
     closedir(d);
   }
   return k;
