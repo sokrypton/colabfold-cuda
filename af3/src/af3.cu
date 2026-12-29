@@ -345,6 +345,15 @@ static int foldMain(int argc, char** argv) {
   };
   const uint64_t initialHeld = heldBytes();
   auto runInput = [&](size_t which) -> int {
+    // Oracle pairs arrive as floats. Setup can also allocate before the trunk chooses its memory policy.
+    TRUNK_PAIR16 = false;
+    SCRATCH_DIRECT = false;
+    MEM_PHASE = "setup";
+    LEVER_FLOOR = 0;
+    LEVERS.clear();
+    ROOM_ANSWERED.clear();
+    SHORT_PAIR_ROOM = 0;
+    FOLD_CACHE_BYTES = 0;
   if (waitInput) {          // the exporter writes model.idx last, by a rename
     std::string idx = inputs[which] + "/model.idx";
     std::string failed = inputs[which] + "/model.failed";     // the wrapper's word that the export died
