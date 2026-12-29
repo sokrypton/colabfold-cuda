@@ -724,7 +724,7 @@ adaLnRegK(float* __restrict__ x, TY* __restrict__ y, size_t rows, int ldx,
   #pragma unroll
   for (int k = 0; k < K4; ++k) {
     int c4 = k * 32 + lane;
-    float4 v = __ldg(xr4 + c4);
+    float4 v = GATED ? xr4[c4] : __ldg(xr4 + c4);
     if constexpr (GATED) {
       float4 gv = __ldg(gr4 + c4);
       float4 hv = __ldg(hr4 + c4);
@@ -816,7 +816,7 @@ adaLnS2QK(const float* __restrict__ a, float* __restrict__ q,
     sum += (v.x + v.y) + (v.z + v.w);
   }
   {
-    float4 qv = __ldg(qr4 + lane), tav = __ldg(tar4 + lane), gav = __ldg(gar4 + lane);
+    float4 qv = qr4[lane], tav = __ldg(tar4 + lane), gav = __ldg(gar4 + lane);
     float4 v = make_float4(qv.x + gav.x * tav.x, qv.y + gav.y * tav.y,
                            qv.z + gav.z * tav.z, qv.w + gav.w * tav.w);
     qr4[lane] = v;
@@ -916,7 +916,7 @@ adaLnQ2SK(const float* __restrict__ q, const float* __restrict__ tAtom,
   #pragma unroll
   for (int k = 0; k < 6; ++k) {
     int c4 = k * 32 + lane;
-    float4 av = __ldg(ar4 + c4), ttv = __ldg(ttr4 + c4), gtv = __ldg(gtr4 + c4);
+    float4 av = ar4[c4], ttv = __ldg(ttr4 + c4), gtv = __ldg(gtr4 + c4);
     float4 v = make_float4(av.x + gtv.x * ttv.x, av.y + gtv.y * ttv.y,
                            av.z + gtv.z * ttv.z, av.w + gtv.w * ttv.w);
     ar4[c4] = v;
@@ -1158,7 +1158,7 @@ prepS2QAtomK(float* __restrict__ q, const float* __restrict__ tAtom, const float
   float4* qr4 = reinterpret_cast<float4*>(q + row * 128);
   const float4* tar4 = reinterpret_cast<const float4*>(tAtom + row * 128);
   const float4* gar4 = reinterpret_cast<const float4*>(gateA + cr * ldgA);
-  float4 qv = __ldg(qr4 + lane), tav = __ldg(tar4 + lane), gav = __ldg(gar4 + lane);
+  float4 qv = qr4[lane], tav = __ldg(tar4 + lane), gav = __ldg(gar4 + lane);
   float4 v = make_float4(qv.x + gav.x * tav.x, qv.y + gav.y * tav.y,
                          qv.z + gav.z * tav.z, qv.w + gav.w * tav.w);
   qr4[lane] = v;
