@@ -12896,6 +12896,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
           cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
           cudaStreamIsCapturing(STREAM, &cap);
           uint32_t* mask = tokSpAllocMask(bias, n, heads, cap);
+          bool builtMask = false;
           if (mask) {
             if (cap == cudaStreamCaptureStatusNone) {
               VtParams mp = pv;
@@ -12908,10 +12909,15 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
               mp.c6 = tokSpDiag7v;
               mp.rem = tokSpMinK7v;
               kernel<<<dim3((unsigned)(heads * QT)), dim3(32), 2048, STREAM>>>(mp);
+              builtMask = true;
             }
             pv.qkvg = reinterpret_cast<const half*>(mask);
           } else {
             pv.qkvg = nullptr;
+          }
+          if (builtMask) {
+            kernel<<<dim3(128u), dim3(Lay7WgVT::THREADS), (size_t)Lay7WgVT::BYTES, STREAM>>>(pv);
+            return;
           }
         } else {
           pv.qkvg = nullptr;
@@ -12971,6 +12977,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
           cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
           cudaStreamIsCapturing(STREAM, &cap);
           uint32_t* mask = tokSpAllocMask62(bias, n, heads, cap);
+          bool builtMask = false;
           if (mask) {
             if (cap == cudaStreamCaptureStatusNone) {
               VtParams mp = pv;
@@ -12983,10 +12990,15 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
               mp.c6 = tokSpDiag62;
               mp.rem = tokSpMinK62;
               kernel<<<dim3((unsigned)(heads * QT)), dim3(32), 2048, STREAM>>>(mp);
+              builtMask = true;
             }
             pv.qkvg = reinterpret_cast<const half*>(mask);
           } else {
             pv.qkvg = nullptr;
+          }
+          if (builtMask) {
+            kernel<<<dim3((unsigned)pv.items), dim3(Lay6Wg2qVT::THREADS), (size_t)Lay6Wg2qVT::BYTES, STREAM>>>(pv);
+            return;
           }
         } else {
           pv.qkvg = nullptr;
@@ -13056,6 +13068,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
           cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
           cudaStreamIsCapturing(STREAM, &cap);
           uint32_t* mask = tokSpAllocMask53(bias, n, heads, cap);
+          bool builtMask = false;
           if (mask && cap == cudaStreamCaptureStatusNone) {
             VtParams pm = pv;
             pm.qtEven = -999;
@@ -13067,8 +13080,13 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
             pm.c6 = tokSpDiag;
             pm.rem = tokSpMinK;
             kernel<<<dim3((unsigned)pv.items), dim3(Lay5s3qVT<Q8>::THREADS), 2048, STREAM>>>(pm);
+            builtMask = true;
           }
           pv.qkvg = reinterpret_cast<const half*>(mask);
+          if (builtMask) {
+            kernel<<<dim3((unsigned)pv.items), dim3(Lay5s3qVT<Q8>::THREADS), (size_t)Lay5s3qVT<Q8>::BYTES, STREAM>>>(pv);
+            return;
+          }
         } else {
           pv.qkvg = nullptr;
         }
