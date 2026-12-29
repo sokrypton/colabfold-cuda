@@ -80,11 +80,11 @@ __global__ void atomSumBwdK(const real* d, const int* aatype, const real* profil
     else if (k == 38) { if (dna && a == 30) acc += g; }
     else if (dna) acc += profile[token * 31 + 30] * g;
   }
-  if (k < 31) gRes[(size_t)k * C + c] += acc;
-  else if (k < 35) gMol[(size_t)(k - 31) * C + c] += acc;
-  else if (k == 35) gMethod[(size_t)fl.method * C + c] += acc;
-  else if (k < 38) gMod[(size_t)(k - 36) * C + c] += acc;
-  else if (gDnRes) (k == 38 ? gDnRes : gDnProf)[c] += acc;
+  if (k < 31) { if (gRes) gRes[(size_t)k * C + c] += acc; }      // (null: that table is frozen)
+  else if (k < 35) { if (gMol) gMol[(size_t)(k - 31) * C + c] += acc; }
+  else if (k == 35) { if (gMethod) gMethod[(size_t)fl.method * C + c] += acc; }
+  else if (k < 38) { if (gMod) gMod[(size_t)(k - 36) * C + c] += acc; }
+  else if (real* g = k == 38 ? gDnRes : gDnProf) g[c] += acc;
 }
 // chai-1's token embedding: feat = one_hot(aatype) W + b + [profile | deletion mean] W' (+ DX on a DNA unknown) + esm W_e;
 // target_feat = [the encoder's columns | feat] W_trunk, and the diffusion module's own [..] W_structure
@@ -194,15 +194,15 @@ inline void targetFeatBackward(TargetFeat& m, const AtomBatch& b, const TargetFe
     catColsK<<<blocks((size_t)n * (P + Ct)), 256, 0, STREAM>>>(nullptr, P, nullptr, Ct, dcat, n, true, datom, dfeat);
     m.ct.tok.backward(s.oh, dfeat, nullptr, n);
     mmAT(s.profile, dfeat, m.ct.prof.g, n, 31, Ct);
-    mmAT(s.delMean, dfeat, m.ct.prof.g + (size_t)31 * Ct, n, 1, Ct);
+    if (m.ct.prof.g) mmAT(s.delMean, dfeat, m.ct.prof.g + (size_t)31 * Ct, n, 1, Ct);
     if (m.ct.hasDx && m.ct.dx.g) dnaUnknownSumK<<<blocks(Ct, 64), 64, 0, STREAM>>>(dfeat, s.aatype, m.flags.isDna, m.ct.dx.g, n, Ct);
     m.ct.esm.backward(s.esm, dfeat, desm, n, desm != nullptr);
   } else if (m.atomOnly) {
     GK(cudaMemcpyAsync(datom, dout, (size_t)n * P * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));
-    if (m.sum.res.g) atomSumBwdK<<<blocks((size_t)40 * P), 256, 0, STREAM>>>(dout, s.aatype, s.profile, m.flags, m.sum.res.g, m.sum.mol.g, m.sum.method.g,
+    if (m.sum.res.g || m.sum.mol.g || m.sum.method.g || m.sum.mod.g || (m.sum.dn && (m.sum.dnRes.g || m.sum.dnProf.g))) atomSumBwdK<<<blocks((size_t)40 * P), 256, 0, STREAM>>>(dout, s.aatype, s.profile, m.flags, m.sum.res.g, m.sum.mol.g, m.sum.method.g,
       m.sum.mod.g, m.sum.dn ? m.sum.dnRes.g : nullptr, m.sum.dn ? m.sum.dnProf.g : nullptr, n, P);
     mmAT(s.profile, dout, m.sum.prof.g, n, 31, P);                       // (rows 0..30: the profile)
-    mmAT(s.delMean, dout, m.sum.prof.g + (size_t)31 * P, n, 1, P);      // (row 31: the mean deletion)
+    if (m.sum.prof.g) mmAT(s.delMean, dout, m.sum.prof.g + (size_t)31 * P, n, 1, P);      // (row 31: the mean deletion)
   } else targetFeatAtomBwdK<<<blocks((size_t)n * P), 256, 0, STREAM>>>(dout, datom, n, P, 63 + P + (m.dnCols ? 2 : 0));
   encBackward(m.enc, b, s.es, nullptr, nullptr, datom, ARENA.zeros(Rq * C), ARENA.zeros(rows * Cp), ARENA.zeros(Rq * C),
               nullptr, nullptr, nullptr);

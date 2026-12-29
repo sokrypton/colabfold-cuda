@@ -458,7 +458,7 @@ inline void ef2Backward(Ef2Denoiser& m, const Ef2Batch& b, const Ef2Save& s, con
   real* dnoise = ARENA.zeros(Ct); colSum(dnoise, dsingle, T, Ct);
   real* dfourN = ARENA.get(m.nf); m.noiseProj.backward(s.fourN, dnoise, dfourN, 1);
   real* dfour = ARENA.get(m.nf); lnBackward(m.noiseLn, s.lnoise, dfourN, dfour, 1, false);
-  if (m.fw.g) fourierBwdK<<<blocks(m.nf), 256, 0, STREAM>>>(m.fw.w, m.fb.w, s.tn, dfour, m.fw.g, m.fb.g, m.nf);
+  if (m.fw.g || m.fb.g) fourierBwdK<<<blocks(m.nf), 256, 0, STREAM>>>(m.fw.w, m.fb.w, s.tn, dfour, m.fw.g, m.fb.g, m.nf);
   real* dsinN = ARENA.get((size_t)T * m.Si); m.sProj.backward(s.sinN, dsingle, dsinN, T);
   if (dsInputs) lnBackward(m.sInLn, s.lsin, dsinN, dsInputs, T, true);
   else { real* t = ARENA.get((size_t)T * m.Si); lnBackward(m.sInLn, s.lsin, dsinN, t, T, false); }

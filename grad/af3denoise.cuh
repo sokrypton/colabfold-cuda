@@ -67,7 +67,8 @@ __global__ void fourierBwdK(const real* w, const real* b, real tr, const real* d
   int k = blockIdx.x * blockDim.x + threadIdx.x;
   if (k >= nc) return;
   real s = -sin((real)6.283185307179586 * (tr * w[k] + b[k])) * (real)6.283185307179586 * d[k];
-  dw[k] += s * tr; db[k] += s;
+  if (dw) dw[k] += s * tr;
+  if (db) db[k] += s;
 }
 // ---- a diffusion batch's samples stacked: [S, per] against one sample's [per]
 __global__ void tileK(real* y, const real* x, size_t per, size_t n) {   // y[t] = x[t % per]
@@ -110,13 +111,14 @@ __global__ void fourierFwdSK(const real* w, const real* b, const real* scal, rea
 __global__ void fourierBwdSK(const real* w, const real* b, const real* scal, const real* d, real* dw, real* db, int nc, int S) {
   int j = blockIdx.x * blockDim.x + threadIdx.x;
   if (j >= nc) return;
-  real gw = dw[j], gb = db[j];
+  real gw = dw ? dw[j] : 0, gb = db ? db[j] : 0;
   for (int k = 0; k < S; ++k) {
     const real tr = scal[k * 4];
     real s = -sin((real)6.283185307179586 * (tr * w[j] + b[j])) * (real)6.283185307179586 * d[(size_t)k * nc + j];
     gw += s * tr; gb += s;
   }
-  dw[j] = gw; db[j] = gb;
+  if (dw) dw[j] = gw;
+  if (db) db[j] = gb;
 }
 // x[r, c] += v[c] (forward); dv[c] += sum_r d[r, c] (backward is colSum)
 __global__ void addRowVecK(real* x, const real* v, size_t rows, int C) {
@@ -264,7 +266,7 @@ inline void condSingleBatchBackward(DiffCond& c, const CondSave& s, const real* 
   colSumSK<<<blocks((size_t)S * c.Cs), 256, 0, STREAM>>>(dnp, ds, n, c.Cs, S);
   real* den = ARENA.get((size_t)S * c.nc); c.noiseProj.backward(s.en, dnp, den, S);
   real* de = ARENA.get((size_t)S * c.nc); lnBackward(c.noiseLn, s.le, den, de, S, false);
-  if (c.fw.g) fourierBwdSK<<<blocks(c.nc), 256, 0, STREAM>>>(c.fw.w, c.fb.w, scal, de, c.fw.g, c.fb.g, c.nc, S);
+  if (c.fw.g || c.fb.g) fourierBwdSK<<<blocks(c.nc), 256, 0, STREAM>>>(c.fw.w, c.fb.w, scal, de, c.fw.g, c.fb.g, c.nc, S);
   real* dsum = ARENA.zeros((size_t)n * c.Cs); addRep(dsum, ds, (size_t)n * c.Cs, S);
   real* df1n = ARENA.get((size_t)n * SW); c.singleProj.backward(s.f1n, dsum, df1n, n);
   real* df1 = ARENA.get((size_t)n * SW); lnBackward(c.singleLn, s.ls, df1n, df1, n, false);
@@ -288,7 +290,7 @@ inline void condBackward(DiffCond& c, const CondSave& s, const real* dpairIn, co
   colSum(dnp, ds, n, c.Cs);
   real* den = ARENA.get(c.nc); c.noiseProj.backward(s.en, dnp, den, 1);
   real* de = ARENA.get(c.nc); lnBackward(c.noiseLn, s.le, den, de, 1, false);
-  if (c.fw.g) fourierBwdK<<<blocks(c.nc), 256, 0, STREAM>>>(c.fw.w, c.fb.w, s.tr, de, c.fw.g, c.fb.g, c.nc);
+  if (c.fw.g || c.fb.g) fourierBwdK<<<blocks(c.nc), 256, 0, STREAM>>>(c.fw.w, c.fb.w, s.tr, de, c.fw.g, c.fb.g, c.nc);
   real* df1n = ARENA.get((size_t)n * SW); c.singleProj.backward(s.f1n, ds, df1n, n);
   real* df1 = ARENA.get((size_t)n * SW); lnBackward(c.singleLn, s.ls, df1n, df1, n, false);
   real* tsd = dtrunkSingle ? dtrunkSingle : ARENA.zeros((size_t)n * c.Cst);
@@ -384,13 +386,13 @@ __global__ void perAtomBwdK(const real* pos, const real* mask, const int* elemen
   real m = mask[r], g = d[t] * m;
   if (g == 0) return;
   real ch = rawCharge ? charge[r] : asinh(charge[r]);
-  if (!dWpos) return;   // (frozen weights: these are all weight gradients)
-  for (int a = 0; a < 3; ++a) addFxT(&dWpos[a * C + c], g * pos[r * 3 + a]);
+  // (null: that table is frozen; the others still take theirs)
+  if (dWpos) for (int a = 0; a < 3; ++a) addFxT(&dWpos[a * C + c], g * pos[r * 3 + a]);
   if (dbias) addFxT(&dbias[c], g);
-  addFxT(&dWmask[c], g * m);
-  int z = element[r]; if (z >= 0 && z < 128) addFxT(&dWelem[(size_t)z * C + c], g);
-  addFxT(&dWcharge[c], g * ch);
-  for (int k = 0; k < 4; ++k) { int code = name[r * 4 + k]; if (code >= 0 && code < 64) addFxT(&dWname[(size_t)(k * 64 + code) * C + c], g); }
+  if (dWmask) addFxT(&dWmask[c], g * m);
+  int z = element[r]; if (dWelem && z >= 0 && z < 128) addFxT(&dWelem[(size_t)z * C + c], g);
+  if (dWcharge) addFxT(&dWcharge[c], g * ch);
+  if (dWname) for (int k = 0; k < 4; ++k) { int code = name[r * 4 + k]; if (code >= 0 && code < 64) addFxT(&dWname[(size_t)(k * 64 + code) * C + c], g); }
 }
 // pair[q, k] = row[q] + col[k] + valid (offsets W + dist / (1 + |d|^2) + Wvalid) (+ the token pair, gathered)
 __global__ void atomPairFwdK(const real* row, const real* col, const real* qPos, const real* kPos, const real* qUid,

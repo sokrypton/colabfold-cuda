@@ -243,6 +243,33 @@ int main(int argc, char** argv) {
     gc.output(msa, ctM, (size_t)t.S * n * te.Cm); gc.output(logits, ctD, nn * dh.bins);
     if (chai) { gc.add("in/esm", esm, desm, (size_t)n * esmE); gc.output(tfS, ctT, (size_t)n * outS); }
     failed += gc.run(fwd);
+    // some weights frozen (no gradient buffer): the backward skips them and the others' gradients stay the same
+    std::vector<std::vector<g::real>> full;
+    for (auto* p : ps.all) full.push_back(g::host(p->g, p->n));
+    for (int odd = 0; odd < 2; ++odd) {
+      std::vector<g::real*> kept;
+      for (size_t i = 0; i < ps.all.size(); ++i) { kept.push_back(ps.all[i]->g); if ((int)(i & 1) == odd) ps.all[i]->g = nullptr; }
+      ps.zeroGrad();
+      g::ARENA.reset();
+      auto fts = g::af3::targetFeatForward(tfm, b, aatype, profile, delMean, tf, esm, tfS);
+      auto fes = g::af3::trunkEmbedForward(te, eb, tf, pp, pss, pair, single, msa);
+      g::real* fpair = g::cloneR(ctP, nn * te.C);
+      g::af3::distogramForward(dh, pair, n, logits);
+      g::af3::distogramBackward(dh, pair, n, ctD, fpair);
+      g::real* ftf = g::ARENA.zeros((size_t)n * te.F);
+      g::af3::trunkEmbedBackward(te, eb, fes, tf, fpair, ctS, ctM, ftf, dpp, dps);
+      g::af3::targetFeatBackward(tfm, b, fts, ftf, ctT, desm);
+      CK(cudaDeviceSynchronize());
+      double worst = 0;
+      for (size_t i = 0; i < ps.all.size(); ++i) {
+        if (!ps.all[i]->g) { ps.all[i]->g = kept[i]; continue; }
+        const double er = g::relRms(g::host(ps.all[i]->g, ps.all[i]->n), full[i]);
+        if (!(er < 1e-10)) printf("    %s: %.1e\n", ps.all[i]->name.c_str(), er);
+        if (er > worst) worst = er;
+      }
+      printf("  every second weight frozen (%s): the others' gradients differ by at most %.1e\n", odd ? "odd" : "even", worst);
+      if (!(worst < 1e-10)) { printf("  <-- ABOVE 1e-10\n"); ++failed; }
+    }
   }
 #endif
   printf("%s\n", failed ? "FAIL" : "PASS");
