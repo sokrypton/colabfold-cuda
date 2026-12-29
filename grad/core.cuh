@@ -627,8 +627,9 @@ __global__ void packLinK(Pack4 p, bf* W, const float* dW, int K, bool back) {
   while (col >= p.off[r + 1]) ++r;
   const int j = col - p.off[r], N = p.off[r + 1] - p.off[r];
   const size_t at = p.trans[r] ? (size_t)j * K + k : (size_t)k * N + j;
-  if (back) p.g[r][at] += dW[i];
-  else W[i] = __float2bfloat16(p.w[r][at]);
+  if (back) {
+    if (p.g[r]) p.g[r][at] += dW[i];
+  } else W[i] = __float2bfloat16(p.w[r][at]);
 }
 __global__ void packBiasK(Pack4 p, const float* b0, const float* b1, const float* b2, const float* b3, bf* B) {
   const int c = blockIdx.x * blockDim.x + threadIdx.x;

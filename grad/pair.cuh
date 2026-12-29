@@ -543,7 +543,7 @@ inline void triMulBackwardBf(TriMul& m, const TriMulSave& s, const real* mask, c
   const Linear* roles[3] = {&m.proj, &m.gate, &m.gating};   // (their bias gradients summed in the two kernels above)
   {
     Scratch sc;
-    if (m.proj.w.g) {   // (frozen weights: no projection weight gradient)
+    if (m.proj.w.g || m.gate.w.g || m.gating.w.g) {
       real* dW = ARENA.get((size_t)m.C * P);
       mmATBf(xn, dpre, dW, (int)rows, m.C, P, 0.f);
       unpackLinearGrads(roles, 3, dW);

@@ -959,6 +959,7 @@ __global__ void packRolesK(real* W, const real* w0, const real* w1, const real* 
   if (t >= (size_t)C * roles * HD) return;
   int j = t % HD; size_t r = t / HD; int role = r % roles; int c = (int)(r / roles);
   const real* src[4] = {w0, w1, w2, w3};
+  if (back && !src[role]) return;   // weights may be frozen independently
   real* x = (real*)src[role] + (size_t)c * HD + j;
   if (back) *x += W[t]; else W[t] = *x;
 }
@@ -1164,7 +1165,7 @@ inline void attnBackwardBf(Attention& a, const AttnSave& s, const real* mask, co
                    dq, HD, dqb + HD, P, dqb + 2 * HD, P, nullptr, HD, s.lse, Di, dqb, P);
   }
   if (a.gating && !gateSummed) colSumBf(a.bg.g, dqb + 3 * HD, rows, HD, P);
-  if (a.wq.g) {   // (frozen weights: no q/k/v/gate weight gradient)
+  if (a.wq.g || a.wk.g || a.wv.g || (a.gating && a.wg.g)) {
     real* dW = ARENA.get((size_t)a.C * P);
     mmATBf(xb, dqb, dW, (int)rows, a.C, P, 0.f);
     packRolesK<<<blocks((size_t)a.C * P), 256, 0, STREAM>>>(dW, a.wq.g, a.wk.g, a.wv.g, a.gating ? a.wg.g : nullptr,
@@ -1224,7 +1225,7 @@ inline void attnBackward(Attention& a, const AttnSave& s, const real* mask, cons
   else GK(cudaMemcpyAsync(dO, dog, rows * HD * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));
   sdpaBackward(af2Sdpa(a, B, Q, mask, nb, dnb), s.qkvg, P, s.qkvg + HD, P, s.qkvg + 2 * HD, P, dO, HD,
                dqkvg, P, dqkvg + HD, P, dqkvg + 2 * HD, P, false, false, false, s.o, HD, s.lse);
-  if (a.wq.g) {   // (frozen weights: no q/k/v/gate weight gradient)
+  if (a.wq.g || a.wk.g || a.wv.g || (a.gating && a.wg.g)) {
     real* dW = ARENA.get((size_t)a.C * P);
     mmAT(s.x, dqkvg, dW, (int)rows, a.C, P, 0.f);
     packRolesK<<<blocks((size_t)a.C * P), 256, 0, STREAM>>>(dW, a.wq.g, a.wk.g, a.wv.g, a.gating ? a.wg.g : nullptr,

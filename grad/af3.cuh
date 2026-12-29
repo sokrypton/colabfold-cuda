@@ -209,8 +209,10 @@ __global__ void packQkvgK(bf* W, float* dW, const float* w0, const float* w1, co
   const int col = (int)(i % (4 * HD)), c = (int)(i / (4 * HD)), r = col / HD, j = col % HD;
   const bool tr = r == 0 ? t0 : r == 1 ? t1 : r == 2 ? t2 : t3;
   const size_t at = tr ? (size_t)j * C + c : (size_t)c * HD + j;
-  if (back) atomicAdd((r == 0 ? g0 : r == 1 ? g1 : r == 2 ? g2 : g3) + at, dW[i]);
-  else W[i] = __float2bfloat16((r == 0 ? w0 : r == 1 ? w1 : r == 2 ? w2 : w3)[at]);
+  if (back) {
+    float* dst = r == 0 ? g0 : r == 1 ? g1 : r == 2 ? g2 : g3;
+    if (dst) atomicAdd(dst + at, dW[i]);
+  } else W[i] = __float2bfloat16((r == 0 ? w0 : r == 1 ? w1 : r == 2 ? w2 : w3)[at]);
 }
 inline void packQkvg(const GridAttn& g, bf* W, float* dW, bool back) {
   const int HD = g.H * g.D;
@@ -312,7 +314,7 @@ inline void gridBackwardBf(GridAttn& g, const Dialect& d, const GridSave& s, con
     if (roles[r]->hasBias) colSumBf(roles[r]->b.g, dqkvg + r * HD, nn, HD, P);
   {
     Scratch sc;
-    if (g.q.w.g) {   // (frozen weights: no q/k/v/gate weight gradient)
+    if (g.q.w.g || g.k.w.g || g.v.w.g || g.gate.w.g) {
       real* dW = ARENA.get((size_t)g.C * P);
       mmATBf(act, dqkvg, dW, (int)nn, g.C, P, 0.f);
       packQkvg(g, nullptr, dW, true);
