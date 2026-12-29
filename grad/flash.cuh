@@ -1410,14 +1410,20 @@ __global__ void __launch_bounds__(32 * GR * WQ, 512 / (32 * GR * WQ)) gridFwdBf(
       for (int j = 0; j < KC; ++j) {
         if (kr[j] == 1 << 30) continue;
         const int i = threadIdx.x + j * NT, off = (i / CH) * LK + (i % CH) * 8;
-        const bool on = k0 + kr[j] < ks_.N;
+        // K and V can be packed independently. Only the logical rows belong to both.
+        const bool on = k0 + kr[j] < a.K;
         cp16(Ks(st, g2) + off, on ? kp[g2][j] + (long long)k0 * ks_.sN : ks_.p, on);
         cp16(Vs(st, g2) + off, on ? vp[g2][j] + (long long)k0 * vs_.sN : vs_.p, on);
       }
     if (tp) {
       uint16_t* T = Ts(st) + (threadIdx.x / (BC / 8)) * LB + (threadIdx.x % (BC / 8)) * 8;
 #pragma unroll
-      for (int j = 0; j < GQ * BC / 8 / NT; ++j) cp16(T + j * (NT / (BC / 8)) * LB, bsrc + (size_t)j * (NT / (BC / 8)) * bt.ld + k0, true);
+      for (int j = 0; j < GQ * BC / 8 / NT; ++j) {
+        // Bias is padded to 64 queries. A 128-row CTA can extend beyond that padding.
+        const int r = j * (NT / (BC / 8));
+        const bool on = GQ <= 64 || q0 + r + (int)threadIdx.x / (BC / 8) < a.Q;
+        cp16(T + r * LB, on ? bsrc + (size_t)r * bt.ld + k0 : bt.p, on);
+      }
     }
     if (threadIdx.x < GR * (BC / 4)) cp16(KAs(st) + kaR * BC + kaC, kasrc + k0, true);
   };
