@@ -8461,23 +8461,33 @@ __global__ void __launch_bounds__(Lay7WgVT::THREADS, 1) tok90_7wg600_pv8tK(const
           }
           for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(~0u, dot, off);
           const float logit = dot + __half2float(rp[c]);
-          if (logit > tmx) tmx = logit;
+          if (!isfinite(logit)) { tmx = NAN; }
+          else if (logit > tmx) { tmx = logit; }
         }
         rowLse[t] = tmx;
-        if (tmx > rowTileMax) rowTileMax = tmx;
+        if (!isfinite(tmx)) rowTileMax = NAN;
+        else if (tmx > rowTileMax) rowTileMax = tmx;
       }
       if (lane == 0) {
-        float sumE = 0.f;
-        for (int t = 0; t < tiles; ++t) {
-          const float e = exp2f(fmaxf(rowLse[t] - rowTileMax, -30.f));
-          rowLse[t] = e;
-          sumE += e;
+        if (!isfinite(rowTileMax)) {
+          tMass[0] = NAN;
+        } else {
+          float sumE = 0.f;
+          for (int t = 0; t < tiles; ++t) {
+            const float e = exp2f(fmaxf(rowLse[t] - rowTileMax, -30.f));
+            rowLse[t] = e;
+            sumE += e;
+          }
+          const float inv = (sumE > 0.f) ? (1.f / sumE) : 0.f;
+          for (int t = 0; t < tiles; ++t) tMass[t] += rowLse[t] * inv;
         }
-        const float inv = (sumE > 0.f) ? (1.f / sumE) : 0.f;
-        for (int t = 0; t < tiles; ++t) tMass[t] += rowLse[t] * inv;
       }
     }
     if (lane == 0) {
+      if (!isfinite(tMass[0])) {
+        reinterpret_cast<uint32_t*>(p.out)[h0 * QT + qt] = (tiles >= 32) ? ~0u : ((1u << tiles) - 1u);
+        return;
+      }
       const float massThr = p.scale;
       const int diagR = p.c6;
       const int minK = p.rem;
@@ -8558,7 +8568,8 @@ __global__ void __launch_bounds__(Lay7WgVT::THREADS, 1) tok90_7wg600_pv8tK(const
   constexpr bool SPLIT_Q = QK8 && E8;
   constexpr int PRE_BVT = 2;
   uint64_t* qFullW = reinterpret_cast<uint64_t*>(smem + L::QGS + 6 * KV_B + 4096);
-  uint32_t* smMask = reinterpret_cast<uint32_t*>(qFullW + 8);
+  // Place smMask at L::BARS + 56 (disjoint from all Q/K/V/bias buffers even when QK8==false)
+  uint32_t* smMask = reinterpret_cast<uint32_t*>(qFull + 1);
   const uint32_t* spMaskPtr = reinterpret_cast<const uint32_t*>(p.qkvg);
   if (tid == 0) {
     asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n prefetch.tensormap [%2];\n prefetch.tensormap [%3];\n"
@@ -8569,15 +8580,18 @@ __global__ void __launch_bounds__(Lay7WgVT::THREADS, 1) tok90_7wg600_pv8tK(const
     } else {
       barInit(qFull, actWgs);
     }
-    *smMask = spMaskPtr ? 0u : ((1u << tiles) - 1u);
+    if (spMaskPtr) *smMask = 0u;
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   __syncthreads();
-  if (spMaskPtr && rl.active && rl.tmaKind == 1 && wgLead) {
-    atomicOr(smMask, spMaskPtr[h * tiles + rl.tmaCoord]);
+  uint32_t ctaMask = (tiles >= 32) ? ~0u : ((1u << tiles) - 1u);
+  if (spMaskPtr) {
+    if (rl.active && rl.tmaKind == 1 && wgLead) {
+      atomicOr(smMask, spMaskPtr[h * tiles + rl.tmaCoord]);
+    }
+    __syncthreads();
+    ctaMask = *smMask;
   }
-  __syncthreads();
-  const uint32_t ctaMask = *smMask;
   const int nAct = __popc(ctaMask);
   uint32_t tmpM = ctaMask;
   const int tPre0 = __ffs(tmpM) - 1; tmpM &= tmpM - 1u;
@@ -10310,23 +10324,33 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
               }
               for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(~0u, dot, off);
               const float logit = dot + __half2float(rp[c]);
-              if (logit > tmx) tmx = logit;
+              if (!isfinite(logit)) { tmx = NAN; }
+              else if (logit > tmx) { tmx = logit; }
             }
             rowLse[t] = tmx;
-            if (tmx > rowTileMax) rowTileMax = tmx;
+            if (!isfinite(tmx)) rowTileMax = NAN;
+            else if (tmx > rowTileMax) rowTileMax = tmx;
           }
           if (lane == 0) {
-            float sumE = 0.f;
-            for (int t = 0; t < tiles; ++t) {
-              const float e = exp2f(fmaxf(rowLse[t] - rowTileMax, -30.f));
-              rowLse[t] = e;
-              sumE += e;
+            if (!isfinite(rowTileMax)) {
+              tMass[0] = NAN;
+            } else {
+              float sumE = 0.f;
+              for (int t = 0; t < tiles; ++t) {
+                const float e = exp2f(fmaxf(rowLse[t] - rowTileMax, -30.f));
+                rowLse[t] = e;
+                sumE += e;
+              }
+              const float inv = (sumE > 0.f) ? (1.f / sumE) : 0.f;
+              for (int t = 0; t < tiles; ++t) tMass[t] += rowLse[t] * inv;
             }
-            const float inv = (sumE > 0.f) ? (1.f / sumE) : 0.f;
-            for (int t = 0; t < tiles; ++t) tMass[t] += rowLse[t] * inv;
           }
         }
         if (lane == 0) {
+          if (!isfinite(tMass[0])) {
+            reinterpret_cast<uint32_t*>(p.out)[h * QT + qt] = (tiles >= 32) ? ~0u : ((1u << tiles) - 1u);
+            continue;
+          }
           const float massThr = p.scale;
           const int diag = p.c6;
           const int minK = p.rem;
@@ -12233,23 +12257,33 @@ __global__ void __launch_bounds__(Lay6Wg2qVT::THREADS, 1) tok90_6wg2q_pv8tK(cons
           }
           for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(~0u, dot, off);
           const float logit = dot + __half2float(rp[c]);
-          if (logit > tmx) tmx = logit;
+          if (!isfinite(logit)) { tmx = NAN; }
+          else if (logit > tmx) { tmx = logit; }
         }
         rowLse[t] = tmx;
-        if (tmx > rowTileMax) rowTileMax = tmx;
+        if (!isfinite(tmx)) rowTileMax = NAN;
+        else if (tmx > rowTileMax) rowTileMax = tmx;
       }
       if (lane == 0) {
-        float sumE = 0.f;
-        for (int t = 0; t < tiles; ++t) {
-          const float e = exp2f(fmaxf(rowLse[t] - rowTileMax, -30.f));
-          rowLse[t] = e;
-          sumE += e;
+        if (!isfinite(rowTileMax)) {
+          tMass[0] = NAN;
+        } else {
+          float sumE = 0.f;
+          for (int t = 0; t < tiles; ++t) {
+            const float e = exp2f(fmaxf(rowLse[t] - rowTileMax, -30.f));
+            rowLse[t] = e;
+            sumE += e;
+          }
+          const float inv = (sumE > 0.f) ? (1.f / sumE) : 0.f;
+          for (int t = 0; t < tiles; ++t) tMass[t] += rowLse[t] * inv;
         }
-        const float inv = (sumE > 0.f) ? (1.f / sumE) : 0.f;
-        for (int t = 0; t < tiles; ++t) tMass[t] += rowLse[t] * inv;
       }
     }
     if (lane == 0) {
+      if (!isfinite(tMass[0])) {
+        reinterpret_cast<uint32_t*>(p.out)[h * QT + qt] = (tiles >= 32) ? ~0u : ((1u << tiles) - 1u);
+        return;
+      }
       const float massThr = p.scale;
       const int diagR = p.c6;
       const int minK = p.rem;
@@ -12831,6 +12865,24 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
     static const int tokQt11_7wg = getenv("AF3_TOK_QT11_7WG") ? atoi(getenv("AF3_TOK_QT11_7WG")) : 1;
     if ((QT == 10 || (QT == 11 && tokQt11_7wg > 0 && rows == 5 && heads == 16 && useQk8 && canB8 && pv.e8 > 0.f)) && sms >= 128 && tok7wg600Env() && vt8_7wgOn() && (!useQk8 || pv.e8 > 0.f)) {
       if (canB8) { setB8Map(); if (canG8) setG8Map(); }
+      auto tokSpAllocMask = [&](const half* bKey, int nLen, int nHeads, cudaStreamCaptureStatus cap) -> uint32_t* {
+        struct SpEnt { const half* k; int n; uint32_t* v; };
+        static LF_TLS std::vector<SpEnt> ents;
+        static LF_TLS bool hooked = false;
+        if (!hooked) {
+          hooked = true;
+          FORGET_HOOKS.push_back([] {
+            for (auto& e : ents) cudaFree(e.v);
+            ents.clear();
+          });
+        }
+        for (const auto& e : ents) if (e.k == bKey && e.n == nLen) return e.v;
+        if (cap != cudaStreamCaptureStatusNone) return nullptr;
+        uint32_t* m = nullptr;
+        if (cudaMalloc(&m, (size_t)nHeads * 32u * sizeof(uint32_t)) != cudaSuccess) return nullptr;
+        ents.push_back({ bKey, nLen, m });
+        return m;
+      };
       static const int tokSpEnv7v = getenv("AF3_TOK_SP") ? atoi(getenv("AF3_TOK_SP")) : 0;
       static const int tokSpMinN7v = getenv("AF3_TOK_SP_MINN") ? atoi(getenv("AF3_TOK_SP_MINN")) : 577;
       static const float tokSpTau7v = getenv("AF3_TOK_SP_TAU") ? (float)atof(getenv("AF3_TOK_SP_TAU")) : 0.92f;
@@ -12841,17 +12893,9 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
         static LF_TLS bool ready = false;
         if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay7WgVT::BYTES)); ready = true; }
         if (tokSpEnv7v > 0 && decltype(qk8Tag)::value && (decltype(lwTag)::value >= 100) && n >= tokSpMinN7v && QT <= 32) {
-          struct SpEnt { const half* k; int n; uint32_t* v; };
-          static LF_TLS SpEnt spEnts[64];
-          static LF_TLS int spCnt = 0;
           cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
           cudaStreamIsCapturing(STREAM, &cap);
-          uint32_t* mask = nullptr;
-          for (int i = 0; i < spCnt; ++i) if (spEnts[i].k == bias && spEnts[i].n == n) { mask = spEnts[i].v; break; }
-          if (!mask && cap == cudaStreamCaptureStatusNone && spCnt < 64) {
-            CK(cudaMalloc(&mask, (size_t)heads * 32u * sizeof(uint32_t)));
-            spEnts[spCnt++] = { bias, n, mask };
-          }
+          uint32_t* mask = tokSpAllocMask(bias, n, heads, cap);
           if (mask) {
             if (cap == cudaStreamCaptureStatusNone) {
               VtParams mp = pv;
@@ -12866,6 +12910,8 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
               kernel<<<dim3((unsigned)(heads * QT)), dim3(32), 2048, STREAM>>>(mp);
             }
             pv.qkvg = reinterpret_cast<const half*>(mask);
+          } else {
+            pv.qkvg = nullptr;
           }
         } else {
           pv.qkvg = nullptr;
@@ -12894,6 +12940,24 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
     if (t469 > 0 && t5s3q > 0 && rows == 5 && heads == 16 && ((QT == 19 && sms >= 132) || use6wgQt1718) && useQk8 && pv.e8 > 0.f) {
       pv.items = (QT == 19) ? 132 : 128;
       if (canB8) { setB8Map(); if (canG8) setG8Map(); }
+      auto tokSpAllocMask62 = [&](const half* bKey, int nLen, int nHeads, cudaStreamCaptureStatus cap) -> uint32_t* {
+        struct SpEnt { const half* k; int n; uint32_t* v; };
+        static LF_TLS std::vector<SpEnt> ents;
+        static LF_TLS bool hooked = false;
+        if (!hooked) {
+          hooked = true;
+          FORGET_HOOKS.push_back([] {
+            for (auto& e : ents) cudaFree(e.v);
+            ents.clear();
+          });
+        }
+        for (const auto& e : ents) if (e.k == bKey && e.n == nLen) return e.v;
+        if (cap != cudaStreamCaptureStatusNone) return nullptr;
+        uint32_t* m = nullptr;
+        if (cudaMalloc(&m, (size_t)nHeads * 32u * sizeof(uint32_t)) != cudaSuccess) return nullptr;
+        ents.push_back({ bKey, nLen, m });
+        return m;
+      };
       static const int tokSpEnv62 = getenv("AF3_TOK_SP") ? atoi(getenv("AF3_TOK_SP")) : 0;
       static const int tokSpMinN62 = getenv("AF3_TOK_SP_MINN") ? atoi(getenv("AF3_TOK_SP_MINN")) : 577;
       static const float tokSpTau62 = getenv("AF3_TOK_SP_TAU") ? (float)atof(getenv("AF3_TOK_SP_TAU")) : 0.92f;
@@ -12904,17 +12968,9 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
         static LF_TLS bool ready = false;
         if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay6Wg2qVT::BYTES)); ready = true; }
         if (tokSpEnv62 > 0 && (decltype(lwTag)::value >= 100) && n >= tokSpMinN62 && QT <= 32) {
-          struct SpEnt { const half* k; int n; uint32_t* v; };
-          static LF_TLS SpEnt spEnts[64];
-          static LF_TLS int spCnt = 0;
           cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
           cudaStreamIsCapturing(STREAM, &cap);
-          uint32_t* mask = nullptr;
-          for (int i = 0; i < spCnt; ++i) if (spEnts[i].k == bias && spEnts[i].n == n) { mask = spEnts[i].v; break; }
-          if (!mask && cap == cudaStreamCaptureStatusNone && spCnt < 64) {
-            CK(cudaMalloc(&mask, (size_t)heads * 32u * sizeof(uint32_t)));
-            spEnts[spCnt++] = { bias, n, mask };
-          }
+          uint32_t* mask = tokSpAllocMask62(bias, n, heads, cap);
           if (mask) {
             if (cap == cudaStreamCaptureStatusNone) {
               VtParams mp = pv;
@@ -12929,6 +12985,8 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
               kernel<<<dim3((unsigned)(heads * QT)), dim3(32), 2048, STREAM>>>(mp);
             }
             pv.qkvg = reinterpret_cast<const half*>(mask);
+          } else {
+            pv.qkvg = nullptr;
           }
         } else {
           pv.qkvg = nullptr;
@@ -12966,6 +13024,24 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       const int perH = pairPlan ? nPair : ((QT - 2 * nPair) / 3 + nPair);
       pv.items = heads * perH;
       if (canB8) { setB8Map(); if (canG8) setG8Map(); }
+      auto tokSpAllocMask53 = [&](const half* bKey, int nLen, int nHeads, cudaStreamCaptureStatus cap) -> uint32_t* {
+        struct SpEnt { const half* k; int n; uint32_t* v; };
+        static LF_TLS std::vector<SpEnt> ents;
+        static LF_TLS bool hooked = false;
+        if (!hooked) {
+          hooked = true;
+          FORGET_HOOKS.push_back([] {
+            for (auto& e : ents) cudaFree(e.v);
+            ents.clear();
+          });
+        }
+        for (const auto& e : ents) if (e.k == bKey && e.n == nLen) return e.v;
+        if (cap != cudaStreamCaptureStatusNone) return nullptr;
+        uint32_t* m = nullptr;
+        if (cudaMalloc(&m, (size_t)nHeads * 32u * sizeof(uint32_t)) != cudaSuccess) return nullptr;
+        ents.push_back({ bKey, nLen, m });
+        return m;
+      };
       static const int tokSpEnv = getenv("AF3_TOK_SP") ? atoi(getenv("AF3_TOK_SP")) : 0;
       static const int tokSpMinN = getenv("AF3_TOK_SP_MINN") ? atoi(getenv("AF3_TOK_SP_MINN")) : 577;
       static const float tokSpTau = getenv("AF3_TOK_SP_TAU") ? (float)atof(getenv("AF3_TOK_SP_TAU")) : 0.92f;
@@ -12977,17 +13053,9 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
         static LF_TLS bool ready = false;
         if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay5s3qVT<Q8>::BYTES)); ready = true; }
         if (tokSpEnv > 0 && Q8 && (decltype(lwTag)::value >= 100) && n >= tokSpMinN && QT <= 32) {
-          struct SpEnt { const half* k; int n; uint32_t* v; };
-          static LF_TLS SpEnt spEnts[64];
-          static LF_TLS int spCnt = 0;
           cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
           cudaStreamIsCapturing(STREAM, &cap);
-          uint32_t* mask = nullptr;
-          for (int i = 0; i < spCnt; ++i) if (spEnts[i].k == bias && spEnts[i].n == n) { mask = spEnts[i].v; break; }
-          if (!mask && cap == cudaStreamCaptureStatusNone && spCnt < 64) {
-            CK(cudaMalloc(&mask, (size_t)heads * 32u * sizeof(uint32_t)));
-            spEnts[spCnt++] = { bias, n, mask };
-          }
+          uint32_t* mask = tokSpAllocMask53(bias, n, heads, cap);
           if (mask && cap == cudaStreamCaptureStatusNone) {
             VtParams pm = pv;
             pm.qtEven = -999;
