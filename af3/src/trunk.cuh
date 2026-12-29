@@ -2,6 +2,7 @@
 // Transcribed from src/af3/trunk/{embedder,template,msa,pairformer,trunk}-reference.js.
 #pragma once
 #include "pairtrack.cuh"
+#include "cyclic_period.cuh"
 #include "sharded.cuh"
 #include "constraints.cuh"
 #include "../../cpp/featurise/msa_draw.h"
@@ -157,7 +158,7 @@ template <class PT = float>
 __global__ void relativeEncodingK(const int* residueIndex, const int* tokenIndex, const int* asymId,
                                   const int* entityId, const int* symId, const float* Wpos, float* pair,
                                   int n, int C, int maxIdx, int maxChain, size_t t0 = 0, size_t tEnd = 0,
-                                  bool residueGate = false) {
+                                  bool residueGate = false, const float* cyclicPeriod = nullptr) {
   // [t0, tEnd): the elements this launch covers (a sharded pair's held rows); tEnd 0, all of them
   size_t end = tEnd ? tEnd : (size_t)n * n * C;
   if ((C & 3) == 0 && (t0 & 3) == 0 && (end & 3) == 0) {
@@ -168,7 +169,9 @@ __global__ void relativeEncodingK(const int* residueIndex, const int* tokenIndex
     int positionBins = 2 * maxIdx + 2;
     auto clamp = [](int v, int hi) { return v < 0 ? 0 : (v > hi ? hi : v); };
     bool sameChain = asymId[i] == asymId[j], sameEntity = entityId[i] == entityId[j];
-    int offset = clamp(residueIndex[i] - residueIndex[j] + maxIdx, 2 * maxIdx);
+    int dRes = residueIndex[i] - residueIndex[j];
+    if (sameChain && cyclicPeriod) dRes = wrapBoltz2Cyclic(dRes, cyclicPeriod[j]);
+    int offset = clamp(dRes + maxIdx, 2 * maxIdx);
     // (helixfold3, relposSameResidue: the position block gated on an equal residue index in ANY chain)
     int c0 = (residueGate ? residueIndex[i] == residueIndex[j] : sameChain) ? offset : 2 * maxIdx + 1;
     bool sameResidue = sameChain && residueIndex[i] == residueIndex[j];
@@ -194,7 +197,9 @@ __global__ void relativeEncodingK(const int* residueIndex, const int* tokenIndex
   int positionBins = 2 * maxIdx + 2;
   auto clamp = [](int v, int hi) { return v < 0 ? 0 : (v > hi ? hi : v); };
   bool sameChain = asymId[i] == asymId[j], sameEntity = entityId[i] == entityId[j];
-  int offset = clamp(residueIndex[i] - residueIndex[j] + maxIdx, 2 * maxIdx);
+  int dRes = residueIndex[i] - residueIndex[j];
+  if (sameChain && cyclicPeriod) dRes = wrapBoltz2Cyclic(dRes, cyclicPeriod[j]);
+  int offset = clamp(dRes + maxIdx, 2 * maxIdx);
   int c0 = (residueGate ? residueIndex[i] == residueIndex[j] : sameChain) ? offset : 2 * maxIdx + 1;
   bool sameResidue = sameChain && residueIndex[i] == residueIndex[j];
   int tokenOffset = clamp(tokenIndex[i] - tokenIndex[j] + maxIdx, 2 * maxIdx);
@@ -1042,7 +1047,7 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
   else WITH_PT(t.p16, relativeEncodingK<PT><<<blocks((C & 3) == 0 ? (hp * (C >> 2)) : (hp * C)), 256, 0, STREAM>>>(
     Idev("batch.features.residueIndex"), Idev("batch.features.tokenIndex"), Idev("batch.features.asymId"),
     Idev("batch.features.entityId"), Idev("batch.features.symId"), W(E + "positionActivations"),
-    base, n, C, 32, 2, hf * C, (hf + hp) * C, M.flag("trunk.dialect.relposSameResidue")));
+    base, n, C, 32, 2, hf * C, (hf + hp) * C, M.flag("trunk.dialect.relposSameResidue"), boltz2CyclicPeriod()));
   if (M.has("batch.bondMatrix")) {
     // bond_embedding: bias-free, one input column (the token-pair contact); zero for a polymer
     // without links

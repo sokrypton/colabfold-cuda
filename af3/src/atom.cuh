@@ -3,6 +3,7 @@
 // Transcribed from src/af3/diffusion/{atom-conditioning,atom-encoder}-reference.js. f32.
 #pragma once
 #include "pairtrack.cuh"
+#include "cyclic_period.cuh"
 #include "../../plm/esm2.cuh"
 #include "../../plm/export.cuh"
 
@@ -1659,7 +1660,8 @@ __global__ void targetFeatK(const int* aatype, const float* profile, const float
 __global__ void targetFeatSumK(float* tf, const int* aatype, const float* profile, const float* delMean,
                                const int* isDna, const int* isRna, const int* isLigand, const int* isModified,
                                const float* wRes, const float* wProf, const float* wMol, const float* wMethod,
-                               const float* wMod, const float* dnRes, const float* dnProf, int method, int tokens, int C) {
+                               const float* wMod, const float* dnRes, const float* dnProf, int method, int tokens, int C,
+                               const float* cyclicPeriod = nullptr, const float* wCyclic = nullptr) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)tokens * C) return;
   int token = (int)(t / C), c = (int)(t % C);
@@ -1673,9 +1675,10 @@ __global__ void targetFeatSumK(float* tf, const int* aatype, const float* profil
   // (a flag the batch does not carry is false everywhere)
   int mol = isLigand && isLigand[token] ? 3 : isRna && isRna[token] ? 2 : isDna && isDna[token] ? 1 : 0;
   v += wMol[mol * C + c];
+  if (cyclicPeriod && wCyclic && cyclicPeriod[token] > 0.f) v += fminf(cyclicPeriod[token], 1.f) * wCyclic[c];
   v += wMethod[method * C + c];                 // x-ray diffraction (1) unless the batch says (Boltz's affinity pass: "other", 4)
   v += wMod[(isModified && isModified[token] ? 1 : 0) * C + c];
-  tf[t] += v;                                   // cyclic: no cyclic chains, so its term is zero
+  tf[t] += v;
 }
 inline const int* flagDev(const std::string& k) { return M.has(k) ? Idev(k) : nullptr; }
 // chai-1's token features (af3-any-model model.py, create_target_feat_embedding): one_hot(aatype, 31) W + b
@@ -1727,6 +1730,7 @@ inline float* esmEmbeddings(int tokens, int& E, const std::string& plmOut) {
   return out;
 }
 inline float* buildTargetFeat(const std::string& plmOut = {}) {
+  resetBoltz2CyclicPeriod();
   int tokens = (int)M.meta("batch.tokens");
   if (M.flag("trunk.dialect.chaiTokenEmbedding")) {
     // s_cat = [pooled atoms (384) | token features (384)]; the trunk's target_feat = s_cat W_trunk and the
@@ -1770,11 +1774,20 @@ inline float* buildTargetFeat(const std::string& plmOut = {}) {
     int C = 384;
     float* tf = scratch<float>("targetFeat", (size_t)tokens * C);
     CK(cudaMemcpyAsync(tf, e.tokenAct, (size_t)tokens * C * 4, cudaMemcpyDeviceToDevice, STREAM));
+    const float* cyc = boltz2CyclicPeriod();
+    const float* wCyc = nullptr;
+    if (cyc && hasW(S + "cyclic")) {
+      if (lenW(S + "cyclic") != (size_t)C) {
+        fprintf(stderr, "target_feat cyclic weight is %zu wide, expected %d\n", lenW(S + "cyclic"), C);
+        lfExit(1);
+      }
+      wCyc = W(S + "cyclic");
+    }
     targetFeatSumK<<<blocks((size_t)tokens * C), 256, 0, STREAM>>>(tf, Idev("batch.aatype"), Fdev("batch.profile"),
       Fdev("batch.deletionMean"), flagDev("batch.isDna"), flagDev("batch.isRna"), flagDev("batch.isLigand"), flagDev("batch.isModified"),
       W(S + "resType"), W(S + "msaProfile"), W(S + "molType"), W(S + "method"), W(S + "modified"),
       hasW(S + "dnResType") ? W(S + "dnResType") : nullptr, hasW(S + "dnMsaProfile") ? W(S + "dnMsaProfile") : nullptr,
-      M.has("batch.method") ? (int)M.meta("batch.method") : 1, tokens, C);
+      M.has("batch.method") ? (int)M.meta("batch.method") : 1, tokens, C, cyc, wCyc);
     return tf;
   }
   // (the width the trunk's projections were read at: 447, or 449 with the DNA unknown's rows joined on)

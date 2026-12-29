@@ -380,6 +380,7 @@ static int foldMain(int argc, char** argv) {
   if (!hadTemplate)      // (an older exporter's input, or an incomplete copy of one)
     fprintf(stderr, "af3: warning: %s has no template.pdb, which names the atoms: every element is written C, and no bonds\n", inputs[which].c_str());
   DATA_DIR = inputs[which]; loadChainNames(DATA_DIR);   // (the job's chain ids, which the output files name chains by: structure.h)
+  resetBoltz2CyclicPeriod();
   // Measure before this input allocates its MSA or recycled pair.
   const uint64_t held = heldBytes();
   RESIDENT_CACHE_BYTES = haveWeights && held > initialHeld ? held - initialHeld : 0;
@@ -1640,6 +1641,7 @@ static int foldMain(int argc, char** argv) {
         releaseScratch();
         NS = 1; F32_TF32 = savedTf32; LEVER_FLOOR = 0;
         affinityFirstX.clear(); HF3_CONF_POSITIONS = nullptr;
+        resetBoltz2CyclicPeriod();
       }
       forgetEntries(M.unload(seg));
       return code;

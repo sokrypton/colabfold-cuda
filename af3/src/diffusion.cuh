@@ -11,7 +11,8 @@ constexpr float SIGMA_DATA = 16.f;
 // (pair rows p0 .. p0 + rows; out holds just those rows)
 __global__ void pairFeaturesK(const float* trunkPair, const int* residueIndex, const int* tokenIndex,
                               const int* asymId, const int* entityId, const int* symId, float* out, int n,
-                              int Cz, int maxIdx, int maxChain, size_t p0, size_t rows, bool residueGate = false) {
+                              int Cz, int maxIdx, int maxChain, size_t p0, size_t rows, bool residueGate = false,
+                              const float* cyclicPeriod = nullptr) {
   int rel = (2 * maxIdx + 2) * 2 + 1 + (2 * maxChain + 2), width = Cz + rel;
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * width) return;
@@ -21,7 +22,9 @@ __global__ void pairFeaturesK(const float* trunkPair, const int* residueIndex, c
   auto clamp = [](int v, int hi) { return v < 0 ? 0 : (v > hi ? hi : v); };
   bool sameChain = asymId[i] == asymId[j], sameEntity = entityId[i] == entityId[j];
   // (helixfold3, relposSameResidue: the position block gated on an equal residue index in ANY chain - trunk.cuh's)
-  int c0 = (residueGate ? residueIndex[i] == residueIndex[j] : sameChain) ? clamp(residueIndex[i] - residueIndex[j] + maxIdx, 2 * maxIdx) : 2 * maxIdx + 1;
+  int dRes = residueIndex[i] - residueIndex[j];
+  if (sameChain && cyclicPeriod) dRes = wrapBoltz2Cyclic(dRes, cyclicPeriod[j]);
+  int c0 = (residueGate ? residueIndex[i] == residueIndex[j] : sameChain) ? clamp(dRes + maxIdx, 2 * maxIdx) : 2 * maxIdx + 1;
   bool sameResidue = sameChain && residueIndex[i] == residueIndex[j];
   int c1 = positionBins + (sameResidue ? clamp(tokenIndex[i] - tokenIndex[j] + maxIdx, 2 * maxIdx) : 2 * maxIdx + 1);
   int c2 = positionBins * 2;
@@ -255,6 +258,7 @@ inline Conditioning diffusionConditioning(const float* trunkSingle, const float*
     const size_t pBeg = sh::DLO >= 0 ? (size_t)sh::DLO * n : 0, pEnd = sh::DLO >= 0 ? pBeg + (size_t)sh::DROWS * n : pairs;
     if (sh::DLO >= 0 && !rows16) { fprintf(stderr, "a sharded pair's conditioning is streamed off its bf16 rows\n"); lfExit(1); }
     const size_t hostBase = sh::DLO >= 0 ? pBeg : 0;   // (a sharded rank parks its own rows alone, from its first)
+  const float* cyclicPeriod = boltz2CyclicPeriod();
     for (size_t p0 = pBeg; p0 < pEnd; p0 += per) {
       size_t r = std::min(per, pEnd - p0);
       if (rows16) {
@@ -270,7 +274,7 @@ inline Conditioning diffusionConditioning(const float* trunkSingle, const float*
       auto features = [&](float* outRows, int trunkWidth) {
         pairFeaturesK<<<blocks(r * (trunkWidth + rel)), 256, 0, STREAM>>>(trunkPair, Idev("batch.features.residueIndex"),
           Idev("batch.features.tokenIndex"), Idev("batch.features.asymId"), Idev("batch.features.entityId"),
-          Idev("batch.features.symId"), outRows, n, trunkWidth, 32, 2, p0, r, M.flag("trunk.dialect.relposSameResidue"));
+          Idev("batch.features.symId"), outRows, n, trunkWidth, 32, 2, p0, r, M.flag("trunk.dialect.relposSameResidue"), cyclicPeriod);
       };
       if (chai) {
         chaiStructurePairK<<<blocks(((Czt & 3) == 0 && (Cz & 3) == 0) ? (r * (width >> 2)) : (r * width)), 256, 0, STREAM>>>(trunkPair, Czt, Idev("batch.features.residueIndex"),
