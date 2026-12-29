@@ -498,9 +498,20 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
         }
       };
     }
+    // --frames' contact map, a chunk of pair positions at a time: taken before the split form gives back its dg. scratch
+    unsigned char* contactBytes = nullptr;
+    auto tapContacts = [&](const float* p, size_t p0, size_t n) {
+      if (FRAMES_DIR.empty() || mg::WORLD != 1) return;
+      if (!contactBytes) { TAP().reserve(1, P); contactBytes = scratch<unsigned char>("dg.contacts8", P); }
+      quantiseK<<<blocks(n), 256, 0, STREAM>>>(p, contactBytes + p0, n, 1.f / 255);
+      if (p0 + n != P) return;
+      std::string path = FRAMES_DIR + "/contacts-00-of-01.u8";
+      TAP().offer({{contactBytes, P}}, [path, P](const char* host, const std::vector<size_t>&) { writeWhole(path, host, P); });
+    };
     if (EF2_ZS) {                                 // (several GPUs: each rank's rows, all-gathered - mgtrunk.cuh)
       contacts = shardedContactsEf2(T, C, bins, [&](const float* dg, size_t p0, size_t n, float* out) {
         if (haveBins) contactsK<<<blocks(n), 256, 0, STREAM>>>(dg, Idev("contact_bins") + p0, out, n, bins);
+        if (haveBins) tapContacts(out, p0, n);
       }, save);
       if (!haveBins) contacts.clear();   // (only the distogram asked for: an input with no contact bins has no map)
     } else {
@@ -526,13 +537,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
       distogram(z, T, C, dg);
       takeLogits(dg, 0, P);
     }
-    if (probs && !FRAMES_DIR.empty()) {
-      TAP().reserve(1, P);
-      unsigned char* bytes = scratch<unsigned char>("dg.contacts8", P);
-      quantiseK<<<blocks(P), 256, 0, STREAM>>>(probs, bytes, P, 1.f / 255);
-      std::string path = FRAMES_DIR + "/contacts-00-of-01.u8";
-      TAP().offer({{bytes, P}}, [path, P](const char* host, const std::vector<size_t>&) { writeWhole(path, host, P); });
-    }
+    if (probs) tapContacts(probs, 0, P);
     if (probs) contacts = download(probs, P);
     }
     if (logits) { FILE* f = logits; logits = nullptr; closeNpy(f, path); }
