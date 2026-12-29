@@ -37,6 +37,44 @@ static void report(const char* what, double r, double bar) {
 // the arms' outputs and gradients, float then bf16, compared. Bars: PyTorch's own bf16 autocast against float32 on
 // the same blocks (bench_torch_*_block.py, these shapes) is 2.7e-2 / 1.9e-2 on AF2's input gradients and 2.7e-2 on
 // its parameters', 4.3e-3 / 4.9e-3 and 7.4e-3 on AF3's - that much is bf16, not a defect.
+// Every packed role must keep its gradient when another one is frozen. Alternate which roles
+// have null destinations, including the first, and check the original storage after each pass.
+template <class RunBlock>
+static void checkFrozen(const char* name, Params& ps, const std::vector<Param*>& weights, RunBlock run) {
+  const bool fixed = DETERMINISTIC;
+  setDeterministic(true);
+  printf("%s selectively frozen projections\n", name);
+  std::vector<float*> dst;
+  for (Param* p : weights) dst.push_back(p->g);
+  std::vector<std::vector<float>> ref(weights.size());
+  double worst = 0;
+  for (int mode = 0; mode < 3; ++mode) {
+    ARENA.reset(); ps.zeroGrad();
+    auto frozen = [mode](size_t i) { return mode == 1 + (int)(i % 2); };
+    for (size_t i = 0; i < weights.size(); ++i) if (frozen(i)) weights[i]->g = nullptr;
+    run();
+    GK(cudaStreamSynchronize(STREAM)); GK(cudaGetLastError());
+    for (size_t i = 0; i < weights.size(); ++i) {
+      Param& p = *weights[i];
+      p.g = dst[i];
+      auto v = hostv(p.g, p.n);
+      if (!mode) {
+        Acc a; rms(v, v, &a);
+        if (!(a.y > 0)) { fprintf(stderr, "empty reference gradient for %s\n", p.name.c_str()); ++fails; }
+        ref[i] = std::move(v);
+      } else if (frozen(i)) {
+        for (float x : v) if (x != 0.f) { fprintf(stderr, "wrote frozen %s\n", p.name.c_str()); ++fails; break; }
+      } else {
+        const double e = rms(v, ref[i]);
+        if (!(e <= 1e-6)) { fprintf(stderr, "retained gradient %s changed %.2e\n", p.name.c_str(), e); ++fails; }
+        worst = std::max(worst, e);
+      }
+    }
+  }
+  printf("  worst retained gradient %.2e\n", worst);
+  setDeterministic(fixed);
+}
+
 struct Run { std::vector<std::vector<float>> out, grads; };
 static void compare(const char* name, Run& f, Run& b, const std::vector<Param*>& ps, const char* const* outNames,
                     double outBar, double inBar, double tensorBar) {
@@ -95,6 +133,14 @@ int main(int argc, char** argv) {
             : arm == 3 ? "AF2 block, bf16 residual states (2x the bars)" : "AF2 block (L 72, S 40, Cm 256)",
             r[0], r[1], b.params.all, names,
             k * 1e-2, k * 3.5e-2, k * 8e-2);
+    if (arm == 0) for (bool bf16 : {false, true}) {
+      setBf16(bf16);
+      auto& a = b.row.at;
+      checkFrozen(bf16 ? "AF2 BF16" : "AF2 FP32", b.params, {&a.wq, &a.wk, &a.wv, &a.wg}, [&] {
+        auto s = af2::blockForward(b, msa, pair, mm, pm, mo, po, S, L);
+        af2::blockBackward(b, s, mm, pm, ctm, ctp, dm, dp);
+      });
+    }
   }
   {
     // A STACK (af2::Stack, 3 blocks). Its BF16 backward keeps the running gradients bf16 from block to block, which a
@@ -197,6 +243,14 @@ int main(int argc, char** argv) {
     }
     const char* names[] = {"pair out", "single out", "d pair", "d single"};
     compare("AF3 pairformer block (n 80)", r[0], r[1], ps.all, names, 1e-2, 1e-2, 3e-2);
+    auto& grid = b.grid2;
+    auto& att = b.single;
+    auto& tri = b.triOut;
+    checkFrozen("AF3 BF16", ps, {&grid.q.w, &grid.k.w, &grid.v.w, &grid.gate.w,
+                &att.q.w, &att.k.w, &att.v.w, &att.gate.w, &tri.proj.w, &tri.gate.w, &tri.gating.w}, [&] {
+      auto s = af3::pairformerForward(b, d, pair, sing, pm, pm, seq, nullptr, po, so, n);
+      af3::pairformerBackward(b, d, s, pm, pm, seq, ctp, cts, dp, ds, nullptr);
+    });
     // ...and bf16 against itself, the same block twice - reported, not held: the forward repeats to the bit, the
     // backward to the float atomics' last bits (the flash backward's dq, the LayerNorm reductions) as bf16 rounds them -
     // 0 or ~1e-3 in d pair as the atomics happen to land, which a 48-block trunk carries to bf16's own resolution
