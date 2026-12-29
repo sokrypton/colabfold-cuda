@@ -8485,7 +8485,7 @@ __global__ void __launch_bounds__(Lay7WgVT::THREADS, 1) tok90_7wg600_pv8tK(const
     }
     if (lane == 0) {
       if (!isfinite(tMass[0])) {
-        reinterpret_cast<uint32_t*>(p.out)[h0 * QT + qt] = (tiles >= 32) ? ~0u : ((1u << tiles) - 1u);
+        reinterpret_cast<uint32_t*>(p.out)[item] = (tiles >= 32) ? ~0u : ((1u << tiles) - 1u);
         return;
       }
       const float massThr = p.scale;
@@ -10349,7 +10349,7 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
         if (lane == 0) {
           if (!isfinite(tMass[0])) {
             reinterpret_cast<uint32_t*>(p.out)[h * QT + qt] = (tiles >= 32) ? ~0u : ((1u << tiles) - 1u);
-            continue;
+            return;
           }
           const float massThr = p.scale;
           const int diag = p.c6;
@@ -12281,7 +12281,7 @@ __global__ void __launch_bounds__(Lay6Wg2qVT::THREADS, 1) tok90_6wg2q_pv8tK(cons
     }
     if (lane == 0) {
       if (!isfinite(tMass[0])) {
-        reinterpret_cast<uint32_t*>(p.out)[h * QT + qt] = (tiles >= 32) ? ~0u : ((1u << tiles) - 1u);
+        reinterpret_cast<uint32_t*>(p.out)[item] = (tiles >= 32) ? ~0u : ((1u << tiles) - 1u);
         return;
       }
       const float massThr = p.scale;
