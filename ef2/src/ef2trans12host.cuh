@@ -59,10 +59,24 @@ inline unsigned* ovfDev() {
   return d;
 }
 
+// Opt-in for Ada (sm_89: RTX 4090, L40S, L40, L4) FP16-accum E4M3 MMAs under --approx
+// (FP8 is default-on on sm_89 unless --no-fp8/--f32 is passed; triIn8HalfK256 + transitionUpF8HalfK
+// with ef2peak overflow detection and automatic FP32 rerun).
+// Default-off pending sm_89 FoldBench validation; enable with --define=LF_EF2_H16_SM89=1.
+#ifndef LF_EF2_H16_SM89
+#define LF_EF2_H16_SM89 0
+#endif
+
 // OVF_HOLD excludes the fused transition on the full model. The older E4M3
 // kernels can still report to the same rerun. OVF_OFF disables all three.
 inline unsigned* halfSumsOvf() {
-  if (OVF_OFF || ccOf() != 120 || !lfmath::allowApprox()) return nullptr;
+  const int cc = ccOf();
+#if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
+  const bool ada = (LF_EF2_H16_SM89 != 0) && (cc == 89) && fp8Tensor();
+#else
+  const bool ada = false;
+#endif
+  if (OVF_OFF || (cc != 120 && !ada) || !lfmath::allowApprox()) return nullptr;
   unsigned* d = ovfDev();
   if (d) OVF_USED = true;
   return d;
