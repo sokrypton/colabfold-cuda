@@ -1129,6 +1129,17 @@ static int foldMain(int argc, char** argv) {
       mg::hostFence();           // (no rank writes its slots again before every rank has read them)
       NS = (int)cn;
     }
+    // A coordinate that is not a number must stop here: the heads drop a NaN distance and score such a sample like any
+    // other, so it was written, and ranked, as a structure.
+    for (size_t k = 0, per = mask.size(); per && (k + 1) * per * 3 <= xs.size(); ++k)
+      for (size_t a = 0; a < per; ++a)
+        if (mask[a] > 0.5f)
+          for (int d = 0; d < 3; ++d) {
+            uint32_t bits; std::memcpy(&bits, &xs[(k * per + a) * 3 + d], 4);     // (-use_fast_math must not fold the test away)
+            if ((bits & 0x7f800000u) == 0x7f800000u)
+              lfFailJob("Error: seed " + std::to_string((unsigned long long)runs[c0 + k].first) + ", sample " + std::to_string(runs[c0 + k].second) +
+                        ": the diffusion gave coordinates that are not finite");
+          }
     // the steps' precomputed conditioning (steps x tokens rows, 5 GB at 100 steps and 10761 tokens) is read by
     // nothing after the sampler - the next batch makes its own - and held to the end it left the confidence
     // head short of room (freed here, before the sharded head too, not after it)
