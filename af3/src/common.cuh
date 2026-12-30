@@ -2214,6 +2214,7 @@ inline void serveJobs(const std::string& dir, const char* name,
     auto noLog = [&] { fprintf(stderr, "Error: cannot write %s.log: %s\n", base.c_str(), strerror(errno)); return 1; };
     lfdone::path = base + ".done";    // (a fatal error writes it: lfExit)
     SHORT_PAIR_OWN = 0;                // (every port: a job's own room, never its predecessor's - shortPair)
+    ROOM_ANSWERED.clear();             // (likewise: a captured graph repeats only the answers this job was given)
     if (lfio::perThread) {             // (--multi: this thread's lines to its job's log; the others' stay theirs)
       if (FILE* log = fopen((base + ".log").c_str(), "w")) {
         lfio::log = log;
