@@ -48,10 +48,13 @@
 #ifndef LF_ATOM80_FFN_ADALN2R_SM12
 #define LF_ATOM80_FFN_ADALN2R_SM12 1
 #endif
-// Opt-in: Boltz-2 up-gated (UP=true) exact 16-bit W10 super-kernel on Ampere (sm_80..sm_88).
-// Default 0 until FoldBench-scored; enable with --define=LF_ATOM80_BOLTZ_W10=1.
+// Boltz-2 up-gated (UP=true) exact 16-bit W10 super-kernel on Ampere (sm_80..sm_88).
+// Default 1: scored on sm_80 (A100/A30) Boltz-2 --fp8; 0 disables, 2 (or _ALL=1) opts in sm_86/sm_87 & all models.
 #ifndef LF_ATOM80_BOLTZ_W10
-#define LF_ATOM80_BOLTZ_W10 0
+#define LF_ATOM80_BOLTZ_W10 1
+#endif
+#ifndef LF_ATOM80_BOLTZ_W10_ALL
+#define LF_ATOM80_BOLTZ_W10_ALL 0
 #endif
 
 namespace atom80 {
@@ -1985,10 +1988,13 @@ inline bool useFq80(size_t q1) {
 #endif
 }
 
+inline LF_TLS bool BOLTZ_W10_MODEL_ON = false;  // set at model load in af3.cu (default: sm_80 boltz2 --fp8)
+
 inline bool boltzW10Ready() {
 #if !LF_ATOM80 || !LF_ATOM80_S5 || !LF_ATOM80_BOLTZ_W10
   return false;
 #else
+  if (!BOLTZ_W10_MODEL_ON) return false;
   const int cc = ccOf();
   if (hopperKernels() || !bf16Kernels() || cc < 80 || cc >= 89) return false;
   static LF_TLS int ready = -1;

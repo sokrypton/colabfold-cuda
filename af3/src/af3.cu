@@ -933,6 +933,10 @@ static int foldMain(int argc, char** argv) {
     fl90::PV_HACC_REFUSED = !LF_IF2_HACC && m == "intellifold2" && ccMajor() == 9;
     MXFP8_GOUT_MODEL = m == "chai1" || m == "protenix2" || m == "mol1";
     atom80::sm12Ready();      // (asked here, outside any capture: a first answer inside one would be "no", and a later job's "yes")
+#if LF_ATOM80 && LF_ATOM80_S5 && LF_ATOM80_BOLTZ_W10
+    atom80::BOLTZ_W10_MODEL_ON = (LF_ATOM80_BOLTZ_W10_ALL != 0) || (LF_ATOM80_BOLTZ_W10 >= 2) ||
+                                 (ccOf() == 80 && m == "boltz2" && int8Asked());
+#endif
     atom80::boltzW10Ready();
 #if LF_FG2R_SM86
     if (LF_FA2_A16) { fg2r86::warm(); if (fg2r86::ready(false)) (void)fl90::pvOvfDev(); }
