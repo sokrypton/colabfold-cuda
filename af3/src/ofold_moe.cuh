@@ -327,9 +327,12 @@ __global__ void moeReluK(const float* __restrict__ x, float* __restrict__ out, c
     for (int e = 0; e < NE; ++e) if (!((taken >> e) & 1ull) && (best < 0 || key[e] > bv)) { best = e; bv = key[e]; }
     taken |= 1ull << best; chosen[k] = best;
   }
-  float s = 0.f;
-  for (int k = 0; k < TOPK; ++k) s += sc[chosen[k]];
+  // Precompute normalized chosen-expert weights so sc[NE] dies before expert().
+  // Works around CUDA 13.0.48 cicc compute_100/120 stack-slot overlap (h1[8] aliasing sc[0..7]).
+  float wc[TOPK], s = 0.f;
+  for (int k = 0; k < TOPK; ++k) { wc[k] = sc[chosen[k]]; s += wc[k]; }
   s = fmaxf(s, 1.17549435e-38f);
+  for (int k = 0; k < TOPK; ++k) wc[k] /= s;
   auto expert = [&](const float* w1, const float* w2, const float* w3, float* y) {
     float h1[HD], h2[HD];
     for (int i = 0; i < HD; ++i) { float a = 0.f; for (int c = 0; c < C; ++c) a += w1[i * C + c] * xv[c]; h1[i] = fmaxf(a, 0.f); }
@@ -340,8 +343,9 @@ __global__ void moeReluK(const float* __restrict__ x, float* __restrict__ out, c
   for (int c = 0; c < C; ++c) acc[c] = 0.f;
   for (int e = 0; e < NE; ++e) {          // (in expert order: the einsum's)
     if (!((taken >> e) & 1ull)) continue;
+    float w = 0.f;
+    for (int k = 0; k < TOPK; ++k) if (chosen[k] == e) w = wc[k];
     expert(W1 + (size_t)e * HD * C, W2 + (size_t)e * HD * HD, W3 + (size_t)e * C * HD, y);
-    const float w = sc[e] / s;
     for (int c = 0; c < C; ++c) acc[c] += w * y[c];
   }
   expert(S1, S2, S3, y);
