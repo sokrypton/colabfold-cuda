@@ -110,6 +110,10 @@ void tu_runOut16(bool down, const half* x, const half* w, half* out, int M, bool
 #endif  // DG90_PART == 1
 
 #if DG90_PART == 4
+bool tu_tryLaunchF16ZeroY192OutExact1w(const half* x, const half* wKMajor, half* out, int M, int N, int K, float alpha, bool hacc, int sms, cudaStream_t stream, bool usePdl) {
+  gStream = stream; gPdl = usePdl;
+  return tryLaunchF16ZeroY192OutExact1w(x, wKMajor, out, M, N, K, alpha, hacc, sms);
+}
 void tu_runF16Qkv(const half* x, const half* wKMajor, half* out, int M, cudaStream_t stream, bool usePdl) {
   gStream = stream; gPdl = usePdl;
   runF16Qkv(x, wKMajor, out, M);
