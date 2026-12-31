@@ -3126,7 +3126,7 @@ qkvHybrid144WsPersistK(const __grid_constant__ QkvHybridP p)
 #endif
 
 template <int BM_QK, int ST_QK, int BM_VG, int ST_VG, int PERSIST = 0>
-inline void launchQkvHybridT(const half* x16, const half* w16KM, const uint8_t* x8, const uint8_t* w8,
+DG90_IMPL void launchQkvHybridT(const half* x16, const half* w16KM, const uint8_t* x8, const uint8_t* w8,
                              const float* xSc, const float* wSc, half* out, int M, int NQ,
                              uint8_t* vt = nullptr, int ntok = 0) {
   constexpr int smemQk = ST_QK * (192 + BM_QK) * 128 + 256;
