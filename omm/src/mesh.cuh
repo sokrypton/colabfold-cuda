@@ -185,7 +185,7 @@ __global__ void __launch_bounds__(256) spreadTile(int ncx, int ncy, int cg, int 
             const int k = atomicAdd(&cnt, 1);
 #pragma unroll
             for (int a = 0; a < P; a++) { sw[k][a] = w * wx[a] * TILE_FIX; sw[k][P + a] = wy[a]; sw[k][2 * P + a] = wz[a]; }
-            sm[k][0] = mx - bx; sm[k][1] = my - by; sm[k][2] = mz < 0 ? mz + n : mz;
+            sm[k][0] = mx - bx; sm[k][1] = my - by; sm[k][2] = wrapIndex(mz, 2);   // (either way: atoms drift past the top too)
         }
         __syncthreads();
         // a thread a fixed line (a, b) of the window, over every per-th staged atom: no division an item, and an atom
