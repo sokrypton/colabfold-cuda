@@ -1882,6 +1882,7 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
                       bool tc = true) {
   // vtDone: V8 is flash8's transposed V already (gridInK's vt8), and fp8VtK is skipped; tc false: flash8 (mma.sync) where
   // tcgen05 would run (a B200), which --bench-grid and test_flash_tc5 compare it against
+  if (n < 64) tc = false;       // (flashTc faults on a B200 with fewer keys than its one 64-key tile)
   constexpr int WARPS = 4, BK = 64, MT = 1, RR = 3, BQ = 16 * MT * WARPS;
   const int W = heads * 32, NK = (n + 63) / 64 * 64;
   const uint8_t* Vt8 = V8;
