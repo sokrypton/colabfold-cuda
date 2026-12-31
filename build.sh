@@ -943,7 +943,7 @@ for port in "${ports[@]}"; do
         *:flash90_4x4_8_hot_tu.cu|*:flash90_4x4_16_hot_tu.cu) med+=("$x") ;;
         *:flash90_4x4_8*_tu.cu|*:flash90_4x4_16*_tu.cu|*:flash90_long.cu|*:flash90_long_*_tu.cu) heavy+=("$x") ;;
         *:mx8grid12_tu.cu|*:mx8triin12_tu.cu) heavy+=("$x") ;;      # (the longest of an RTX 50 build after the drivers)
-        *:denoisegemm90_tu.cu|*:tok90_tu.cu|*:tok90_e8_tu.cu|*:tok90_hot_tu.cu|*:tok90_vt8_tu.cu|*:tok90_hot_vt8_tu.cu|*:gout90_tu.cu|*:gout90_bias_tu.cu|*:gout90_gin_tu.cu|*:gout90_gin_bias_tu.cu|*:tout90_tu.cu|*:flash90_keepkv_tu.cu|*:flash90_4x2_16_tu.cu|*:opmfused90_tu.cu|*:ofold_flash80_tu.cu)
+        *:denoisegemm90_tu.cu|*:denoisegemm90_zy8_tu.cu|*:denoisegemm90_f16zy_tu.cu|*:denoisegemm90_f16zyout_tu.cu|*:denoisegemm90_f16_tu.cu|*:tok90_tu.cu|*:tok90_e8_tu.cu|*:tok90_hot_tu.cu|*:tok90_vt8_tu.cu|*:tok90_hot_vt8_tu.cu|*:gout90_tu.cu|*:gout90_bias_tu.cu|*:gout90_gin_tu.cu|*:gout90_gin_bias_tu.cu|*:tout90_tu.cu|*:flash90_keepkv_tu.cu|*:flash90_4x2_16_tu.cu|*:opmfused90_tu.cu|*:ofold_flash80_tu.cu)
           med+=("$x") ;;
         *) rest+=("$x") ;;
       esac
@@ -1008,7 +1008,7 @@ for port in "${ports[@]}"; do
           ofold_driver_tu.cu) unit_mib=1536 ;;
           kshard*_tu.cu)
             unit_mib=4608; case "$port" in ef2|msap) unit_mib=7168 ;; rfd4p) unit_mib=5632 ;; esac ;;
-          denoisegemm90_tu.cu|ef2gemm90_tu.cu|ginw90_tu.cu) unit_mib=3072 ;;
+          denoisegemm90*_tu.cu|ef2gemm90_tu.cu|ginw90_tu.cu) unit_mib=3072 ;;
           flash90_4x4*|flash90_long*) unit_mib=2560 ;;
           *) unit_mib=1024 ;;
         esac
