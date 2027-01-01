@@ -15,6 +15,7 @@
 #include "../af3/src/kshard.h"
 #include "../ef2/src/ops.cuh"
 #include "../af3/src/flash.cuh"   // (the attention on --fast, one chain)
+#include "esmc_bipart_gopool.h"
 
 #ifndef PLM_ESMC_OPT
 #define PLM_ESMC_OPT 1
@@ -1799,6 +1800,21 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
     } else {
       half* ctxh = scratch<half>("esmc.ctxh", R * C);
       half* zeroBias = nullptr;
+#if LF_ESMC_BIPART
+      // RoPE and packing use global positions. Only attention sees local rows. Both launchers advance
+      // by len * 4C inputs and len * C outputs per batch member, aligned since C is a multiple of 64.
+      auto attend = [&](size_t start, int len, size_t count) {
+        const half* in = qkvg + start * 4 * C;
+        half* out = ctxh + start * C;
+        if (!segmented && esmc_bipart::launch(in, cosSin, out, len, e.heads, count, 0.125f, STREAM)) return;
+        if (!twoR && !zeroBias) {
+          zeroBias = scratch<half>("esmc.zerobias", R + 256);
+          CK(cudaMemsetAsync(zeroBias, 0, (R + 256) * sizeof(half), STREAM));
+        }
+        if (twoR) flashGrid2RRun<64, 4, 48, 1, 1, true>(in, nullptr, 0, out, len, e.heads, count, 0.125f, nullptr);
+        else flashGrid<half>(in, zeroBias, 0, nullptr, out, len, e.heads, 64, 0, count, false, 0.125f);
+      };
+#else
       if (!twoR) {
         zeroBias = scratch<half>("esmc.zerobias", R + 256);
         CK(cudaMemsetAsync(zeroBias, 0, (R + 256) * sizeof(half), STREAM));
@@ -1811,6 +1827,7 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
         if (twoR) flashGrid2RRun<64, 4, 48, 1, 1, true>(in, nullptr, 0, out, len, e.heads, count, 0.125f, nullptr);
         else flashGrid<half>(in, zeroBias, 0, nullptr, out, len, e.heads, 64, 0, count, false, 0.125f);
       };
+#endif
       if (segmented) {
         for (const auto& run : *chainRuns) attend(run.start, run.len, run.count);
       } else attend(0, (int)R, 1);

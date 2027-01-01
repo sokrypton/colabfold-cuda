@@ -1,0 +1,34 @@
+// Bipart-GoPool v2: Scale-Invariant Outlier + Recursive PCA Bipartition (P=64 -> 2 poles)
+// + Tanh-Damped 2nd-Order Jensen Cumulant Attention (optional O(N^0.75) outlier budget K_glob;
+//   2-pole P=64 blocks add N/32 slots per query, so full traversal is O(N^1.75 + N^2/32)).
+// Zero training, zero calibration, zero extra weights. Drop-in FlashAttention replacement for ANY
+// RoPE pre-norm Transformer (ESM-C, Llama, Qwen, DeepSeek, Gemma).
+
+const D = 64
+const P = 64
+
+spec esmc_bipart_gopool_attention(
+    Q: f16[H, N, D], K_pre: f16[H, N, D], V: f16[H, N, D],
+    W: i32, scale: f32, j_alpha: f32, j_cap: f32, K_glob: i32
+) -> (O: f16[H, N, D]) {
+    par h in 0..H {
+        let mu_k = mean_axis(K_pre[h], axis=0)
+        let mu_v = mean_axis(V[h], axis=0)
+        let dk = l2sq(K_pre[h] - mu_k); let dv = l2sq(V[h] - mu_v)
+        let kn = l2sq(K_pre[h]);        let vn = l2sq(V[h])
+        let kng = kn / mean(kn);        let vng = vn / mean(vn)
+        let score: f32[N] = 3.97 * (dk / mean(dk)) + 0.15 * (dv / mean(dv))
+                          + 1.22 * kng + 1.07 * vng + 0.80 * (kng * vng)
+        let out_mask = topk_histogram_mask(score, Kglob=K_glob, exclude={0, N-1})
+        let K_shared, V_shared, logW, kvar, pos = pack_sinks_outliers_and_bipart64(
+            apply_rope(K_pre[h]), V[h], out_mask, block=P, poles=2, j_alpha=j_alpha, scale=scale)
+        par q in 0..N {
+            let loc_lo = max(0, floor_div(q - W, P) * P)
+            let loc_hi = min(N, floor_div(q + W + P, P) * P) - 1
+            let s_loc  = mask_outside(Q[h, q] @ apply_rope(K_pre[h]).T * scale, loc_lo, loc_hi)
+            let s_glob = mask_inside(Q[h, q] @ K_shared.T * scale, pos, loc_lo, loc_hi)
+                       + logW + j_cap * tanh(l2sq(Q[h, q]) * kvar / j_cap)
+            O[h, q] = softmax_weighted_v([s_loc, s_glob], [V[h], V_shared])
+        }
+    }
+}

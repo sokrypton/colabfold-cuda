@@ -1131,6 +1131,36 @@ static int foldMain(int argc, char** argv) {
     }
     else if (!strncmp(argv[i], "--out=", 6)) out = argv[i] + 6;
     else if (!strcmp(argv[i], "--f32")) {}   // (above)
+#if LF_ESMC_BIPART
+    else if (!strcmp(argv[i], "--bipart")) { esmc_bipart::config().enabled = true; }
+    else if (!strcmp(argv[i], "--bipart-subquad")) { esmc_bipart::config().enabled = true; esmc_bipart::config().subquad = true; }
+    else if (!strncmp(argv[i], "--bipart=", 9)) {
+      if (!argv[i][9]) { fprintf(stderr, "--bipart= requires a fraction in (0, 0.5]\n"); return 1; }
+      char* end = nullptr;
+      double r = std::strtod(argv[i] + 9, &end);
+      if (!end || *end != '\0' || !(r > 0.0 && r <= 0.5)) {
+        fprintf(stderr, "--bipart= expects a float in (0, 0.5]\n"); return 1;
+      }
+      esmc_bipart::config().enabled = true;
+      esmc_bipart::config().subquad = false;
+      esmc_bipart::config().rho = (float)r;
+    }
+    else if (!strncmp(argv[i], "--bipart-win=", 13)) {
+      if (!lf::intFlag("--bipart-win", argv[i] + 13, esmc_bipart::config().winHalf, 8, 4096)) return 1;
+    }
+    else if (!strncmp(argv[i], "--bipart-min=", 13)) {
+      if (!lf::intFlag("--bipart-min", argv[i] + 13, esmc_bipart::config().minLen, 64, 100000)) return 1;
+    }
+    else if (!strncmp(argv[i], "--bipart-jcap=", 14)) {
+      if (!argv[i][14]) { fprintf(stderr, "--bipart-jcap= requires a positive float\n"); return 1; }
+      char* end = nullptr;
+      double c = std::strtod(argv[i] + 14, &end);
+      if (!end || *end != '\0' || !(c > 0.0 && c <= 100.0)) {
+        fprintf(stderr, "--bipart-jcap= expects a float in (0, 100]\n"); return 1;
+      }
+      esmc_bipart::config().jCap = (float)c;
+    }
+#endif
     else if (!strcmp(argv[i], "--wait-input")) waitInput = true;     // start up while the input is still being exported
     else if (!strcmp(argv[i], "--wait-input=0")) waitInput = waitForever = true;   // ...with no timeout (the standalone mode: its own featuriser)
     else if (!strncmp(argv[i], "--warm=", 7)) warmShape = argv[i] + 7;    // T,A: fold a synthetic input of that size meanwhile
@@ -1179,6 +1209,12 @@ static int foldMain(int argc, char** argv) {
   // (a float32 export carries the tower; af3-any-model's checkpoint names it beside: --esmc-weights=)
   if (!weights.empty() && !lf::isFloat32ExportOrExit(weights)) { foldBundle = weights; weights.clear(); }
   const bool needEsmc = loadPairPath.empty();
+#if LF_ESMC_BIPART
+  if (esmc_bipart::config().enabled && (!FAST || !needEsmc)) {
+    fprintf(stderr, "--bipart requires fast fp16 ESM-C path (incompatible with --f32 / --load-pair-embedding)\n");
+    return 1;
+  }
+#endif
   if (weights.empty() ? foldBundle.empty() || (needEsmc && esmcBundle.empty()) : !esmcBundle.empty()) {
     fprintf(stderr, "--weights=<dir> and --esmc-weights=<dir> (af3-any-model's files), or --weights=<a float32 export>\n");
     return 1;

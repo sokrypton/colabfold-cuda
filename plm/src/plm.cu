@@ -281,6 +281,44 @@ static int run(int argc, char** argv) {
       headFile = a.substr(19);
     } else if (a == "--sae-normalize") normalize = true;
     else if (a == "--graph") graph = true;
+#if LF_ESMC_BIPART
+    else if (a == "--bipart") { esmc_bipart::config().enabled = true; }
+    else if (a == "--bipart-subquad") { esmc_bipart::config().enabled = true; esmc_bipart::config().subquad = true; }
+    else if (!a.find("--bipart=")) {
+      if (a.size() == 9) throw std::runtime_error("--bipart= requires a fraction in (0, 0.5]");
+      char* end = nullptr;
+      double r = std::strtod(a.c_str() + 9, &end);
+      if (!end || *end != '\0' || !(r > 0.0 && r <= 0.5))
+        throw std::runtime_error("--bipart= expects a float in (0, 0.5]");
+      esmc_bipart::config().enabled = true;
+      esmc_bipart::config().subquad = false;
+      esmc_bipart::config().rho = (float)r;
+    }
+    else if (!a.find("--bipart-win=")) {
+      const char* s = a.c_str() + 13;
+      char* end = nullptr;
+      long w = *s ? std::strtol(s, &end, 10) : -1;
+      if (!*s || !end || *end != '\0' || w < 8 || w > 4096)
+        throw std::runtime_error("--bipart-win= expects an integer in [8, 4096]");
+      esmc_bipart::config().winHalf = (int)w;
+    }
+    else if (!a.find("--bipart-min=")) {
+      const char* s = a.c_str() + 13;
+      char* end = nullptr;
+      long m = *s ? std::strtol(s, &end, 10) : -1;
+      if (!*s || !end || *end != '\0' || m < 64)
+        throw std::runtime_error("--bipart-min= expects an integer >= 64");
+      esmc_bipart::config().minLen = (int)m;
+    }
+    else if (!a.find("--bipart-jcap=")) {
+      if (a.size() == 14) throw std::runtime_error("--bipart-jcap= requires a positive float");
+      char* end = nullptr;
+      double c = std::strtod(a.c_str() + 14, &end);
+      if (!end || *end != '\0' || !(c > 0.0 && c <= 100.0))
+        throw std::runtime_error("--bipart-jcap= expects a float in (0, 100]");
+      esmc_bipart::config().jCap = (float)c;
+    }
+#endif
 #if LF_PLM_ESMC_SLAB_DIRECT
     else if (!a.find("--batch-tokens=")) {
       size_t used = 0;
@@ -304,6 +342,10 @@ static int run(int argc, char** argv) {
   const bool esm2Model = model == "esm2-3b";
   const bool small = model == "esmc-300m", medium = model == "esmc-600m";
   const bool esmcModel = small || medium || model == "esmc-6b";
+#if LF_ESMC_BIPART
+  if (esmc_bipart::config().enabled && (exact || !esmcModel))
+    throw std::runtime_error("--bipart requires ESM-C on the fast fp16 path (incompatible with --f32)");
+#endif
   if (normalize && saeDir.empty()) throw std::runtime_error("--sae-normalize requires --sae=DIR");
   if (!saeDir.empty() && (!esmcModel || graph))
     throw std::runtime_error("--sae requires ESM-C without --graph");
