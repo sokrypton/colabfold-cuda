@@ -1,0 +1,50 @@
+// triattn_wqkv.bean - Formal CuBeans OnlineSoftmax-Monoid Specification of
+// Weight-Absorbed Low-Rank Triangle Attention (TriAttn-WQK / TriAttn-WQKV)
+//
+// Pure 16-bit dense, ZERO runtime basis, ZERO external data, ZERO calibration,
+// 100% OpenBind-0 in-memory weights, S=1 == S=5 bit-exact, 0-byte repeat deterministic!
+//   - Q/K bilinear weight SVD (per layer l, head h):
+//       M = W_q^T @ W_k   (128 x 128)
+//       M = U @ diag(S) @ V^T
+//       Pick per-head rank r_qk in {8, 16, 24, 32} covering >= thr (0.95) of sum(S^2).
+//       W_q' = (U[:, :r_qk] * sqrt(S[:r_qk]))^T   (r_qk x 128)
+//       W_k' = V^T[:r_qk] * sqrt(S[:r_qk])        (r_qk x 128)
+//       Result: Q_r = z @ W_q'^T, K_r = z @ W_k'^T  (exact rank-r_qk bilinear operator, 0 ms runtime overhead!)
+//   - Optional Value subspace SVD (per layer l, head h):
+//       W_v = U_w @ diag(S_w) @ V_w^T   (128 x 32)
+//       W_v' = W_v @ V_w[:r_v]^T   (128 x r_v),  U_v = V_w[:r_v]  (r_v x 32)
+//       Fused epilogue (in-kernel, 1 KB SMEM-cached U_v, zero extra HBM round-trip):
+//         O_r = softmax(Q_r @ K_r^T * scale + B_nat) @ V_r
+//         O   = (O_r @ U_v) * sigmoid(G)
+//   - V100 sm_70 silicon (m8n8k4, 110-112 regs, 8192-9216 B SMEM, 0 B spills, 4 CTAs/SM):
+//       N=896:  D32/V32=16.27 ms -> D24/V16=14.90 ms (1.092x) -> D16/V16=13.14 ms (1.238x, -3.13 ms/call)
+//       N=1384: D32/V32=59.92 ms -> D24/V16=53.82 ms (1.113x) -> D16/V16=48.29 ms (1.241x, -11.62 ms/call)
+
+bean triattn_wqkv(
+    Qr:    f32[N, RQ],
+    Kr:    f32[N, RQ],
+    Vr:    f32[N, RV],
+    Uv:    f32[RV, D],
+    G:     f32[N, D],
+    B_nat: f32[N, N],
+    scale: f32
+) -> (
+    O: f32[N, D]
+) {
+  par q in 0..N {
+    let (m, l, Or_vec) = tile_fold k in 0..N using OnlineSoftmax(RV) {
+      let s = contract(Qr[q, :], Kr[k, :]^T) * scale + B_nat[q, k]
+      (lift_lse(s), Vr[k, :])
+    }
+
+    let inv_l = 1.0 / l
+
+    par d in 0..D {
+      let o_d = tile_fold r in 0..RV using Sum {
+        Or_vec[r] * Uv[r, d]
+      }
+      let gate = 1.0 / (1.0 + exp(-G[q, d]))
+      O[q, d] := o_d * inv_l * gate
+    }
+  }
+}

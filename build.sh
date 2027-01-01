@@ -1235,7 +1235,7 @@ for port in "${ports[@]}"; do
         af2:af2_msa_ada_tu.cu|af2:af2_opm_ada_tu.cu|af2:af2flash8_12_tu.cu|af2:af2grid12_tu.cu|\
         ef2:ef2trans12_tu.cu)
           [ -z "$omit_sm89_120" ] || continue ;;
-        af3:difflse16_tu.cu|af3:diffnative48_tu.cu|af3:tribg16_tu.cu|af3:trilse16_tu.cu|af3:trinative32_tu.cu|af3:v100_occ_tu.cu|bioemu2:s2q70_tu.cu)
+        af3:difflse16_tu.cu|af3:diffnative48_tu.cu|af3:triattn_d16v16_tu.cu|af3:tribg16_tu.cu|af3:trilse16_tu.cu|af3:trinative32_tu.cu|af3:v100_occ_tu.cu|bioemu2:s2q70_tu.cu)
           [ -z "$omit_sm70" ] || continue ;;
         af3:diff_qkv_mc_i8_tu.cu|af3:diffattn80_pvi8_tu.cu|af3:th16_sm86_tu.cu|af3:trimul_chroute_q4_tu.cu|\
         af3:triattn_ada_tu.cu|af3:sparsegrid80_long_tu.cu|af3:sparsegrid80_s32_tu.cu)

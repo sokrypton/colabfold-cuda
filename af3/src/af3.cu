@@ -1015,6 +1015,10 @@ static int foldMain(int argc, char** argv) {
     VOLTA_R6_MODEL = (m == "openbind0" || m == "boltz2") && proc().noFp8 && !proc().f32 &&
                      proc().approx == 2 && !sparseAllowed() && ccOf() == 70 && loadedArch() == 70;
 #endif
+#if LF_TRIATTN_D16V16
+    triattn_d16v16_host::MODEL_OK = (m == "openbind0") && proc().noFp8 && !proc().f32 &&
+                                    proc().approx == 2 && !sparseAllowed() && ccOf() == 70 && loadedArch() == 70;
+#endif
 #if LF_TRICONTRACT_H16_SM86 == 3
     // R8 used explicit --no-fp8. Automatic precision can also run 16-bit on Ampere.
     // 82 SMs: the RTX 3090 R8 ran on, faster from 512 tokens. An A10G (80 SMs, slower memory) lost 3% of the trunk at 400 and 800.

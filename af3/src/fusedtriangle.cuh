@@ -3217,6 +3217,9 @@ inline void gridIn128(const float* pair, const std::string& pre, const std::stri
 #if LF_VSMOOTH_SM89
                       , const float* vCorr = nullptr
 #endif
+#if LF_TRIATTN_D16V16
+                      , const half* wQkvgOverride = nullptr
+#endif
                       ) {
 #if (LF_GRIDIN8H_SM12 || LF_GRIDIN8H_SM89) && defined(LF_AF3_MAIN_TU)
   if (
@@ -3227,7 +3230,13 @@ inline void gridIn128(const float* pair, const std::string& pre, const std::stri
 #endif
 #if !((LF_GRIDIN8H_SM12 || LF_GRIDIN8H_SM89) && defined(LF_AF3_MAIN_TU))
 #endif
-  gridInRaw<C>(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(wq), qb ? qb - 3 * C : nullptr, out, n, q0, rows, tr, Wb, bias,
+  gridInRaw<C>(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"),
+#if LF_TRIATTN_D16V16
+               wQkvgOverride ? wQkvgOverride : Wh(wq),
+#else
+               Wh(wq),
+#endif
+               qb ? qb - 3 * C : nullptr, out, n, q0, rows, tr, Wb, bias,
                heads, stride, swap, kv8, wide, vt8, wlo, whi
 #if LF_VSMOOTH_SM89
                , true, vCorr
