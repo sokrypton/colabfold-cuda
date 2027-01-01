@@ -277,6 +277,34 @@ static int run(int argc, char** argv) {
       headFile = a.substr(19);
     } else if (a == "--sae-normalize") normalize = true;
     else if (a == "--graph") graph = true;
+#if LF_ESMC_GOPOOL
+    else if (a == "--gopool") { esmc_gopool::config().enabled = true; }
+    else if (!a.find("--gopool=")) {
+      if (a.size() == 9) throw std::runtime_error("--gopool= requires a fraction in (0, 0.5]");
+      char* end = nullptr;
+      double r = std::strtod(a.c_str() + 9, &end);
+      if (!end || *end != '\0' || !(r > 0.0 && r <= 0.5))
+        throw std::runtime_error("--gopool= expects a float in (0, 0.5]");
+      esmc_gopool::config().enabled = true;
+      esmc_gopool::config().rho = (float)r;
+    }
+    else if (!a.find("--gopool-win=")) {
+      const char* s = a.c_str() + 13;
+      char* end = nullptr;
+      long w = *s ? std::strtol(s, &end, 10) : -1;
+      if (!*s || !end || *end != '\0' || w < 8 || w > 4096)
+        throw std::runtime_error("--gopool-win= expects an integer in [8, 4096]");
+      esmc_gopool::config().winHalf = (int)w;
+    }
+    else if (!a.find("--gopool-min=")) {
+      const char* s = a.c_str() + 13;
+      char* end = nullptr;
+      long m = *s ? std::strtol(s, &end, 10) : -1;
+      if (!*s || !end || *end != '\0' || m < 32)
+        throw std::runtime_error("--gopool-min= expects an integer >= 32");
+      esmc_gopool::config().minLen = (int)m;
+    }
+#endif
 #if LF_PLM_ESMC_SLAB_DIRECT
     else if (!a.find("--batch-tokens=")) {
       size_t used = 0;
@@ -300,6 +328,10 @@ static int run(int argc, char** argv) {
   const bool esm2Model = model == "esm2-3b";
   const bool small = model == "esmc-300m", medium = model == "esmc-600m";
   const bool esmcModel = small || medium || model == "esmc-6b";
+#if LF_ESMC_GOPOOL
+  if (esmc_gopool::config().enabled && (exact || !esmcModel))
+    throw std::runtime_error("--gopool requires ESM-C on the fast fp16 path (incompatible with --f32)");
+#endif
   if (normalize && saeDir.empty()) throw std::runtime_error("--sae-normalize requires --sae=DIR");
   if (!saeDir.empty() && (!esmcModel || graph))
     throw std::runtime_error("--sae requires ESM-C without --graph");

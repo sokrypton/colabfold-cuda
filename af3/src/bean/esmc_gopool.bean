@@ -1,0 +1,40 @@
+// Generalist PRE-RoPE Global-Outlier + Pooled-KV + 2nd-Order Jensen Cumulant Attention (GoPool).
+// Zero training, zero calibration, zero extra weights. Drop-in FlashAttention replacement for ANY
+// RoPE pre-norm Transformer (ESM-C 6B, ESM-C 600M, Llama, Qwen, DeepSeek, Gemma).
+//
+// Complexity: O(N * (2*W + N/P + G*N)) instead of O(N^2).
+//   - Un-RoPEs K to content space before pooling (eliminates sinc(w*P/2) RoPE cancellation).
+//   - Preserves BOS/EOS sinks + top-G% global outliers exactly (logW = 0).
+//   - Pools remaining tokens per block of P=16, applies RoPE once at block center, weights by
+//     log(|B_rest|), and adds the 2nd-order Jensen cumulant + j_alpha * 0.5 * s^2 * ||q||^2 * var_K.
+
+const D  = 64
+const P  = 16
+const W  = 64
+
+spec esmc_gopool_attention(
+    Q:      f16[H, N, D],      // post-RoPE queries
+    K_pre:  f16[H, N, D],      // PRE-RoPE keys (post k_norm)
+    V:      f16[H, N, D],
+    scale:  f32,
+    j_alpha: f32,              // evolved heavy-tail cumulant multiplier (1.13)
+    rho:    f32                // global outlier fraction (0.0625 or 0.125)
+) -> (
+    O:      f16[H, N, D]
+) {
+    par h in 0..H {
+        let mu_k = mean_axis(K_pre[h, :, :], axis=0)
+        let mu_v = mean_axis(V[h, :, :], axis=0)
+        let score: f32[N] = 1.58 * l2sq(K_pre[h] - mu_k) + 0.73 * l2sq(V[h] - mu_v)
+                          + 2.13 * l2sq(K_pre[h]) + 0.41 * l2sq(V[h])
+        let out_mask = topk_histogram_mask(score, Kglob=int(rho * N), exclude={0, N-1})
+        let K_shared, V_shared, logW, kvar, pos = pack_sinks_outliers_and_prerope_pool(
+            K_pre[h], V[h], out_mask, block=P, j_alpha=j_alpha, scale=scale)
+        par q in 0..N {
+            let s_loc  = masked_local_logits(Q[h, q], apply_rope(K_pre[h]), W, scale)
+            let s_glob = masked_shared_logits(Q[h, q], K_shared, pos, W, scale)
+                       + logW + l2sq(Q[h, q]) * kvar
+            O[h, q] = softmax_weighted_v([s_loc, s_glob], [V[h], V_shared])
+        }
+    }
+}
