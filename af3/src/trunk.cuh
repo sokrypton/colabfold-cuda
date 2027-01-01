@@ -988,7 +988,21 @@ inline int targetSEnvRaw() {
   }();
   return v;
 }
+inline bool forceFull() {
+  if (lfmath::approxLevel() != 3) return false;
+  const char* mode = getenv("AF3_MSA_FULL");
+  if (!mode || !*mode || !strcmp(mode, "0")) return false;
+  if (strcmp(mode, "1")) {
+    fprintf(stderr, "AF3_MSA_FULL requires 0 or 1\n"); lfExit(1);
+  }
+  const char* rows = getenv("AF3_MSA_LATE_S");
+  if (!rows || strcmp(rows, "0")) {
+    fprintf(stderr, "AF3_MSA_FULL=1 requires AF3_MSA_LATE_S=0\n"); lfExit(1);
+  }
+  return true;
+}
 inline int targetS() {
+  if (forceFull()) return 0;
   if (!lfmath::allowReducedWork()) return 0;
   const int e = targetSEnvRaw();
   return e >= 0 ? e : 256;
@@ -998,7 +1012,7 @@ inline int keepPrefix() { static const int v = getenv("AF3_MSA_LATE_KEEP") ? std
 inline bool ht() { static const bool v = !(getenv("AF3_MSA_LATE_HT") && !atoi(getenv("AF3_MSA_LATE_HT"))); return v; }
 inline bool identity() { static const bool v = getenv("AF3_MSA_LATE_IDENTITY") && atoi(getenv("AF3_MSA_LATE_IDENTITY")) != 0; return v; }
 inline bool k0Exact() { static const bool v = !(getenv("AF3_MSA_LATE_K0_EXACT") && !atoi(getenv("AF3_MSA_LATE_K0_EXACT"))); return v; }
-inline bool enabled() { return targetS() > 0 || identity(); }
+inline bool enabled() { return !forceFull() && (targetS() > 0 || identity()); }
 inline bool usable(const Trunk& t, bool normalRetry = true) {
   if (!enabled() || t.native || t.mcOn || sharded(t) || M.flag("trunk.dialect.chaiMsaFeatures")
       || M.flag("trunk.dialect.groupedOuterProduct") || M.flag("trunk.dialect.msaUpdateBeforeOuterProduct")

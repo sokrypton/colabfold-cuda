@@ -1055,6 +1055,15 @@ static int foldMain(int argc, char** argv) {
     // (--spatt is the one permission. --toma alone stays dense as before; --spatt --toma allows both on eligible shapes - what an
     //  explicit AF3_FL_SP_MODE or AF3_TOMA_WITH_SPARSE=1 did under --toma. AF3_FL_SP_MODE=0 still forces dense.)
     const bool spAllowedByMode = lfmath::allowSpatt();
+    const bool msSpattTol = [&] {
+      if (lfmath::approxLevel() != 3) return false;
+      const char* v = getenv("AF3_SPATT_TOL");
+      if (!v || !*v || !strcmp(v, "0")) return false;
+      if (strcmp(v, "1")) { fprintf(stderr, "AF3_SPATT_TOL requires 0 or 1\n"); lfExit(1); }
+      return true;
+    }();
+    unsigned msSpattEligible = 0, msSpattRouted = 0;
+    unsigned msFullMsaPasses = 0;
     if ((fl90::spModeEnv() == 1 || fl90::spModeEnv() == 2 || fl90::spModeEnv() == 9) && hopperKernels() && lfmath::allowApprox2() && spAllowedByMode) {
       (void)fl90::spBufDev();   // pre-capture deterministic scratch
       fl90::spFoldReset();
@@ -1428,7 +1437,7 @@ static int foldMain(int argc, char** argv) {
         const bool wantTK = !wantTT && fl90::TRI_KEY_PLAN.ready && (tkPassOverride ? (pass >= tkLo && pass < tkHiEff) : wantC);
         const int spMode = fl90::spModeEnv();
         const bool spEligible = (spMode == 1 || spMode == 2 || spMode == 9) && fast && hopperKernels() && !trunkRedo && !pvRedo && !sharded(t) &&
-                                recycleTolerance <= 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && lfmath::allowApprox2() && spAllowedByMode &&
+                                (recycleTolerance <= 0 || msSpattTol) && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && lfmath::allowApprox2() && spAllowedByMode &&
                                 fl90::spLenOk(t.n, fp8TriHopper()) && ((t.n + 63) / 64) >= 4 && ((t.n + 63) / 64) <= 32;
         const bool spPassesSet = fl90::spPassesSetEnv();
         const int spPassesCfg = fl90::spPassesEnv();
@@ -1447,6 +1456,7 @@ static int foldMain(int argc, char** argv) {
         }
         const bool wantSp = spEligible && !wantTK && !wantTT && !(pass >= spGateEff && spGateDense) && ((spPassesSet || spMode == 2) ? (spHi > 0 && pass < spHi)
                                                                                    : ((hiEff > cr.first) ? wantC : (spHi > 0 && pass < spHi)));
+        if (msSpattTol) { msSpattEligible += spEligible; msSpattRouted += wantSp; }
         wantSpReuse = wantSp && fl90::spReuse();
         const uint32_t spSelMask = fl90::spSelEnv(fp8TriHopper(), t.n);
         wantSpSel = !wantSpReuse || spNeedResel || (((spSelMask >> std::min(spPassIdx, 31)) & 1u) != 0u);
@@ -1516,6 +1526,12 @@ static int foldMain(int argc, char** argv) {
       {
         const bool wantMsaLate = msaLate::wantPass(t, pass, msaLateNormal);
         msaLate::configure(t, pass, msaLateNormal);
+        if (msaLate::forceFull()) {
+          if (t.msaLateActive || t.msaLateS != t.Sfull || t.S != t.Sfull) {
+            fprintf(stderr, "AF3_MSA_FULL: unexpected late MSA reduction\n"); lfExit(1);
+          }
+          ++msFullMsaPasses;
+        }
         if (wantMsaLate && t.msaLateS < t.Sfull && !msaLateLogged) {
           printf("trunk: late MSA reduction active (--approx=3): pass %d..%d using %d/%d rows (keep %d)\n",
                  pass, lastPass, t.msaLateS, t.Sfull, t.msaLateKeep);
@@ -1594,7 +1610,7 @@ static int foldMain(int argc, char** argv) {
           (!useTTGraph && fp8TriHopper() && fl90::spLate8Env() == 3 && t.n >= fl90::spLate8MinNEnv() && wantSpReuse && wantSpSel) ||
           (!activeGraph && !useTTGraph && wantSpReuse && !wantSpSel && pass + 1 >= spHi) ||
           (!activeGraph && pass == 1 && pass + 1 <= lastPass && msaLate::wantPass(t, pass + 1, msaLateNormal) != msaLateNow) ||
-          (!activeGraph && pass == lastPass && (fl90::spModeEnv() == 1 || fl90::spModeEnv() == 2 || fl90::spModeEnv() == 9) && fast && hopperKernels() && lfmath::allowApprox2() && spAllowedByMode && fl90::spLenOk(t.n, fp8TriHopper()) && recycleTolerance <= 0) ||
+          (!activeGraph && pass == lastPass && (fl90::spModeEnv() == 1 || fl90::spModeEnv() == 2 || fl90::spModeEnv() == 9) && fast && hopperKernels() && lfmath::allowApprox2() && spAllowedByMode && fl90::spLenOk(t.n, fp8TriHopper()) && (recycleTolerance <= 0 || msSpattTol)) ||
           (!activeGraph && ((!useTTGraph && !recycledEagerly) || graphRefused || (graphRefused = !sizeScratchForCapture())))) {
         if (!useTTGraph || (!ttSized[0] && !ttSized[1])) SCRATCH_ASKED.clear();
         if (trunkTomaTraceOn() && trunkTomaPassesEnv() > 0) {
@@ -1705,6 +1721,20 @@ static int foldMain(int argc, char** argv) {
     else if (trunkRedo || pvRedo || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) fl90::SPARSE_TRUNK_REASON = "pv_hacc_off";
     else if (lastPass == 0) fl90::SPARSE_TRUNK_REASON = "recycles_0";
     else fl90::SPARSE_TRUNK_REASON = "ineligible";
+    if (msSpattTol) {
+      const unsigned spActivations = fl90::SPARSE_CALLS;
+      fprintf(stderr, "[af3-ms] spatt eligible=%u routed=%u dispatches=%u reason=%s\n",
+              msSpattEligible, msSpattRouted, spActivations, fl90::SPARSE_TRUNK_REASON);
+      if (msSpattRouted != (unsigned)spPassIdx || (msSpattRouted && !spActivations)) {
+        fprintf(stderr, "AF3_SPATT_TOL: sparse activation mismatch\n"); lfExit(1);
+      }
+    }
+    if (msaLate::forceFull()) {
+      fprintf(stderr, "[af3-ms] full_msa=%u\n", msFullMsaPasses);
+      if (msFullMsaPasses != (unsigned)passesRun) {
+        fprintf(stderr, "AF3_MSA_FULL: pass count mismatch\n"); lfExit(1);
+      }
+    }
     if (fl90::TRI_KEY_PLAN.ready && getenv("AF3_TRIA_TRACE") && atoi(getenv("AF3_TRIA_TRACE"))) {
       fprintf(stderr, "[TRIA_TRACE] n=%d km=%d kg=%d calls=%u\n", fl90::TRI_KEY_PLAN.n, fl90::TRI_KEY_PLAN.km, fl90::TRI_KEY_PLAN.kg, fl90::TRI_KEY_CALLS);
     }

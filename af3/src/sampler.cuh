@@ -795,6 +795,68 @@ __global__ void multistepK(float* x, const float* noisy, const float* denoised, 
     previous[a * 3 + d] = now;
   }
 }
+
+inline bool msFlag(const char* name) {
+  if (lfmath::approxLevel() != 3) return false;
+  const char* v = getenv(name);
+  if (!v || !*v || !strcmp(v, "0")) return false;
+  if (strcmp(v, "1")) {
+    fprintf(stderr, "%s requires 0 or 1\n", name);
+    lfExit(1);
+  }
+  return true;
+}
+
+// Exact exponential-integrator multistep weight for step scale s and log-sigma steps h, hPrev.
+inline double msExactExpWeight(double scale, double h, double hPrev) {
+  const double z = scale * h;
+  if (z < 0.01)
+    return h * (0.5 + z * (1. / 12 + z * z * (-1. / 720 + z * z / 30240))) / hPrev;
+  return (h / -std::expm1(-z) - 1. / scale) / hPrev;
+}
+
+struct MsHits { unsigned loop, weight; };
+
+struct MsAudit {
+  MsHits* device;
+  MsHits expected;
+  ~MsAudit() {
+    if (!device) return;
+    MsHits actual{};
+    CK(cudaMemcpyAsync(&actual, device, sizeof(actual), cudaMemcpyDeviceToHost, STREAM));
+    CK(cudaStreamSynchronize(STREAM));
+    fprintf(stderr, "[af3-ms] loop=%u weight=%u\n", actual.loop, actual.weight);
+    if (actual.loop != expected.loop || actual.weight != expected.weight) {
+      fprintf(stderr, "[af3-ms] activation mismatch\n");
+      lfExit(1);
+    }
+  }
+};
+
+__global__ void msBlendK(float* mixed, const float* denoised, float* previous,
+                         const float* mask, const float* centroid, const float* rotations,
+                         const int* index, int fixed, const float* weights, float fixedWeight,
+                         size_t atoms, int ns, MsHits* hits, bool exact) {
+  const size_t a = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (a >= atoms * ns) return;
+  const int s = index ? *index : fixed;
+  const float w = index ? weights[s] : fixedWeight;
+  if (a == 0) {
+    if (index) atomicAdd(&hits->loop, 1u);
+    if (exact && w > 0.f) atomicAdd(&hits->weight, 1u);
+  }
+  const size_t k = a / atoms;
+  const float* r = rotations + ((size_t)s * ns + k) * 12;
+  const float* c = centroid + k * 3;
+  const float p0 = previous[a * 3] - c[0], p1 = previous[a * 3 + 1] - c[1],
+              p2 = previous[a * 3 + 2] - c[2];
+  for (int j = 0; j < 3; ++j) {
+    const float moved = mask[a % atoms] ? p0 * r[j] + p1 * r[3 + j] + p2 * r[6 + j] + r[9 + j] : 0.f;
+    const float now = denoised[a * 3 + j];
+    mixed[a * 3 + j] = (1 + w) * now - w * moved;
+    previous[a * 3 + j] = now;
+  }
+}
 // --sigma-max=X: where the diffusion schedule starts, in sigma_data units (AF3's own is 160); 0 is the model's
 // own. A probe's knob - the page's short schedule that used it is gone (docs/AF3.md, "The default sampler").
 inline LF_TLS double SAMPLER_SIGMA_MAX = 0;
@@ -1061,6 +1123,15 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
                                  const DiffusionOptions& opt = {},
                                  DiffusionFold* dfOpt = nullptr) {
   int ns = (int)seeds.size();
+  const bool msGraph = msFlag("AF3_MS_GRAPH");
+  const bool msExactW = msFlag("AF3_MS_EXACT_W");
+  if ((msGraph || msExactW) && (!opt.multistep || !opt.exponential || steps < 2)) {
+    fprintf(stderr, "AF3_MS_GRAPH and AF3_MS_EXACT_W require --update=multistep with at least two steps\n");
+    lfExit(1);
+  }
+#if CUDART_VERSION < 12040
+  if (msGraph) { fprintf(stderr, "AF3_MS_GRAPH requires CUDA 12.4+ conditional graphs\n"); lfExit(1); }
+#endif
   size_t atoms = mask.size(), n3 = atoms * 3, all3 = n3 * ns;
   // a model's own EDM constants where its dialect carries them (boltz2)
   double sigmaMin = 0.0004, sigmaMax = 160, rho = 7;
@@ -1138,6 +1209,39 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     double previous = levels[s], level = levels[s + 1];
     tHats[s] = (float)(previous * (1 + (level > gammaMin ? gamma0 : 0)));
   }
+  MsAudit msAudit{nullptr, {}};
+  float* msMixed = nullptr;
+  float* msTable = nullptr;
+  std::vector<float> msWeights;
+  auto msWeightAt = [&](int step) -> float {
+    const double t = tHats[step - 1], level = levels[step];
+    if (step <= 1 || t >= opt.multistepBelow || level <= 0) return 0.f;
+    const double h = std::log(t / level), hp = std::log(tHats[step - 2] / t);
+    if (!(h > 0 && h < 2 * hp)) return 0.f;
+    const double w = msExactW ? msExactExpWeight(stepScale, h, hp) : h / (2 * hp);
+    const float used = w < 1 ? (float)w : 0.f;
+    if (msExactW && used > 0.f) ++msAudit.expected.weight;
+    return used;
+  };
+  if (msGraph || msExactW) {
+    msMixed = scratch<float>("sample.ms.mixed", all3);
+    msAudit.device = scratch<MsHits>("sample.ms.hits", 1);
+    CK(cudaMemsetAsync(msAudit.device, 0, sizeof(MsHits), STREAM));
+    if (msGraph) {
+      msAudit.expected.loop = (unsigned)(steps - 1);
+      msWeights.resize(steps);
+      for (int s = 0; s < steps; ++s) msWeights[s] = msWeightAt(s + 1);
+      msTable = scratch<float>("sample.ms.weights", steps);
+      CK(cudaMemcpyAsync(msTable, msWeights.data(), steps * sizeof(float),
+                         cudaMemcpyHostToDevice, STREAM));
+    }
+  }
+  auto msBlend = [&](const float* prediction, const int* index, int fixed, float w) {
+    msBlendK<<<blocks(atoms * ns), 256, 0, STREAM>>>(
+        msMixed, prediction, dPrev, dMask, dC, dRot, index, fixed, msTable, w,
+        atoms, ns, msAudit.device, msExactW);
+    return msMixed;
+  };
   // (#405 / #1114: fine-sigma phase from the first step ending below AF3_ATOM_LATE_SIGMA (default 0.08 A on levels[step]):
   //  switches #405 FP8 atom attention and atom FFN (AF3_ATOM_FFN_LATE1A=1 default; =0 off) back to f16 (160+40 on default
   //  geometric T=200: levels[160]=0.0844 A, levels[161]=0.0792 A, 3 captures; Fable 12/12 bond SDs <=0.81%; non-default
@@ -1351,7 +1455,8 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
 #if CUDART_VERSION >= 12040
   static const bool diffLoopOn = !(getenv("AF3_DIFF_LOOP") && !atoi(getenv("AF3_DIFF_LOOP")));
   const bool loopPath = diffLoopOn && dfOpt && GRAPHS && !STAGES && !FRAME_HOOK && opt.motifSlots.empty() &&
-                        !realign && !opt.multistep && steps >= 2 && monoLate;
+                        !realign && (!opt.multistep || msGraph) && steps >= 2 && monoLate;
+  if (msGraph && !loopPath) { fprintf(stderr, "AF3_MS_GRAPH: conditional loop graph unavailable\n"); lfExit(1); }
   // (a body of the loop takes `unroll` steps; the conditioning products are made a body's levels at a time - preGFill -
   // so the precompute, which onLevels can start, is told before it)
   static const int unrollAsked = getenv("AF3_LOOP_UNROLL") ? std::max(1, atoi(getenv("AF3_LOOP_UNROLL"))) : 4;
@@ -1476,6 +1581,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     if (dTomaTrace) tomaTraceStepK<<<1, 1, 0, STREAM>>>(nullptr, 0, dTomaTrace, dTomaNm, traceModeId(), tomaNmFor(TOMA_ACTIVE, TOMA_PHASE), steps);
     centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot, dSeeds, ns, 1u, stepTab[0].injected, atoms);
     const float* d1 = denoiseFn(dNoisy, tHats[0], dLevels);
+    if (msGraph) CK(cudaMemcpyAsync(dPrev, d1, all3 * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
     TOMA_ACTIVE = 0;
     TOMA_PHASE = 0;
     ATOM_TOMA_ACTIVE = false;
@@ -1651,7 +1757,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       static const bool stepFuse = !(getenv("AF3_STEP_FUSE") && !atoi(getenv("AF3_STEP_FUSE")));
       static const bool diffBndOn = !(getenv("AF3_DIFF_BND") && !atoi(getenv("AF3_DIFF_BND")));
       const Gather q2t = gatherOf("batch.queriesToTokenAtoms");
-      const bool fuseStep = stepFuse && !splitTokens() && !STAGES && noiseParams != nullptr &&
+      const bool fuseStep = !msGraph && stepFuse && !splitTokens() && !STAGES && noiseParams != nullptr &&
                             !M.has("oracle.stages.stages.decoder.update") &&
                             !M.has("oracle.stages.stages.encoder.tokenAct") &&
                             !M.has("oracle.stages.stages.transformer.out") &&
@@ -1699,6 +1805,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       const int orbitStride = fuseStep && diffBndOn && bridgeOn && !ATOM_TOMA_ACTIVE ? orbitDecoderStride() : 0;
       DEC_FUSE_LN.orbitStride = orbitStride;
       const float* dOut = denoiseCore(*dfOpt, dNoisy, tHats[1]);
+      if (msGraph) dOut = msBlend(dOut, dLoopState, 0, 0.f);
       DN_SCALED_GIVEN = nullptr; DEC_RAW_UPD = false;
       const DecFuseLnInfo fuseLn = DEC_FUSE_LN;
       DEC_FUSE_LN = DecFuseLnInfo{};
@@ -2093,6 +2200,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       return positions;
     }
     // Fallback if precompute did not fit: finish step 1 and run steps 2..steps via normal loop.
+    if (msGraph) { fprintf(stderr, "AF3_MS_GRAPH: precompute unavailable\n"); lfExit(1); }
     eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d1, stepTab[0].coef, all3);
     for (int step = 2; step <= steps; ++step) {
       lfmath::DIFF_LATE_1A = isLate(step);
@@ -2141,6 +2249,11 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     const double coef = opt.exponential ? std::pow(level / tHat, stepScale) - 1 : stepScale * (level - tHat) / tHat;
     // the multistep weight w = 1 / (2 rho), rho the previous gap between evaluated levels over this step's, both in
     // log sigma; the first step, and any whose levels do not fall, is the plain exponential step (w 0)
+    if (msExactW) {
+      const float* mixed = msBlend(d, nullptr, step - 1, msWeightAt(step));
+      eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, mixed, (float)coef, all3);
+      continue;
+    }
     double w = 0;
     if (opt.multistep && step > 1 && tHat < opt.multistepBelow) {
       const double h = std::log(tHat / level), hPrev = std::log(tHats[step - 2] / tHat);
