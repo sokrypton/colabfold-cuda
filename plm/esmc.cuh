@@ -15,6 +15,7 @@
 #include "../af3/src/kshard.h"
 #include "../ef2/src/ops.cuh"
 #include "../af3/src/flash.cuh"   // (the attention on --fast, one chain)
+#include "esmc_depth_skip.h"
 
 #ifndef PLM_ESMC_OPT
 #define PLM_ESMC_OPT 1
@@ -1644,6 +1645,22 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
   float* qkv = nullptr;
   const float* qkvSw = nullptr;
   float* qkvSx = nullptr;
+  bool ffnNormFp8Ready = false;
+#if LF_ESMC_DEPTH_SKIP
+  const bool dsSkipA = esmc_depth_skip::config().skipAttn(layer);
+  const bool dsReuseA = esmc_depth_skip::config().reuseAo(layer) && esmc_depth_skip::config().hasPrevAo;
+  const bool dsComputedA = !dsSkipA && !dsReuseA;
+  const bool dsAnyReuse = esmc_depth_skip::config().anyReuseAo();
+  const bool dsSaveAo = esmc_depth_skip::config().needsSaveAo(layer, dsComputedA);
+  float* dsPrevAo = dsAnyReuse ? scratch<float>("esmc.ds_prevao", R * C, false) : nullptr;
+  float* dsXBefore = dsSaveAo ? scratch<float>("esmc.ds_xbefore", R * C, false) : nullptr;
+  if (dsReuseA && dsPrevAo) {
+    esmc_depth_skip::addPrevAo(x, dsPrevAo, 1.f, R * C, STREAM);
+    ++esmc_depth_skip::config().attnReused;
+  } else if (!dsSkipA) {
+    ++esmc_depth_skip::config().attnComputed;
+    if (dsXBefore && dsPrevAo) CK(cudaMemcpyAsync(dsXBefore, x, R * C * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
+#endif
   if (fp8) {
     auto* x8 = scratch<__nv_fp8_e4m3>("esmc.x8", R * std::max(C, e.ffn));
     float* sx = scratch<float>("esmc.x8scale", R);
@@ -1716,7 +1733,6 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
     ropeK<<<blocks((size_t)R * e.heads * 32), 256, 0, STREAM>>>(q, (int)R, e.heads, C);
     ropeK<<<blocks((size_t)R * e.heads * 32), 256, 0, STREAM>>>(k, (int)R, e.heads, C);
   }
-  bool ffnNormFp8Ready = false;
   if (flashHere) {
     half* qkvg = scratch<half>("esmc.qkvg", R * 4 * C);
     if (!packedQkvg) esmcPackQkvgK<<<blocks(R * C), 256, 0, STREAM>>>(q, k, qkv, qkvg, R, C);
@@ -1761,7 +1777,11 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
       if (segmented) {
         for (const auto& run : *chainRuns) attend(run.start, run.len, run.count);
       } else attend(0, (int)R, 1);
+#if LF_ESMC_DEPTH_SKIP
+      if (fp8 && !afterAttention && !esmc_depth_skip::config().skipFfn(layer)) {
+#else
       if (fp8 && !afterAttention) {
+#endif
         auto* x8 = scratch<__nv_fp8_e4m3>("esmc.x8", R * std::max(C, e.ffn));
         float* sx = scratch<float>("esmc.x8scale", R);
         float* sx2 = scratch<float>("esmc.x8scale2", R);
@@ -1799,7 +1819,18 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
     }
     towerGemm(ctx, B + "attn_out/weights", x, R, C, C, 1.f, 1.f / e.residualScale, bf16);   // x + f(x) / sqrt(layers / 36)
   }
+#if LF_ESMC_DEPTH_SKIP
+    if (dsXBefore && dsPrevAo) {
+      esmc_depth_skip::savePrevAo(dsPrevAo, x, dsXBefore, R * C, STREAM);
+      esmc_depth_skip::config().hasPrevAo = true;
+      ++esmc_depth_skip::config().attnSaved;
+    }
+  }
+#endif
   if (afterAttention) afterAttention(x);
+#if LF_ESMC_DEPTH_SKIP
+  if (esmc_depth_skip::config().skipFfn(layer)) return;
+#endif
   if (fp8) {
     auto* x8 = scratch<__nv_fp8_e4m3>("esmc.x8", R * std::max(C, e.ffn));
     float* sx = scratch<float>("esmc.x8scale", R);
@@ -1897,6 +1928,9 @@ inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::
   if (pos) esmcRopeTablePosK<<<blocks(R * 32), 256, 0, STREAM>>>(cosSin, pos, (int)R);
   else esmcRopeTableK<<<blocks(R * 32), 256, 0, STREAM>>>(cosSin, (int)R);
   const bool foldNorm = shimXn || matchFold;
+#if LF_ESMC_DEPTH_SKIP
+  esmc_depth_skip::config().resetStats();
+#endif
 #if LF_PLM_ESMC_SLAB_DIRECT
   const bool useFc2Fuse = fp8 && (LF_ESMC_FC2_LN_FUSE != 0);
   EsmcPending pend{};

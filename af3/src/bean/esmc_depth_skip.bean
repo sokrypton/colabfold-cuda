@@ -1,0 +1,34 @@
+// Generalist cross-layer depth compression (SKIP_FFN, SKIP_ATTN, REUSE_AO) for pre-norm Transformers.
+// Zero training, zero calibration, zero extra weights, zero extra VRAM.
+// Applicable to ESM-C 300M/600M/6B and any pre-norm LLM (Llama, Qwen, DeepSeek, Gemma).
+
+spec esmc_depth_skip_tower(
+    X0:         f32[N, C],
+    L:          i32,
+    skip_ffn:   bool[L],
+    skip_attn:  bool[L],
+    reuse_ao:   bool[L],
+    res_scale:  f32
+) -> (
+    X_out:      f32[N, C]
+) {
+    let x = X0
+    let prev_ao: f32[N, C] = 0.0
+    let has_ao: bool = false
+    for l in 0..L {
+        if !skip_attn[l] {
+            if reuse_ao[l] && has_ao {
+                x = x + prev_ao
+            } else {
+                let ao = attn_subblock(x, l) / res_scale
+                prev_ao = ao
+                has_ao = true
+                x = x + ao
+            }
+        }
+        if !skip_ffn[l] {
+            x = x + ffn_subblock(x, l) / res_scale
+        }
+    }
+    X_out = x
+}

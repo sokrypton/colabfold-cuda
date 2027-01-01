@@ -277,6 +277,23 @@ static int run(int argc, char** argv) {
       headFile = a.substr(19);
     } else if (a == "--sae-normalize") normalize = true;
     else if (a == "--graph") graph = true;
+#if LF_ESMC_DEPTH_SKIP
+    else if (!a.find("--skip-ffn=")) {
+      if (!esmc_depth_skip::parseLayerList(a.c_str() + 11, esmc_depth_skip::config().skipFfnLo, esmc_depth_skip::config().skipFfnHi))
+        throw std::runtime_error("--skip-ffn= expects comma-separated layer indices in [0, 127]");
+      esmc_depth_skip::config().enabled = true;
+    }
+    else if (!a.find("--skip-attn=")) {
+      if (!esmc_depth_skip::parseLayerList(a.c_str() + 12, esmc_depth_skip::config().skipAttnLo, esmc_depth_skip::config().skipAttnHi))
+        throw std::runtime_error("--skip-attn= expects comma-separated layer indices in [0, 127]");
+      esmc_depth_skip::config().enabled = true;
+    }
+    else if (!a.find("--reuse-ao=")) {
+      if (!esmc_depth_skip::parseLayerList(a.c_str() + 11, esmc_depth_skip::config().reuseAoLo, esmc_depth_skip::config().reuseAoHi))
+        throw std::runtime_error("--reuse-ao= expects comma-separated layer indices in [0, 127]");
+      esmc_depth_skip::config().enabled = true;
+    }
+#endif
 #if LF_PLM_ESMC_SLAB_DIRECT
     else if (!a.find("--batch-tokens=")) {
       size_t used = 0;
@@ -300,6 +317,14 @@ static int run(int argc, char** argv) {
   const bool esm2Model = model == "esm2-3b";
   const bool small = model == "esmc-300m", medium = model == "esmc-600m";
   const bool esmcModel = small || medium || model == "esmc-6b";
+#if LF_ESMC_DEPTH_SKIP
+  if (esmc_depth_skip::config().enabled && (exact || !esmcModel))
+    throw std::runtime_error("--skip-ffn/--skip-attn/--reuse-ao require ESM-C on the fast path (incompatible with --f32)");
+  if (esmc_depth_skip::config().hasOverlap())
+    throw std::runtime_error("--skip-attn and --reuse-ao cannot name the same layer");
+  if (esmc_depth_skip::config().hasLeadingReuse())
+    throw std::runtime_error("--reuse-ao cannot precede the first computed attention layer");
+#endif
   if (normalize && saeDir.empty()) throw std::runtime_error("--sae-normalize requires --sae=DIR");
   if (!saeDir.empty() && (!esmcModel || graph))
     throw std::runtime_error("--sae requires ESM-C without --graph");
@@ -356,6 +381,15 @@ static int run(int argc, char** argv) {
   } else if (!M.has(towerKey("final_norm/scale")) || lenW(towerKey("final_norm/scale")) != (size_t)width ||
              !M.has(towerKey("blocks/" + std::to_string(layers - 1) + "/attn_norm/scale")))
     throw std::runtime_error("ESM-C weights and model disagree");
+#if LF_ESMC_DEPTH_SKIP
+  if (esmcModel) {
+    int badLayer = -1;
+    if (const char* flag = esmc_depth_skip::config().checkDepth(layers, badLayer))
+      throw std::runtime_error(std::string(flag) + " layer " + std::to_string(badLayer) +
+                               " is out of range for " + model + " (" + std::to_string(layers) +
+                               " layers; valid indices 0.." + std::to_string(layers - 1) + ")");
+  }
+#endif
   if (head && lenW(esm2Model ? "e/esm2/embed/weights" : towerKey("embed/weights")) < (size_t)33 * width)
     throw std::runtime_error("missing mask token in tower embeddings");
   CB(cublasCreate(&H));
