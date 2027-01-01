@@ -872,7 +872,7 @@ inline int ofoldMain(int argc, char** argv) {
     const Opts server = o; const bool seed0 = seedGiven;
     serveJobs(serveDir, "af3", [&](const std::string& input, const std::vector<std::string>& flags) {
       Opts job = server; job.dir = input; job.out = "fold.pdb";
-      job.recyclesGiven = job.samplesGiven = job.stepsGiven = false;
+      // Keep explicit server counts. Job flags override them and presets fill only unset fields.
       bool jobSeed = false, jd = false, ja = false;
       for (auto& f : flags) {
         if (int r = foldFlag(f, job, jobSeed, jd, ja)) { if (r < 0) return 1; }
