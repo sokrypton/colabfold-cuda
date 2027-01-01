@@ -1,0 +1,16 @@
+// Zero-Training Retrofit PRE-RoPE Multi-Head Latent Attention (MLA) for pretrained RoPE Transformers
+// (ESM-C 6B L00..L43: 55% of all KV cache; 10.0x KV compression at r=256, 5.0x at r=512).
+// Default OFF (#ifndef LF_ESMC_MLA / #define LF_ESMC_MLA 0). Calibrated strictly on disjoint FoldBench chains.
+
+spec esmc_prerope_mla(
+    K_pre: f32[N, C], V: f32[N, C],
+    mk: f32[C], mv: f32[C],
+    Uk: f16[C, r], Uv: f16[C, r]
+) -> (c_k: f16[N, r], c_v: f16[N, r], K_hat: f32[N, C], V_hat: f32[N, C]) {
+    let Kc: f16[N, C] = cast_f16(K_pre - mk)
+    let Vc: f16[N, C] = cast_f16(V - mv)
+    c_k = Kc @ Uk
+    c_v = Vc @ Uv
+    K_hat = cast_f32(c_k @ transpose(Uk)) + mk
+    V_hat = cast_f32(c_v @ transpose(Uv)) + mv
+}

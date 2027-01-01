@@ -381,6 +381,16 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   const int width = (int)dimOf(towerKey("embed/weights"), 1);
   Esmc e{(int)M.meta("meta/lm_rows"), width, width / 64, (int)dimOf(towerKey("blocks/0/fc2/weights"), 0),
          layers, (int)M.meta("meta/pairChannels"), (float)sqrt(layers / 36.0)};
+#if LF_ESMC_MLA
+  if (!warm && esmc_mla::state().enabled) {
+    towerFp8Decide(layers, width, e.ffn, -1);
+    if (TOWER_FP8 == 1) {
+      fprintf(stderr, "--mla= requires fp16 tower (incompatible with TOWER_FP8==1; pass --no-fp8)\n");
+      return 1;
+    }
+    if (!esmc_mla::load(esmc_mla::state().path, layers, width)) return 1;
+  }
+#endif
   say("ESMFold2: %d tokens, %d atoms, %d tower rows\n", T, (int)M.meta("meta/atoms"), e.rows);
   int states = e.layers + 1;
   hidden = check ? dalloc((size_t)T * states * e.model) : nullptr;
@@ -1125,6 +1135,13 @@ static int foldMain(int argc, char** argv) {
     }
     else if (!strncmp(argv[i], "--out=", 6)) out = argv[i] + 6;
     else if (!strcmp(argv[i], "--f32")) {}   // (above)
+#if LF_ESMC_MLA
+    else if (!strncmp(argv[i], "--mla=", 6)) {
+      if (!argv[i][6]) { fprintf(stderr, "--mla= requires a bundle path\n"); return 1; }
+      esmc_mla::state().enabled = true;
+      esmc_mla::state().path = argv[i] + 6;
+    }
+#endif
     else if (!strcmp(argv[i], "--wait-input")) waitInput = true;     // start up while the input is still being exported
     else if (!strcmp(argv[i], "--wait-input=0")) waitInput = waitForever = true;   // ...with no timeout (the standalone mode: its own featuriser)
     else if (!strncmp(argv[i], "--warm=", 7)) warmShape = argv[i] + 7;    // T,A: fold a synthetic input of that size meanwhile
@@ -1173,6 +1190,12 @@ static int foldMain(int argc, char** argv) {
   // (a float32 export carries the tower; af3-any-model's checkpoint names it beside: --esmc-weights=)
   if (!weights.empty() && !lf::isFloat32ExportOrExit(weights)) { foldBundle = weights; weights.clear(); }
   const bool needEsmc = loadPairPath.empty();
+#if LF_ESMC_MLA
+  if (esmc_mla::state().enabled && (!FAST || !needEsmc)) {
+    fprintf(stderr, "--mla= requires fast fp16 ESM-C path (incompatible with --f32 / --load-pair-embedding)\n");
+    return 1;
+  }
+#endif
   if (weights.empty() ? foldBundle.empty() || (needEsmc && esmcBundle.empty()) : !esmcBundle.empty()) {
     fprintf(stderr, "--weights=<dir> and --esmc-weights=<dir> (af3-any-model's files), or --weights=<a float32 export>\n");
     return 1;

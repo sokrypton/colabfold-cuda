@@ -277,6 +277,13 @@ static int run(int argc, char** argv) {
       headFile = a.substr(19);
     } else if (a == "--sae-normalize") normalize = true;
     else if (a == "--graph") graph = true;
+#if LF_ESMC_MLA
+    else if (!a.find("--mla=")) {
+      if (a.size() == 6) throw std::runtime_error("--mla= requires a bundle path");
+      esmc_mla::state().enabled = true;
+      esmc_mla::state().path = a.substr(6);
+    }
+#endif
 #if LF_PLM_ESMC_SLAB_DIRECT
     else if (!a.find("--batch-tokens=")) {
       size_t used = 0;
@@ -300,6 +307,10 @@ static int run(int argc, char** argv) {
   const bool esm2Model = model == "esm2-3b";
   const bool small = model == "esmc-300m", medium = model == "esmc-600m";
   const bool esmcModel = small || medium || model == "esmc-6b";
+#if LF_ESMC_MLA
+  if (esmc_mla::state().enabled && (exact || !esmcModel))
+    throw std::runtime_error("--mla= requires ESM-C on the fast fp16 path (incompatible with --f32)");
+#endif
   if (normalize && saeDir.empty()) throw std::runtime_error("--sae-normalize requires --sae=DIR");
   if (!saeDir.empty() && (!esmcModel || graph))
     throw std::runtime_error("--sae requires ESM-C without --graph");
@@ -398,6 +409,14 @@ static int run(int argc, char** argv) {
     CB(cublasSetMathMode(H, FAST ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));
     ffn = (int)dimOf(towerKey("blocks/0/fc2/weights"), 0);
   }
+#if LF_ESMC_MLA
+  if (esmc_mla::state().enabled) {
+    towerFp8Decide(layers, width, ffn, layer < layers ? layer : -1);
+    if (TOWER_FP8 == 1) throw std::runtime_error("--mla= requires fp16 tower (incompatible with TOWER_FP8==1; pass --no-fp8)");
+    if (!esmc_mla::load(esmc_mla::state().path, layers, width))
+      throw std::runtime_error("--mla= failed to load compatible bundle: " + esmc_mla::state().path);
+  }
+#endif
   std::vector<int64_t> offsets{0};
   for (auto& r : records) offsets.push_back(offsets.back() + (int64_t)r.sequence.size());
   auto outputPath = [&](int k) {

@@ -15,6 +15,7 @@
 #include "../af3/src/kshard.h"
 #include "../ef2/src/ops.cuh"
 #include "../af3/src/flash.cuh"   // (the attention on --fast, one chain)
+#include "esmc_mla.h"
 
 #ifndef PLM_ESMC_OPT
 #define PLM_ESMC_OPT 1
@@ -1746,6 +1747,10 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
     } else {
       half* ctxh = scratch<half>("esmc.ctxh", R * C);
       half* zeroBias = nullptr;
+#if LF_ESMC_MLA
+      if (esmc_mla::state().enabled && cosSin)
+        esmc_mla::applyInPlace(H, qkvg, cosSin, layer, (int)R, e.heads, TOWER_FP8 == 1, STREAM);
+#endif
       if (!twoR) {
         zeroBias = scratch<half>("esmc.zerobias", R + 256);
         CK(cudaMemsetAsync(zeroBias, 0, (R + 256) * sizeof(half), STREAM));
@@ -1897,6 +1902,9 @@ inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::
   if (pos) esmcRopeTablePosK<<<blocks(R * 32), 256, 0, STREAM>>>(cosSin, pos, (int)R);
   else esmcRopeTableK<<<blocks(R * 32), 256, 0, STREAM>>>(cosSin, (int)R);
   const bool foldNorm = shimXn || matchFold;
+#if LF_ESMC_MLA
+  esmc_mla::resetStats();
+#endif
 #if LF_PLM_ESMC_SLAB_DIRECT
   const bool useFc2Fuse = fp8 && (LF_ESMC_FC2_LN_FUSE != 0);
   EsmcPending pend{};
