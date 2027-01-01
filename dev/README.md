@@ -465,3 +465,39 @@ In [C++ #750](https://github.com/sokrypton/colabfold-cpp/pull/750#issuecomment-8
 the largest cases still differed from the base with both vector paths
 disabled. When a rewrite also changes evaluation order, isolate each
 change before attributing the final difference to one of them.
+
+## Not all base-arm failures are worth the same attention
+
+Running the base arm of nine bounds-hardening PRs from one author in one session, the failures
+sorted into four kinds, and the ordering is not the one the output's drama suggests:
+
+```
+ASan heap-buffer-overflow     out-of-bounds READ of live memory
+UBSan signed overflow         2147483647 - -1, and 10000 + INT_MAX
+UBSan null reference bind     indexing an empty vector
+wrong result, no diagnostic   the wrong residues kept; sanitisers silent
+```
+
+**The last row is the one that survives a sanitiser-clean CI run.** It produces no diagnostic at
+all -- only a wrong answer -- so it cannot be caught by turning on more instrumentation, only by a
+test that knows what the right answer is. When ranking a batch for a reviewer's attention, that
+shape deserves to go first, even though its output is the least alarming.
+
+Second in priority is the ASan read, because without sanitisers it returns a garbage value rather
+than faulting. Signed overflow is UB and therefore unconstrained, but in practice it tends to
+produce a visibly absurd number.
+
+**Two reading traps in the same batch:**
+
+- **A diagnostic can point at the standard library.** One base arm reported
+  `stl_vector.h:1283: reference binding to null pointer` -- `operator[]` on an empty vector. The
+  named file is libstdc++, which invites dismissing it as a toolchain problem; the out-of-range
+  index came from the project header two frames up.
+- **Fork-per-case suites inflate the count.** One suite produced 17 `FAIL` lines for 3 distinct
+  cases, another 6 lines for 4. Quoting the line count overstated one of them by roughly 5x.
+  Deduplicate on the message before reporting a number.
+
+A suite that forks per case does have a real advantage: it does not stop at the first failure, so
+its count is complete rather than a floor. For every suite that aborts on the first finding --
+anything built with `-fno-sanitize-recover=all` -- the failures you see are a lower bound, and the
+PR's other guards are confirmed only in the sense that the head arm passes.
