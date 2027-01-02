@@ -1222,6 +1222,10 @@ inline int wideTriInWarps(int C) {
   }
   return fitsSmem(wideTriInSmemW(C, TRIIN_ROUNDED)) ? TRIIN_ROUNDED : 4;
 }
+#include "triin256_ldgb.h"
+#if LF_TRIIN256_LDGB && defined(LF_AF3_MAIN_TU)
+#include "triin256_ldgb_host.cuh"
+#endif
 // (the output kernel as triangleOutRun launches it: the bf16 tile at 16-column stages, either product type)
 inline size_t wideTriOutSmemReal(int C) {
   auto at = [](auto width) {
@@ -2036,7 +2040,13 @@ LF_ONCE_P void triangleBlockedTN(float* pair, const float* mask, int n, int C, c
   const int np = (n + 15) / 16 * 16; const size_t cs = (size_t)np * np;
   const int K = live::planes(pre, C);
   const float alpha = divideByLength ? 1.f / n : 1.f;
+#if LF_TRIIN256_LDGB && defined(LF_AF3_MAIN_TU)
+  const half* wt = (C == 256 && triin256_ldgb::archEligible())
+                       ? nullptr
+                       : triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
+#else
   const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
+#endif
   TQ* b = scratch<TQ>("trib.bq", cs * K);
   int width = (int)std::max<size_t>(16, std::min<size_t>(np, (CHUNK / C) / np / 16 * 16));
   {
@@ -2093,6 +2103,7 @@ LF_ONCE_P void triangleBlockedTN(float* pair, const float* mask, int n, int C, c
 #if LF_TRIIN8_BLOCKED
     if constexpr (CC == 128) {
       if (in8) {
+        if (!wt) wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
         RectMap whole; whole.T = !outgoing; if (K < C) whole.ab1 = K / 8;
         if (!f8a::triIn8(pre, wt, pair, mask, nullptr, b, nullptr, true, n, np, cs, whole, C))
           lfFailJob("triangleBlockedTN: triIn8 failed on whole b after readiness check");
@@ -2127,6 +2138,11 @@ LF_ONCE_P void triangleBlockedTN(float* pair, const float* mask, int n, int C, c
     }
 #endif
     auto in = [&](RectMap rm, size_t rows, TQ* ao, TQ* bo, half* t2o) {
+#if LF_TRIIN256_LDGB && defined(LF_AF3_MAIN_TU)
+      if (CC == 256 && C == 256 && triin256_ldgb::run<TQ>(pre, pair, mask, lnS, lnO, ao, bo, t2o, n, np, cs, rm, C))
+        return;
+#endif
+      if (!wt) wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
       launchTriIn256<CC>(pair, mask, lnS, lnO, wt, ao, bo, t2o, n, np, cs, rm, rows);
     };
     RectMap whole; whole.T = !outgoing; if (K < C) whole.ab1 = K / 8;
@@ -2189,7 +2205,13 @@ LF_ONCE_P void triangleBlockedFused(float* pair, const float* mask, int n, int C
   const size_t cs = (size_t)np * np;
   const int K = live::planes(pre, C);
   const float alpha = divideByLength ? 1.f / n : 1.f;
+#if LF_TRIIN256_LDGB && defined(LF_AF3_MAIN_TU)
+  const half* wt = (C == 256 && triin256_ldgb::archEligible())
+                       ? nullptr
+                       : triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
+#else
   const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
+#endif
   B16* b = scratch<B16>("trib.bbf", cs * K);
   // as wide a block as fits beside b (a, its gating rows and the product, 6 bytes a channel a pair; up to 1024 rows):
   // every block re-reads the whole of b. (Beside b, a 64th of the card kept - b is made and nothing else is asked for
@@ -2261,6 +2283,11 @@ LF_ONCE_P void triangleBlockedFused(float* pair, const float* mask, int n, int C
     }
 #endif
     auto in = [&](RectMap rm, size_t rows, B16* ao, B16* bo, half* t2o) {
+#if LF_TRIIN256_LDGB && defined(LF_AF3_MAIN_TU)
+      if (CC == 256 && C == 256 && triin256_ldgb::run<B16>(pre, pair, mask, lnS, lnO, ao, bo, t2o, n, np, cs, rm, C))
+        return;
+#endif
+      if (!wt) wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
       launchTriIn256<CC>(pair, mask, lnS, lnO, wt, ao, bo, t2o, n, np, cs, rm, rows);
     };
     RectMap rmWhole{}; if (K < C) rmWhole.ab1 = K / 8;
@@ -3278,15 +3305,26 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #if LF_TC5_WIDE && defined(LF_AF3_MAIN_TU)
           bool tcWide = false;
           if constexpr (CC == 256 || CC == 320 || CC == 384 || CC == 448 || CC == 512)
-            if (!skipTinG8 && C == CC && PAIR16)
+            if (!skipTinG8 && C == CC && PAIR16
+#if LF_TRIIN256_LDGB && defined(LF_AF3_MAIN_TU)
+                && (!(CC == 256 && triin256_ldgb::archEligible()) || triin256_ldgb::capSafeWh(pre))
+#endif
+                )
               tcWide = tc5wide::triInWideRunF8<CC>(PAIR16, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                                    Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"),
                                                    (uint8_t*)a8, (uint8_t*)b8, t2, n, np8, cs8, live::planes(pre, C), !outgoing);
-          if (!skipTinG8 && !tcWide && CC >= 256 && PAIR16)
+          if (!skipTinG8 && !tcWide && CC >= 256 && PAIR16
+#if LF_TRIIN256_LDGB && defined(LF_AF3_MAIN_TU)
+              && (!(CC == 256 && triin256_ldgb::archEligible()) || triin256_ldgb::capSafeWh(pre))
+#endif
+              )
             tcWide = glu80::triWide(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), Wh(pre + ".projection"),
                                     Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), (uint8_t*)a8, (uint8_t*)b8, t2, n, np8, cs8, CC, !outgoing);
 #else
           const bool tcWide = !skipTinG8 && CC >= 256 && PAIR16 &&
+#if LF_TRIIN256_LDGB && defined(LF_AF3_MAIN_TU)
+            (!(CC == 256 && triin256_ldgb::archEligible()) || triin256_ldgb::capSafeWh(pre)) &&
+#endif
             glu80::triWide(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), Wh(pre + ".projection"),
                            Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), (uint8_t*)a8, (uint8_t*)b8, t2, n, np8, cs8, CC, !outgoing);
 #endif
@@ -3364,6 +3402,9 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           constexpr bool skipMx12 = false;
 #endif
           const bool inMx12 = skipMx12 || (!tcIn && !tcWide && !in8 && !in90 && CC >= 256 && C == CC &&
+#if LF_TRIIN256_LDGB && defined(LF_AF3_MAIN_TU)
+            (!(CC == 256 && triin256_ldgb::archEligible()) || triin256_ldgb::capSafeWh(pre)) &&
+#endif
             mx8ti12::run(pre, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                          Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"),
                          a8, b8, t2, n, np8, cs8, C, K, !outgoing, prodLim));
@@ -3372,6 +3413,9 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #endif
 #if LF_TRI_WIDE_ADA && !LF_TRIWA_OUT_ONLY_SM89 && defined(LF_AF3_MAIN_TU)
           const bool inAda = !tcIn && !tcWide && !in8 && !in90 && !inMx12 && CC >= 256 && C == CC &&
+#if LF_TRIIN256_LDGB && defined(LF_AF3_MAIN_TU)
+            (!(CC == 256 && triin256_ldgb::archEligible()) || triin256_ldgb::capSafeWh(pre)) &&
+#endif
             triwa::runIn(pre, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                          Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"),
                          a8, b8, t2, n, np8, cs8, C, K, !outgoing);
@@ -3458,7 +3502,6 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           if (needInput && !triInGemm<CC, F8>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                              pre, a8, b8, t2, n, np8, cs8, !outgoing, inputPlanes)) {
 #endif
-            const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
             RectMap rmIn = rm;
             if (K < C) {
 #if LF_TRI_LIVE_PROD_SM89
@@ -3469,8 +3512,19 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
               rmIn.ab1 = K / 8;
 #endif
             }
+#if LF_TRIIN256_LDGB && defined(LF_AF3_MAIN_TU)
+            if (!(CC == 256 && C == 256 &&
+                  triin256_ldgb::run<F8>(pre, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                                         a8, b8, t2, n, np8, cs8, rmIn, C))) {
+              const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
+              launchTriIn256<CC>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, a8, b8, t2,
+                                 n, np8, cs8, rmIn, cs8);
+            }
+#else
+            const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
             launchTriIn256<CC>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, a8, b8, t2,
                                    n, np8, cs8, rmIn, cs8);
+#endif
           }
 #if LF_TOUTW90_TIN8
           const bool fuseTinW8 = outgoing && CC == 320 && K <= 128 && !outG8 && !in8 && !inAda && !inMx12 && !tcWide &&
@@ -3882,6 +3936,9 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #if LF_TC5_WIDE && defined(LF_AF3_MAIN_TU)
           if constexpr (CC == 256 || CC == 320 || CC == 384 || CC == 448 || CC == 512)
             if (!i8In && C == CC && PAIR16 &&
+#if LF_TRIIN256_LDGB && defined(LF_AF3_MAIN_TU)
+                (!(CC == 256 && triin256_ldgb::archEligible()) || triin256_ldgb::capSafeWh(pre)) &&
+#endif
                 tc5wide::triInWideRunBf16<CC>(PAIR16, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                               Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"),
                                               ab, bb, t2, n, np, cs, K, false))
@@ -3899,9 +3956,19 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           if (i8In) {} else
           if (!triInGemm<CC, __nv_bfloat16, false>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                                    pre, ab, bb, t2, n, np, cs, false, live90 ? K : products, inputPlanes)) {
-            const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
+            RectMap rmIn{}; if (products < C) rmIn.ab1 = (products + 7) / 8;
+            bool ldgbDone = false;
+#if LF_TRIIN256_LDGB && defined(LF_AF3_MAIN_TU)
+            if (CC == 256 && C == 256 && !(PAIR16 && int8Asked() && smHolds(4, tri8::smem<256>()))) {
+              ldgbDone = triin256_ldgb::run<__nv_bfloat16>(
+                  pre, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                  ab, bb, t2, n, np, cs, rmIn, C);
+            }
+#endif
+            const half* wt = ldgbDone ? nullptr : triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
             // (256 channels on an A100: trii8.cuh's INT8 form - ESMFold2's, 1.37-1.41x of triIn256K from 512 tokens)
-            if (CC == 256 && C == 256 && PAIR16 && int8Asked() && smHolds(4, tri8::smem<256>())) {
+            if (ldgbDone) {
+            } else if (CC == 256 && C == 256 && PAIR16 && int8Asked() && smHolds(4, tri8::smem<256>())) {
               const unsigned char* wq = i8Packed(pre + ".tri8", tri8::packedBytes<256>(), [&](unsigned char* d) { tri8::pack<256>(wt, d); });
 #if LF_TRI_LIVE_PROD_SM80 || LF_TRI_LIVE_PROD_SM86
               int tri8K256 = liveProd80 ? ((products + 31) & ~31) : K;
@@ -3934,7 +4001,6 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #endif
             wideWarps<CC>(C, [&](auto warps) {
               constexpr int WI = decltype(warps)::value;
-              RectMap rmIn{}; if (products < C) rmIn.ab1 = (products + 7) / 8;
 #if LF_TRIM16_SM89
               WITH_PAIR_T(
                 auto launchTriIn = [&](auto trimTag) {
