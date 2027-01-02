@@ -12,6 +12,7 @@
 #include "../../af3/src/kshard.h"
 #include "trunk.cuh"
 #include "pae_min.cuh"
+#include "ef2_post.cuh"
 #include "sampler.cuh"                 // (OutputFeatures)
 #include "../../af3/src/confidence_output.cuh"
 #include "../../cpp/featurise/ptm.h"   // (the pTM family's one definition: AF3's chain-level scores, every port's)
@@ -1078,11 +1079,13 @@ LF_ONCE_EF2H void writeConfidences(const std::string& pdb, int T, const Confiden
                              const OutputFeatures& ft, const std::string& paeFrom = "", bool detail = true)
 #if LF_BODY_EF2H
 {
+#if !LF_EF2_FAST_POST
   // Use the same missing-value convention for the individual scores and the per-chain lists.
   auto num = [](FILE* g, double v, int digits = 4) {
     if (std::isfinite(v)) fprintf(g, "%.*f", digits, v);
     else fputs("null", g);
   };
+#endif
   const std::string stem = confidenceStem(pdb);
   const std::vector<int>&asym = ft.asym, &res = ft.res;
   auto chainId = [](int a) { return chainLabel(a); };   // (the job's own ids: structure.h)
@@ -1101,6 +1104,10 @@ LF_ONCE_EF2H void writeConfidences(const std::string& pdb, int T, const Confiden
     for (const auto& s : matrixText2(conf.pae.data(), T)) put(s);
     if (!contacts.empty()) { put(",\n \"contact_probs\": "); for (const auto& s : contacts) put(s); }
   }
+#if LF_EF2_FAST_POST
+  const std::string tail = ef2_post::buildConfidencesTail(T, conf.plddtToken, asym, first, res, ft.number, chainId);
+  fwrite(tail.data(), 1, tail.size(), f);
+#else
   fprintf(f, ",\n \"token_plddts\": [");
   for (int i = 0; i < T; ++i) {
     if (i) fputs(", ", f);
@@ -1111,6 +1118,7 @@ LF_ONCE_EF2H void writeConfidences(const std::string& pdb, int T, const Confiden
   fprintf(f, "],\n \"token_res_ids\": [");
   for (int i = 0; i < T; ++i) fprintf(f, "%s%d", i ? ", " : "", ft.number.empty() ? res[i] + 1 : ft.number[i]);
   fprintf(f, "]}\n");
+#endif
   closeOut(f, stem + "_confidences.json");
   }
   // 🔴 THE CHAIN-LEVEL FIELDS, AS ALPHAFOLD 3 DEFINES THEM (cpp/featurise/ptm.h, every port's): chain_pair_iptm off
@@ -1138,11 +1146,13 @@ LF_ONCE_EF2H void writeConfidences(const std::string& pdb, int T, const Confiden
     frame = ptm::frameMask(T, lig.data(), asym.data(), res.data(), pos.data(), live.data());
   }
   const ptm::Chains cs = ptm::reduceRows(conf.tmChainRows.data(), T, L, frame.data());
+#if !LF_EF2_FAST_POST
   auto list = [&](FILE* g, const char* key, const std::vector<double>& v) {
     fprintf(g, "\"%s\": [", key);
     for (int a = 0; a < (int)v.size(); ++a) { if (a) fprintf(g, ", "); num(g, v[a]); }
     fprintf(g, "], ");
   };
+#endif
   if (!conf.pairChainsIptm.empty()) {
     writeNpy(stem + "_plddt.npy", conf.plddtToken, {(size_t)T});
     writeNpy(stem + "_pae.npy", conf.pae, {(size_t)T, (size_t)T});
@@ -1151,6 +1161,15 @@ LF_ONCE_EF2H void writeConfidences(const std::string& pdb, int T, const Confiden
     writeNpy(stem + "_pair_chains_iptm.npy", conf.pairChainsIptm, {(size_t)nc, (size_t)nc});
   }
   f = openOut(stem + "_summary_confidences.json", "w");
+#if LF_EF2_FAST_POST
+  const std::vector<double> paeMin = ef2_post::chainPairPaeMinParallel(conf.pae.data(), T, nc, chainOf, frame);
+  const bool hasChainPlddt = conf.atomToken.size() == conf.plddtAtom.size();
+  std::vector<double> chainPlddt;
+  if (hasChainPlddt) chainPlddt = ef2_post::computeChainPlddt(conf.atomToken, conf.plddtAtom, conf.atomMask, chainOf, nc);
+  const std::string summary = ef2_post::buildSummaryJson({nc, cs.ptm, cs.iptm, cs.pair, paeMin, hasChainPlddt, chainPlddt,
+                                                          conf.ptm, chains, conf.iptm, conf.meanPlddt});
+  fwrite(summary.data(), 1, summary.size(), f);
+#else
   fprintf(f, "{");
   {
     const std::vector<double>& chainPtm = cs.ptm; const std::vector<double>& chainIptm = cs.iptm;
@@ -1189,6 +1208,7 @@ LF_ONCE_EF2H void writeConfidences(const std::string& pdb, int T, const Confiden
   else fputs("null", f);
   fputs(", \"mean_plddt\": ", f); num(f, 100 * conf.meanPlddt, 2);
   fputs("}\n", f);
+#endif
   closeOut(f, stem + "_summary_confidences.json");
 }
 #else
