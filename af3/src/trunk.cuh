@@ -7444,6 +7444,7 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
     const int nm = ttCur.nm;
     t.n = ttOrigN; t.pair = ttOrigPair; t.single = ttOrigSingle; t.pairMask = ttOrigPairMask; t.seqMask = ttOrigSeqMask;
     geomEnter(ttOrigN);
+    // alpha scales only updates touching a merged group; singleton-singleton pairs and singleton singles write pm/sm directly.
     static const float ttAlpha = getenv("AF3_TRUNK_TOMA_ALPHA") ? (float)atof(getenv("AF3_TRUNK_TOMA_ALPHA")) : 1.0f;
     WITH_P16(trunkTomaUnpoolPairK<PT><<<blocks(pairs * 16), 256, 0, STREAM>>>(
         reinterpret_cast<PT*>(ttOrigPair), reinterpret_cast<const PT*>(ttPm), reinterpret_cast<const PT*>(ttPm0),
