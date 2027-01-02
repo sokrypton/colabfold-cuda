@@ -22,7 +22,7 @@ struct B16Host { void* p = nullptr; size_t have = 0, bytes = 0; };
 inline B16Host EF2_SHARE_HOST{};
 inline void* shareHost(size_t bytes) {
   if (EF2_SHARE_HOST.have < bytes) {
-    if (EF2_SHARE_HOST.p) CK(cudaFreeHost(EF2_SHARE_HOST.p));
+    if (EF2_SHARE_HOST.p) { void* old = EF2_SHARE_HOST.p; EF2_SHARE_HOST.p = nullptr; EF2_SHARE_HOST.have = 0; CK(cudaFreeHost(old)); }
     if (cudaMallocHost(&EF2_SHARE_HOST.p, std::max<size_t>(bytes, 1)) != cudaSuccess) {
       fprintf(stderr, "cannot pin %.2f GB of host memory to park this GPU's share of the pair\n", bytes / 1e9); lfExit(1);
     }
@@ -229,7 +229,7 @@ inline void shardedMsaEncodeEf2(mg::Shared& eS, int T, int C, uint64_t seed, int
   mg::release({ "ef2.msa.g" }, mg::FREE);
   releaseScratch({ "msa.", "msak.", "msah." });
   if (EF2_ZI_HOST.have < heldBytes) {
-    if (EF2_ZI_HOST.p) CK(cudaFreeHost(EF2_ZI_HOST.p));
+    if (EF2_ZI_HOST.p) { void* old = EF2_ZI_HOST.p; EF2_ZI_HOST.p = nullptr; EF2_ZI_HOST.have = 0; CK(cudaFreeHost(old)); }
     if (cudaMallocHost(&EF2_ZI_HOST.p, std::max<size_t>(heldBytes, 1)) != cudaSuccess) {
       fprintf(stderr, "cannot pin %.2f GB of host memory for this GPU's rows of the alignment encoder's pair\n", heldBytes / 1e9); lfExit(1);
     }

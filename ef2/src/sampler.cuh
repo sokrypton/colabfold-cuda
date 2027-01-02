@@ -316,9 +316,11 @@ LF_ONCE_EF2H std::vector<std::vector<float>> sampleMany(const Denoiser& d, const
     drawStep(v, 0);
   }
   static float* pinned = nullptr; static size_t pinnedN = 0;
-  if ((size_t)K * A * 3 > pinnedN) {
-    if (pinned) CK(cudaFreeHost(pinned));
-    pinnedN = (size_t)K * A * 3; CK(cudaMallocHost(&pinned, pinnedN * 4));
+  const size_t needPinned = (size_t)K * A * 3;
+  if (needPinned > pinnedN) {
+    if (pinned) { float* old = pinned; pinned = nullptr; pinnedN = 0; CK(cudaFreeHost(old)); }
+    CK(cudaMallocHost(&pinned, needPinned * 4));
+    pinnedN = needPinned;
   }
   for (int k = 0; k < K; ++k) w[k].back = pinned + (size_t)k * A * 3;
   static cudaEvent_t evC = nullptr;
@@ -578,7 +580,7 @@ LF_ONCE_EF2H std::vector<std::vector<float>> sampleBatch(const Denoiser& d, cons
       const size_t framesAt = (noiseBytes + align - 1) / align * align;
       const size_t need = framesAt + (size_t)pages.slots * S * sizeof(StepFrame);
       if (need > capacity) {
-        if (storage) CK(cudaFreeHost(storage));
+        if (storage) { char* old = storage; storage = nullptr; capacity = 0; CK(cudaFreeHost(old)); }
         CK(cudaMallocHost(&storage, need));
         capacity = need;
       }
