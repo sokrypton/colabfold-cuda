@@ -42,7 +42,8 @@ def atoms(path, select="all"):
                 continue
             try:
                 res = f"{f[5]}{f[8]}" if len(f) > 8 else (f[5] if len(f) > 5 else "?")
-                out.append((res, f[2], float(f[10]), float(f[11]), float(f[12])))
+                chain = f[6] if len(f) > 6 else "?"
+                out.append((res, f"{chain}/{res}/{name}", float(f[10]), float(f[11]), float(f[12])))
             except ValueError:
                 continue
     return out
@@ -85,8 +86,17 @@ def main():
         print(f"atom counts differ: {len(A)} vs {len(B)}. Different systems, or different sample "
               f"counts in one file -- comparing them position-by-position is meaningless.", file=sys.stderr)
         return 1
-    if [x[1] for x in A] != [x[1] for x in B]:
-        print("element sequences differ: the files are not the same system in the same order.", file=sys.stderr)
+    ka, kb = [x[1] for x in A], [x[1] for x in B]
+    if ka != kb:
+        if sorted(ka) == sorted(kb):
+            bad = next(i for i in range(len(ka)) if ka[i] != kb[i])
+            print(f"same atoms in a DIFFERENT ORDER (first at index {bad}: {ka[bad]} vs {kb[bad]}).\n"
+                  "Positional pairing would compare unrelated atoms and report a large RMSD for\n"
+                  "what may be identical structures. Reorder the files, or compare them with a\n"
+                  "tool that matches on atom keys.", file=sys.stderr)
+        else:
+            print("atom keys differ: the files are not the same system "
+                  "(chain/residue/atom-name sequences do not match).", file=sys.stderr)
         return 1
 
     P = [list(x[2:]) for x in A]
