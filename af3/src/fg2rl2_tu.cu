@@ -120,6 +120,18 @@ flashGrid2RL2Sm12K(const half* __restrict__ qkvg, const half* __restrict__ bias,
 
   auto decodeBlock = [&](int& hOut, size_t& rlOut, bool& liveOut, int& q0Out) {
     const size_t perHead = (rowsTotal + RR - 1) / RR;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && defined(LF_GRID_HEADS_ADA) && LF_GRID_HEADS_ADA
+    // Eight-head form of sw < 0, avoiding a runtime divide and remainder.
+    if (!NOGATE && std::is_same_v<OT, __nv_bfloat16> && heads == 8 && sw == 0 && n >= 512 && n <= 1024 &&
+        posStride == 1024 && gridDim.y == perHead * 8) {
+      hOut = blockIdx.y & 7u;
+      rlOut = (blockIdx.y >> 3) * RR + rg;
+      liveOut = rlOut < rowsTotal;
+      if (!liveOut) rlOut = rowsTotal - 1;
+      q0Out = blockIdx.x * BQ;
+      return;
+    }
+#endif
     size_t b, qt;
     if (sw > 0) {
       const size_t nq = gridDim.x, L = (size_t)blockIdx.y * nq + blockIdx.x, perHeadBlocks = perHead * nq;

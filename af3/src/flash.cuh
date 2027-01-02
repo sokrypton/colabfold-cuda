@@ -1761,6 +1761,16 @@ __global__ void __launch_bounds__(WARPS * RR * 32, fa2LaunchMinBlocks<D, WARPS, 
   // blocks share a bias tile (n x 64 halves, re-read from HBM by every row group once a head's bias outgrows L2) as
   // well as their rows' K and V; 0: the query tiles of one row group, then the next (K/V shared, bias not)
   size_t b, qt;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && defined(LF_GRID_HEADS_ADA) && LF_GRID_HEADS_ADA
+  // Adjacent 32-wide heads share a cache line. Keep the original order
+  // for partial head grids, other input strides and explicit swizzles.
+  if (D == 32 && WARPS == 2 && BK == 48 && MT == 2 && RR == 2 && !NB && !ONE && SPEC && A16 &&
+      std::is_same_v<OT, __nv_bfloat16> && sw == 0 && heads == 8 && n >= 256 && n < 512 &&
+      gridDim.y == perHead * 8 && posStride == 1024) {
+    b = (blockIdx.y & 7u) * perHead + (blockIdx.y >> 3);
+    qt = blockIdx.x;
+  } else
+#endif
   if (sw > 0) {
     const size_t nq = gridDim.x, L = (size_t)blockIdx.y * nq + blockIdx.x, perHeadBlocks = perHead * nq;
     const size_t r = L % perHeadBlocks, group = r / ((size_t)sw * nq), within = r % ((size_t)sw * nq);
