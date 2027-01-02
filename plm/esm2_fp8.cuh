@@ -553,8 +553,15 @@ inline bool esm2Fp8On(const Tower& t, int device) {
 #endif
   if (!fast || proc().noFp8 || proc().f32 || capturingNow() || !M.pending.empty() ||
       t.C <= 0 || t.C > 2560 || (t.C & 15) || (t.ffn & 15) || t.ffn != 4 * t.C ||
-      t.C % 64 || t.heads != t.C / 64 || loadedArch() < 89) return false;
-  // ccOf caches the process's first device. Check the current ordinal too.
+      t.C % 64 || t.heads != t.C / 64) return false;
+  // ccOf and loadedArch cache the process's first device; check the loaded image
+  // and physical compute capability on the current device directly.
+  cudaFuncAttributes attr;
+  if (cudaFuncGetAttributes(&attr, m8ProbeK) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  if (attr.ptxVersion < 89) return false;
   int major, minor;
   if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
       cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess) {
