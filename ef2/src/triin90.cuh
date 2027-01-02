@@ -1631,7 +1631,7 @@ LF_ONCE_H half* getTriInW16(const std::string& Tn)
 ;
 #endif
 #ifdef LF_EF2_BUILD
-inline bool lnPacked() { return LF_EF2_LN_EXACT && LF_EF2_LN_PACKED && lfmath::allowApprox(); }
+inline bool lnPacked() { return LF_EF2_LN_EXACT && LF_EF2_LN_PACKED && approxAllowed(2); }
 #endif
 inline std::pair<uint8_t*, float>& getTriInW8(const std::string& Tn) {
   static LF_TLS std::map<std::string, std::pair<uint8_t*, float>> packed8;
