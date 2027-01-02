@@ -1136,7 +1136,7 @@ __global__ void __launch_bounds__(KS * 32, (D == 48 && KS == 4) ? 2 : 1) flashSp
   // a V100 at D 32: m8n8k4's PV B fragment wants four contiguous KEYS of one dim, so V is staged [dim][key] with the same
   // 4-key XOR flashGridHalf uses, and its copy cannot stay a 16-byte cp.async - eight channels of one key become eight
   // 2-byte stores. That is a plain store into the buffer the warp is not reading: every warp owns its own two stages.
-  constexpr bool VTS = D == 32;
+  constexpr bool VTS = D == 32 || D == 48;
   auto vtOffS = [](int dim, int key) { return dim * BK + ((((key >> 2) ^ ((dim >> 2) & 3)) << 2) | (key & 3)); };
   auto putV = [&](half* V, int off, int key, const half* src, bool ok) {
     if constexpr (VTS) {
@@ -1216,8 +1216,8 @@ __global__ void __launch_bounds__(KS * 32, (D == 48 && KS == 4) ? 2 : 1) flashSp
 #if LF_M8N8K4
   // a V100 (sm_70): Q on m8n8k4's own A grid, as flashGridHalf builds it - a group of `qa` is 16 k, so 32 k is two of
   // them, and Q does not depend on the key tile, so this happens once a launch.
-  uint32_t qm8[(D == 16 || D == 32) ? D / 4 : 1][2] = {};
-  if constexpr (D == 16 || D == 32) {
+  uint32_t qm8[(D == 16 || D == 32 || D == 48) ? D / 4 : 1][2] = {};
+  if constexpr (D == 16 || D == 32 || D == 48) {
     if (warp < tiles) {
       const int mrb = (lane >> 2) & 1, Lb = ((lane & 3) << 2) | ((lane >> 4) << 4);
 #pragma unroll
@@ -1239,7 +1239,7 @@ __global__ void __launch_bounds__(KS * 32, (D == 48 && KS == 4) ? 2 : 1) flashSp
 #if LF_M8N8K4
   // (VTS and vtOffS are above, beside the staging they serve: the row sums come off the A fragments in f32 instead of an
   // emulated ones-MMA, and the m8n8k4 grid needs two accumulators - one instruction returns 16 dims, this head is 32)
-  float o8[VTS ? 2 : 1][8] = {};
+  float o8[VTS ? D / 16 : 1][8] = {};
   float sOwn = 0.f;
 #endif
   float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;
@@ -1255,7 +1255,7 @@ __global__ void __launch_bounds__(KS * 32, (D == 48 && KS == 4) ? 2 : 1) flashSp
     for (int nt = 0; nt < BK / 8; nt += 2) {
       uint32_t r4[4];
       ldsm4(r4, rowp + nt * 8);
-      if constexpr (D == 48) {
+      if constexpr (D == 48 && !LF_M8N8K4) {
         uint32_t kb0[4], kb1[4], kb2[4];
         ldsm4(kb0, K + (nt * 8 + (lane & 7)) * LDK + (lane >> 3) * 8);
         ldsm4(kb1, K + ((nt + 1) * 8 + (lane & 7)) * LDK + (lane >> 3) * 8);
@@ -1295,6 +1295,30 @@ __global__ void __launch_bounds__(KS * 32, (D == 48 && KS == 4) ? 2 : 1) flashSp
           }
           sv[nt + s][0] = u.x; sv[nt + s][1] = u.y; sv[nt + s][2] = v.x; sv[nt + s][3] = v.y;
         }
+#if LF_M8N8K4
+        if constexpr (D == 48) {
+          // Paired m8n8k4 QK (as flashGridHalf's): one 16-key chain at keys nt*8 .. nt*8+15 feeds both sv[nt] (retile
+          // cb 0, keys nt*8+0..7) and sv[nt+1] (retile cb 1, keys nt*8+8..15). The per-8-key form started one chain at
+          // nt*8 and one at (nt+1)*8 and kept only cb 0 each time: it computed the middle keys twice and, at the last
+          // nt, read K rows 32..39 from the adjacent V stage only to discard cb 1. Every retained key reads the same
+          // K rows in the same k order as before; only D=48 takes this path (D=16/32 keep their code and SASS).
+          const int bcol = 8 * (((lane >> 2) >> 1) & 1) + (lane & 3) + 4 * (lane >> 4);
+          float d8[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+          for (int kb = 0; kb < D / 4; ++kb) {
+            const uint2 bb = *reinterpret_cast<const uint2*>(K + (nt * 8 + bcol) * LDK + 4 * kb);
+            mmaM8N8K4(d8, qm8[kb][0], qm8[kb][1], bb.x, bb.y);
+          }
+          float s4[4];
+          m8Retile(d8, 0, s4);
+#pragma unroll
+          for (int i = 0; i < 4; ++i) sv[nt][i] += s4[i];
+          m8Retile(d8, 1, s4);
+#pragma unroll
+          for (int i = 0; i < 4; ++i) sv[nt + 1][i] += s4[i];
+        } else
+#endif
+        {
 #pragma unroll
         for (int s = 0; s < 2; ++s) {
 #if LF_M8N8K4
@@ -1333,6 +1357,7 @@ __global__ void __launch_bounds__(KS * 32, (D == 48 && KS == 4) ? 2 : 1) flashSp
             if (k2 * 2 + 1 < D / 16) mma16816(sv[nt + s], qa[k2 * 2 + 1], kb[2], kb[3]);
           }
         }
+        }
       }
     }
     float t0 = fmaxf(fmaxf(fmaxf(sv[0][0], sv[0][1]), fmaxf(sv[1][0], sv[1][1])),
@@ -1362,7 +1387,7 @@ __global__ void __launch_bounds__(KS * 32, (D == 48 && KS == 4) ? 2 : 1) flashSp
         const float ks0 = __shfl_sync(~0u, c0, qs), ks1 = __shfl_sync(~0u, c1, qs);
         sOwn *= rb2 ? ks1 : ks0;
 #pragma unroll
-        for (int dg = 0; dg < 2; ++dg) { o8[dg][0] *= f0; o8[dg][1] *= f0; o8[dg][4] *= f0; o8[dg][5] *= f0;
+        for (int dg = 0; dg < D / 16; ++dg) { o8[dg][0] *= f0; o8[dg][1] *= f0; o8[dg][4] *= f0; o8[dg][5] *= f0;
                                         o8[dg][2] *= f2; o8[dg][3] *= f2; o8[dg][6] *= f2; o8[dg][7] *= f2; }
       } else
 #endif
@@ -1397,7 +1422,7 @@ __global__ void __launch_bounds__(KS * 32, (D == 48 && KS == 4) ? 2 : 1) flashSp
           const float2 x = __half22float2(asH2(A0)), y = __half22float2(asH2(A1));
           srow += (x.x + x.y) + (y.x + y.y);
 #pragma unroll
-          for (int dg = 0; dg < 2; ++dg) {
+          for (int dg = 0; dg < D / 16; ++dg) {
             const uint2 bb = *reinterpret_cast<const uint2*>(V + vtOffS(dcol + 16 * dg, 16 * t + 4 * kb));
             mmaM8N8K4(o8[dg], A0, A1, bb.x, bb.y);
           }
@@ -1421,7 +1446,7 @@ __global__ void __launch_bounds__(KS * 32, (D == 48 && KS == 4) ? 2 : 1) flashSp
   if constexpr (VTS) {
     // the m8n8k4 grid onto the m16n8k8 accumulators the merge below speaks, and the row sums from sOwn (the A fragments)
 #pragma unroll
-    for (int dg = 0; dg < 2; ++dg) {
+    for (int dg = 0; dg < D / 16; ++dg) {
       m8Retile(o8[dg], 0, o[2 * dg]);
       m8Retile(o8[dg], 1, o[2 * dg + 1]);
     }
