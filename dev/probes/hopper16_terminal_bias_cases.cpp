@@ -34,6 +34,22 @@ void recordLoad(uint32_t (&out)[4], uint32_t address, bool transpose) {
 void ldsm4x(uint32_t (&out)[4], uint32_t address) { recordLoad(out, address, false); }
 void ldsm4x_t(uint32_t (&out)[4], uint32_t address) { recordLoad(out, address, true); }
 
+using std::max;
+using std::min;
+
+// Both PRMT source operands contain the same word. A selector's high bit
+// replicates the chosen byte's sign, as specified by generic prmt.b32.
+uint32_t permuteBytes(uint32_t word, unsigned selectors) {
+  uint32_t result = 0;
+  for (int i = 0; i < 4; ++i) {
+    const unsigned selector = (selectors >> (4 * i)) & 15;
+    uint32_t byte = (word >> (8 * (selector & 3))) & 255;
+    if (selector & 8) byte = (byte & 128) ? 255 : 0;
+    result |= byte << (8 * i);
+  }
+  return result;
+}
+
 #define FL90_DEVI inline
 #include "terminal_bias.inc"
 
@@ -105,5 +121,6 @@ int main() {
   int checked = checkBucket<16>() + checkBucket<32>() + checkBucket<48>() + checkBucket<64>();
   // Grouped widths can mask more than the final 16 keys. Check every live count.
   checked += checkBucket<32, 32>() + checkBucket<64, 32>() + checkBucket<64, 64>();
-  std::printf("Hopper16 terminal bias: %d exact register-word checks across live widths 1–64\n", checked);
+  std::printf("Hopper16 terminal bias (packed=%d): %d exact register-word checks across live widths 1–64\n",
+              LF_FL16_PACKED_TAIL_MASK, checked);
 }
