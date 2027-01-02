@@ -38,6 +38,9 @@ inline const triin8_12::PackedW* triIn8_12Weights(int dev, const std::string& pr
         if (!setOwner(k.first)) continue;
         if (v.w8) CK(lfFree(v.w8));
         if (v.sfW) CK(lfFree(v.sfW));
+#if LF_RFD4P_TRIIN8_NVF4_SM12
+        if (v.wNvf4) CK(lfFree(v.wNvf4));
+#endif
         changed = true;
       }
       cache.clear();
@@ -84,7 +87,25 @@ inline const triin8_12::PackedW* triIn8_12Weights(int dev, const std::string& pr
       return false;
     }
     ++MEM_GEN;
+#if LF_RFD4P_TRIIN8_NVF4_SM12 && defined(CUBLAS_VER_MAJOR) && (CUBLAS_VER_MAJOR >= 13)
+    if (triin8_12::readyNvf4(capturing)) {
+      if (keptMalloc(&pw.wNvf4, triin8_12::N_NVF4_W_BYTES) != cudaSuccess || !pw.wNvf4) {
+        (void)cudaGetLastError();
+        pw.wNvf4 = nullptr;
+      } else {
+        ++MEM_GEN;
+      }
+    }
+#endif
     return true;
+  };
+  auto freePw = [&]() {
+    CK(lfFree(pw.w8));
+    CK(lfFree(pw.sfW));
+#if LF_RFD4P_TRIIN8_NVF4_SM12
+    if (pw.wNvf4) { CK(lfFree(pw.wNvf4)); pw.wNvf4 = nullptr; }
+#endif
+    ++MEM_GEN;
   };
   if (capturing) {
     CaptureRelaxed scope;
@@ -94,25 +115,19 @@ inline const triin8_12::PackedW* triIn8_12Weights(int dev, const std::string& pr
     }
     if (!allocPair()) return nullptr;
     if (!triin8_12::packWeights(ap, ag, bp, bg, gl, nullptr, nullptr, false, pw.w8, pw.sfW, pw, packSide[dev])) {
-      CK(lfFree(pw.w8));
-      CK(lfFree(pw.sfW));
-      ++MEM_GEN;
+      freePw();
       return nullptr;
     }
     if (cudaStreamSynchronize(packSide[dev]) != cudaSuccess) {
       (void)cudaGetLastError();
       if (cudaStreamSynchronize(packSide[dev]) != cudaSuccess) (void)cudaGetLastError();
-      CK(lfFree(pw.w8));
-      CK(lfFree(pw.sfW));
-      ++MEM_GEN;
+      freePw();
       return nullptr;
     }
   } else {
     if (!allocPair()) return nullptr;
     if (!triin8_12::packWeights(ap, ag, bp, bg, gl, nullptr, nullptr, false, pw.w8, pw.sfW, pw, STREAM)) {
-      CK(lfFree(pw.w8));
-      CK(lfFree(pw.sfW));
-      ++MEM_GEN;
+      freePw();
       return nullptr;
     }
   }
@@ -224,6 +239,33 @@ inline bool triIn8_12RunH16U8(const half* X, const float* mask, const std::strin
   if (!pw) return false;
   return triin8_12::launchH16U8(X, mask, *pw, a, b, t2u8, pp, cs, stats, lnW, lnB, gn, gnp, STREAM);
 }
+#if LF_RFD4P_TRIIN8_NVF4_SM12
+inline bool triIn8_12RunNvf4U8(const half* X, const float* mask, const std::string& pre,
+                               uint8_t* a4, uint8_t* sfA, uint8_t* b4, uint8_t* sfB, uint8_t* t2u8,
+                               size_t pp, size_t cs, int C, int H, const float2* stats,
+                               unsigned gn, unsigned gnp, int nc, int kPad, float abScale, bool transposeAB) {
+  if (!triIn8_12Enabled() || C != triin8_12::C_DIM || H != triin8_12::H_DIM) return false;
+  if (pp < triin8_12::MIN_PAIRS || cs < pp || (cs & 15u) != 0u || (nc & 15) != 0 || (kPad & 63) != 0 || kPad < nc) return false;
+  if (transposeAB && (gn == 0u || gnp < gn)) return false;
+  if ((((uintptr_t)X | (uintptr_t)a4 | (uintptr_t)sfA | (uintptr_t)b4 | (uintptr_t)sfB | (uintptr_t)t2u8) & 15u) != 0u) return false;
+  if (stats && (((uintptr_t)stats) & 7u) != 0u) return false;
+  int dev = -1;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void)cudaGetLastError(); return false; }
+  const bool capturing = capturingNow();
+  if (!triin8_12::readyNvf4(capturing)) return false;
+  const bool raw = (stats != nullptr);
+  const std::string wKey = "w/" + pre + ".layer_norm_in.weight";
+  if (raw && (!hasW(wKey) || lenW(wKey) != (size_t)triin8_12::C_DIM)) return false;
+  const float* lnW = raw ? W(wKey) : nullptr;
+  const std::string bKey = "w/" + pre + ".layer_norm_in.bias";
+  const bool hasB = raw && hasW(bKey);
+  if (hasB && lenW(bKey) != (size_t)triin8_12::C_DIM) return false;
+  const float* lnB = hasB ? W(bKey) : nullptr;
+  const triin8_12::PackedW* pw = triIn8_12Weights(dev, pre, capturing);
+  if (!pw || !pw->wNvf4) return false;
+  return triin8_12::launchNvf4U8(X, mask, *pw, a4, sfA, b4, sfB, t2u8, pp, cs, stats, lnW, lnB, gn, gnp, nc, kPad, abScale, transposeAB, STREAM);
+}
+#endif
 #endif
 }  // namespace rfd4p
 #endif

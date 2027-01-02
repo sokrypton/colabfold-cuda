@@ -570,6 +570,7 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
   const bool useFold = FOLD && !anyInBias && d.triMultGate == 0 && (cZ == 384 || cZ == 256);
   bool useContrFp8 = false;
   [[maybe_unused]] bool contrFp8Sm12 = false;
+  [[maybe_unused]] bool nvf4PlanOk = false;
   if constexpr (FOLD && LF_RFD4P_CONTR_FP8_SM89 && LF_RFD4P_TRIIN8_SM89) {
     if (useFold && cZ == 384 && cH == 256 && n >= contr_fp8_sm89::CONTR_FP8_MIN_N &&
         contr_fp8_sm89::enabled() && triInI8_80Available(cZ, cH) &&
@@ -599,6 +600,9 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
       if (contr_fp8_sm12::prepare(ncPad, psPad, cH, LF_RFD4P_CONTR_FP8_SM12 == 2)) {
         useContrFp8 = true;
         contrFp8Sm12 = true;
+#if LF_RFD4P_TRIIN8_NVF4_SM12 && defined(CUBLAS_VER_MAJOR) && (CUBLAS_VER_MAJOR >= 13)
+        nvf4PlanOk = contr_fp8_sm12::prepareNvf4(ncPad, (ncPad + 63) & ~63, cH, nullptr);
+#endif
         if (ncPad != n || !outgoing) {
           gn = (unsigned)n;
           gnp = (unsigned)ncPad;
@@ -660,6 +664,11 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
   bool fusedIn = false;
   bool fusedInF8 = false;
   bool fusedT2U8 = false;
+  [[maybe_unused]] bool fusedNvf4 = false;
+  [[maybe_unused]] uint8_t* sfAPtr = nullptr;
+  [[maybe_unused]] uint8_t* sfBPtr = nullptr;
+  [[maybe_unused]] int nvf4Nc = 0;
+  [[maybe_unused]] int nvf4KPad = 0;
   half* gateIn = nullptr;
   uint8_t* gateInU8 = nullptr;
   if constexpr (FOLD) {
@@ -688,9 +697,32 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
 #if LF_RFD4P_CONTR_FP8_SM12 && LF_RFD4P_TRIIN8
 #if LF_RFD4P_T2_U8_SM12 && LF_RFD4P_TRIOUT8_SM12
           if (useT2U8) {
-            fusedT2U8 = triIn8_12RunF8U8(z, pairMask, pre, a8Ptr, b8Ptr, gateU8, prow, ps, cZ, cH, zStats, gn, gnp,
-                                         contr_fp8_sm12::CONTR_FP8_SCALE, !outgoing);
-            fusedInF8 = fusedT2U8;
+#if LF_RFD4P_TRIIN8_NVF4_SM12 && defined(CUBLAS_VER_MAJOR) && (CUBLAS_VER_MAJOR >= 13)
+            const int ncCand = gnp ? (int)gnp : n;
+            if (nvf4PlanOk && ncCand >= contr_fp8_sm12::CONTR_FP8_MIN_N &&
+                (ncCand & 15) == 0 && (size_t)ncCand * (size_t)ncCand == ps) {
+              const int kPadCand = (ncCand + 63) & ~63;
+              const size_t abOne = ((size_t)cH * (size_t)ncCand * (size_t)(kPadCand >> 1) + 255u) & ~(size_t)255;
+              const size_t sfOne = ((size_t)cH * contr_fp8_sm12::sfSize128x4(ncCand, kPadCand >> 4) + 255u) & ~(size_t)255;
+              if (2u * (abOne + sfOne) <= ws->bankBytes) {
+                uint8_t* a4 = reinterpret_cast<uint8_t*>(ws->bankA);
+                uint8_t* b4 = a4 + abOne;
+                uint8_t* sA = b4 + abOne;
+                uint8_t* sB = sA + sfOne;
+                if (triIn8_12RunNvf4U8(z, pairMask, pre, a4, sA, b4, sB, gateU8, prow, ps, cZ, cH, zStats, gn, gnp,
+                                       ncCand, kPadCand, contr_fp8_sm12::CONTR_FP8_SCALE, !outgoing)) {
+                  a8Ptr = a4; b8Ptr = b4; sfAPtr = sA; sfBPtr = sB;
+                  nvf4Nc = ncCand; nvf4KPad = kPadCand;
+                  fusedNvf4 = true; fusedT2U8 = true; fusedInF8 = true;
+                }
+              }
+            }
+#endif
+            if (!fusedInF8) {
+              fusedT2U8 = triIn8_12RunF8U8(z, pairMask, pre, a8Ptr, b8Ptr, gateU8, prow, ps, cZ, cH, zStats, gn, gnp,
+                                           contr_fp8_sm12::CONTR_FP8_SCALE, !outgoing);
+              fusedInF8 = fusedT2U8;
+            }
           }
 #endif
           if (!fusedInF8) {
@@ -836,8 +868,16 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
 #endif
       } else {
 #if LF_RFD4P_CONTR_FP8_SM12 && LF_RFD4P_TRIIN8
-        contrDone = contr_fp8_sm12::run(b8Ptr, a8Ptr, xT, nc, ps, cH, contr_fp8_sm12::CONTR_FP8_INV_SCALE2);
-        if (!contrDone) { fprintf(stderr, "rfd4p: FP8 triangle contraction failed after fused e4m3 input\n"); lfExit(1); }
+#if LF_RFD4P_TRIIN8_NVF4_SM12 && defined(CUBLAS_VER_MAJOR) && (CUBLAS_VER_MAJOR >= 13)
+        if (fusedNvf4 && nc == nvf4Nc) {
+          contrDone = contr_fp8_sm12::runNvf4(b8Ptr, sfBPtr, a8Ptr, sfAPtr, xT, nvf4Nc, nvf4KPad, cH, contr_fp8_sm12::CONTR_FP8_INV_SCALE2);
+          if (!contrDone) { fprintf(stderr, "rfd4p: NVFP4 triangle contraction failed after fused nvfp4 input\n"); lfExit(1); }
+        }
+#endif
+        if (!contrDone) {
+          contrDone = contr_fp8_sm12::run(b8Ptr, a8Ptr, xT, nc, ps, cH, contr_fp8_sm12::CONTR_FP8_INV_SCALE2);
+          if (!contrDone) { fprintf(stderr, "rfd4p: FP8 triangle contraction failed after fused e4m3 input\n"); lfExit(1); }
+        }
 #endif
       }
     }
