@@ -1520,9 +1520,17 @@ inline void adaLN(const Denoiser& d, float* a, TY* out, int e, const std::string
 #ifndef LF_EF2_RAGGED1W
 #define LF_EF2_RAGGED1W 0
 #endif
+// (--define=LF_EF2_UP_CT12=1) At 12 row strips (2,113 to 2,304 rows, 423 to 460 tokens x 5) the widening's 192 tiles missed
+// useCtF16's 75% of 132 SMs (72.7%) and took the generic runF16. runCtF16's rotated persistent launch runs them on 128 CTAs in two
+// full rounds. 132 SMs or more. H100 SXM, 16-bit: the widening 23.96 -> 20.20 us a block at 450 tokens, every file the same
+#ifndef LF_EF2_UP_CT12
+#define LF_EF2_UP_CT12 0
+#endif
 inline bool upCtOneWave(int T, int C, int Hd) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  return LF_EF2_RAGGED1W && hopperKernels() && C == 768 && Hd == 1536 && T >= 960 && (T + 191) / 192 * (Hd / 96) <= sms;
+  if (!hopperKernels() || C != 768 || Hd != 1536 || T < 960) return false;
+  const int strips = (T + 191) / 192;
+  return (LF_EF2_RAGGED1W && strips * (Hd / 96) <= sms) || (LF_EF2_UP_CT12 && sms >= 132 && strips == 12);
 }
 inline bool tokGemm90(int M, const half* y) { return LF_EF2_TOK_GEMM && hopperKernels() && M >= 64 && M <= 4096 && ((uintptr_t)y & 15) == 0; }
 inline bool tokProj90(const half* x, const half* w, half* y, int M, int K, int N) {
