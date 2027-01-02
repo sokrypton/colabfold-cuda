@@ -1035,14 +1035,23 @@ static bool setDynSmem(K kernel, size_t bytes) {
   return true;
 }
 
+// Per-worker choice matching ensureReady()'s thread-local device binding.
+static thread_local int sMxNcb = 1;
+
 // two c blocks at once (RTX PRO 4000, 70 SMs, by its author; RTX PRO 6000, 188 SMs)
-static bool mxCb2() {
-  static const int sms = [] { int d = 0, v = 0; (void)(cudaGetDevice(&d)); (void)(cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, d)); return v; }();
-  return LF_OPM_CB2_SM12 && sms > 0;
+static bool mxCb2For(int dev) {
+  if (!LF_OPM_CB2_SM12 || dev < 0) return false;
+  int v = 0;
+  if (cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  return v > 0;
 }
-static int MX_NCB = 1;
 
 bool readyMx8() {
+  int dev = -1;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) { (void)cudaGetLastError(); return false; }
   cudaFuncAttributes a{};
   if (cudaFuncGetAttributes(&a, opm12Mx8ProbeK) != cudaSuccess) { cudaGetLastError(); return false; }
   if (a.maxThreadsPerBlock != 32 || !hasTmaEncoder()) return false;
@@ -1051,8 +1060,9 @@ bool readyMx8() {
     return setDynSmem(opmFusedMx8K<P16, false, N>, MxLay<N>::SMEM) && setDynSmem(opmFusedMx8K<P16, true, N>, MxLay<N>::SMEM) &&
            setDynSmem(opmFusedMx8K<float, false, N>, MxLay<N>::SMEM) && setDynSmem(opmFusedMx8K<float, true, N>, MxLay<N>::SMEM);
   };
-  if (mxCb2() && all(std::integral_constant<int, 2>{})) { MX_NCB = 2; return true; }
-  return all(std::integral_constant<int, 1>{});
+  if (mxCb2For(dev) && all(std::integral_constant<int, 2>{})) { sMxNcb = 2; return true; }
+  if (all(std::integral_constant<int, 1>{})) { sMxNcb = 1; return true; }
+  return false;
 }
 
 bool readyH16() {
@@ -1086,8 +1096,9 @@ void runMx8(bool pair16, const half* L, const half* R, uint8_t* lrBuf, uint32_t*
 
   opmPackLRMx8K<<<dim3(nI * 16, Sp >> 7), 256, 0, stream>>>(L, R, Lt8, sfL, Rt8, sfR, n, S, Sp, nI, nJ, ovf);
 
+  const int mxNcb = sMxNcb;
   CUtensorMap tmL{}, tmR{}, tmW{};
-  lf_tu::makeMap2D(&tmL, CU_TENSOR_MAP_DATA_TYPE_UINT8, Lt8, Sp, nLrows, (size_t)Sp, 64, 128 * MX_NCB, CU_TENSOR_MAP_SWIZZLE_64B);
+  lf_tu::makeMap2D(&tmL, CU_TENSOR_MAP_DATA_TYPE_UINT8, Lt8, Sp, nLrows, (size_t)Sp, 64, 128 * mxNcb, CU_TENSOR_MAP_SWIZZLE_64B);
   lf_tu::makeMap2D(&tmR, CU_TENSOR_MAP_DATA_TYPE_UINT8, Rt8, Sp, nRrows, (size_t)Sp, 64, 128, CU_TENSOR_MAP_SWIZZLE_64B);
   lf_tu::makeMap2D(&tmW, CU_TENSOR_MAP_DATA_TYPE_UINT8, w8, 1024, 128, 1024, 64, 128, CU_TENSOR_MAP_SWIZZLE_64B);
 
@@ -1098,7 +1109,7 @@ void runMx8(bool pair16, const half* L, const half* R, uint8_t* lrBuf, uint32_t*
     else       opmFusedMx8K<PT, false, N><<<grid, 256, MxLay<N>::SMEM, stream>>>(tmL, tmR, tmW, sfL, sfR, sfW, bias, norm, pair, keep, n, Sp, nI, nJ, ovf);
   };
   auto tile = [&](auto ncb) { if (pair16) go(ncb, P16{}); else go(ncb, 0.f); };
-  if (MX_NCB == 2) tile(std::integral_constant<int, 2>{}); else tile(std::integral_constant<int, 1>{});
+  if (mxNcb == 2) tile(std::integral_constant<int, 2>{}); else tile(std::integral_constant<int, 1>{});
 }
 
 void runH16(bool pair16, const half* L, const half* R, half* lrBuf, const half* w16,
