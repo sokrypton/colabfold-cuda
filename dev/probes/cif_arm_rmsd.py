@@ -22,38 +22,52 @@ BACKBONE = ("N", "CA", "C", "O")
 
 
 def atoms(path, select="all"):
-    """(residue label, element, x, y, z) per ATOM/HETATM, in file order.
+    """(residue label, atom key, x, y, z) per ATOM/HETATM, in file order.
+
+    Raises ValueError on a short row or an unreadable/non-finite coordinate, naming
+    the file and line. It must not skip them: ORBIT showed that a row dropped from
+    BOTH files is invisible to every later check. Six points differing in one place
+    give RMSD 3.5367 A; replace that point's x with "?" on both sides and the probe
+    reported 5 atoms, RMSD 0.0000 A, exit 0 -- perfect agreement, because the only
+    atom that differed had been silently discarded from both sides.
 
     Column note, because getting it wrong yields plausible numbers rather than an
-    error: in these CIFs f[2] is the ELEMENT and f[3] is the ATOM NAME. Selecting
-    on f[2] silently matches nothing for "CA" (no element is CA here) and the
-    empty selection only shows up as a crash deep inside the superposition.
+    error: f[2] is the ELEMENT and f[3] is the ATOM NAME. Selecting on f[2] silently
+    matches nothing for "CA", and the empty selection only shows up as a crash deep
+    inside the superposition.
     """
     out = []
-    for line in open(path):
-        if line.startswith(("ATOM", "HETATM")):
-            f = line.split()
-            if len(f) < 13:
+    for lineno, line in enumerate(open(path), 1):
+        if not line.startswith(("ATOM", "HETATM")):
+            continue
+        f = line.split()
+        if len(f) < 13:
+            raise ValueError(f"{path}:{lineno}: short ATOM/HETATM row ({len(f)} fields, need 13). "
+                             f"Refusing rather than skipping it: a row dropped from both files "
+                             f"would be invisible to the count and key checks.")
+        name = f[3]
+        if select == "ca" and name != "CA":
+            continue
+        if select == "backbone" and name not in BACKBONE:
+            continue
+        if select == "pseudobeta":
+            # What an AF3-style confidence distogram actually gathers: CB, except
+            # glycine which has none and contributes CA. Selecting plain CA instead
+            # measures a different set -- same count, different atoms, and no error.
+            resname = f[5] if len(f) > 5 else ""
+            if name != ("CA" if resname == "GLY" else "CB"):
                 continue
-            name = f[3]
-            if select == "ca" and name != "CA":
-                continue
-            if select == "backbone" and name not in BACKBONE:
-                continue
-            if select == "pseudobeta":
-                # What an AF3-style confidence distogram actually gathers: CB, except
-                # glycine which has none and contributes CA. Selecting plain CA instead
-                # measures a different set -- same count, different atoms, and no error.
-                resname = f[5] if len(f) > 5 else ""
-                want = "CA" if resname == "GLY" else "CB"
-                if name != want:
-                    continue
-            try:
-                res = f"{f[5]}{f[8]}" if len(f) > 8 else (f[5] if len(f) > 5 else "?")
-                chain = f[6] if len(f) > 6 else "?"
-                out.append((res, f"{chain}/{res}/{name}", float(f[10]), float(f[11]), float(f[12])))
-            except ValueError:
-                continue
+        try:
+            xyz = [float(f[10]), float(f[11]), float(f[12])]
+        except ValueError:
+            raise ValueError(f"{path}:{lineno}: unreadable coordinate "
+                             f"({f[10]!r} {f[11]!r} {f[12]!r}). Refusing rather than skipping it.")
+        if not all(math.isfinite(v) for v in xyz):
+            raise ValueError(f"{path}:{lineno}: non-finite coordinate ({xyz}). "
+                             f"Refusing rather than skipping it.")
+        res = f"{f[5]}{f[8]}" if len(f) > 8 else (f[5] if len(f) > 5 else "?")
+        chain = f[6] if len(f) > 6 else "?"
+        out.append((res, f"{chain}/{res}/{name}", *xyz))
     return out
 
 
@@ -85,7 +99,11 @@ def main():
                          "pseudobeta (CB, or CA for glycine -- what a confidence distogram gathers)")
     args = ap.parse_args()
 
-    A, B = atoms(args.a, args.select), atoms(args.b, args.select)
+    try:
+        A, B = atoms(args.a, args.select), atoms(args.b, args.select)
+    except ValueError as e:
+        print(e, file=sys.stderr)
+        return 1
     if not A or not B:
         what = f"--select {args.select} matched nothing" if args.select != "all" else "no ATOM/HETATM records"
         print(f"{what} ({len(A)} vs {len(B)} atoms). Atom names live in column 4 of these CIFs.",
