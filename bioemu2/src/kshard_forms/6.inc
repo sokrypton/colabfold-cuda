@@ -51,6 +51,7 @@ template __global__ void glu80::upK<__half, true, false, false, 3, true>(__nv_bf
 template __global__ void glu80::upK<__half, true, true, false, 5, false>(__nv_bfloat16 const*, __nv_bfloat16 const*, float2 const*, float const*, float const*, __half*, long long, int, int);
 template __global__ void layerNormRegHK<464>(float const*, __half*, unsigned long, float const*, float const*);
 template __global__ void layerNormVK<128, float, __half, false>(float const*, __half*, unsigned long, float const*, float const*, float);
+template __global__ void layerNormVK<256, __nv_bfloat16, __half, false>(__nv_bfloat16 const*, __half*, unsigned long, float const*, float const*, float);
 template __global__ void layerNormVK<256, float, __half, false>(float const*, __half*, unsigned long, float const*, float const*, float);
 template __global__ void recycleNormBf16K<__nv_bfloat16>(__nv_bfloat16 const*, __nv_bfloat16 const*, __half*, unsigned long, float const*, float const*);
 template __global__ void recycleNormBf16K<float>(__nv_bfloat16 const*, float const*, __half*, unsigned long, float const*, float const*);
