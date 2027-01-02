@@ -9,14 +9,14 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
-#if defined(LF_BUILD_NO_SM8X) && LF_BUILD_NO_SM8X
+#if defined(LF_BUILD_NO_SPARSEGRID80) && LF_BUILD_NO_SPARSEGRID80
 #include <cstdio>
 #include <cstdlib>
 #endif
 
 namespace sparsegrid80_s32 {
 
-#if defined(LF_BUILD_NO_SM8X) && LF_BUILD_NO_SM8X
+#if defined(LF_BUILD_NO_SPARSEGRID80) && LF_BUILD_NO_SPARSEGRID80
 inline bool ready(int, int, int, int) { return false; }
 inline bool useS32Flash() { return false; }
 inline void launchPoolQk(const half*, float*, float*, float*, float*,

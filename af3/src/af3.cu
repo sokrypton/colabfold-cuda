@@ -1501,10 +1501,15 @@ static int foldMain(int argc, char** argv) {
     const bool wideFixedModel =
         m == "openbind0" || m == "boltz2" || (LF_SPARSE_GRID80_WIDE_RF3 && m == "rosettafold3") ||
         (LF_SPARSE_GRID80_WIDE_PROTENIX2 && m == "protenix2") || (LF_SPARSE_GRID80_WIDE_OPENDDE && m == "opendde");
-#if LF_SPARSE_GRID80_WIDE_SM89
-    // Leave Ada FP8, the FP32 reference and OpenBind-0's separate fitted attention untouched.
-    const bool wideFixed = wideFixedModel && (ccOf() != 89 ||
-        (proc().noFp8 && !proc().f32 && (m == "boltz2" || m == "rosettafold3")));
+#if LF_SPARSE_GRID80_WIDE_SM89 || LF_SPARSE_GRID80_WIDE_SM12 || LF_SPARSE_GRID80_WIDE_SM121
+    // Leave Ada/Blackwell FP8 and the FP32 reference untouched.
+    const bool wideFixed = wideFixedModel &&
+        (!LF_SPARSE_GRID80_WIDE_SM89 || ccOf() != 89 ||
+         (proc().noFp8 && !proc().f32 && (m == "boltz2" || m == "rosettafold3"))) &&
+        (!LF_SPARSE_GRID80_WIDE_SM12 || ccOf() != 120 ||
+         (proc().noFp8 && !proc().f32)) &&
+        (!LF_SPARSE_GRID80_WIDE_SM121 || ccOf() != 121 ||
+         (proc().noFp8 && !proc().f32));
 #else
     const bool wideFixed = wideFixedModel;
 #endif
