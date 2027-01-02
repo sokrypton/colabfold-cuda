@@ -901,7 +901,7 @@ inline const float* qkvBias(int layer, int layers, int C) {
     hooked = true;
   }
   if (!arena || arenaC != C || arenaL != layers) {
-    if (arena) { CK(lfFree(arena)); ++MEM_GEN; }
+    if (arena) { float* old = arena; arena = nullptr; arenaC = arenaL = 0; ready.clear(); CK(lfFree(old)); ++MEM_GEN; }
     CK(devMalloc(&arena, (size_t)layers * 3 * (size_t)C * sizeof(float)));
     ready.assign(layers, 0);
     arenaC = C; arenaL = layers;
