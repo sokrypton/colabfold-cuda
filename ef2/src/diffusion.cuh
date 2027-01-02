@@ -1558,6 +1558,10 @@ inline bool tokGemm90(int M, const half* y, int maxM = 4096) {
 }
 inline bool tokProj90(const half* x, const half* w, half* y, int M, int K, int N) {
   if (!tokGemm90(M, y, LF_EF2_TOK_DOWN_MAXM) || N != 768 || (K != 768 && K != 1536)) return false;
+  if (ef2gemm90::out16Takes(M, K, N, y)) {
+    ef2gemm90::runOut16(x, ptc::kMajor<true>(w, K, N), y, M, K);
+    return true;
+  }
   const half* km = ptc::kMajor(w, K, N);
   ef2gemm90::project(x, km, y, M, N, K);
   return true;
@@ -1623,7 +1627,8 @@ LF_ONCE_EF2H void tokenBlock(const Denoiser& d, float* a, int b, int S = 1)
     // (the projection written f16 by the GEMM itself: it was f32 rows and a conversion pass, 2.7 us a block of every step)
     half* qh = scratch<half>("tb.qkvgh", (size_t)(T + 128) * 4 * C);    // (padding: the last query block's rows)
 #endif
-    if (ef2gemm90::useF16Qkv(T, C, 4 * C)) ef2gemm90::runF16Qkv(xh, ptc::kMajor(Wh(wq), C, 4 * C), qh, T);
+    if (ef2gemm90::qkv16Takes(T, C, 4 * C, qh)) ef2gemm90::runQkv16(xh, ptc::kMajor<true>(Wh(wq), C, 4 * C), qh, T);
+    else if (ef2gemm90::useF16Qkv(T, C, 4 * C)) ef2gemm90::runF16Qkv(xh, ptc::kMajor(Wh(wq), C, 4 * C), qh, T);
     else if (tokQkvg90(xh, Wh(wq), qh, T, C, 4 * C)) {}
     else if ((C & 7) == 0) ltGemm(xh, Wh(wq), qh, true, T, C, 4 * C, nullptr, false, 0.f);
     else {
@@ -1666,7 +1671,9 @@ LF_ONCE_EF2H void tokenBlock(const Denoiser& d, float* a, int b, int S = 1)
     } else {
       ef2dn8Host::PASS_OK = false;
 #endif
-    if (oH && ef2gemm90::useF16Out(T, C, C))
+    if (oH && ef2gemm90::out16Takes(T, C, C, reinterpret_cast<half*>(o)))
+      ef2gemm90::runOut16(oh, ptc::kMajor<true>(Fh(B + "attention/outWeights"), C, C), reinterpret_cast<half*>(o), T, C);
+    else if (oH && ef2gemm90::useF16Out(T, C, C))
       ef2gemm90::runF16Out(oh, ptc::kMajor(Fh(B + "attention/outWeights"), C, C), reinterpret_cast<half*>(o), T);
     else if (oH && tokProj90(oh, Fh(B + "attention/outWeights"), reinterpret_cast<half*>(o), T, C, C)) {}
     else if (oH) ltGemm(oh, Fh(B + "attention/outWeights"), o, true, T, C, C, nullptr, false, 0.f);
