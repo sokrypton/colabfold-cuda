@@ -1040,8 +1040,26 @@ inline void denoiseAtLevel(const Denoiser& d, const float* xNoisy, float* xDenoi
   GEMM16 = FAST;
   int T = d.T, A = d.A, Ct = d.Ct; const AtomCtx& ac = d.atoms.ctx; int Ca = ac.C;
   float* single = d.single;
-  conditioningSingle(d, single);
-  singleProjections(d);
+  // The step's conditioning - the single at this noise level and every block's projections of it, the largest GEMMs of a
+  // step - on a SECOND STREAM (af3/src/common.cuh's Side) beside the atom encoder, which reads none of it; the two meet
+  // where the tokens take the single. The same kernels on the same numbers: the fold is byte-identical. On an RTX PRO 6000
+  // the sampler 104.5 -> 96.2 ms at 128 residues, 130.5 -> 120.0 at 256, 150.2 -> 142.2 at 384, 182.9 -> 170.2 at 512,
+  // 298.6 -> 285.8 at 1,024. (build.sh --define=LF_EF2_FORK=0: the one-stream control)
+#ifndef LF_EF2_FORK
+#define LF_EF2_FORK 1
+#endif
+  constexpr int forkOn = LF_EF2_FORK;
+  const bool fork = sideForCapture(forkOn && !check && GEMM16 && Ct == 768 && d.wAda && d.wOut);   // (singleProjections' f16 form)
+  if (fork) {
+    CK(cudaEventRecord(sideStream().ev[0], STREAM));
+    Side side(sideStream().ev[0], sideStream().ev[1]);
+    conditioningSingle(d, single);
+    singleProjections(d);
+    side.join(false);
+  } else {
+    conditioningSingle(d, single);
+    singleProjections(d);
+  }
   if (check) checkOracle("diffusion conditioning single", single, (size_t)T * Ct, "o/cond/single");
   float* r6 = scratch<float>("dn.r6", (size_t)A * 6);
   coordsInputK<float><<<blocks((size_t)A * 6), 256, 0, STREAM>>>(xNoisy, d.level, r6, A);
@@ -1054,6 +1072,7 @@ inline void denoiseAtLevel(const Denoiser& d, const float* xNoisy, float* xDenoi
   float* a = scratch<float>("dn.a", (size_t)T * Ct);
   if (GEMM16) {
     gemmH(q, Fh("diffusionAtomEncoder/toToken"), tok, A, Ca, Ct);
+    if (fork) CK(cudaStreamWaitEvent(STREAM, sideStream().ev[1], 0));
     if (Ct == 768 && d.wAda) {
       const half* snStepH = d.snScaledH + (size_t)T * Ct;
       gemmHPre(snStepH, Fh("diffusion/singleToToken"), st, T, Ct, Ct);
