@@ -465,3 +465,49 @@ In [C++ #750](https://github.com/sokrypton/colabfold-cpp/pull/750#issuecomment-8
 the largest cases still differed from the base with both vector paths
 disabled. When a rewrite also changes evaluation order, isolate each
 change before attributing the final difference to one of them.
+
+## A real bug and a reachable bug are different claims; measure the gap
+
+`snprintf` returns the length it *would* have written, not what it wrote. `append(buf, n)` after
+a truncating `snprintf` therefore reads past the buffer, and ASan reports it immediately:
+
+```
+==ERROR: AddressSanitizer: stack-buffer-overflow
+READ of size 160 at 0x... thread T0        <- from char line[128]
+```
+
+That proves the defect exists. It does **not** say an input can reach it, and a review that stops
+here leaves the reader to assume the worst case. Finding the threshold costs one bisection:
+
+```
+coordinate      line length
+999.999          79
+1e+19           127          <- safe, one byte under
+1e+20           130          <- over-reads
+FLT_MAX         184          <- over-reads
+```
+
+**Check the special values separately, because intuition gets them backwards.** For the case
+above, `inf` and `nan` are the first things a reader reaches for, and both are *safe*: `%8.3f`
+prints them in three characters, so a run diverging to non-finite output cannot trigger this.
+It needs a finite but enormous value. "Wide coordinates" as a description invites exactly the
+wrong guess about which inputs matter.
+
+So report three things, not one: that the bug is real, what it takes to reach it, and which
+plausible-looking inputs do **not** reach it. The third is what tells a maintainer whether this
+is a crash in the field or a correctness cleanup.
+
+### Diff the strings before believing a mismatch
+
+Differential tests against a reimplemented reference produce false mismatches, and they look
+exactly like findings. Two in one sitting, both mine:
+
+```
+passed " CA " where the function does its own padding   -> one-byte diff at column 12
+omitted the " " prefix the original adds for short names -> one-byte diff at column 77
+```
+
+Each was a single wrong byte in a 79-byte line, which reads as a real formatting discrepancy.
+Printing both strings and the first differing index identified both in seconds. Do that before
+writing anything down: a reference you wrote yourself is a second implementation, and it is the
+one more likely to be wrong, since the original has been running in production.
