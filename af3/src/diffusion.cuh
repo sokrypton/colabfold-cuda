@@ -8166,9 +8166,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         if constexpr (std::is_same_v<T, half>) {
           const bool bforkNext = DT_FORK && !tok && krows && grows;
           if (b > 0 && bforkNext && n >= 195 && n <= 65535 && krows == 5 * n &&
-              adamx2_12::dualReadyCached() && !qkv8 && !nr8 && !qkvHyb && !qkvOnly && !useAct16 && !blk16 && !shardedQ &&
+              !qkv8 && !nr8 && !qkvHyb && !qkvOnly && !useAct16 && !blk16 && !shardedQ &&
               !rope && !anyUp && !wQkvI8 && !wQkvVgI8 && !wNrUpI8 && C == 768 && !hopperKernels() && !ADA_RAW &&
-              !(ADALN_E8 > 0.f) && !(ADALN_E8B > 0.f) && !ADALN_I8_OUT) {
+              !(ADALN_E8 > 0.f) && !(ADALN_E8B > 0.f) && !ADALN_I8_OUT && adamx2_12::dualReadyCached()) {
             bool upNrMx = false;
             const std::string w1NrMx = upGatedTransition1(B, C, I, upNrMx);
             if (!upNrMx) {
