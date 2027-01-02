@@ -89,6 +89,12 @@ T90_DEVI TileAt tileAt(int k, int half0, int tiles_j, int body = 0, int eh = 0) 
 #if LF_EF2_LN_EXACT != 0 && LF_EF2_LN_EXACT != 1
 #error "LF_EF2_LN_EXACT must be 0 or 1"
 #endif
+#ifndef LF_TRI16_BF16
+#define LF_TRI16_BF16 1             // --approx=2 native bf16x2 LN + wgmma.f32.bf16.bf16 in 16-bit triIn90K<edge> + triOutTrans90F16K
+#endif
+#ifndef LF_TRIIN16_L2H
+#define LF_TRIIN16_L2H 1            // L2 evict_first on streaming pair/ab + evict_last(0.5) on reused weights in triIn90K<edge>
+#endif
 // the last wave of `tiles` in halves where that is one wave still; returns the launches, half0 set
 inline int halveLast(int tiles, int sms, int& half0) {
   half0 = 0;
@@ -126,6 +132,19 @@ T90_DEVI float tanhf_(float x) { float y; asm("tanh.approx.f32 %0, %1;\n" : "=f"
 // sigmoid here is followed by
 T90_DEVI float sigm(float g) { return fmaf(0.5f, tanhf_(0.5f * g), 0.5f); }
 T90_DEVI uint32_t pack_bf16(float lo, float hi) { uint32_t r; asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(r) : "f"(hi), "f"(lo)); return r; }
+T90_DEVI uint32_t t90_fmabf2(uint32_t a, uint32_t b, uint32_t c) { uint32_t r; asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(r) : "r"(a), "r"(b), "r"(c)); return r; }
+T90_DEVI uint32_t t90_addbf2(uint32_t a, uint32_t b) { uint32_t r; asm("add.rn.bf16x2 %0, %1, %2;\n" : "=r"(r) : "r"(a), "r"(b)); return r; }
+T90_DEVI uint2 t90_lds_u2(uint32_t a) { uint2 v; asm volatile("ld.shared.v2.u32 {%0,%1}, [%2];\n" : "=r"(v.x), "=r"(v.y) : "r"(a)); return v; }
+T90_DEVI uint64_t t90_evict_first() { uint64_t pol; asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(pol)); return pol; }
+T90_DEVI uint64_t t90_evict_last05() { uint64_t pol; asm("createpolicy.fractional.L2::evict_last.b64 %0, 0.5;\n" : "=l"(pol)); return pol; }
+T90_DEVI void t90_tma3_h(void* dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2, uint64_t pol) {
+  asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1, {%3, %4, %5}], [%2], %6;\n"
+               :: "r"(smem_u32(dst)), "l"(m), "r"(smem_u32(bar)), "r"(c0), "r"(c1), "r"(c2), "l"(pol) : "memory");
+}
+T90_DEVI void t90_tma3s_h(const CUtensorMap* m, const void* src, int c0, int c1, int c2, uint64_t pol) {
+  asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group.L2::cache_hint [%0, {%2, %3, %4}], [%1], %5;\n"
+               :: "l"(m), "r"(smem_u32(src)), "r"(c0), "r"(c1), "r"(c2), "l"(pol) : "memory");
+}
 T90_DEVI uint32_t pack_h2(float lo, float hi) { uint32_t r; asm("cvt.rn.f16x2.f32 %0, %1, %2;\n" : "=r"(r) : "f"(hi), "f"(lo)); return r; }
 T90_DEVI uint32_t pack_e4m3x4(float a0, float b0, float a1, float b1) {
   uint16_t lo, hi;
@@ -284,6 +303,73 @@ template <int... I>
 T90_DEVI void chain128f(float (&acc)[64], const uint32_t (&f)[KS][4], uint64_t d, std::integer_sequence<int, I...>) {
   (mma128f<(I >> 2) * 16384 + (I & 3) * 32, I ? 1 : 0>(acc, f[I], (uint32_t)d, (uint32_t)(d >> 32)), ...);
 }
+#if LF_TRI16_BF16
+template <int OFF, int SD = 1>
+T90_DEVI void mma64r_bf(float (&d)[32], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
+  if constexpr (SD == 0) {
+    asm volatile(
+      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %36, %38;\nmov.b64 ds, {l, %37};\n"
+      "wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 "
+      "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, ds, 0, 1, 1, 0;\n}\n"
+      : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3]), "=f"(d[4]), "=f"(d[5]), "=f"(d[6]), "=f"(d[7]), "=f"(d[8]), "=f"(d[9]), "=f"(d[10]), "=f"(d[11]), "=f"(d[12]), "=f"(d[13]), "=f"(d[14]), "=f"(d[15]), "=f"(d[16]), "=f"(d[17]), "=f"(d[18]), "=f"(d[19]), "=f"(d[20]), "=f"(d[21]), "=f"(d[22]), "=f"(d[23]), "=f"(d[24]), "=f"(d[25]), "=f"(d[26]), "=f"(d[27]), "=f"(d[28]), "=f"(d[29]), "=f"(d[30]), "=f"(d[31])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+  } else {
+    asm volatile(
+      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %36, %38;\nmov.b64 ds, {l, %37};\n"
+      "wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 "
+      "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, ds, 1, 1, 1, 0;\n}\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+  }
+}
+template <int K0, int... Is>
+T90_DEVI void chain64_bf_(float (&acc)[32], const uint32_t (&f)[KS][4], uint32_t lo, uint32_t hi, std::integer_sequence<int, Is...>) {
+  (mma64r_bf<(Is >> 2) * 8192 + (Is & 3) * 32, (K0 == 0 && Is == 0) ? 0 : 1>(acc, f[K0 + Is], lo, hi), ...);
+}
+template <int K0, int N> T90_DEVI void chain64_bf(float (&acc)[32], const uint32_t (&f)[KS][4], uint64_t desc) {
+  chain64_bf_<K0>(acc, f, (uint32_t)desc, (uint32_t)(desc >> 32), std::make_integer_sequence<int, N>{});
+}
+template <int OFF, int SD = 1>
+T90_DEVI void mma128bf(float (&d)[64], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
+  if constexpr (SD == 0) {
+    asm volatile(
+      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %68, %70;\nmov.b64 ds, {l, %69};\n"
+      "wgmma.mma_async.sync.aligned.m64n128k16.f32.bf16.bf16 "
+      "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63}, {%64, %65, %66, %67}, ds, 0, 1, 1, 0;\n}\n"
+      : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3]), "=f"(d[4]), "=f"(d[5]), "=f"(d[6]), "=f"(d[7]), "=f"(d[8]), "=f"(d[9]), "=f"(d[10]), "=f"(d[11]), "=f"(d[12]), "=f"(d[13]), "=f"(d[14]), "=f"(d[15]), "=f"(d[16]), "=f"(d[17]), "=f"(d[18]), "=f"(d[19]), "=f"(d[20]), "=f"(d[21]), "=f"(d[22]), "=f"(d[23]), "=f"(d[24]), "=f"(d[25]), "=f"(d[26]), "=f"(d[27]), "=f"(d[28]), "=f"(d[29]), "=f"(d[30]), "=f"(d[31]), "=f"(d[32]), "=f"(d[33]), "=f"(d[34]), "=f"(d[35]), "=f"(d[36]), "=f"(d[37]), "=f"(d[38]), "=f"(d[39]), "=f"(d[40]), "=f"(d[41]), "=f"(d[42]), "=f"(d[43]), "=f"(d[44]), "=f"(d[45]), "=f"(d[46]), "=f"(d[47]), "=f"(d[48]), "=f"(d[49]), "=f"(d[50]), "=f"(d[51]), "=f"(d[52]), "=f"(d[53]), "=f"(d[54]), "=f"(d[55]), "=f"(d[56]), "=f"(d[57]), "=f"(d[58]), "=f"(d[59]), "=f"(d[60]), "=f"(d[61]), "=f"(d[62]), "=f"(d[63])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+  } else {
+    asm volatile(
+      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %68, %70;\nmov.b64 ds, {l, %69};\n"
+      "wgmma.mma_async.sync.aligned.m64n128k16.f32.bf16.bf16 "
+      "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63}, {%64, %65, %66, %67}, ds, 1, 1, 1, 0;\n}\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31]), "+f"(d[32]), "+f"(d[33]), "+f"(d[34]), "+f"(d[35]), "+f"(d[36]), "+f"(d[37]), "+f"(d[38]), "+f"(d[39]), "+f"(d[40]), "+f"(d[41]), "+f"(d[42]), "+f"(d[43]), "+f"(d[44]), "+f"(d[45]), "+f"(d[46]), "+f"(d[47]), "+f"(d[48]), "+f"(d[49]), "+f"(d[50]), "+f"(d[51]), "+f"(d[52]), "+f"(d[53]), "+f"(d[54]), "+f"(d[55]), "+f"(d[56]), "+f"(d[57]), "+f"(d[58]), "+f"(d[59]), "+f"(d[60]), "+f"(d[61]), "+f"(d[62]), "+f"(d[63])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+  }
+}
+template <int... I>
+T90_DEVI void chain128bf(float (&acc)[64], const uint32_t (&f)[KS][4], uint64_t d, std::integer_sequence<int, I...>) {
+  (mma128bf<(I >> 2) * 16384 + (I & 3) * 32, I ? 1 : 0>(acc, f[I], (uint32_t)d, (uint32_t)(d >> 32)), ...);
+}
+template <int OFF, int SD = 1>
+T90_DEVI void mma256r_bf_sd(float (&d)[128], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
+  if constexpr (SD == 0) {
+    asm volatile(
+      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %132, %134;\nmov.b64 ds, {l, %133};\n"
+      "wgmma.mma_async.sync.aligned.m64n256k16.f32.bf16.bf16 "
+      "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63, %64, %65, %66, %67, %68, %69, %70, %71, %72, %73, %74, %75, %76, %77, %78, %79, %80, %81, %82, %83, %84, %85, %86, %87, %88, %89, %90, %91, %92, %93, %94, %95, %96, %97, %98, %99, %100, %101, %102, %103, %104, %105, %106, %107, %108, %109, %110, %111, %112, %113, %114, %115, %116, %117, %118, %119, %120, %121, %122, %123, %124, %125, %126, %127}, {%128, %129, %130, %131}, ds, 0, 1, 1, 0;\n}\n"
+      : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3]), "=f"(d[4]), "=f"(d[5]), "=f"(d[6]), "=f"(d[7]), "=f"(d[8]), "=f"(d[9]), "=f"(d[10]), "=f"(d[11]), "=f"(d[12]), "=f"(d[13]), "=f"(d[14]), "=f"(d[15]), "=f"(d[16]), "=f"(d[17]), "=f"(d[18]), "=f"(d[19]), "=f"(d[20]), "=f"(d[21]), "=f"(d[22]), "=f"(d[23]), "=f"(d[24]), "=f"(d[25]), "=f"(d[26]), "=f"(d[27]), "=f"(d[28]), "=f"(d[29]), "=f"(d[30]), "=f"(d[31]), "=f"(d[32]), "=f"(d[33]), "=f"(d[34]), "=f"(d[35]), "=f"(d[36]), "=f"(d[37]), "=f"(d[38]), "=f"(d[39]), "=f"(d[40]), "=f"(d[41]), "=f"(d[42]), "=f"(d[43]), "=f"(d[44]), "=f"(d[45]), "=f"(d[46]), "=f"(d[47]), "=f"(d[48]), "=f"(d[49]), "=f"(d[50]), "=f"(d[51]), "=f"(d[52]), "=f"(d[53]), "=f"(d[54]), "=f"(d[55]), "=f"(d[56]), "=f"(d[57]), "=f"(d[58]), "=f"(d[59]), "=f"(d[60]), "=f"(d[61]), "=f"(d[62]), "=f"(d[63]), "=f"(d[64]), "=f"(d[65]), "=f"(d[66]), "=f"(d[67]), "=f"(d[68]), "=f"(d[69]), "=f"(d[70]), "=f"(d[71]), "=f"(d[72]), "=f"(d[73]), "=f"(d[74]), "=f"(d[75]), "=f"(d[76]), "=f"(d[77]), "=f"(d[78]), "=f"(d[79]), "=f"(d[80]), "=f"(d[81]), "=f"(d[82]), "=f"(d[83]), "=f"(d[84]), "=f"(d[85]), "=f"(d[86]), "=f"(d[87]), "=f"(d[88]), "=f"(d[89]), "=f"(d[90]), "=f"(d[91]), "=f"(d[92]), "=f"(d[93]), "=f"(d[94]), "=f"(d[95]), "=f"(d[96]), "=f"(d[97]), "=f"(d[98]), "=f"(d[99]), "=f"(d[100]), "=f"(d[101]), "=f"(d[102]), "=f"(d[103]), "=f"(d[104]), "=f"(d[105]), "=f"(d[106]), "=f"(d[107]), "=f"(d[108]), "=f"(d[109]), "=f"(d[110]), "=f"(d[111]), "=f"(d[112]), "=f"(d[113]), "=f"(d[114]), "=f"(d[115]), "=f"(d[116]), "=f"(d[117]), "=f"(d[118]), "=f"(d[119]), "=f"(d[120]), "=f"(d[121]), "=f"(d[122]), "=f"(d[123]), "=f"(d[124]), "=f"(d[125]), "=f"(d[126]), "=f"(d[127])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+  } else {
+    asm volatile(
+      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %132, %134;\nmov.b64 ds, {l, %133};\n"
+      "wgmma.mma_async.sync.aligned.m64n256k16.f32.bf16.bf16 "
+      "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63, %64, %65, %66, %67, %68, %69, %70, %71, %72, %73, %74, %75, %76, %77, %78, %79, %80, %81, %82, %83, %84, %85, %86, %87, %88, %89, %90, %91, %92, %93, %94, %95, %96, %97, %98, %99, %100, %101, %102, %103, %104, %105, %106, %107, %108, %109, %110, %111, %112, %113, %114, %115, %116, %117, %118, %119, %120, %121, %122, %123, %124, %125, %126, %127}, {%128, %129, %130, %131}, ds, 1, 1, 1, 0;\n}\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31]), "+f"(d[32]), "+f"(d[33]), "+f"(d[34]), "+f"(d[35]), "+f"(d[36]), "+f"(d[37]), "+f"(d[38]), "+f"(d[39]), "+f"(d[40]), "+f"(d[41]), "+f"(d[42]), "+f"(d[43]), "+f"(d[44]), "+f"(d[45]), "+f"(d[46]), "+f"(d[47]), "+f"(d[48]), "+f"(d[49]), "+f"(d[50]), "+f"(d[51]), "+f"(d[52]), "+f"(d[53]), "+f"(d[54]), "+f"(d[55]), "+f"(d[56]), "+f"(d[57]), "+f"(d[58]), "+f"(d[59]), "+f"(d[60]), "+f"(d[61]), "+f"(d[62]), "+f"(d[63]), "+f"(d[64]), "+f"(d[65]), "+f"(d[66]), "+f"(d[67]), "+f"(d[68]), "+f"(d[69]), "+f"(d[70]), "+f"(d[71]), "+f"(d[72]), "+f"(d[73]), "+f"(d[74]), "+f"(d[75]), "+f"(d[76]), "+f"(d[77]), "+f"(d[78]), "+f"(d[79]), "+f"(d[80]), "+f"(d[81]), "+f"(d[82]), "+f"(d[83]), "+f"(d[84]), "+f"(d[85]), "+f"(d[86]), "+f"(d[87]), "+f"(d[88]), "+f"(d[89]), "+f"(d[90]), "+f"(d[91]), "+f"(d[92]), "+f"(d[93]), "+f"(d[94]), "+f"(d[95]), "+f"(d[96]), "+f"(d[97]), "+f"(d[98]), "+f"(d[99]), "+f"(d[100]), "+f"(d[101]), "+f"(d[102]), "+f"(d[103]), "+f"(d[104]), "+f"(d[105]), "+f"(d[106]), "+f"(d[107]), "+f"(d[108]), "+f"(d[109]), "+f"(d[110]), "+f"(d[111]), "+f"(d[112]), "+f"(d[113]), "+f"(d[114]), "+f"(d[115]), "+f"(d[116]), "+f"(d[117]), "+f"(d[118]), "+f"(d[119]), "+f"(d[120]), "+f"(d[121]), "+f"(d[122]), "+f"(d[123]), "+f"(d[124]), "+f"(d[125]), "+f"(d[126]), "+f"(d[127])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+  }
+}
+#endif
 // ...with e4m3 operands, 32 k a step (A's registers as mma64r8's)
 // Each 128-column half uses the same K stride as the full 256-column weight tile.
 template <int OFF, int SD = 1>
@@ -456,6 +542,49 @@ T90_DEVI void ln_frag(uint32_t (&fa)[KS][4], uint32_t sA, int rho0, const float*
   for (int ks = 0; ks < KS; ++ks) ldsm_x4(fa[ks], sA + (uint32_t)(ks >> 2) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)(((ks & 3) * 16 + ((mat & 2) ? 8 : 0)) * 2)));
   ln_regs(fa, sG, sB, lane, eps);
 }
+#if LF_TRI16_BF16
+T90_DEVI void ln_regs_bf_smem(uint32_t (&fa)[KS][4], uint32_t sGB_u, int lane, float eps) {
+  const int q = lane & 3;
+  float sa = 0.f, sb = 0.f, sa2 = 0.f, sb2 = 0.f;
+#pragma unroll
+  for (int c = 0; c < KS / 4; ++c) {
+    uint32_t a1 = 0u, a2 = 0u, b1 = 0u, b2 = 0u;
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      const uint32_t* u = fa[4 * c + e];
+      a1 = t90_addbf2(a1, u[0]); a2 = t90_fmabf2(u[0], u[0], a2);
+      a1 = t90_addbf2(a1, u[2]); a2 = t90_fmabf2(u[2], u[2], a2);
+      b1 = t90_addbf2(b1, u[1]); b2 = t90_fmabf2(u[1], u[1], b2);
+      b1 = t90_addbf2(b1, u[3]); b2 = t90_fmabf2(u[3], u[3], b2);
+    }
+    sa  += bflo(a1) + bfhi(a1); sb  += bflo(b1) + bfhi(b1);
+    sa2 += bflo(a2) + bfhi(a2); sb2 += bflo(b2) + bfhi(b2);
+  }
+  const float mA = quad_sum(sa) * (1.f / CZ), mB = quad_sum(sb) * (1.f / CZ);
+  const float rA = rsqrtf_(fmaxf(0.f, quad_sum(sa2) * (1.f / CZ) - mA * mA) + eps);
+  const float rB = rsqrtf_(fmaxf(0.f, quad_sum(sb2) * (1.f / CZ) - mB * mB) + eps);
+  const uint32_t rA2 = pack_bf16(rA, rA), nA2 = pack_bf16(-mA * rA, -mA * rA);
+  const uint32_t rB2 = pack_bf16(rB, rB), nB2 = pack_bf16(-mB * rB, -mB * rB);
+  const uint32_t offq = (uint32_t)(q * 8);
+#pragma unroll
+  for (int ks = 0; ks < KS; ++ks) {
+    const uint32_t off = (uint32_t)(ks * 64) + offq;
+    const uint2 p0 = t90_lds_u2(sGB_u + off);
+    const uint2 p1 = t90_lds_u2(sGB_u + off + 32u);
+    fa[ks][0] = t90_fmabf2(t90_fmabf2(fa[ks][0], rA2, nA2), p0.x, p0.y);
+    fa[ks][1] = t90_fmabf2(t90_fmabf2(fa[ks][1], rB2, nB2), p0.x, p0.y);
+    fa[ks][2] = t90_fmabf2(t90_fmabf2(fa[ks][2], rA2, nA2), p1.x, p1.y);
+    fa[ks][3] = t90_fmabf2(t90_fmabf2(fa[ks][3], rB2, nB2), p1.x, p1.y);
+  }
+}
+T90_DEVI void ln_frag_bf_smem(uint32_t (&fa)[KS][4], uint32_t sA, int rho0, uint32_t sGB_u, int lane, float eps) {
+  const int mat = lane >> 3, r8 = lane & 7, row = rho0 + r8 + ((mat & 1) ? 8 : 0);
+#pragma unroll
+  for (int ks = 0; ks < KS; ++ks)
+    ldsm_x4(fa[ks], sA + (uint32_t)(ks >> 2) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)(((ks & 3) * 16 + ((mat & 2) ? 8 : 0)) * 2)));
+  ln_regs_bf_smem(fa, sGB_u, lane, eps);
+}
+#endif
 // the LayerNorm of a bf16 A fragment already in registers (pair90.cuh's output kernel takes its fragments by ldmatrix.trans)
 T90_DEVI void ln_regs(uint32_t (&fa)[KS][4], const float* sG, const float* sB, int lane, float eps) {
   const int q = lane & 3;
@@ -737,7 +866,7 @@ struct InEdgeParams : Params {
 };
 
 // GATE: the four t2 blocks too (else the gated output kernel computes the gate itself, pair90.cuh's triOutG90K)
-template <bool HAS_MASK, bool ZF32, bool GATE, class P = Params>
+template <bool HAS_MASK, bool ZF32, bool GATE, class P = Params, bool BF16 = false>
 __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ P p)
 #if LF_OWN(4)
 {
@@ -761,7 +890,16 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ P p)
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int wg = __shfl_sync(0xffffffffu, tid >> 7, 0);
   const int nIter = (p.num_tiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x;
+#if LF_TRI16_BF16
+  if constexpr (EDGE && BF16) {
+    uint2* sGB = reinterpret_cast<uint2*>(sG);
+    if (tid < CZ / 2) sGB[tid] = make_uint2(pack_bf16(p.gamma[2 * tid], p.gamma[2 * tid + 1]), pack_bf16(p.beta[2 * tid], p.beta[2 * tid + 1]));
+  } else {
+    for (int i = tid; i < CZ; i += NTHR) { sG[i] = p.gamma[i]; sBt[i] = p.beta[i]; }
+  }
+#else
   for (int i = tid; i < CZ; i += NTHR) { sG[i] = p.gamma[i]; sBt[i] = p.beta[i]; }
+#endif
   if (tid == 0) {
     mbar_init(aFull, 1); mbar_init(aEmpty, 4 * NCWG);
     for (int s = 0; s < NSLOT; ++s) { mbar_init(wFull + s, 1); mbar_init(wEmpty + s, 4 * NCWG); }
@@ -773,6 +911,9 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ P p)
 
   if (wg == 0) {                          // ---- the producer: the pair tile, then the weight ring (the same 40 slot loads every tile, L2-resident)
     setmaxnreg_dec<PROD_REGS>();
+#if LF_TRIIN16_L2H
+    const uint64_t polF = t90_evict_first(), polL = t90_evict_last05();
+#endif
     if (warp == 0 && lane == 0) {
       for (int it = 0; it < nIter; ++it) {
         const int tile = (int)blockIdx.x + it * (int)gridDim.x;
@@ -784,7 +925,14 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ P p)
         auto* ready = EDGE ? wFull : aFull;
         mbar_expect(ready, SMEM_A);
 #pragma unroll
-        for (int kc = 0; kc < NKCA; ++kc) tma_load_3d(sA + kc * CHUNK_BYTES, tail ? &p.tm_t2 : &p.tm_z, ready, kc * CHUNK_CH, j0, i0);
+        for (int kc = 0; kc < NKCA; ++kc) {
+#if LF_TRIIN16_L2H
+          if constexpr (EDGE) t90_tma3_h(sA + kc * CHUNK_BYTES, tail ? &p.tm_t2 : &p.tm_z, ready, kc * CHUNK_CH, j0, i0, polF);
+          else tma_load_3d(sA + kc * CHUNK_BYTES, tail ? &p.tm_t2 : &p.tm_z, ready, kc * CHUNK_CH, j0, i0);
+#else
+          tma_load_3d(sA + kc * CHUNK_BYTES, tail ? &p.tm_t2 : &p.tm_z, ready, kc * CHUNK_CH, j0, i0);
+#endif
+        }
         if constexpr (EDGE) {
           for (unsigned b = 0; b < 8; ++b) {
             const unsigned j = 9 * it + b + 1, slot = j % 3, round = j / 3;
@@ -792,7 +940,11 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ P p)
             mbar_expect(wFull + slot, 65536);
 #pragma unroll
             for (int kk = 0; kk < 4; ++kk)
+#if LF_TRIIN16_L2H
+              t90_tma3_h(sW + slot * 65536 + kk * 16384, &p.tm_w, wFull + slot, 64 * kk, 128 * b, 0, polL);
+#else
               tma_load_3d(sW + slot * 65536 + kk * 16384, &p.tm_w, wFull + slot, 64 * kk, 128 * b, 0);
+#endif
           }
         }
       }
@@ -826,6 +978,9 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ P p)
   const int tRow = 16 * wiw + 8 * (idx & 1) + rr;
   const int bar = 1 + cw;
   const bool elect = wiw == 0 && lane == 0;
+#if LF_TRIIN16_L2H
+  const uint64_t polF_c = t90_evict_first();
+#endif
   uint32_t w = 0, stIdx = 0;
   if (!EDGE && cw == 1 && nIter > 0) mbar_wait(go, 0);   // warpgroup 1 starts a block behind: the two warpgroups' MMA bursts and epilogues interleave
   const bool idle = EDGE && cw && p.half0 && nIter && (int)blockIdx.x + (nIter - 1) * (int)gridDim.x >= p.half0;      // (a last tile that is warpgroup 0's alone)
@@ -856,6 +1011,9 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ P p)
     if constexpr (EDGE) ++w;
     uint32_t fa[KS][4];
     if constexpr (ZF32) { ln_rows32(fa, sA_u, rowA, rowB, sG, sBt, lane, p.eps); }
+#if LF_TRI16_BF16
+    else if constexpr (EDGE && BF16) { ln_frag_bf_smem(fa, sA_u, rho0, smem_u32(sG), lane, p.eps); }
+#endif
     else { ln_frag(fa, sA_u, rho0, sG, sBt, lane, p.eps); }
     fence_proxy_async();                  // the generic-proxy reads above before the producer's TMA refill of the tile
     __syncwarp();
@@ -931,7 +1089,15 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ P p)
         fence_proxy_async();
         if (elect) tma_wait_read0();      // the store two blocks back has read this buffer (waited a block ago: normally done)
         named_bar_sync(bar, 128);
-        if (elect) { tma_store_3d(dst, sbufp, jw, iw, 32 * (EDGE ? b - 1 : b)); tma_commit(); }
+        if (elect) {
+#if LF_TRIIN16_L2H
+          if constexpr (EDGE) t90_tma3s_h(dst, sbufp, jw, iw, 32 * (EDGE ? b - 1 : b), polF_c);
+          else tma_store_3d(dst, sbufp, jw, iw, 32 * (EDGE ? b - 1 : b));
+#else
+          tma_store_3d(dst, sbufp, jw, iw, 32 * (EDGE ? b - 1 : b));
+#endif
+          tma_commit();
+        }
       } else {                            // t2 channels 64 g .. 64 g + 63, raw (the output kernel takes their sigmoid)
         const int g = b - NAB;
         uint32_t hA[8], hB[8];
@@ -957,7 +1123,12 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ P p)
       auto project = [&](float (&acc)[64], uint32_t wi) {
         mbar_wait(wFull + wi % 3, (wi / 3) & 1);
         wgmma_fence();
+#if LF_TRI16_BF16
+        if constexpr (BF16) { chain128bf(acc, fa, smem_desc(sW_u + (wi % 3) * 65536), std::make_integer_sequence<int, 16>{}); }
+        else                { chain128f(acc, fa, smem_desc(sW_u + (wi % 3) * 65536), std::make_integer_sequence<int, 16>{}); }
+#else
         chain128f(acc, fa, smem_desc(sW_u + (wi % 3) * 65536), std::make_integer_sequence<int, 16>{});
+#endif
         wgmma_commit();
       };
       auto retire = [&](float (&acc)[64], int b) {
@@ -1292,6 +1463,15 @@ __global__ void pack8K(const half* __restrict__ packed, uint8_t* __restrict__ ou
 #else
 ;
 #endif
+__global__ void t90H2BfK(const half* __restrict__ src, __nv_bfloat16* __restrict__ dst, size_t n)
+#if LF_OWN(0)
+{
+  const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (e < n) dst[e] = __float2bfloat16(__half2float(src[e]));
+}
+#else
+;
+#endif
 // the largest |w| of a weight, on the device (four bytes come back where the whole weight did, to a host loop over it: an e4m3
 // packing a block of a cold fold's first pass)
 __global__ void absMaxHK(const half* __restrict__ w, size_t n, unsigned* __restrict__ out)
@@ -1393,6 +1573,17 @@ inline std::pair<uint8_t*, float>& getTriInW8(const std::string& Tn) {
   }
   return w8;
 }
+inline const __nv_bfloat16* getCachedBF16(const half* wp, size_t e) {
+  static LF_TLS std::map<const half*, __nv_bfloat16*> cache;
+  static LF_TLS const bool hookB = (FORGET_HOOKS.push_back([] { cache.clear(); }), true);
+  (void)hookB;
+  auto it = cache.find(wp);
+  if (it != cache.end()) return it->second;
+  __nv_bfloat16* dst = wpool<__nv_bfloat16>(e);
+  t90H2BfK<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(wp, dst, e);
+  cache.emplace(wp, dst);
+  return dst;
+}
 inline std::set<std::tuple<const void*, int, int, int>>& zeroedPlanes() {
   static LF_TLS std::set<std::tuple<const void*, int, int, int>> zeroed;
   static LF_TLS const bool hookZ = (FORGET_HOOKS.push_back([] { zeroed.clear(); }), true);
@@ -1472,8 +1663,18 @@ LF_ONCE_H void triIn(const float* pair, const float* mask, const std::string& Tn
       e.body_tiles = p.num_tiles;
       e.tm_t2 = p.tm_z;
     }
-    e.tm_w = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wp, {CZ, NAB * 64, 1}, {CZ * 2, NAB * 64 * CZ * 2},
-                  {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+#if LF_TRI16_BF16
+    const bool useBf16 = approxAllowed(2);
+#else
+    const bool useBf16 = false;
+#endif
+    if (useBf16) {
+      e.tm_w = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, getCachedBF16(wp, (size_t)NAB * 64 * CZ), {CZ, NAB * 64, 1}, {CZ * 2, NAB * 64 * CZ * 2},
+                    {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+    } else {
+      e.tm_w = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wp, {CZ, NAB * 64, 1}, {CZ * 2, NAB * 64 * CZ * 2},
+                    {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+    }
     e.tm_ab = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, ab, {gd.pc, gd.pr, 2 * CZ}, {gd.pc * 2, gd.pc * gd.pr * 2},
                    {64, 1, 64}, CU_TENSOR_MAP_SWIZZLE_128B);
     e.tm_edge = useEdge
@@ -1481,12 +1682,23 @@ LF_ONCE_H void triIn(const float* pair, const float* mask, const std::string& Tn
              {(uint32_t)(128 / eh), (uint32_t)eh / 2, 64}, CU_TENSOR_MAP_SWIZZLE_NONE)
       : e.tm_ab;
     e.num_tiles = halveLast(e.num_tiles, sms, e.half0);
-    static thread_local std::set<int> attrDevs;
-    if (!attrDevs.count(dev)) {
-      smemAttrNamed((triIn90K<false, false, false, InEdgeParams>), smemOf<false>(), "tri90::triIn90K<edge>");
-      attrDevs.insert(dev);
+    if (useBf16) {
+#if LF_TRI16_BF16
+      static thread_local std::set<int> attrDevsB;
+      if (!attrDevsB.count(dev)) {
+        smemAttrNamed((triIn90K<false, false, false, InEdgeParams, true>), smemOf<false>(), "tri90::triIn90K<edge,bf16>");
+        attrDevsB.insert(dev);
+      }
+      triIn90K<false, false, false, InEdgeParams, true><<<(unsigned)std::min(e.num_tiles, sms), NTHR, smemOf<false>(), STREAM>>>(e);
+#endif
+    } else {
+      static thread_local std::set<int> attrDevs;
+      if (!attrDevs.count(dev)) {
+        smemAttrNamed((triIn90K<false, false, false, InEdgeParams, false>), smemOf<false>(), "tri90::triIn90K<edge>");
+        attrDevs.insert(dev);
+      }
+      triIn90K<false, false, false, InEdgeParams, false><<<(unsigned)std::min(e.num_tiles, sms), NTHR, smemOf<false>(), STREAM>>>(e);
     }
-    triIn90K<false, false, false, InEdgeParams><<<(unsigned)std::min(e.num_tiles, sms), NTHR, smemOf<false>(), STREAM>>>(e);
     return;
   }
   // In af3, tri.ab90f8 aliases grid.qkvg via SHARED_SLOT between blocks. When np == (n/64)*64+32

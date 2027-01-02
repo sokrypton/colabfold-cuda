@@ -15,7 +15,7 @@
 #define LF_EF2_OUTIN16 1
 #endif
 #ifndef LF_EF2_OUTIN16_MINL
-#define LF_EF2_OUTIN16_MINL 350
+#define LF_EF2_OUTIN16_MINL 192
 #endif
 #ifndef LF_TRANS256_HACC
 #define LF_TRANS256_HACC 1   // (Protenix-2 in 16 bits with --approx, the model scored with it: TRANS256_MODEL)
@@ -35,7 +35,7 @@ inline void tu_triOutIn16Launch(const __nv_bfloat16*, float*, __nv_bfloat16*,
                                 const half*, const half*,
                                 const float*, const float*, const float*, const float*,
                                 const float*, const float*,
-                                int, int, int, cudaStream_t, int) { std::fprintf(stderr, "%s requires an sm_90a image\n", __func__); std::exit(1); }
+                                int, int, int, cudaStream_t, int, bool = false) { std::fprintf(stderr, "%s requires an sm_90a image\n", __func__); std::exit(1); }
 #if LF_EF2_HACC
 inline void tu_triOutIn16LaunchHacc(const __nv_bfloat16*, float*, __nv_bfloat16*,
                                     const half*, const half*,
@@ -48,7 +48,7 @@ void tu_triOutIn16Launch(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* 
                          const half* wOut, const half* wIn,
                          const float* gi, const float* bi, const float* go, const float* bo,
                          const float* gin, const float* bin,
-                         int L, int Lp, int sms, cudaStream_t s, int live);
+                         int L, int Lp, int sms, cudaStream_t s, int live, bool approx = false);
 #if LF_EF2_HACC
 void tu_triOutIn16LaunchHacc(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* ab,
                              const half* wOut, const half* wIn,
