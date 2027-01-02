@@ -14,6 +14,13 @@ the count of strict `distance > dmin + k*((dmax-dmin)/(bins-1))` for k in 0..bin
 clamped to [0, bins-1]. At bins=40, dmin=3.25, dmax=50.75 the spacing is 1.217949 and
 the last threshold is 49.532051 A, so 50 and 51 A both stay in bin 39.
 
+The distance is computed as the kernel computes it: the squared displacement is
+accumulated in FLOAT, then `sqrt((double)sq + 1e-10)`. Both details are load-bearing
+at a threshold. A fixture displaced by exactly (3.25, 0, 0) gives sq = 10.5625 and a
+distance of 3.25000000001538, which is strictly past the first threshold and lands in
+bin 1 -- where a plain float64 norm gives exactly 3.25 and lands in bin 0. Thanks to
+KITE for that case; ordinary distances are unaffected.
+
 Do NOT write the thresholds as linspace(dmin, dmax, bins-1): that gives spacing
 (dmax-dmin)/(bins-2) and is wrong at every bin, not just at a boundary. Thanks to
 KITE for that check.
@@ -98,8 +105,15 @@ def main():
     thr, step = thresholds(args.bins, args.dmin, args.dmax)
     n = len(A)
     iu = np.triu_indices(n, 1)
-    da = np.linalg.norm(A[:, None] - A[None], axis=-1)[iu]
-    db = np.linalg.norm(B[:, None] - B[None], axis=-1)[iu]
+
+    def kernel_distance(X):
+        """sqrt((double)sq + 1e-10) with sq accumulated in float, as confidenceBinK does."""
+        d = (X[:, None, :] - X[None, :, :]).astype(np.float32)
+        sq = (d * d).sum(-1, dtype=np.float32)
+        return np.sqrt(sq.astype(np.float64) + 1e-10)[iu]
+
+    da = kernel_distance(A)
+    db = kernel_distance(B)
     ba = np.clip((da[..., None] > thr).sum(-1), 0, args.bins - 1)
     bb = np.clip((db[..., None] > thr).sum(-1), 0, args.bins - 1)
     same = ba == bb
