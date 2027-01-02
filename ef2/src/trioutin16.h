@@ -23,6 +23,9 @@
 #ifndef LF_EF2_HACC
 #define LF_EF2_HACC 0      // 16a2 f16-accum WGMMA (triOutTrans90F16K + triOutIn90F16K)
 #endif
+#ifndef LF_OI16_BF16
+#define LF_OI16_BF16 1     // --approx=2 native bf16x2 LN + wgmma.f32.bf16.bf16 in triOutIn90F16K
+#endif
 
 #if LF_EF2_HACC != 0 && LF_EF2_HACC != 1
 #error "LF_EF2_HACC must be 0 or 1"

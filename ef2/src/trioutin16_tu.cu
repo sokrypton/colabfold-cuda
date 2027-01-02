@@ -15,9 +15,9 @@
 #include <array>
 #include <map>
 #include <cuda_fp8.h>
+#include "trioutin16.h"
 #include "triin90.cuh"
 #include "live256_gran.h"
-#include "trioutin16.h"
 
 namespace tri90 {
 #if LF_EF2_OUTIN16

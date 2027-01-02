@@ -303,7 +303,7 @@ template <int... I>
 T90_DEVI void chain128f(float (&acc)[64], const uint32_t (&f)[KS][4], uint64_t d, std::integer_sequence<int, I...>) {
   (mma128f<(I >> 2) * 16384 + (I & 3) * 32, I ? 1 : 0>(acc, f[I], (uint32_t)d, (uint32_t)(d >> 32)), ...);
 }
-#if LF_TRI16_BF16
+#if LF_TRI16_BF16 || (defined(LF_TRI90_KERNELS_ONLY) && defined(LF_OI16_BF16) && LF_OI16_BF16)
 template <int OFF, int SD = 1>
 T90_DEVI void mma64r_bf(float (&d)[32], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
   if constexpr (SD == 0) {
