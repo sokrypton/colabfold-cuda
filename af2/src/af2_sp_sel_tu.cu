@@ -625,8 +625,13 @@ __global__ void __launch_bounds__(256, LONG64 ? 2 : 4) af2SpSoftWgmmaK(
           float2 fm0 = __half22float2(hmx0), fm1 = __half22float2(hmx1);
           float mx0 = wmax4(fmaxf(fm0.x, fm0.y));
           float mx1 = wmax4(fmaxf(fm1.x, fm1.y));
-          const bool live0 = wmax4(((~mInf) & 0x33333333u) ? 1.f : 0.f) > 0.f;
-          const bool live1 = wmax4(((~mInf) & 0xccccccccu) ? 1.f : 0.f) > 0.f;
+          // Each four-lane group owns both sampled rows. Reduce their packed
+          // live-key bits together before testing the two row fields.
+          uint32_t liveBits = ~mInf;
+          liveBits |= __shfl_xor_sync(~0u, liveBits, 1);
+          liveBits |= __shfl_xor_sync(~0u, liveBits, 2);
+          const bool live0 = (liveBits & 0x33333333u) != 0;
+          const bool live1 = (liveBits & 0xccccccccu) != 0;
           const bool ok0 = live0 && !isnan(mx0) && !isinf(mx0);
           const bool ok1 = live1 && !isnan(mx1) && !isinf(mx1);
           if ((m0 < rowsQ && live0 && !ok0) || (m1 < rowsQ && live1 && !ok1)) { badBits = 1u; }
