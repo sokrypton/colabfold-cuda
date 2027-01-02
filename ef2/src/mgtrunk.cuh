@@ -211,8 +211,6 @@ inline void shardedMsaEncodeEf2(mg::Shared& eS, int T, int C, uint64_t seed, int
   CK(cudaStreamSynchronize(STREAM));                 // (dr's vectors are this call's)
   float* fromInputs = scratch<float>("msak.fromInputs", (size_t)T * Cm);
   gemm(EF2_MG_SINPUTS, F("msaEncoder/projectInputs"), fromInputs, T, Si, Cm);
-  float* m = scratch<float>("msak.m", R * Cm);
-  msaEmbedEf2K<<<blocks(R * Cm), 256, 0, STREAM>>>(rowsD, delD, maskD, F("msaEncoder/embed"), fromInputs, m, R, T, Cm);
 #if LF_EF2_SPLIT1_MSA16
   // ONE rank: its rows are the whole bf16 pair (EF2_Z16's layout), so the one-GPU bf16 encoder's blocks (msa16: the fused
   // outer product mean, its pair-weighted averaging and transition, the ordinary trunk blocks) run on it in place - as
@@ -221,7 +219,10 @@ inline void shardedMsaEncodeEf2(mg::Shared& eS, int T, int C, uint64_t seed, int
   {
     const int Hh = (int)M.meta("meta/opmHidden"), d = (int)M.meta("meta/msaHeadWidth"), Wd = (int)M.meta("meta/msaHeads") * d;
     const size_t P = (size_t)T * T;
+    // (ef2Pair16's own conditions but its room vote: the fused forms' length and size, bf16 tensor cores - encodeBlocks'
+    //  trunk blocks and its pair-weighted averaging's bf16 GEMMs need them)
     if (mg::WORLD == 1 && lo == 0 && rowsN == T && LF_EF2_MSA_BF16 && msaUseF16() && C == 256 && Cm == 128 && Hh == 32 &&
+        T >= fused256MinTokens() && fused256Fits() && fused256Big() && bf16Mma() &&
         (d == 16 || d == 32) && (Wd & 7) == 0 && fitsSmem(PH_SMEM) && P * Hh * (Hh >> 3) < (1ull << 32)) {
       B16* m16 = scratch<B16>("msak.m16", R * Cm);
       msa16::msaEmbedEf2Bf16V<<<blocks(R * (Cm >> 2)), 256, 0, STREAM>>>(rowsD, delD, maskD, F("msaEncoder/embed"), fromInputs, m16, R, T, Cm);
@@ -236,6 +237,8 @@ inline void shardedMsaEncodeEf2(mg::Shared& eS, int T, int C, uint64_t seed, int
   }
 #endif
   {
+  float* m = scratch<float>("msak.m", R * Cm);       // (the f32 encoder's rows: only where msa16 declines)
+  msaEmbedEf2K<<<blocks(R * Cm), 256, 0, STREAM>>>(rowsD, delD, maskD, F("msaEncoder/embed"), fromInputs, m, R, T, Cm);
   mg::Shared& gS = mg::shared("ef2.msa.g", std::max<size_t>((size_t)sh::padded(T) * S * Cm * 4, 16));
   float* G = (float*)gS.local;
   const int blocksN = (int)M.meta("meta/msaBlocks");
