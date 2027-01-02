@@ -46,15 +46,21 @@ def atoms(path, select="all"):
                              f"Refusing rather than skipping it: a row dropped from both files "
                              f"would be invisible to the count and key checks.")
         name = f[3]
-        if select == "ca" and name != "CA":
+        # Element checks: a calcium ion is named CA, and unrelated HETATM names can match
+        # N, C or O. Without this, --select ca silently includes ions.
+        if select == "ca" and (name != "CA" or f[2] != "C"):
             continue
-        if select == "backbone" and name not in BACKBONE:
+        if select == "backbone" and (name not in BACKBONE or f[2] not in ("N", "C", "O")):
             continue
         if select == "pseudobeta":
             # What an AF3-style confidence distogram actually gathers: CB, except
             # glycine which has none and contributes CA. Selecting plain CA instead
             # measures a different set -- same count, different atoms, and no error.
             resname = f[5] if len(f) > 5 else ""
+            # Check the ELEMENT too: a calcium ion is named CA and would otherwise be
+            # selected as a backbone alpha carbon.
+            if f[2] != "C":
+                continue
             if name != ("CA" if resname == "GLY" else "CB"):
                 continue
         try:
@@ -65,9 +71,16 @@ def atoms(path, select="all"):
         if not all(math.isfinite(v) for v in xyz):
             raise ValueError(f"{path}:{lineno}: non-finite coordinate ({xyz}). "
                              f"Refusing rather than skipping it.")
-        res = f"{f[5]}{f[8]}" if len(f) > 8 else (f[5] if len(f) > 5 else "?")
-        chain = f[6] if len(f) > 6 else "?"
-        out.append((res, f"{chain}/{res}/{name}", *xyz))
+        # A TUPLE, never a concatenated string: "A1" at residue 2 and "A" at 12 collide
+        # once joined. label_seq_id (f[8]) is "." for every nonpolymer atom, so it cannot
+        # identify a residue on its own; auth_seq_id is the third field from the end, with
+        # or without B factors, and the insertion code sits at f[9].
+        comp, chain = f[5], f[6]
+        label_seq, ins = f[8], f[9]
+        auth_seq = f[len(f) - 3]
+        key = (chain, comp, label_seq, auth_seq, ins, name)
+        res = f"{comp}{auth_seq}{'' if ins in ('?', '.') else ins}"
+        out.append((res, key, *xyz))
     return out
 
 
@@ -114,16 +127,29 @@ def main():
               f"counts in one file -- comparing them position-by-position is meaningless.", file=sys.stderr)
         return 1
     ka, kb = [x[1] for x in A], [x[1] for x in B]
+    for label, keys in ((args.a, ka), (args.b, kb)):
+        if len(set(keys)) != len(keys):
+            seen, dup = set(), None
+            for k in keys:
+                if k in seen:
+                    dup = k
+                    break
+                seen.add(k)
+            print(f"{label}: duplicate atom key {dup}. Keys must identify atoms uniquely "
+                  f"or the comparison is not well defined.", file=sys.stderr)
+            return 1
     if ka != kb:
         if sorted(ka) == sorted(kb):
             bad = next(i for i in range(len(ka)) if ka[i] != kb[i])
-            print(f"same atoms in a DIFFERENT ORDER (first at index {bad}: {ka[bad]} vs {kb[bad]}).\n"
+            print(f"same atoms in a DIFFERENT ORDER (first at index {bad}: "
+                  f"{'/'.join(ka[bad])} vs {'/'.join(kb[bad])}).\n"
                   "Positional pairing would compare unrelated atoms and report a large RMSD for\n"
                   "what may be identical structures. Reorder the files, or compare them with a\n"
                   "tool that matches on atom keys.", file=sys.stderr)
         else:
             print("atom keys differ: the files are not the same system "
-                  "(chain/residue/atom-name sequences do not match).", file=sys.stderr)
+                  "(chain/comp/label_seq/auth_seq/ins/atom-name sequences do not match).",
+                  file=sys.stderr)
         return 1
 
     P = [list(x[2:]) for x in A]
