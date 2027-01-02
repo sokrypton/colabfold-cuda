@@ -1,7 +1,8 @@
 // Replay one static Hopper FP8 sparse consumer with two prebuilt masks at the same address.
+// Build the E4M3 sparse consumer used by the packed V oracle, with static scheduling.
 // From the repository root, with CUDA 12+ on Hopper (bash):
-//   nvcc -std=c++17 -O1 -arch=sm_90a --use_fast_math --default-stream per-thread -DLF_FL_SP_DYN=0 \
-//     af3/test_flash90_packed_graph.cu af3/src/flash90_4x4_8{,_hot,_l32,_l48,_l64}_tu.cu -o /tmp/test-packed-graph
+//   nvcc -std=c++17 -O1 -arch=sm_90a --use_fast_math --default-stream per-thread -DLF_FL_SP_DYN=0 -DLF_FL8_PV8_E5=0 \
+//     af3/test_flash90_packed_graph.cu af3/src/flash90_4x4_8*_tu.cu -o /tmp/test-packed-graph
 //   /tmp/test-packed-graph
 #include "src/flash90_4x4_common.cuh"
 #include "src/tu_common.cuh"
