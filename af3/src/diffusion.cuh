@@ -5782,8 +5782,13 @@ namespace tokw8 { inline bool MODEL_ON = false; }
 #endif
 // Unlock all-byte Hopper token attention (tokw8 + qkvw8 + H48) for OpenBind-0 --fp8 --approx by keeping
 // blocks 7..8 in 16-bit Q/K across the mid-sigma [8.2, 0.08] A window (WARP C341/C342: 24f9759d / f223b2ed).
+// On for dense --fp8 --approx=2, as FoldBench round R48 scored it. A fold the byte attention does not take (its length,
+// its samples, two cards) keeps the 16-bit Q/K window of LF_DIFF_QK16_WIN.
 #ifndef LF_TOKW8_OB0_B78
-#define LF_TOKW8_OB0_B78 0
+#define LF_TOKW8_OB0_B78 1
+#endif
+#if LF_TOKW8_OB0_B78 != 0 && LF_TOKW8_OB0_B78 != 1
+#error "LF_TOKW8_OB0_B78 must be 0 or 1"
 #endif
 // Mol-1's denoiser with --approx on Hopper, after ZUGO's list (1 and 2 on, scored together with the 16-bit low-noise steps: FASTER.md): 1 the 256-channel rotation of the QKV input,
 // 2 the all-byte token attention (tokw8), 4 16-bit Q and K in the middle of the noise schedule (blocks 7 and 8 beside 2, else 6 to 11).
@@ -5793,7 +5798,7 @@ namespace tokw8 { inline bool MODEL_ON = false; }
 #if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
 namespace diffqk {
 inline LF_TLS bool model = false;
-inline LF_TLS bool ob0Tokw8 = false;
+inline LF_TLS bool ob0Tokw8 = false, ob0 = false;      // (ob0: OpenBind-0 with its window on)
 inline LF_TLS int blkLo = 6, blkHi = 12;
 inline LF_TLS bool active = false, prime = false;
 }

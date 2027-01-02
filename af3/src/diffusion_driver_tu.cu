@@ -181,7 +181,8 @@ void configureForModel(const std::string& m, bool framesEmpty, bool embeddingsOn
 #endif
 #if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
   diffqk::ob0Tokw8 = LF_TOKW8 && LF_QKV_ALLE8 && !LF_QKV_X16 && CUDART_VERSION >= 12040 &&
-                     ((LF_TOKW8_OB0_B78 && m == "openbind0") || ((LF_MOL1_DIFF & 6) == 6 && m == "mol1"));
+                     ((LF_TOKW8_OB0_B78 && m == "openbind0" && ccOf() == 90 && jobUses8Bit() && approxAllowed(2) && !sparseAllowed()) || ((LF_MOL1_DIFF & 6) == 6 && m == "mol1"));
+  diffqk::ob0 = (LF_DIFF_QK16_WIN & 2) && m == "openbind0";
   tokw8::MODEL_ON = tokw8::MODEL_ON || diffqk::ob0Tokw8;
   diffqk::model = diffqk::ob0Tokw8 ||
                   ((LF_DIFF_QK16_WIN & 1) && m == "protenix2") ||

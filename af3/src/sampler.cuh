@@ -1288,7 +1288,9 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   // keep the window off for the whole job, including later samples.
   int qkFirst = steps + 1, qkAfter = steps + 1;
 #if CUDART_VERSION >= 12040
-  const bool qkModeOk = diffqk::ob0Tokw8
+  // (OpenBind-0 without byte rows in this fold: the window of LF_DIFF_QK16_WIN, as before)
+  const bool qkBytes = diffqk::ob0Tokw8 && !(LF_TOKW8_OB0_B78 && diffqk::ob0 && TCACHE.biasW8.empty());
+  const bool qkModeOk = qkBytes
       ? (dfOpt && LF_TOKW8 && lfmath::allowApprox() && hopperKernels() && tri90::smCount() >= 128 &&
          ns == 5 && DIFF_BIAS_E8_ROWS5 && TCACHE.nblocks == 24 &&
          tokw8::takesTokens(dfOpt->n, tri90::smCount()) && !TCACHE.biasW8.empty())
