@@ -915,7 +915,7 @@ bool readyRR6(int cc) {
     if (cc != 120 || devCc != 120) return false;
     int sms = 0;
     if (!af2grid12::checked(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev)) ||
-        sms != 188) return false;
+        (sms != 188 && sms != 170)) return false;
   }
   cudaFuncAttributes attr{};
   if (!af2grid12::checked(cudaFuncGetAttributes(&attr, af2Flash8_RR6ProbeK)) ||
