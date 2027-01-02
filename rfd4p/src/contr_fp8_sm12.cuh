@@ -203,7 +203,10 @@ inline bool run(const uint8_t* b8, const uint8_t* a8, half* xT, int nc, size_t p
           (void)cudaGetLastError();
           continue;
         }
-        cudaEventRecord(ev0, STREAM);
+        if (cudaEventRecord(ev0, STREAM) != cudaSuccess) {
+          (void)cudaGetLastError();
+          continue;
+        }
         bool ok = true;
         for (int r = 0; r < reps; ++r) {
           if (cublasLtMatmul(st.lt, pl->op, &alpha, b8, pl->la, a8, pl->lb, &beta, xT, pl->lc, xT, pl->lc,
@@ -214,10 +217,16 @@ inline bool run(const uint8_t* b8, const uint8_t* a8, half* xT, int nc, size_t p
           }
         }
         if (!ok) continue;
-        cudaEventRecord(ev1, STREAM);
-        cudaEventSynchronize(ev1);
+        if (cudaEventRecord(ev1, STREAM) != cudaSuccess ||
+            cudaEventSynchronize(ev1) != cudaSuccess) {
+          (void)cudaGetLastError();
+          continue;
+        }
         float ms = 0.f;
-        cudaEventElapsedTime(&ms, ev0, ev1);
+        if (cudaEventElapsedTime(&ms, ev0, ev1) != cudaSuccess) {
+          (void)cudaGetLastError();
+          continue;
+        }
         if (!anyOk || ms < bestMs) { bestMs = ms; bestIdx = k; anyOk = true; }
       }
     } else {
@@ -229,6 +238,7 @@ inline bool run(const uint8_t* b8, const uint8_t* a8, half* xT, int nc, size_t p
     if (evReady) { pl->bestIdx = bestIdx; pl->tuned = true; }
   }
   const int idx = pl->bestIdx;
+  if (idx < 0 || idx >= pl->numAlgos || pl->wsSizes[idx] > st.wsBytes) return false;
   CB(cublasLtMatmul(st.lt, pl->op, &alpha, b8, pl->la, a8, pl->lb, &beta, xT, pl->lc, xT, pl->lc,
                     &pl->algos[idx], st.ws, pl->wsSizes[idx], STREAM));
   return true;
