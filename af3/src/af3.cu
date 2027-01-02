@@ -1091,6 +1091,11 @@ static int foldMain(int argc, char** argv) {
     const int streamBit = m == "mol1" ? 1 : m == "opendde" ? 2 : 0;
     GRID90_STREAM_WHOLE_MODEL = (LF_GRID90_STREAM_WHOLE_MODELS & streamBit) != 0;
 #endif
+#if LF_TRI8_STRIDE_LONG
+    // Also reset on a change of model or mode in a resident process.
+    TRI8_STRIDE_LONG_JOB = m == "openbind0" && launchWorld == 1 && fast &&
+                           !proc().f32 && !proc().noFp8 && proc().approx == 2 && !sparseAllowed();
+#endif
 #if LF_TRI_F16_AB
 #if LF_TRI_OB0_SM75 && LF_TRI_F16_AB == 1
     TRI_F16_AB_T4 = m == "openbind0" && proc().noFp8 && !proc().f32 && proc().approx == 2 &&

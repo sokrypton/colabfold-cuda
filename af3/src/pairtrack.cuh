@@ -2396,6 +2396,14 @@ inline int trianglePlaneM(int n);
 #ifndef LF_TRI8_STRIDE
 #define LF_TRI8_STRIDE 1
 #endif
+// WARP C451 (16665157e). The early memory estimate and both triangle
+// directions need the same pitch, even before PAIR16 has been set.
+#ifndef LF_TRI8_STRIDE_LONG
+#define LF_TRI8_STRIDE_LONG 0
+#endif
+#if LF_TRI8_STRIDE_LONG && defined(LF_AF3_MAIN_TU)
+inline LF_TLS bool TRI8_STRIDE_LONG_JOB = false;
+#endif
 // Extend Eridian's #808 beyond Mol-1's 64/128-plane cases. Keep full scratch
 // for all other producers. 1 shortens the contraction, 2 also the input.
 #ifndef LF_TRI8_LIVE_H90
@@ -2438,6 +2446,12 @@ LF_ONCE_T int trianglePlaneSize(int n, int C)
         if (PAIR16 && tri8Wide800(m, C)) return 832;
         if (m % 32) return (m + 63) / 64 * 64;
         if (m >= 736 && m <= 1376 && m % 128 == 96) return m + 32;
+#if LF_TRI8_STRIDE_LONG && defined(LF_AF3_MAIN_TU)
+        // Whitelist padded widths. 1504 and 2016 changed the Lt plan and
+        // output bytes on WARP's build. triangleContractM stays unchanged.
+        if (g == -1 && (m == 1632 || m == 1760 || m == 1888) && TRI8_STRIDE_LONG_JOB)
+          return m + 32;
+#endif
       } else if (C == 256 && (m % 32)) {
         return (m + 31) / 32 * 32;
       }
