@@ -14,6 +14,14 @@
 #ifndef LF_EF2_OUTIN16
 #define LF_EF2_OUTIN16 1
 #endif
+// ESMFold2 Hopper 16-bit, --approx=2 only. Phase-1 BF16 statistics
+// change reduction order. Bit 0: transition + residual preload. Bit 1: incoming.
+#ifndef LF_EF2_P1_STATS
+#define LF_EF2_P1_STATS 0
+#endif
+#if LF_EF2_P1_STATS < 0 || LF_EF2_P1_STATS > 3
+#error "LF_EF2_P1_STATS must be 0 (off), 1 (transition), 2 (incoming), or 3 (both)"
+#endif
 #ifndef LF_EF2_OUTIN16_MINL
 #if defined(LF_EF2_MAIN_TU)
 #define LF_EF2_OUTIN16_MINL 192
