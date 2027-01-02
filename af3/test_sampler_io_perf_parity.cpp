@@ -295,6 +295,31 @@ void checkCase(const Case& c, bool wholePool) {
 }
 
 void testReductions(bool wholePool) {
+  {
+    // Many chain IDs in repeated runs, one chain with no frame and a column without a chain.
+    constexpr int n = 129, nc = 71;
+    std::vector<int> at(n);
+    std::vector<char> valid(n, 1);
+    std::vector<float> pae((size_t)n * n, INFINITY);
+    for (int i = 0; i < n; ++i) at[i] = i % nc;
+    at[n - 1] = nc;
+    valid[70] = 0;
+    for (int i = 0; i < n; ++i) {
+      pae[(size_t)i * n + i] = 1.0f;
+      pae[(size_t)i * n + 1] = NAN;
+    }
+    pae[2] = -0.0f;
+    pae[(size_t)nc * n + 2] = +0.0f;
+    std::vector<double> expected((size_t)nc * nc, INFINITY);
+    for (int i = 0; i < n; ++i) if (valid[i] && at[i] < nc)
+      for (int j = 0; j < n; ++j) if (at[j] < nc) {
+        double& v = expected[(size_t)at[i] * nc + at[j]];
+        v = std::min(v, (double)pae[(size_t)i * n + j]);
+      }
+    for (const SimdLevel level : LEVELS) for (int parts : {0, 1, 3, 8})
+      check(sameBits(expected, sio::computePaeMin(pae.data(), n, nc, at.data(), valid.data(), parts, level)),
+            "computePaeMin interleaved chains");
+  }
   unsigned seed = 1;
   for (const int n : {0, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 65, 257, 513})
     for (int chains = 0; chains < CHAIN_KINDS; ++chains)

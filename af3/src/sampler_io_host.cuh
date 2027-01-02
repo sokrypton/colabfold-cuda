@@ -262,6 +262,31 @@ inline std::vector<double> computePaeMin(const float* pae, int n, int nc, const 
   const SimdLevel level = clampSimdLevel(req);
   const std::vector<Span> spans = buildSpans(at, n, nc, nullptr);
   const int parts = partsFor(n, partsOverride, matrixjson::hostThreads((size_t)n, 256));
+  // With many short chains the per-part matrices and their merge can exceed the input itself.
+  // Above a quarter of the input, assign complete output rows. Prepending backwards preserves
+  // the order of input rows, including the sign of the first zero in disjoint runs of one chain.
+  if (cells > (size_t)n * n / (4 * (size_t)parts)) {
+    std::vector<int> first(nc, -1), next(n);
+    for (int i = n - 1; i >= 0; --i) {
+      if (!frame[i] || at[i] < 0 || at[i] >= nc) continue;
+      next[i] = first[at[i]];
+      first[at[i]] = i;
+    }
+    matrixjson::forRanges(nc, std::min(nc, parts), [&](int, int a0, int a1) {
+      std::vector<float> rowMin(nc);
+      for (int a = a0; a < a1; ++a) {
+        if (first[a] < 0) continue;
+        std::fill(rowMin.begin(), rowMin.end(), INFINITY);
+        for (int i = first[a]; i >= 0; i = next[i]) {
+          const float* row = pae + (size_t)i * n;
+          for (const Span& s : spans)
+            rowMin[s.chain] = minSpan(row + s.beg, s.end - s.beg, rowMin[s.chain], level);
+        }
+        std::copy(rowMin.begin(), rowMin.end(), mn.data() + (size_t)a * nc);
+      }
+    });
+    return mn;
+  }
   const size_t stride = paddedStride(nc);
   std::vector<float> part((size_t)parts * stride, INFINITY);
   matrixjson::forRanges(n, parts, [&](int k, int i0, int i1) {
