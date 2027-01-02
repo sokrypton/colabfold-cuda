@@ -10,9 +10,19 @@
 #include <cuda_bf16.h>
 #include <cstddef>
 #include <cstdint>
+#ifndef LF_EF2_PWA90_BM384
+#define LF_EF2_PWA90_BM384 0
+#endif
+#if LF_EF2_PWA90_BM384 != 0 && LF_EF2_PWA90_BM384 != 1
+#error "LF_EF2_PWA90_BM384 must be 0 or 1"
+#endif
 namespace pass90 {
 struct Weights { const float *scale, *offset; const half *v, *g, *out; };       // the LayerNorm's; the three projections, packed
+#if LF_EF2_PWA90_BM384
+inline bool wide(int) { return false; }      // all active kernels (ResV16_K<2,2>, ResV16WsK<128,4>, Stream16WsBm384K) use 128-row tmW
+#else
 inline bool wide(int n) { const int k = (n + 63) / 64; return k > 5 && k <= 10; }      // tmW's boxes: 256 rows, else 128 (msapwa90.cuh)
+#endif
 #if defined(LF_BUILD_NO_H90_ATTN) && LF_BUILD_NO_H90_ATTN
 inline void pack(const float*, const float*, const float*, half*, half*, half*, cudaStream_t) { std::fprintf(stderr, "%s requires an sm_90a image\n", __func__); std::exit(1); }
 inline void run(__nv_bfloat16*, const Weights&, const CUtensorMap&, const CUtensorMap&, half*, half*, half*,

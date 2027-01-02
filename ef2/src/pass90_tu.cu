@@ -204,6 +204,33 @@ void pack(const float* value, const float* gate, const float* output, half* v, h
 }
 void run(B16* m, const Weights& w, const CUtensorMap& tmW, const CUtensorMap& tmV, half* v, half* sig, half* out, int S, int n, int nPad,
          cudaStream_t s) {
+#if LF_EF2_PWA90_BM384
+#if !LF_MPWA_WS || !LF_MPWA_RESV_128 || !LF_MPWA_STREAM_BM384
+#error "LF_EF2_PWA90_BM384 requires LF_MPWA_WS=1, LF_MPWA_RESV_128=1, LF_MPWA_STREAM_BM384=1"
+#endif
+  constexpr int BM384_SMEM = 3 * 4 * 16384 + 128;
+  static const int sms = [] {
+    int dev = 0, k = 132; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&k, cudaDevAttrMultiProcessorCount, dev));
+    const auto smem = [](auto* f, int bytes) { CK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes)); };
+    smem(valueGateK, VG_SMEM); smem(outputK, OUT_SMEM);
+    smem(pwa90ResV16_K<2, 2>, 7 * 16384 + 64);
+    smem(pwa90ResV16WsK<128, 4>, 4 * 16384 + 10 * 16384 + 128);
+    smem(pwa90Stream16WsBm384K, BM384_SMEM);
+    return k;
+  }();
+  const auto grid = [](int tiles, int perBlock, int most) { return (unsigned)std::min((tiles + perBlock - 1) / perBlock, most); };
+  valueGateK<<<grid(S * ((n + 63) / 64), 4, sms), 512, VG_SMEM, s>>>(m, w.scale, w.offset, w.v, w.g, v, sig, S, n, nPad);
+  PwaParams16 p{};
+  p.tmW = tmW; p.tmV = tmV; p.sig16 = sig; p.out16 = out; p.S = S / 2; p.n = n; p.heads = 8;
+  const int chunks = (n + 63) / 64, groups = (S / 2 + 3) / 4;
+  if (chunks <= 5) pwa90ResV16_K<2, 2><<<8 * groups, 256, 2 * 16384 + chunks * 16384 + 64, s>>>(p, chunks);
+  else if (chunks <= 9) pwa90ResV16WsK<128, 4><<<8 * groups, 384, 4 * 16384 + chunks * 16384 + 128, s>>>(p, chunks);
+  else {
+    const int tiles = 8 * ((n + 383) / 384) * groups;
+    pwa90Stream16WsBm384K<<<(unsigned)std::min(tiles, sms), 512, BM384_SMEM, s>>>(p, chunks, tiles);
+  }
+  outputK<<<grid(S / 2 * ((n + 31) / 32), 2, 2 * sms), 256, OUT_SMEM, s>>>(out, w.out, m, S, n);
+#else
   constexpr int STREAM_SMEM = 2 * 32768 + 64, WS_SMEM = 4 * 3 * 16384 + 128;
   static const int sms = [] {
     int dev = 0, k = 132; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&k, cudaDevAttrMultiProcessorCount, dev));
@@ -225,6 +252,7 @@ void run(B16* m, const Weights& w, const CUtensorMap& tmW, const CUtensorMap& tm
     pwa90Stream16WsK<<<(unsigned)std::min(tiles, sms), 384, WS_SMEM, s>>>(p, chunks, tiles);
   } else pwa90Stream16K<<<8 * ((n + 127) / 128) * groups, 256, STREAM_SMEM, s>>>(p, chunks);
   outputK<<<grid(S / 2 * ((n + 31) / 32), 2, 2 * sms), 256, OUT_SMEM, s>>>(out, w.out, m, S, n);
+#endif
 }
 // ---- the recycle: LayerNorm(lm + zInit), its projection and the decay of z, for recycleNormBf16K, a GEMM into f32 rows and decayUpdate16K
 // (trunk.cuh). The same bytes: the sums are taken in the order those take them.
