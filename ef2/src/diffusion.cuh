@@ -101,6 +101,76 @@ joinPairRelNorm256K(const float* __restrict__ z, RelIdx rel, float* __restrict__
 #else
 ;
 #endif
+#ifndef LF_EF2_DENOISER_PAIR16
+#define LF_EF2_DENOISER_PAIR16 0
+#endif
+#if LF_EF2_DENOISER_PAIR16 < 0 || LF_EF2_DENOISER_PAIR16 > 2
+#error "LF_EF2_DENOISER_PAIR16 must be 0, 1, or 2"
+#endif
+#if LF_EF2_DENOISER_PAIR16
+__global__ void __launch_bounds__(256, 4)
+joinPairRelNorm256HK(const float* __restrict__ z, RelIdx rel, half* __restrict__ out,
+                     const float* __restrict__ scale, const float* __restrict__ offset,
+                     size_t p0, size_t n, int T, bool z16 = false)
+#if LF_OWN2(0, 8)
+{
+  size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + (threadIdx.x / 32);
+  if (row >= n) return;
+  int lane = threadIdx.x & 31;
+  size_t p = p0 + row;
+  int i = (int)(p / (size_t)T), j = (int)(p % (size_t)T);
+  const int rb = 32, cb = 2, w = 2 * rb + 2;
+  auto clip = [](int v, int hi) { return v < 0 ? 0 : v > hi ? hi : v; };
+  int ai = __ldg(rel.asym + i), aj = __ldg(rel.asym + j);
+  int ri = __ldg(rel.ri + i), rj = __ldg(rel.ri + j);
+  bool sameChain = ai == aj, sameRes = ri == rj, sameEnt = __ldg(rel.ent + i) == __ldg(rel.ent + j);
+  int b0 = sameChain ? clip(relResOffset(rel, ri, rj, j) + rb, 2 * rb) : 2 * rb + 1;
+  int b1 = sameChain && sameRes ? clip(__ldg(rel.ti + i) - __ldg(rel.ti + j) + rb, 2 * rb) : 2 * rb + 1;
+  int b3 = sameChain ? 2 * cb + 1 : clip(__ldg(rel.sym + i) - __ldg(rel.sym + j) + cb, 2 * cb);
+  const float* w0 = rel.Wt + (size_t)b0 * 256;
+  const float* w1 = rel.Wt + (size_t)(w + b1) * 256;
+  const float* w2 = rel.Wt + (size_t)(2 * w) * 256;
+  const float* w3 = rel.Wt + (size_t)(2 * w + 1 + b3) * 256;
+  float xv[16];
+  float s = 0.f;
+  #pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    int c = k * 32 + lane;
+    float v = z16 ? __bfloat162float(__ldg(reinterpret_cast<const __nv_bfloat16*>(z) + p * 256 + c))
+                  : __ldg(z + p * 256 + c);
+    xv[k] = v;
+    s += v;
+  }
+  #pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    int c = k * 32 + lane;
+    float v = __ldg(w0 + c) + __ldg(w1 + c) + __ldg(w3 + c);
+    if (sameEnt) v += __ldg(w2 + c);
+    xv[8 + k] = v;
+    s += v;
+  }
+  #pragma unroll
+  for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+  float mean = s / 512.f, v = 0.f;
+  #pragma unroll
+  for (int k = 0; k < 16; ++k) {
+    float d = xv[k] - mean;
+    v += d * d;
+  }
+  #pragma unroll
+  for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
+  float inv = rsqrtf(v / 512.f + 1e-5f);
+  half* yr = out + row * 512;
+  #pragma unroll
+  for (int k = 0; k < 16; ++k) {
+    int c = k * 32 + lane;
+    yr[c] = __float2half((xv[k] - mean) * inv * __ldg(scale + c) + __ldg(offset + c));
+  }
+}
+#else
+;
+#endif
+#endif
 // out may replace a (transitionLayer passes a for both). b has its own storage.
 __global__ void siluMulK(const float* a, const float* __restrict__ b, float* out, size_t n)
 #if LF_OWN2(0, 8)
@@ -768,6 +838,73 @@ pairFlashBias16K(const float* pb, half* out, size_t p0, size_t n, int T, int str
 ;
 #endif
 #endif
+#if LF_EF2_DENOISER_PAIR16 >= 2
+struct BiasPtrs16 {
+  half* p[16];
+  __device__ __forceinline__ half* at(int b) const {
+    switch (b) {
+      case 0: return p[0];  case 1: return p[1];  case 2: return p[2];  case 3: return p[3];
+      case 4: return p[4];  case 5: return p[5];  case 6: return p[6];  case 7: return p[7];
+      case 8: return p[8];  case 9: return p[9];  case 10: return p[10]; case 11: return p[11];
+      case 12: return p[12]; case 13: return p[13]; case 14: return p[14]; default: return p[15];
+    }
+  }
+};
+__global__ void __launch_bounds__(256)
+pairFlashBiasAll16K(const float* __restrict__ pbAll, const float* __restrict__ bias, BiasPtrs16 dsts,
+                    int nb, size_t p0, size_t n, int T, int stride, int rlo, int rows)
+#if LF_OWN2(0, 8)
+{
+  __shared__ float tile[32][65];
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const size_t pbase = (size_t)blockIdx.x * 32;
+  const size_t cols = (size_t)nb * 16;
+  const int rBase = tid >> 4, c4 = (tid & 15) * 4;
+  const bool valid = (pbase + lane < n);
+  int i = 0, j = 0;
+  if (valid) {
+    const size_t p = p0 + pbase + lane;
+    i = (int)(p / (size_t)T) - rlo;
+    j = (int)(p % (size_t)T);
+  }
+  const int bi = warp >> 1, hOff = (warp & 1) * 8;
+  for (int b0 = 0; b0 < nb; b0 += 4) {
+    const int g = (nb - b0 < 4) ? (nb - b0) : 4;
+    if (c4 < g * 16) {
+      const size_t col = (size_t)b0 * 16 + c4;
+#pragma unroll
+      for (int k = 0; k < 2; ++k) {
+        const int r = rBase + 16 * k;
+        if (pbase + r < n) {
+          const float4 v = *reinterpret_cast<const float4*>(pbAll + (pbase + r) * cols + col);
+          tile[r][c4 + 0] = v.x;
+          tile[r][c4 + 1] = v.y;
+          tile[r][c4 + 2] = v.z;
+          tile[r][c4 + 3] = v.w;
+        }
+      }
+    }
+    __syncthreads();
+    if (valid && bi < g) {
+      const int b = b0 + bi;
+      half* out = dsts.at(b);
+      const int tc0 = bi * 16 + hOff;
+      const size_t rowBase = (size_t)i * stride + j;
+      const size_t headStride = (size_t)rows * stride;
+#pragma unroll
+      for (int hk = 0; hk < 8; ++hk) {
+        const int h = hOff + hk;
+        const float v = tile[lane][tc0 + hk] + __ldg(bias + b * 16 + h);
+        out[(size_t)h * headStride + rowBase] = __float2half(v * 1.4426950408889634f);
+      }
+    }
+    if (b0 + 4 < nb) __syncthreads();
+  }
+}
+#else
+;
+#endif
+#endif
 // (rlo, rows: a bias holding query rows [rlo, rlo + rows) alone - several GPUs, EF2_QLO)
 __global__ void pairRowsToFlashBiasK(const float* pb, half* out, size_t p0, size_t n, int T, int Hh, int stride,
                                      int rlo = 0, int rows = -1)
@@ -1023,7 +1160,9 @@ LF_ONCE_EF2H Denoiser makeDenoiser(int T, int A, const float* zTrunk, const floa
   size_t P = (size_t)T * T; int Cz = d.Cz;
   // row chunks of 64 MB: neither [z | rel_pos] nor a normalised copy of the pair is ever whole
   size_t chunk = std::min<size_t>(P, ((size_t)64 << 20) / (8 * (size_t)Cz));
+#if !LF_EF2_DENOISER_PAIR16
   float* joined = scratch<float>("dc.joined", chunk * 2 * Cz);
+#endif
   d.biasHalf = FAST;
   int D = d.Ct / d.heads;
   d.flashBias = FAST && (D == 16 || D == 32 || D == 48 || D == 64);
@@ -1039,7 +1178,150 @@ LF_ONCE_EF2H Denoiser makeDenoiser(int T, int A, const float* zTrunk, const floa
   const bool shardedQ = EF2_QROWS > 0;
   if (shardedQ && !d.flashBias) { fprintf(stderr, "several GPUs: this token attention has no form split by rows\n"); lfExit(1); }
   const int biasRows = shardedQ ? EF2_QROWS : T;
+#if LF_EF2_DENOISER_PAIR16
+  if (FAST && !check) {
+    const bool tightPair = shardedQ || !roomFor(P * Cz * 4 + P * d.heads * 4 + biasBytes);
+    struct RestorePair16 { bool was = GEMM16; ~RestorePair16() { GEMM16 = was; } } restorePair16;
+    GEMM16 = true;
+    for (int b = 0; b < d.tokenBlocks; ++b) {
+      if (d.flashBias) {
+        half* h = dallocT<half>((size_t)d.heads * biasRows * d.stride);
+        CK(cudaMemsetAsync(h, 0, (size_t)d.heads * biasRows * d.stride * 2, STREAM));
+        d.biases.push_back(h);
+      } else if (d.biasHalf) d.biases.push_back(dallocT<half>(P * d.heads));
+      else d.biases.push_back(dalloc(P * d.heads));
+    }
+    const size_t pBeg = shardedQ ? (size_t)EF2_QLO * T : 0, pEnd = shardedQ ? (size_t)(EF2_QLO + EF2_QROWS) * T : P;
+    const size_t pairChunk = std::min<size_t>(pEnd - pBeg, std::min<size_t>(chunk, (size_t)10752));
+    half* joinedH = scratch<half>("dc.joinedh", pairChunk * 2 * Cz);
+    float* joinedF = (Cz == 256) ? nullptr : scratch<float>("dc.joined", pairChunk * 2 * Cz);
+    float* rows = scratch<float>("dc.rows", pairChunk * Cz);
+    half* pnh = scratch<half>("dc.pnh", pairChunk * Cz);
+    bool useFold = false;
+#if LF_EF2_DENOISER_PAIR16 >= 2
+    struct PairBiasFold {
+      const float *key0 = nullptr, *sc0 = nullptr, *off0 = nullptr;
+      int nb = 0, Cz = 0, heads = 0;
+      half* wAllH = nullptr;
+      float* bAllF = nullptr;
+      bool ok = false;
+      bool hooked = false;
+    };
+    static LF_TLS PairBiasFold pf;
+    if (!pf.hooked) {
+      FORGET_HOOKS.push_back([] { pf.key0 = pf.sc0 = pf.off0 = nullptr; pf.wAllH = nullptr; pf.bAllF = nullptr; pf.ok = false; });
+      pf.hooked = true;
+    }
+    BiasPtrs16 dsts{};
+    if (d.flashBias && d.heads == 16 && d.tokenBlocks > 0 && d.tokenBlocks <= 16 && (Cz & 7) == 0) {
+      const float* k0 = F("diffusion/tokenBlocks/0/attention/pairBiasWeights");
+      const float* s0 = F("diffusion/tokenBlocks/0/attention/pairNormScale");
+      const float* o0 = F("diffusion/tokenBlocks/0/attention/pairNormOffset");
+      if (pf.key0 != k0 || pf.sc0 != s0 || pf.off0 != o0 || pf.nb != d.tokenBlocks || pf.Cz != Cz || pf.heads != d.heads) {
+        pf.key0 = k0; pf.sc0 = s0; pf.off0 = o0; pf.nb = d.tokenBlocks; pf.Cz = Cz; pf.heads = d.heads;
+        pf.ok = false;
+        const int totCols = d.tokenBlocks * d.heads;
+        std::vector<float> sc(Cz), off(Cz), w((size_t)Cz * d.heads);
+        std::vector<half> hW((size_t)Cz * totCols);
+        std::vector<float> hB(totCols);
+        bool finiteOk = true;
+        for (int b = 0; b < d.tokenBlocks && finiteOk; ++b) {
+          std::string B = "diffusion/tokenBlocks/" + std::to_string(b) + "/attention/";
+          CK(cudaMemcpyAsync(sc.data(), F(B + "pairNormScale"), (size_t)Cz * 4, cudaMemcpyDeviceToHost, STREAM));
+          CK(cudaMemcpyAsync(off.data(), F(B + "pairNormOffset"), (size_t)Cz * 4, cudaMemcpyDeviceToHost, STREAM));
+          CK(cudaMemcpyAsync(w.data(), F(B + "pairBiasWeights"), (size_t)Cz * d.heads * 4, cudaMemcpyDeviceToHost, STREAM));
+          CK(cudaStreamSynchronize(STREAM));
+          for (int h = 0; h < d.heads; ++h) {
+            double bsum = 0.0;
+            for (int c = 0; c < Cz; ++c) {
+              double wc = (double)w[(size_t)c * d.heads + h];
+              double fw = (double)sc[c] * wc;
+              if (!std::isfinite(fw) || fabs(fw) > 65000.0) { finiteOk = false; break; }
+              hW[(size_t)c * totCols + b * d.heads + h] = __float2half((float)fw);
+              bsum += (double)off[c] * wc;
+            }
+            if (!finiteOk || !std::isfinite(bsum)) { finiteOk = false; break; }
+            hB[b * d.heads + h] = (float)bsum;
+          }
+        }
+        if (finiteOk) {
+          pf.wAllH = wpool<half>((size_t)Cz * totCols);
+          pf.bAllF = reinterpret_cast<float*>(wpool<half>((size_t)totCols * 2));
+          CK(cudaMemcpyAsync(pf.wAllH, hW.data(), (size_t)Cz * totCols * 2, cudaMemcpyHostToDevice, STREAM));
+          CK(cudaMemcpyAsync(pf.bAllF, hB.data(), (size_t)totCols * 4, cudaMemcpyHostToDevice, STREAM));
+          pf.ok = true;
+        }
+      }
+      if (pf.ok) {
+        for (int b = 0; b < d.tokenBlocks; ++b) dsts.p[b] = (half*)d.biases[b];
+        useFold = true;
+      }
+    }
+    float* pbAll = useFold ? scratch<float>("dc.pbAll", pairChunk * d.tokenBlocks * d.heads) : nullptr;
+#endif
+    float* pb = useFold ? nullptr : scratch<float>("dc.pbRows", pairChunk * d.heads);
+    for (size_t p0 = pBeg; p0 < pEnd; p0 += pairChunk) {
+      size_t n = std::min(pairChunk, pEnd - p0);
+      if (Cz == 256) {
+        joinPairRelNorm256HK<<<(unsigned)((n + 7) / 8), 256, 0, STREAM>>>(
+            zTrunk, relIdx(), joinedH, F("diffusion/zInputNorm/scale"), F("diffusion/zInputNorm/offset"), p0, n, T, EF2_Z16);
+      } else {
+        joinPairRelK<<<blocks(n * 2 * Cz), 256, 0, STREAM>>>(zTrunk, relIdx(), joinedF, p0, n, T, Cz, EF2_Z16);
+        layerNorm<half>(joinedF, joinedH, n, 2 * Cz, F("diffusion/zInputNorm/scale"), F("diffusion/zInputNorm/offset"));
+      }
+      gemmHPre(joinedH, Fh("diffusion/zProjection"), rows, n, 2 * Cz, Cz);
+      for (int l = 0; l < 2; ++l) {
+        std::string B = "diffusion/zTransitions/" + std::to_string(l) + "/";
+        int Hd = (int)dimOf("f/" + B + "aProjection", 1);
+        if (upsw90::useF16((int)n, Cz, Hd)) {
+          std::string ab = concatColumns("f/" + B + "abProj~", Cz, {{"f/" + B + "aProjection", Hd, false},
+                                                                    {"f/" + B + "bProjection", Hd, false}});
+          const half* wUp = upsw90::packUpW16(Wh(ab), Cz, Hd);
+          half* gh = scratch<half>("dtr.gh", pairChunk * Hd);
+          layerNorm<half>(rows, pnh, n, Cz, F(B + "norm/scale"), F(B + "norm/offset"));
+          upsw90::runF16(pnh, wUp, gh, (int)n, Cz, Hd);
+          gemmHPre(gh, Fh(B + "outProjection"), rows, n, Hd, Cz, 1.f);
+        } else {
+          transitionLayer(rows, n, Cz, B);
+        }
+      }
+#if LF_EF2_DENOISER_PAIR16 >= 2
+      if (useFold) {
+        layerNorm<half>(rows, pnh, n, Cz, nullptr, nullptr);
+        gemmHPre(pnh, pf.wAllH, pbAll, n, Cz, d.tokenBlocks * d.heads);
+        pairFlashBiasAll16K<<<(unsigned)((n + 31) / 32), 256, 0, STREAM>>>(
+            pbAll, pf.bAllF, dsts, d.tokenBlocks, p0, n, T, d.stride, shardedQ ? EF2_QLO : 0, biasRows);
+      } else
+#endif
+      for (int b = 0; b < d.tokenBlocks; ++b) {
+        std::string B = "diffusion/tokenBlocks/" + std::to_string(b) + "/attention/";
+        layerNorm<half>(rows, pnh, n, Cz, F(B + "pairNormScale"), F(B + "pairNormOffset"));
+        gemmHPre(pnh, Fh(B + "pairBiasWeights"), pb, n, Cz, d.heads);
+        if (d.flashBias) {
+#if LF_EF2_BIAS_TILE
+          if (d.heads == 16 && T >= 32) pairFlashBias16K<<<(unsigned)((n + 31) / 32), 256, 0, STREAM>>>(
+              pb, (half*)d.biases[b], p0, n, T, d.stride, shardedQ ? EF2_QLO : 0, biasRows);
+          else
+#endif
+          pairRowsToFlashBiasK<<<blocks(n * d.heads), 256, 0, STREAM>>>(pb, (half*)d.biases[b], p0, n, T, d.heads, d.stride,
+                                                                    shardedQ ? EF2_QLO : 0, biasRows);
+        } else if (d.biasHalf) pairRowsToHeadsK<half><<<blocks(n * d.heads), 256, 0, STREAM>>>(pb, (half*)d.biases[b], p0, n, P, d.heads);
+        else pairRowsToHeadsK<float><<<blocks(n * d.heads), 256, 0, STREAM>>>(pb, (float*)d.biases[b], p0, n, P, d.heads);
+      }
+    }
+    if (tightPair) {
+      releaseScratch({ "dc.joined", "dc.joinedh", "dc.rows", "dc.pnh", "dc.pbAll", "dc.pbRows", "dtr." });
+    } else if ((size_t)P * Cz * 4 > ((size_t)128 << 20)) {
+      releaseScratch();
+    } else {
+      releaseScratchStream({ "dc.joined", "dc.joinedh", "dc.rows", "dc.pnh", "dc.pbAll", "dc.pbRows", "dtr." });
+    }
+  } else
+#endif
   if (shardedQ || !roomFor(P * Cz * 4 + P * d.heads * 4 + biasBytes)) {
+#if LF_EF2_DENOISER_PAIR16
+    float* joined = scratch<float>("dc.joined", chunk * 2 * Cz);
+#endif
     if (check) { fprintf(stderr, "the oracle check wants the whole conditioning pair\n"); lfExit(1); }
     for (int b = 0; b < d.tokenBlocks; ++b) {
       if (d.flashBias) {
@@ -1081,6 +1363,9 @@ LF_ONCE_EF2H Denoiser makeDenoiser(int T, int A, const float* zTrunk, const floa
     }
     releaseScratch({ "dc.joined", "dc.rows", "dc.pn", "dc.pbRows", "dtr." });
   } else {
+#if LF_EF2_DENOISER_PAIR16
+  float* joined = scratch<float>("dc.joined", chunk * 2 * Cz);
+#endif
   float* pair = scratch<float>("dc.pair", P * Cz);
   for (size_t p0 = 0; p0 < P; p0 += chunk) {
     size_t n = std::min(chunk, P - p0);
