@@ -232,6 +232,15 @@ LF_ONCE_T int bf16TileBig(bool nt, int m, int batch = 0)
 #ifndef LF_BF16_TRI_SM89_SMALL
 #define LF_BF16_TRI_SM89_SMALL 1
 #endif
+// Opt-in EF2 planAll=true sm_89 <=72-SM BF16 tile fix (default OFF): picks zero-workspace batched
+// 64x256 (tile 19) on C=256 square planes [608..1408] instead of cuBLASLt's 64x64 fallback (tile 15).
+// Keeps CaptureRelaxed scope, zero changes to planAll=false callers, and 0-BYTE parity on L4.
+#ifndef LF_BF16_TRI_SM89_SMALL_EF2
+#define LF_BF16_TRI_SM89_SMALL_EF2 0
+#endif
+#if LF_BF16_TRI_SM89_SMALL_EF2 != 0 && LF_BF16_TRI_SM89_SMALL_EF2 != 1
+#error "LF_BF16_TRI_SM89_SMALL_EF2 must be 0 or 1"
+#endif
 #ifndef LF_BF16_TRI_SM89_TN1408
 #define LF_BF16_TRI_SM89_TN1408 0
 #endif
@@ -1659,6 +1668,19 @@ LF_ONCE_T void triContractBf16(bool outgoing, int np, size_t cs, int C, float al
       cublasLtMatmulHeuristicResult_t res[32]; int got = 0;
       CB(cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.l, pl.l, pl.lp, pl.lp, pref, 32, res, &got));
       CB(cublasLtMatmulPreferenceDestroy(pref));
+#if LF_BF16_TRI_SM89_SMALL_EF2
+      const bool wantT19 = LF_BF16_TRI_SM89_SMALL && planAll && !window && abd == CUDA_R_16BF && cd == CUDA_R_16BF &&
+                           ccOf() == 89 && gemm16Sms() <= 72 && C == 256 && np >= 608 && np <= 1408;
+      if (wantT19) {
+        for (int i = 0; i < got && !pl.ok; ++i) {
+          if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize != 0) continue;
+          int tile = 0, splitk = 1; size_t sz = 0;
+          if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz) != CUBLAS_STATUS_SUCCESS ||
+              cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz) != CUBLAS_STATUS_SUCCESS) continue;
+          if (splitk <= 1 && tile == CUBLASLT_MATMUL_TILE_64x256) { pl.algo = res[i].algo; pl.ok = true; }
+        }
+      }
+#endif
       for (int i = 0; i < got && !pl.ok; ++i) {
         if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize != 0) continue;
         int tile = 0, splitk = 1; size_t sz;
