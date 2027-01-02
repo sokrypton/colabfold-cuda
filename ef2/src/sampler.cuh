@@ -33,8 +33,8 @@
 // inference_num_steps (14, 10 run) is only model.forward's default when called bare
 struct SamplerSettings { int steps = 200; double sMax = 160, sMin = 4e-4, p = 8, maxSigma = 256, gamma0 = 0.605,
                          gammaMin = 1.107, noiseScale = 0.901, stepScale = 1.638;
-                         bool geometric = false, exponential = false, churn = true; };
-// a discretisation flag read into s (--schedule=karras|geometric, --update=euler|exponential, --no-churn): 1 taken, 0
+                         bool geometric = false, exponential = false, dpm2m = false, churn = true; };
+// a discretisation flag read into s (--schedule=karras|geometric, --update=euler|exponential|dpm2m, --no-churn): 1 taken, 0
 // not one of these, -1 refused (its value named on stderr) - the caller fails the fold, or on a server the job
 inline int samplerFlag(const char* f, SamplerSettings& s) {
   bool bad = false;
@@ -45,7 +45,15 @@ inline int samplerFlag(const char* f, SamplerSettings& s) {
     else { fprintf(stderr, "%s takes %s or %s, not %s\n", name, a, b, f + n); bad = true; }
     return true;
   };
-  if (value("--schedule=", "karras", "geometric", s.geometric) || value("--update=", "euler", "exponential", s.exponential)) return bad ? -1 : 1;
+  if (value("--schedule=", "karras", "geometric", s.geometric)) return bad ? -1 : 1;
+  if (!strncmp(f, "--update=", 9)) {
+    const char* v = f + 9;
+    if (!strcmp(v, "euler")) { s.exponential = false; s.dpm2m = false; return 1; }
+    if (!strcmp(v, "exponential")) { s.exponential = true; s.dpm2m = false; return 1; }
+    if (!strcmp(v, "dpm2m")) { s.exponential = true; s.dpm2m = true; return 1; }
+    fprintf(stderr, "--update= takes euler, exponential or dpm2m, not %s\n", v);
+    return -1;
+  }
   if (!strcmp(f, "--no-churn")) { s.churn = false; return 1; }
   return 0;
 }
@@ -121,6 +129,26 @@ __global__ void samplerEulerMetaK(float* __restrict__ x, const float* __restrict
 #else
 ;
 #endif
+// Second-order SE(3)-aligned DPM-Solver++(2M) update (Lu et al., Algorithm 2):
+// r0 = prevH / curH, halfR = 1 / (2 * r0) = curH / (2 * prevH),
+// dTilde = (1 + halfR) * d - halfR * dPrev, x += f * (x - dTilde), then dPrev <- d.
+// dPrev must already be rigidly aligned onto d.
+__global__ void samplerDpm2mMetaK(float* __restrict__ x, const float* __restrict__ d, float* __restrict__ dPrev,
+                                  const StepMeta* __restrict__ meta, double halfR, int n)
+#if LF_OWN(0)
+{
+  const int k = blockIdx.x * blockDim.x + threadIdx.x;
+  if (k < n) {
+    const double f = meta->f;
+    const double dk = d[k];
+    const double dTilde = (1.0 + halfR) * dk - halfR * dPrev[k];
+    x[k] = (float)(x[k] + f * (x[k] - dTilde));
+    dPrev[k] = (float)dk;
+  }
+}
+#else
+;
+#endif
 // the whole sampler; returns the final coordinates [A, 3] on the host
 // what a sampler step's prediction is handed to (ef2.cu's --frames): the denoised positions on the device
 // On a failed sample, drain its copies while the host vectors are still alive.
@@ -153,7 +181,9 @@ LF_ONCE_EF2H std::vector<float> sample(const Denoiser& d, const SamplerSettings&
   std::normal_distribution<double> N(0, 1);
   std::vector<double> sched = noiseSchedule(s, d.sigma);
   std::vector<float> mask = download(d.atoms.ctx.mask, A);
-  std::vector<float> x(A * 3), xd(A * 3), noise(A * 3), nextNoise(A * 3);
+  std::vector<float> x(A * 3), xd(A * 3), xdPrev(s.dpm2m ? A * 3 : 0), noise(A * 3), nextNoise(A * 3);
+  bool hasPrev = false;
+  double prevH = 0.0;
   for (auto& v : x) v = (float)(sched[0] * N(rng));
   float* dx = scratch<float>("samp.dx", (size_t)A * 3);
   float* dd = scratch<float>("samp.dd", (size_t)A * 3);
@@ -226,7 +256,27 @@ LF_ONCE_EF2H std::vector<float> sample(const Denoiser& d, const SamplerSettings&
     rigidAlign(x, xd, mask, A);
     // (Euler's x + f (x - d) is the exponential step's r^S x + (1 - r^S) d at f = r^S - 1)
     double f = s.exponential ? pow(next / t, s.stepScale) - 1 : s.stepScale * (next - t) / t;
-    for (int k = 0; k < A * 3; ++k) x[k] = (float)(x[k] + f * (x[k] - xd[k]));
+    if (s.dpm2m) {
+      const double curH = (next > 0 && t > 0) ? -log(next / t) : 0.0;
+      if (hasPrev && next > 0 && curH > 1e-12 && prevH > 1e-12 && gamma == 0.0) {
+        rigidAlign(xdPrev, xd, mask, A);
+        const double r0 = prevH / curH;
+        const double halfR = 0.5 / r0;
+        for (int k = 0; k < A * 3; ++k) {
+          const double dk = xd[k];
+          const double dTilde = (1.0 + halfR) * dk - halfR * xdPrev[k];
+          x[k] = (float)(x[k] + f * (x[k] - dTilde));
+          xdPrev[k] = (float)dk;
+        }
+      } else {
+        for (int k = 0; k < A * 3; ++k) x[k] = (float)(x[k] + f * (x[k] - xd[k]));
+        if (next > 0) xdPrev = xd;
+      }
+      prevH = curH;
+      hasPrev = (next > 0 && curH > 1e-12 && gamma == 0.0);
+    } else {
+      for (int k = 0; k < A * 3; ++k) x[k] = (float)(x[k] + f * (x[k] - xd[k]));
+    }
   }
   graphGuard.finish();
   if (stepsRun) *stepsRun = steps;
@@ -292,7 +342,7 @@ LF_ONCE_EF2H std::vector<std::vector<float>> sampleMany(const Denoiser& d, const
   const cudaStream_t mainS = STREAM; const cublasHandle_t mainH = H;
   struct Walk {
     std::mt19937_64 rng; std::normal_distribution<double> N{0, 1};
-    std::vector<float> x, xd, noise; double R[9], sh[3];
+    std::vector<float> x, xd, xdPrev, noise; double R[9], sh[3]; bool hasPrev = false; double prevH = 0.0;
     float *dx = nullptr, *dd = nullptr, *back = nullptr;     // (back: pinned, the denoised positions' way home)
   };
   std::vector<Walk> w(K);
@@ -471,7 +521,27 @@ LF_ONCE_EF2H std::vector<std::vector<float>> sampleMany(const Denoiser& d, const
       rigidAlign(v.x, v.xd, mask, A);
       // (Euler's x + f (x - d) is the exponential step's r^S x + (1 - r^S) d at f = r^S - 1)
       double f = s.exponential ? pow(next / t, s.stepScale) - 1 : s.stepScale * (next - t) / t;
-      for (int e = 0; e < A * 3; ++e) v.x[e] = (float)(v.x[e] + f * (v.x[e] - v.xd[e]));
+      if (s.dpm2m) {
+        const double curH = (next > 0 && t > 0) ? -log(next / t) : 0.0;
+        if (v.hasPrev && next > 0 && curH > 1e-12 && v.prevH > 1e-12 && gamma == 0.0) {
+          rigidAlign(v.xdPrev, v.xd, mask, A);
+          const double r0 = v.prevH / curH;
+          const double halfR = 0.5 / r0;
+          for (int e = 0; e < A * 3; ++e) {
+            const double dk = v.xd[e];
+            const double dTilde = (1.0 + halfR) * dk - halfR * v.xdPrev[e];
+            v.x[e] = (float)(v.x[e] + f * (v.x[e] - dTilde));
+            v.xdPrev[e] = (float)dk;
+          }
+        } else {
+          for (int e = 0; e < A * 3; ++e) v.x[e] = (float)(v.x[e] + f * (v.x[e] - v.xd[e]));
+          if (next > 0) v.xdPrev = v.xd;
+        }
+        v.prevH = curH;
+        v.hasPrev = (next > 0 && curH > 1e-12 && gamma == 0.0);
+      } else {
+        for (int e = 0; e < A * 3; ++e) v.x[e] = (float)(v.x[e] + f * (v.x[e] - v.xd[e]));
+      }
     }
   }
   done();
@@ -649,6 +719,9 @@ LF_ONCE_EF2H std::vector<std::vector<float>> sampleBatch(const Denoiser& d, cons
 
       float* dx = scratch<float>("samp.dx", (size_t)S * A * 3);
       float* dd = scratch<float>("samp.dd", (size_t)S * A * 3);
+      float* ddPrev = s.dpm2m ? scratch<float>("samp.ddPrev", (size_t)S * A * 3) : nullptr;
+      bool hasPrev = false;
+      double prevH = 0.0;
       float* dn = scratch<float>("samp.noise", (size_t)S * A * 3);
       StepFrame* dfr = scratch<StepFrame>("samp.frames", (size_t)S);
       StepMeta* dMeta = scratch<StepMeta>("samp.meta", 1);
@@ -703,33 +776,75 @@ LF_ONCE_EF2H std::vector<std::vector<float>> sampleBatch(const Denoiser& d, cons
         if (inHi) dn8SawHi = true;
         ef2dn8Host::HiGuard hiGuard(inHi);
 #endif
-        auto runStep = [&] {
-          samplerPreBatchMetaK<<<(unsigned)S, 256, 0, STREAM>>>(dx, d.atoms.ctx.mask, dn, dfr, dMeta, d.level, A);
-          denoiseAtLevel(d, dx, dd, false, S);
-          rigidAlignPolarK<float, float><<<(unsigned)S, 256, 0, STREAM>>>(dx, dd, d.atoms.ctx.mask, A);
-          samplerEulerMetaK<<<(unsigned)(((size_t)S * A * 3 + 255) / 256), 256, 0, STREAM>>>(dx, dd, dMeta, S * A * 3);
-        };
-        if (epochFirst || graphRefused) runStep();
-        else {
-          if (!graph) {
-            const auto prevCaptured = SLOT_CAPTURED;
+        if (!s.dpm2m) {
+          auto runStep = [&] {
+            samplerPreBatchMetaK<<<(unsigned)S, 256, 0, STREAM>>>(dx, d.atoms.ctx.mask, dn, dfr, dMeta, d.level, A);
+            denoiseAtLevel(d, dx, dd, false, S);
+            rigidAlignPolarK<float, float><<<(unsigned)S, 256, 0, STREAM>>>(dx, dd, d.atoms.ctx.mask, A);
+            samplerEulerMetaK<<<(unsigned)(((size_t)S * A * 3 + 255) / 256), 256, 0, STREAM>>>(dx, dd, dMeta, S * A * 3);
+          };
+          if (epochFirst || graphRefused) runStep();
+          else {
+            if (!graph) {
+              const auto prevCaptured = SLOT_CAPTURED;
 #if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
-            const char* const prevScribble = SCRIBBLE_LAST;
+              const char* const prevScribble = SCRIBBLE_LAST;
 #endif
-            cudaGraph_t g = lfCaptureJobGraph(STREAM, runStep);
-            if (!lfInstantiateGraphOrRefuse(&graph, g, STREAM, true)) {
-              graphRefused = true;
-              SLOT_CAPTURED = prevCaptured;
+              cudaGraph_t g = lfCaptureJobGraph(STREAM, runStep);
+              if (!lfInstantiateGraphOrRefuse(&graph, g, STREAM, true)) {
+                graphRefused = true;
+                SLOT_CAPTURED = prevCaptured;
 #if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
-              SCRIBBLE_LAST = prevScribble;
+                SCRIBBLE_LAST = prevScribble;
 #endif
-              runStep();
+                runStep();
+              } else {
+                CK(cudaGraphLaunch(graph, STREAM));
+              }
             } else {
               CK(cudaGraphLaunch(graph, STREAM));
             }
-          } else {
-            CK(cudaGraphLaunch(graph, STREAM));
           }
+        } else {
+          auto runDenoise = [&] {
+            samplerPreBatchMetaK<<<(unsigned)S, 256, 0, STREAM>>>(dx, d.atoms.ctx.mask, dn, dfr, dMeta, d.level, A);
+            denoiseAtLevel(d, dx, dd, false, S);
+            rigidAlignPolarK<float, float><<<(unsigned)S, 256, 0, STREAM>>>(dx, dd, d.atoms.ctx.mask, A);
+          };
+          if (epochFirst || graphRefused) runDenoise();
+          else {
+            if (!graph) {
+              const auto prevCaptured = SLOT_CAPTURED;
+#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
+              const char* const prevScribble = SCRIBBLE_LAST;
+#endif
+              cudaGraph_t g = lfCaptureJobGraph(STREAM, runDenoise);
+              if (!lfInstantiateGraphOrRefuse(&graph, g, STREAM, true)) {
+                graphRefused = true;
+                SLOT_CAPTURED = prevCaptured;
+#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
+                SCRIBBLE_LAST = prevScribble;
+#endif
+                runDenoise();
+              } else {
+                CK(cudaGraphLaunch(graph, STREAM));
+              }
+            } else {
+              CK(cudaGraphLaunch(graph, STREAM));
+            }
+          }
+          const double curH = (next > 0 && t > 0) ? -log(next / t) : 0.0;
+          if (hasPrev && next > 0 && curH > 1e-12 && prevH > 1e-12 && gamma == 0.0) {
+            rigidAlignPolarK<float, float><<<(unsigned)S, 256, 0, STREAM>>>(ddPrev, dd, d.atoms.ctx.mask, A);
+            const double r0 = prevH / curH;
+            const double halfR = 0.5 / r0;
+            samplerDpm2mMetaK<<<(unsigned)(((size_t)S * A * 3 + 255) / 256), 256, 0, STREAM>>>(dx, dd, ddPrev, dMeta, halfR, S * A * 3);
+          } else {
+            samplerEulerMetaK<<<(unsigned)(((size_t)S * A * 3 + 255) / 256), 256, 0, STREAM>>>(dx, dd, dMeta, S * A * 3);
+            if (next > 0) CK(cudaMemcpyAsync(ddPrev, dd, (size_t)S * A * 12, cudaMemcpyDeviceToDevice, STREAM));
+          }
+          prevH = curH;
+          hasPrev = (next > 0 && curH > 1e-12 && gamma == 0.0);
         }
       }
       pages.cancel();
