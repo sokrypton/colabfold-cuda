@@ -3,7 +3,7 @@
 The compiler used to finish most of the small files and then spend minutes on one driver.
 A single kernel definition in an included header can expand into hundreds of compiled versions.
 We separated a few components behind small interfaces and divided the remaining expensive
-definitions across five to nine numbered workers. Each program still produces one executable.
+definitions across five to twelve numbered workers. Each program still produces one executable.
 
 ## Follow a kernel from source to object
 
@@ -22,6 +22,9 @@ kshard6_tu.cu  includes af3.cu LF_KSHARD=6    bodies guarded by LF_OWN(0)
 kshard7_tu.cu  LF_DIFF_OWNER=1                diffusion and sampler kernels
 kshard8_tu.cu  LF_OFOLD_SHARD=8               OFold pair fusion and diffusion AdaLN
 kshard9_tu.cu  LF_OFOLD_SHARD=9               OFold dense linear and mixture of experts
+kshard10_tu.cu LF_DIFF_TC_OWNER=1             Tensor Core and auxiliary diffusion kernels
+kshard11_tu.cu includes af3.cu LF_KSHARD=11   triIn256K and other kernels
+kshard12_tu.cu includes af3.cu LF_KSHARD=12   flashGridHalf and other kernels
 ```
 
 [Worker 2](../af3/src/kshard2_tu.cu) sets its number before including the driver.
@@ -46,8 +49,9 @@ Count only the numbered `kshardN_tu.cu` files in the middle column.
 
 | Driver | Workers | Where `LF_OWN(0)` compiles |
 | --- | ---: | --- |
-| [AF3](../af3/src/af3.cu) | 9 | Worker 6 |
-| [AF2](../af2/src/af2.cu), [MSAP](../msap/src/msap.cu) | 6 | Worker 6 |
+| [AF3](../af3/src/af3.cu) | 12 | Worker 6 |
+| [AF2](../af2/src/af2.cu) | 8 | Worker 6 |
+| [MSAP](../msap/src/msap.cu) | 6 | Worker 6 |
 | [BioEmu-2](../bioemu2/src/bioemu2.cu), [RFD4-Proteina](../rfd4p/src/rfd4p.cu) | 6 | Worker 6 |
 | [ESMFold2](../ef2/src/ef2.cu) | 8 | Worker 6 |
 | [PLM](../plm/src/plm.cu) | 5 | Driver |
@@ -68,7 +72,7 @@ To see the current assignments from the repository root, read the signature abov
 
 ```sh
 git grep -n -E -B 6 '^#if LF_OWN\([1-5]\)' -- af3/src/fusedtransition.cuh
-git grep -n -E '^#if (LF_OWN(2?\(|_DIFF)|LF_OFOLD_OWN\()' -- af3/src af2/src ef2/src bioemu2/src rfd4p/src plm/src msap/src
+git grep -n -E '^#if (LF_OWN(2?\(|_DIFF|_AF[23])|LF_OFOLD_OWN\()' -- af3/src af2/src ef2/src bioemu2/src rfd4p/src plm/src msap/src
 ```
 
 **Give each new kernel in a shared header an owner.** Preserve the signature and template
@@ -116,7 +120,7 @@ private kernels, so it uses the original source.
 The regular build keeps the output heads in `af3.cu`. A wide build moves their
 host code to [heads_driver_tu.cu](../af3/src/heads_driver_tu.cu) and can divide
 the template lists of workers 1–6 into two jobs each. The owner numbers and
-list filenames stay the same. Workers 7–9 stay whole.
+list filenames stay the same. Workers 7–12 stay whole.
 
 The automatic choice requires at least 20 compiler jobs, a 28 GiB build
 memory budget and a target set that can omit Hopper attention. Set
