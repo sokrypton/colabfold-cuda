@@ -1418,4 +1418,261 @@ EOF
   unset CPATH
 fi
 
+# 20. build.sh --incremental: a short compile of a kernel part that fails twice, with the same inputs, is remembered
+#     (listed_shard: <object>.shortfail.once after the first failure, <object>.shortfail after the second). With a record,
+#     unchanged inputs of the short form (a fresh nvcc -M) and a full-way object whose stamp holds, the short compile is
+#     not tried, nothing is compiled, and the line of a full compile is printed with a second one. Anything else tries
+#     the short compile.
+if [ -n "$GXX_REAL" ] && [ -f "$REPO_DIR/dev/fastcc/dep_cache.py" ] && command -v python3 >/dev/null 2>&1; then
+  SB9="$TMP/sb9"
+  unset NVCC_CCBIN NVCC_PREPEND_FLAGS NVCC_APPEND_FLAGS CPATH
+  make_sandbox "$SB9"
+  mkdir -p "$SB9/dev/fastcc" "$SB9/af3/src/kshard_forms" "$SB9/ef2/src" "$SB9/cpp/af3/src" "$SB9/cpp/bioemu2/src" "$SB9/plm"
+  cp "$REPO_DIR/dev/fastcc/dep_cache.py" "$SB9/dev/fastcc/dep_cache.py"
+  # (a host_cut.py that copies: the short form's sources are the copy's, as in the repository)
+  cat > "$SB9/dev/host_cut.py" <<'PY9'
+import filecmp, os, shutil, sys
+a = [x for x in sys.argv[1:] if not x.startswith('--')]
+src, dst = a[0], a[1]
+for d, _, fs in os.walk(os.path.join(src, 'af3', 'src')):
+    out = os.path.join(dst, os.path.relpath(d, src)); os.makedirs(out, exist_ok=True)
+    for f in fs:
+        s, t = os.path.join(d, f), os.path.join(out, f)
+        if not (os.path.exists(t) and filecmp.cmp(s, t, shallow=False)):
+            shutil.copyfile(s, t)
+PY9
+  printf 'int af3_v() { return 1; }\n' > "$SB9/af3/src/af3.cu"
+  printf '#define PART 7\n' > "$SB9/af3/src/part.h"
+  printf '#include "part.h"\n#if LF_KSHARD_EXPLICIT\n#include "kshard_forms/7.inc"\n#endif\nint part7() { return PART; }\n' > "$SB9/af3/src/kshard7_tu.cu"
+  printf '#include "part.h"\n#if LF_KSHARD_EXPLICIT\n#include "kshard_forms/2.inc"\n#endif\nint part2() { return PART; }\n' > "$SB9/af3/src/kshard2_tu.cu"
+  bad7()  { printf 'int form7_a;\n%s\nBADFORM\n' "${1:-// the list of part 7}" > "$SB9/af3/src/kshard_forms/7.inc"; }
+  good7() { printf 'int form7_a;\n// the list of part 7\n' > "$SB9/af3/src/kshard_forms/7.inc"; }
+  # (the wide layout compiles parts 1 to 6 in halves: a bad entry in half 1 alone)
+  bad2()  { printf '#if LF_KSHARD_HALF == 1\nint form2_a;\nBADFORM\n#else\nint form2_b;\n#endif\n' > "$SB9/af3/src/kshard_forms/2.inc"; }
+  good2() { printf '#if LF_KSHARD_HALF == 1\nint form2_a;\n#else\nint form2_b;\n#endif\n' > "$SB9/af3/src/kshard_forms/2.inc"; }
+  bad7; good2
+  touch "$SB9/af3/src/a.h" "$SB9/af3/src/a.cuh" \
+        "$SB9/ef2/src"/trioutin16{.h,_tu.cu} \
+        "$SB9/ef2/src/a.inc" "$SB9/ef2/src/triin90.cuh" "$SB9/ef2/src/pair90.cuh" "$SB9/ef2/src/atomffn90.cuh" \
+        "$SB9/cpp/a.h" "$SB9/cpp/af3/src/a.cuh" "$SB9/cpp/bioemu2/src/a.h" "$SB9/plm/a.cuh"
+  cp "$SB1/bin/g++" "$SB9/bin/g++"
+  # (nvcc: g++ -E with the definitions; a unit whose text holds BADFORM does not compile; NVCC9_FAIL_FULL fails the full form;
+  #  a file bin/fail.short.once fails one compile of a short form and is gone)
+  cat > "$SB9/bin/nvcc" <<NVCC9
+#!/usr/bin/env bash
+set -eu
+GXX="$GXX_REAL"
+if [ "\${1:-}" = "--version" ]; then echo "Cuda compilation tools, release 12.8, V12.8.0"; exit 0; fi
+echo "NVCC_ARGS: \$*" >> "\$(dirname "\$0")/nvcc.log"
+out="" src="" mf="" mt="" dep="" link="" defs=()
+while [ \$# -gt 0 ]; do
+  case "\$1" in
+    -o) out="\$2"; shift ;;
+    -c) src="\$2"; shift ;;
+    -M) dep=1; src="\$2"; shift ;;
+    -MF) mf="\$2"; shift ;;
+    -MT) mt="\$2"; shift ;;
+    -D*) defs+=("\$1") ;;
+    *cf-af3.o) link="\$1" ;;
+  esac
+  shift
+done
+if [ -n "\$link" ]; then printf '#!/bin/sh\n' > "\$out"; chmod +x "\$out"; exit 0; fi
+if [ -n "\$mf" ]; then
+  "\$GXX" -std=c++17 \${defs[@]+"\${defs[@]}"} -MM -x c++ -MT "\${mt:-\$out}" "\$src" > "\$mf"
+fi
+if [ -z "\$dep" ]; then
+  case " \${defs[*]-} " in
+    *" -DLF_KSHARD_EXPLICIT=0 "*) [ -z "\${NVCC9_FAIL_FULL:-}" ] || exit 1 ;;
+    *" -DLF_KSHARD_EXPLICIT=1 "*) once="\$(dirname "\$0")/fail.short.once"; if [ -f "\$once" ]; then rm -f "\$once"; exit 1; fi ;;
+  esac
+  "\$GXX" -std=c++17 \${defs[@]+"\${defs[@]}"} -E -P -x c++ "\$src" > "\$out"
+  if grep -q BADFORM "\$out"; then rm -f "\$out"; exit 1; fi
+fi
+NVCC9
+  chmod +x "$SB9/bin/nvcc"
+  LINE9='af3 kshard7: short compile failed, compiled the full way (dev/gen_kshard_forms.py updates the list)'
+  run9() { : > "$SB9/bin/nvcc.log"; PATH="$SB9/bin:/usr/bin:/bin" LF_BUILD_WIDE="${WIDE9:-0}" bash "$SB9/build.sh" --archs=80 --incremental "$@" af3 > "$SB9/out" 2>&1; }
+  # (compiles of a part: the short form, the full form; and its nvcc -M runs)
+  nshort9() { grep -E -- "-c [^ ]*/kshard$1_tu.cu " "$SB9/bin/nvcc.log" | grep -c -- '-DLF_KSHARD_EXPLICIT=1' || true; }
+  nfull9()  { grep -E -- "-c [^ ]*/kshard$1_tu.cu " "$SB9/bin/nvcc.log" | grep -c -- '-DLF_KSHARD_EXPLICIT=0' || true; }
+  ndep9()   { grep -cE -- " -M [^ ]*/kshard$1_tu.cu " "$SB9/bin/nvcc.log" || true; }
+  fail9() { echo "FAIL (Test 20): $1" >&2; cat "$SB9/out" >&2; exit 1; }
+  # (the line of a full compile, whole and unchanged; and the line that follows it when the earlier object is kept)
+  said9() { grep -c "^$LINE9\$" "$SB9/out" || true; }
+  kept9() { grep -c "^${LINE9%%: *}: the earlier full-way object is kept, the short inputs are unchanged\$" "$SB9/out" || true; }
+  REC9="$SB9/cf-af3.kshard7_tu.o.shortfail"
+  # want9 WHAT SHORT FULL STATE: compiles of the part, and what is left beside the object (none, note, record).
+  # A short compile that failed and a full way: the line once. Kept: nothing compiled, the line and the second line.
+  want9() {
+    local p="${PART9:-7}" got st=none
+    got="$(nshort9 "$p")/$(nfull9 "$p")"
+    [ "$got" = "$2/$3" ] || fail9 "$1: part $p compiled short/full = $got, wanted $2/$3"
+    [ ! -e "$REC9.once" ] || st=note
+    [ ! -e "$REC9" ] || { [ "$st" = none ] && st=record || st=both; }
+    [ "$st" = "$4" ] || fail9 "$1: beside the object: $st, wanted $4"
+    [ ! -e "$REC9.depcache" ] || fail9 "$1: a dependency cache of the short form"
+  }
+  kept() {
+    want9 "$1" 0 0 record
+    [ "$(said9)" = 1 ] && [ "$(kept9)" = 1 ] || fail9 "$1: the two lines of a kept object: $(said9), $(kept9)"
+    [ "$(ndep9 "${PART9:-7}")" -ge 1 ] || fail9 "$1: no fresh nvcc -M of the short form"
+  }
+  tried() {
+    want9 "$1" "${3:-1}" "${4:-1}" "$2"
+    [ "$(said9)" = 1 ] && [ "$(kept9)" = 0 ] || fail9 "$1: the line of a full compile: $(said9), second line $(kept9)"
+  }
+
+  # 20a. A bad list. The first failure is a note; the same failure in the next invocation is the record.
+  run9 || fail9 "build with a bad list failed"
+  tried "bad list, invocation 1" note
+  run9 || fail9 "invocation 2 with a bad list failed"
+  tried "bad list, invocation 2" record
+  # 20b. From the third on: nothing compiled, both lines (in build.log too), the same object.
+  for n in 3 4; do
+    sum9="$(sha256sum < "$SB9/cf-af3.kshard7_tu.o")"
+    run9 || fail9 "invocation $n with a bad list failed"
+    kept "bad list, invocation $n"
+    grep -q "^$LINE9\$" "$SB9/build.log" && grep -q "^af3 kshard7: the earlier full-way object is kept" "$SB9/build.log" ||
+      fail9 "invocation $n: the two lines are not in build.log"
+    [ "$(sha256sum < "$SB9/cf-af3.kshard7_tu.o")" = "$sum9" ] || fail9 "invocation $n rewrote the object"
+  done
+  # 20c. The list repaired: the short compile returns, once, without a line; no record, no note. Then a plain no-op.
+  good7
+  run9 || exit 1
+  want9 "list repaired" 1 0 none
+  [ "$(said9)" = 0 ] || fail9 "list repaired: a line"
+  run9 || exit 1
+  want9 "no-op after the repair" 0 0 none
+  [ "$(said9)" = 0 ] || fail9 "no-op after the repair: a line"
+  # 20d. A failure that is gone at the next invocation (good lists): a note, then the short way again and nothing left.
+  rm "$SB9/cf-af3.kshard7_tu.o.stamp"; : > "$SB9/bin/fail.short.once"
+  run9 || exit 1
+  tried "one failure of the compiler" note
+  run9 || exit 1
+  want9 "after one failure of the compiler" 1 0 none
+  [ "$(said9)" = 0 ] || fail9 "after one failure of the compiler: a line"
+  run9 || exit 1
+  want9 "no-op after one failure of the compiler" 0 0 none
+
+  # 20e. From a record in use, each of these tries the short compile again.
+  rec9() { bad7; run9 || exit 1; run9 || exit 1; run9 || exit 1; kept "a record to start from ($1)"; }
+  rec9 define
+  run9 --define=LF_T20=1 || exit 1
+  tried "a definition added" note
+  rec9 "list comment"                      # (the definition is gone again: other inputs, a first failure once more)
+  bad7 '// the list of part 7, still bad'
+  run9 || exit 1
+  tried "a comment in the bad list" note
+  run9 || exit 1
+  tried "the edited bad list, again" record
+  run9 || exit 1
+  kept "the edited bad list, a third time"
+  rec9 source
+  printf '#define PART 8\n' > "$SB9/af3/src/part.h"
+  run9 || exit 1
+  tried "an included source edited" note
+  grep -q 'return 8;' "$SB9/cf-af3.kshard7_tu.o" || fail9 "stale object after a source edit"
+  rec9 garbage
+  echo 'not a record' > "$REC9"
+  run9 || exit 1
+  tried "a record of garbage" note
+  echo 'not a note' > "$REC9.once"         # (and a note of garbage: the first failure once more)
+  run9 || exit 1
+  tried "a note of garbage" note
+  rec9 truncated
+  : > "$REC9"
+  run9 || exit 1
+  tried "an empty record" note
+  rec9 "stray note"
+  echo 'not a note' > "$REC9.once"         # (beside a record in use a note says nothing)
+  run9 || exit 1
+  [ "$(nshort9 7)/$(nfull9 7)" = 0/0 ] && [ "$(kept9)" = 1 ] || fail9 "a stray note beside a record"
+  rm "$REC9.once"
+  rec9 stamp                               # (the same inputs fail again: the record stays)
+  rm "$SB9/cf-af3.kshard7_tu.o.stamp"
+  run9 || exit 1
+  tried "the full-way stamp deleted" record
+  run9 || exit 1
+  kept "after the full-way stamp was deleted"
+  rm "$SB9/cf-af3.kshard7_tu.o"
+  run9 || exit 1
+  tried "the full-way object deleted" record
+  run9 || exit 1
+  kept "after the full-way object was deleted"
+  echo '// other bytes' >> "$SB9/cf-af3.kshard7_tu.o"
+  run9 || exit 1
+  tried "the full-way object changed" record
+  # 20f. A full compile that fails leaves no note and no record, and the next build tries the short compile.
+  rec9 "failed full"
+  printf '#define PART 9\n' > "$SB9/af3/src/part.h"
+  if NVCC9_FAIL_FULL=1 run9; then fail9 "a failed full compile passed"; fi
+  want9 "the full compile fails" 1 1 none
+  run9 || exit 1
+  tried "after the failed full compile" note
+  grep -q 'return 9;' "$SB9/cf-af3.kshard7_tu.o" || fail9 "stale object after a failed full compile"
+  # 20g. Without --incremental the record is neither read nor written: the short compile is tried.
+  rec9 "default build"
+  : > "$SB9/bin/nvcc.log"
+  PATH="$SB9/bin:/usr/bin:/bin" LF_BUILD_WIDE=0 bash "$SB9/build.sh" --archs=80 af3 > "$SB9/out" 2>&1 || fail9 "default build failed"
+  tried "a default build beside a record" record
+  run9 || exit 1
+  tried "incremental after a default build" record
+  # 20h. One failure is enough with shortfail_strikes=1.
+  sed 's/^  shortfail_strikes=2 /  shortfail_strikes=1 /' "$TMP/clean_build.sh" > "$SB9/build.sh"
+  grep -q '^  shortfail_strikes=1 ' "$SB9/build.sh" || fail9 "shortfail_strikes is not where the test expects it"
+  bad7 '// the list of part 7, bad, for one failure'
+  run9 || exit 1
+  tried "one failure, shortfail_strikes=1" record
+  run9 || exit 1
+  kept "the invocation after it, shortfail_strikes=1"
+  cp "$TMP/clean_build.sh" "$SB9/build.sh"
+
+  # 20i. The wide layout's halves: a bad entry in half 1 of part 2. The part is compiled the full way once; the second
+  #      failure of the half finds that object up to date; afterwards neither the half nor the part is compiled.
+  good7; bad2
+  WIDE9=1; PART9=2
+  LINE9='af3 kshard2: short compile failed, compiled the full way (dev/gen_kshard_forms.py updates the list)'
+  REC9="$SB9/cf-af3.kshard2_tu.h1.o.shortfail"
+  H2REC9="$SB9/cf-af3.kshard2_tu.h2.o.shortfail"
+  run9 || fail9 "wide build with a bad list failed"
+  tried "halves, invocation 1" note 2 1
+  run9 || exit 1
+  tried "halves, invocation 2" record 1 0
+  for n in 3 4; do run9 || exit 1; kept "halves, invocation $n"; done
+  [ ! -e "$H2REC9" ] && [ ! -e "$H2REC9.once" ] || fail9 "halves: a note or record of the half that compiles"
+  # (both halves bad: a note, then a record, for each; the two lines once a part; the full way once more when its stamp goes)
+  badboth2() { printf '#if LF_KSHARD_HALF == 1\nint form2_a;\nBADFORM\n#else\nint form2_b;\nBADFORM\n#endif\n' > "$SB9/af3/src/kshard_forms/2.inc"; }
+  badboth2
+  run9 || exit 1
+  tried "both halves, invocation 1" note 2 0
+  [ -s "$H2REC9.once" ] && [ ! -e "$H2REC9" ] || fail9 "both halves, invocation 1: the second half's note"
+  run9 || exit 1
+  tried "both halves, invocation 2" record 2 0
+  [ -s "$H2REC9" ] && [ ! -e "$H2REC9.once" ] || fail9 "both halves, invocation 2: the second half's record"
+  run9 || exit 1
+  kept "both halves, invocation 3"
+  rm "$SB9/cf-af3.kshard2_tu.o.stamp"
+  run9 || exit 1
+  tried "both halves, the full-way stamp deleted" record 2 1
+  [ -s "$H2REC9" ] || fail9 "both halves, the full-way stamp deleted: the second half's record"
+  run9 || exit 1
+  kept "both halves, after the full-way stamp was deleted"
+  echo 'not a record' > "$H2REC9"          # (one half starts again; the other keeps its record, and the part one line)
+  run9 || exit 1
+  want9 "both halves, one record of garbage" 1 0 record
+  [ "$(said9)" = 1 ] && [ -s "$H2REC9.once" ] && [ ! -e "$H2REC9" ] || fail9 "both halves, one record of garbage: the line, or the second half's note"
+  run9 || exit 1
+  [ "$(nshort9 2)/$(nfull9 2)" = 1/0 ] && [ "$(said9)" = 1 ] && [ -s "$H2REC9" ] || fail9 "both halves, the second half's second failure"
+  run9 || exit 1
+  kept "both halves, both records again"
+  good2                                    # (both halves include the list: both are compiled the short way again)
+  run9 || exit 1
+  want9 "halves, list repaired" 2 0 none
+  [ "$(said9)" = 0 ] && [ ! -e "$H2REC9" ] && [ ! -e "$H2REC9.once" ] || fail9 "halves, list repaired: a line, note or record"
+  run9 || exit 1
+  want9 "halves, no-op after the repair" 0 0 none
+  unset WIDE9 PART9
+fi
+
 echo "PASS test_build_sh"
