@@ -34,7 +34,25 @@ inline std::string ef2WeightName(const std::string& pre, const char* leaf) { ret
 
 // a run of trunk blocks (two triangles and a transition each) on a sharded pair: S's rows, `held` of them on this rank
 // (bf16 operands on every card, here and below: the FP8 form has neither the incoming direction nor the rounds)
+#ifndef LF_EF2_SPLIT1_FAST
+#define LF_EF2_SPLIT1_FAST 0
+#endif
 inline void shardedBlocksEf2(mg::Shared& S, size_t held, int T, int C, const std::string& prefix, int from, int to) {
+#if LF_EF2_SPLIT1_FAST
+  // ONE rank holds every row: its share is the whole bf16 pair [T][T][C] (rowsOf's rows from 0, stride T C - EF2_Z16's
+  // form), so the ordinary trunk's blocks run on it in place (their Hopper and FP8 kernels, their own room checks),
+  // where the sharded triangle's portable kernels ran 2.7x the ordinary trunk at 2,048 tokens
+  if (mg::WORLD == 1 && held == (size_t)T * T && from < to) {
+    const size_t P = (size_t)T * T;
+    float* ones = scratch<float>("split1.mask", P);
+    fillK<<<blocks(P), 256, 0, STREAM>>>(ones, 1.f, P);
+    const float* wasOnes = tri90::ONES_MASK; const bool wasZ16 = EF2_Z16;
+    tri90::ONES_MASK = ones; EF2_Z16 = true;
+    trunkBlocks(reinterpret_cast<float*>(S.local), ones, T, C, prefix, from, to);
+    EF2_Z16 = wasZ16; tri90::ONES_MASK = wasOnes;
+    return;
+  }
+#endif
   PAIR16 = true;
   for (int b = from; b < to; ++b) {
     const std::string B = prefix + "/" + std::to_string(b) + "/";
