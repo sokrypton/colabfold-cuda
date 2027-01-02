@@ -4,7 +4,12 @@ failed=0
 # Some runners report a failed fold and exit zero. Others can fail after printing a timing.
 r() {
   for k in 1 2; do
-    if row=$(set -o pipefail; "$@" 2>&1 | awk '/(^|[[:space:]])e2e[[:space:]]/ {last=$0} END {print substr(last,1,160)}'); then
+    if row=$(set -o pipefail; "$@" 2>&1 | awk '
+      /^e2e .*\{["\047]process_s["\047]: [0-9]+([.][0-9]+)?\}$/ ||
+      /^e2e [[:alnum:]_-]+: [0-9]+([.][0-9]+)? ms$/ ||
+      /^opendde kit (off|fast) e2e rc=0 [0-9]+ ms$/ {last=$0}
+      END {print substr(last,1,160)}
+    '); then
       if [ -n "$row" ]; then echo "[$k] $row"; continue; fi
       echo "[$k] FAILED (missing e2e row)"
     else
@@ -20,10 +25,15 @@ opendde_kit() (
   . ~/uplift/odde-venv/bin/activate || exit 1
   cd ~/uplift/repo/opendde || exit 1
   export OPENDDE_ROOT_DIR=$HOME/uplift/oddew PYTHONHASHSEED=0
-  rm -rf ~/uplift/oddeout/e2e || exit 1
+  out=$HOME/uplift/oddeout/e2e
+  rm -rf "$out" || exit 1
   s=$(date +%s%N)
-  bash run.sh pred --config "$CFG" --mode "$m" -i ~/uplift/in512/odde_b512.json -o ~/uplift/oddeout/e2e --use_msa false -s 101 -c 4 -p 200 -e 1 > ~/uplift/odde_e2e.log 2>&1 || exit $?
-  echo "opendde kit $m e2e rc=0 $(( ($(date +%s%N)-s)/1000000 )) ms"
+  bash run.sh pred --config "$CFG" --mode "$m" -i ~/uplift/in512/odde_b512.json -o "$out" --use_msa false -s 101 -c 4 -p 200 -e 1 > ~/uplift/odde_e2e.log 2>&1 || exit $?
+  elapsed=$(( ($(date +%s%N)-s)/1000000 ))
+  # Match opendde_fastln.py, outside the timed interval.
+  structure=$(find "$out" -regextype posix-extended -type f -size +0c -iregex '.*[.](cif|mmcif|pdb)([.]gz)?' -print -quit) || exit 1
+  [ -n "$structure" ] || exit 1
+  echo "opendde kit $m e2e rc=0 $elapsed ms"
 )
 for m in off fast; do echo "## opendde kit $m"; r opendde_kit; done
 echo "## mol1 own fpf_tf32"; r python3 mol1_fast.py fpf_tf32 b512
