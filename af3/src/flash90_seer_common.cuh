@@ -74,6 +74,21 @@ __device__ __forceinline__ float jointWarpMax(float v) {
   for (int o = 16; o > 0; o >>= 1) { v = fmaxf(v, __shfl_xor_sync(~0u, v, o)); }
   return v;
 }
+// Opt in on Hopper to reduce the sanitized row scores with REDUX.MAX.S32.
+#ifndef LF_FL_SEER_JOINT_MAX_REDUX
+#define LF_FL_SEER_JOINT_MAX_REDUX 0
+#endif
+#if LF_FL_SEER_JOINT_MAX_REDUX && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+// Flip the magnitude bits of negatives. This preserves float order as signed
+// integers, sorts -0 before +0, and applying it twice recovers the float bits.
+__device__ __forceinline__ int jointOrderBits(int bits) {
+  return bits ^ ((bits >> 31) & 0x7fffffff);
+}
+__device__ __forceinline__ float jointScoreMax(float laneMax) {
+  const int key = jointOrderBits(__float_as_int(laneMax));
+  return __int_as_float(jointOrderBits(__reduce_max_sync(~0u, key)));
+}
+#endif
 __device__ __forceinline__ float jointWarpSum(float v) {
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) { v += __shfl_xor_sync(~0u, v, o); }
@@ -116,9 +131,15 @@ __device__ __forceinline__ void jointPhaseB(
   for (int qt = warp; qt < tiles; qt += JointCTA<MAX_T>::warps) {
     const float s0 = scoreTile(qt, lane);
     if constexpr (MAX_T <= 32) {
+#if LF_FL_SEER_JOINT_MAX_REDUX && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+      const float mx = jointScoreMax(fmaxf(s0, -1e30f));
+      // scoreTile maps nonfinite operands to +1e30 and pads missing keys with -1e30.
+      const bool badAny = mx >= 1e29f;
+#else
       const bool badLane = (lane < tiles && (s0 >= 1e29f || isnan(s0)));
       const bool badAny = (__any_sync(~0u, badLane) != 0);
       const float mx = jointWarpMax(fmaxf(s0, -1e30f));
+#endif
 #if LF_FL_SEER_VARISO
       const float e0 = (lane < tiles && s0 > -1e20f && mx > -1e20f) ? exp2f(beta * (s0 - mx)) : 0.f;
 #else
@@ -139,10 +160,15 @@ __device__ __forceinline__ void jointPhaseB(
       }
     } else {
       const float s1 = scoreTile(qt, lane + 32);
+#if LF_FL_SEER_JOINT_MAX_REDUX && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+      const float mx = jointScoreMax(fmaxf(s0, s1));
+      const bool badAny = mx >= 1e29f;
+#else
       const bool badLane = (lane < tiles && (s0 >= 1e29f || isnan(s0))) ||
                            (lane + 32 < tiles && (s1 >= 1e29f || isnan(s1)));
       const bool badAny = (__any_sync(~0u, badLane) != 0);
       const float mx = jointWarpMax(fmaxf(s0, s1));
+#endif
 #if LF_FL_SEER_VARISO
       const float e0 = (lane < tiles && s0 > -1e20f && mx > -1e20f) ? exp2f(beta * (s0 - mx)) : 0.f;
       const float e1 = (lane + 32 < tiles && s1 > -1e20f && mx > -1e20f) ? exp2f(beta * (s1 - mx)) : 0.f;
