@@ -188,8 +188,10 @@ inline bool run(const uint8_t* b8, const uint8_t* a8, half* xT, int nc, size_t p
     float bestMs = 1e30f;
     int bestIdx = 0;
     bool anyOk = false;
+    bool evReady = false;
     cudaEvent_t ev0 = nullptr, ev1 = nullptr;
     if (cudaEventCreate(&ev0) == cudaSuccess && cudaEventCreate(&ev1) == cudaSuccess) {
+      evReady = true;
       const int reps = nc >= 768 ? 1 : 2;
       for (int k = 0; k < pl->numAlgos; ++k) {
         if (pl->wsSizes[k] > st.wsBytes) continue;
@@ -198,7 +200,10 @@ inline bool run(const uint8_t* b8, const uint8_t* a8, half* xT, int nc, size_t p
           (void)cudaGetLastError();
           continue;
         }
-        cudaEventRecord(ev0, STREAM);
+        if (cudaEventRecord(ev0, STREAM) != cudaSuccess) {
+          (void)cudaGetLastError();
+          continue;
+        }
         bool ok = true;
         for (int r = 0; r < reps; ++r) {
           if (cublasLtMatmul(st.lt, pl->op, &alpha, b8, pl->la, a8, pl->lb, &beta, xT, pl->lc, xT, pl->lc,
@@ -209,31 +214,29 @@ inline bool run(const uint8_t* b8, const uint8_t* a8, half* xT, int nc, size_t p
           }
         }
         if (!ok) continue;
-        cudaEventRecord(ev1, STREAM);
-        if (cudaEventSynchronize(ev1) != cudaSuccess) {
+        if (cudaEventRecord(ev1, STREAM) != cudaSuccess ||
+            cudaEventSynchronize(ev1) != cudaSuccess) {
           (void)cudaGetLastError();
           continue;
         }
         float ms = 0.f;
-        if (cudaEventElapsedTime(&ms, ev0, ev1) == cudaSuccess && ms < bestMs) {
+        if (cudaEventElapsedTime(&ms, ev0, ev1) != cudaSuccess) {
+          (void)cudaGetLastError();
+          continue;
+        }
+        if (!anyOk || ms < bestMs) {
           bestMs = ms;
           bestIdx = k;
           anyOk = true;
         }
-      }
-      if (!anyOk) {
-        if (ev0) cudaEventDestroy(ev0);
-        if (ev1) cudaEventDestroy(ev1);
-        pl->tuned = true;
-        return false;
       }
     } else {
       (void)cudaGetLastError();
     }
     if (ev0) cudaEventDestroy(ev0);
     if (ev1) cudaEventDestroy(ev1);
-    pl->bestIdx = bestIdx;
-    pl->tuned = true;
+    if (evReady && !anyOk) return false;
+    if (evReady) { pl->bestIdx = bestIdx; pl->tuned = true; }
   }
   const int idx = pl->bestIdx;
   if (idx < 0 || idx >= pl->numAlgos || pl->wsSizes[idx] > st.wsBytes) return false;
