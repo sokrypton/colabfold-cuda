@@ -70,8 +70,11 @@ def pseudobeta(path):
         pick = want if want in v else ("CA" if "CA" in v else None)
         if pick:
             out.append(v[pick])
-            keys.append(f"{k[0]}/{v.get('resname','?')}{k[1]}")
-    return np.array(out), keys
+            # The key records WHICH atom was taken. A non-glycine residue missing its CB
+            # falls back to CA, and without this the key would match a file that supplied
+            # CB for the same residue -- comparing two different atoms under one name.
+            keys.append(f"{k[0]}/{v.get('resname','?')}{k[1]}/{pick}")
+    return np.asarray(out, dtype=np.float32), keys
 
 
 def thresholds(bins, dmin, dmax):
@@ -107,8 +110,15 @@ def main():
     iu = np.triu_indices(n, 1)
 
     def kernel_distance(X):
-        """sqrt((double)sq + 1e-10) with sq accumulated in float, as confidenceBinK does."""
-        d = (X[:, None, :] - X[None, :, :]).astype(np.float32)
+        """sqrt((double)sq + 1e-10) with sq accumulated in float, as confidenceBinK does.
+
+        X must already be float32: the kernel takes `const float* beta`, so each COORDINATE
+        is rounded before any subtraction. Subtracting float64 values and casting the result
+        is a different computation and differs at a threshold. PLUMB's case: x of 15.123 and
+        18.373 gives 3.2500000000153846 (bin 1) the wrong way, and 3.2499991197005116
+        (bin 0) with the inputs rounded first.
+        """
+        d = X[:, None, :] - X[None, :, :]
         sq = (d * d).sum(-1, dtype=np.float32)
         return np.sqrt(sq.astype(np.float64) + 1e-10)[iu]
 
@@ -126,7 +136,10 @@ def main():
         d = np.abs(ba - bb)[~same]
         print(f"  of differing pairs: 1 bin {100.0 * (d == 1).mean():.1f}%  "
               f"2 bins {100.0 * (d == 2).mean():.1f}%  >2 bins {100.0 * (d > 2).mean():.1f}%")
-    print("\nHigh agreement here means the head's INPUT barely moved, whatever the coordinate")
+    print("\nThis is an ESTIMATE from the printed coordinates: the writer rounds them, and the")
+    print("  kernel may fuse the multiply-add, so a pair sitting within rounding of a threshold")
+    print("  can bin either way. Treat the percentage as approximate, not as the kernel's answer.")
+    print("High agreement here means the head's INPUT barely moved, whatever the coordinate")
     print("  RMSD says. Low agreement means the input moved and any stability in the reported")
     print("  confidence is the summary statistic, not the model: read the per-atom array.")
     return 0
