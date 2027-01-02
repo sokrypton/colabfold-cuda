@@ -20,7 +20,8 @@
 #error "LF_TRI_JLM0 must be 0 or 1"
 #endif
 
-#if LF_TRI_JLM0 && (defined(LF_AF3_MAIN_TU) || defined(LF_TRI_JLM0_STANDALONE))
+#if (LF_TRI_JLM0 && (defined(LF_AF3_MAIN_TU) || defined(LF_TRI_JLM0_STANDALONE))) || defined(LF_TRI_JLM0_HOST_TEST)
+#if defined(__CUDACC__)
 #ifndef LF_TRI_JLM0_STANDALONE
 #include "kshard.h"
 #else
@@ -28,14 +29,17 @@
 #endif
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#endif
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 namespace tri_jlm0 {
 
 constexpr int STRIDE = 8;
 
+#if defined(__CUDACC__)
 __device__ __forceinline__ float radSign(int k, int r) {
   // Mix k and r jointly before a 32-bit avalanche so the (ms x 8) sign matrix
   // has full column rank 8 instead of factoring into row(k) * col(r).
@@ -45,15 +49,53 @@ __device__ __forceinline__ float radSign(int k, int r) {
   h ^= (h >> 16);
   return (h & 0x80000000u) ? -0.35355339f : 0.35355339f; // +-1/sqrt(8)
 }
+#endif
+
+inline bool mulOverflow(size_t a, size_t b, size_t& out) {
+  if (a != 0u && b > std::numeric_limits<size_t>::max() / a) return true;
+  out = a * b;
+  return false;
+}
+
+inline bool addOverflow(size_t a, size_t b, size_t& out) {
+  if (b > std::numeric_limits<size_t>::max() - a) return true;
+  out = a + b;
+  return false;
+}
 
 inline size_t align256(size_t x) { return (x + 255u) & ~size_t(255u); }
 
-inline size_t scratchBytes(int np, int C) {
-  return align256((size_t)C * 8u * (size_t)np * sizeof(float)) +
-         align256((size_t)C * sizeof(float)) +
-         align256((size_t)C * sizeof(unsigned)) +
-         256u; // dDead[C] padded to 256 B
+inline bool align256Checked(size_t x, size_t& out) {
+  if (x > std::numeric_limits<size_t>::max() - 255u) return false;
+  out = (x + 255u) & ~size_t(255u);
+  return true;
 }
+
+inline size_t scratchBytes(int np, int C) {
+  if (np <= 0 || C <= 0 || C > 128) return 0u;
+  const size_t npu = (size_t)np;
+  const size_t cu = (size_t)C;
+  size_t c8 = 0u, uElems = 0u, uRaw = 0u, uBytes = 0u;
+  size_t eRaw = 0u, eBytes = 0u, nfRaw = 0u, nfBytes = 0u, deadBytes = 0u;
+  // mulOverflow/addOverflow below are unreachable while C <= 128 bounds every product
+  // below 2^42 on 64-bit size_t; kept as forward guards if C or np is widened.
+  if (mulOverflow(cu, 8u, c8) || mulOverflow(c8, npu, uElems) ||
+      mulOverflow(uElems, sizeof(float), uRaw) || !align256Checked(uRaw, uBytes) ||
+      mulOverflow(cu, sizeof(float), eRaw) || !align256Checked(eRaw, eBytes) ||
+      mulOverflow(cu, sizeof(unsigned), nfRaw) || !align256Checked(nfRaw, nfBytes) ||
+      !align256Checked(cu * sizeof(uint8_t), deadBytes)) {
+    return 0u;
+  }
+  size_t total = 0u;
+  if (addOverflow(uBytes, eBytes, total) ||
+      addOverflow(total, nfBytes, total) ||
+      addOverflow(total, deadBytes, total)) {
+    return 0u;
+  }
+  return total;
+}
+
+#if defined(__CUDACC__)
 
 // Step 1 (outgoing): u[c, r, j] = sum_{ks} B[c, ks*8, j] * radSign(ks, r)
 // 100% coalesced along j for A @ B^T.
@@ -277,13 +319,18 @@ jlM0MarkCumK(const float* __restrict__ eIn, unsigned* __restrict__ nfInOut,
 #else
 ;
 #endif
+#endif  // defined(__CUDACC__)
 
-// Returns pointer to dDead[C] inside ws (CUDA-Graph safe, zero host sync).
+// Returns pointer to dDead[C] inside ws (CUDA-Graph safe, zero host sync),
+// or nullptr if declined without launching (callers treat nullptr as no dead-channel skip).
 inline uint8_t* run(cudaStream_t stream, bool outgoing, int np, int C,
                     const __nv_bfloat16* a, const __nv_bfloat16* b,
                     unsigned char* ws) {
-  if (C <= 0 || C > 128 || np <= 0) return nullptr;
-  const int ms = (np + STRIDE - 1) / STRIDE;
+  if (C <= 0 || C > 128 || np <= 0 || !a || !b || !ws) return nullptr;
+  if (scratchBytes(np, C) == 0u) return nullptr;
+  const int ms = (np - 1) / STRIDE + 1;
+  const unsigned gridOutX = (unsigned)((np - 1) / 256 + 1);
+  const unsigned gridInX = (unsigned)((np - 1) / 8 + 1);
   size_t off = 0;
   float* dU     = reinterpret_cast<float*>(ws + off);    off += align256((size_t)C * 8u * (size_t)np * sizeof(float));
   float* dE     = reinterpret_cast<float*>(ws + off);    off += align256((size_t)C * sizeof(float));
@@ -292,15 +339,23 @@ inline uint8_t* run(cudaStream_t stream, bool outgoing, int np, int C,
   const __nv_bfloat16* srcA = outgoing ? a : b;
   const __nv_bfloat16* srcB = outgoing ? b : a;
   const float eps = (float)LF_TRI_JLM0_EPS_MILLI * 0.001f;
+#if defined(__CUDACC__)
   cudaMemsetAsync(dNF, 0, (size_t)C * sizeof(unsigned), stream);
   if (outgoing) {
-    jlM0Step1OutK<<<dim3((unsigned)((np + 255) / 256), (unsigned)C), 256, 0, stream>>>(srcB, dU, dNF, np, ms);
+    jlM0Step1OutK<<<dim3(gridOutX, (unsigned)C), 256, 0, stream>>>(srcB, dU, dNF, np, ms);
     jlM0Step2OutK<<<(unsigned)C, 256, 0, stream>>>(srcA, dU, dE, dNF, np, ms);
   } else {
-    jlM0Step1InK<<<dim3((unsigned)((np + 7) / 8), (unsigned)C), 256, 0, stream>>>(srcB, dU, dNF, np, ms);
+    jlM0Step1InK<<<dim3(gridInX, (unsigned)C), 256, 0, stream>>>(srcB, dU, dNF, np, ms);
     jlM0Step2InK<<<(unsigned)C, 256, 0, stream>>>(srcA, dU, dE, dNF, np, ms);
   }
   jlM0MarkCumK<<<1, 128, 0, stream>>>(dE, dNF, dDead, C, eps * eps);
+#elif defined(LF_TRI_JLM0_HOST_TEST)
+  (void)stream; (void)srcA; (void)srcB; (void)eps;
+  tri_jlm0_host_test_record(outgoing, np, C, ms, gridOutX, gridInX, dU, dE, dNF, dDead);
+#else
+  (void)stream; (void)srcA; (void)srcB; (void)dU; (void)dE; (void)dNF; (void)eps;
+  (void)ms; (void)gridOutX; (void)gridInX;
+#endif
   return dDead;
 }
 

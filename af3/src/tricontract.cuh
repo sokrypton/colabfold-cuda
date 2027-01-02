@@ -1,5 +1,6 @@
 // The triangle multiplication's bf16 contraction (af3's pair track and ESMFold2's 256-channel one)
 #pragma once
+#include <limits>
 #include "common.cuh"
 #include "liveplanes.cuh"
 #include "tc8_90.cuh"
@@ -1387,17 +1388,21 @@ LF_ONCE_H void triContractBf16(bool outgoing, int np, size_t cs, int C, float al
         bytes = 256u + std::max(bytes, trimul_mx_rhad64::scratchBytes(np, C));
 #endif
 #if LF_TRI_JLM0
-        const size_t jlBytes = tri_jlm0::scratchBytes(np, C);
+        size_t jlBytes = tri_jlm0::scratchBytes(np, C);
+        if (jlBytes > std::numeric_limits<size_t>::max() - bytes) jlBytes = 0u;
         bytes += jlBytes;
 #endif
         if (leverForScratch("tri.mxi4", { {"tri.mxi4", bytes} })) {
           if (auto* ws = scratch<unsigned char>("tri.mxi4", bytes, false)) {
             fl90::PV_HACC_USED = true;
 #if LF_TRI_JLM0
-            unsigned char* jlWs = ws;
-            ws += jlBytes;
-            const uint8_t* dDead = tri_jlm0::run(STREAM, outgoing, np, C, a16, b16, jlWs);
-            CK(cudaGetLastError());
+            const uint8_t* dDead = nullptr;
+            if (jlBytes > 0u) {
+              unsigned char* jlWs = ws;
+              ws += jlBytes;
+              dDead = tri_jlm0::run(STREAM, outgoing, np, C, a16, b16, jlWs);
+              if (dDead) CK(cudaGetLastError());
+            }
 #endif
 #if LF_TRI_MX_I4_RHO_MILLI > 0
             uint8_t* useI8 = ws;
