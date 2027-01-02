@@ -90,10 +90,18 @@ T90_DEVI TileAt tileAt(int k, int half0, int tiles_j, int body = 0, int eh = 0) 
 #error "LF_EF2_LN_EXACT must be 0 or 1"
 #endif
 #ifndef LF_TRI16_BF16
+#if defined(LF_EF2_MAIN_TU)
 #define LF_TRI16_BF16 1             // --approx=2 native bf16x2 LN + wgmma.f32.bf16.bf16 in 16-bit triIn90K<edge> + triOutTrans90F16K
+#else
+#define LF_TRI16_BF16 0
+#endif
 #endif
 #ifndef LF_TRIIN16_L2H
+#if defined(LF_EF2_MAIN_TU)
 #define LF_TRIIN16_L2H 1            // L2 evict_first on streaming pair/ab + evict_last(0.5) on reused weights in triIn90K<edge>
+#else
+#define LF_TRIIN16_L2H 0
+#endif
 #endif
 // the last wave of `tiles` in halves where that is one wave still; returns the launches, half0 set
 inline int halveLast(int tiles, int sms, int& half0) {
@@ -303,7 +311,7 @@ template <int... I>
 T90_DEVI void chain128f(float (&acc)[64], const uint32_t (&f)[KS][4], uint64_t d, std::integer_sequence<int, I...>) {
   (mma128f<(I >> 2) * 16384 + (I & 3) * 32, I ? 1 : 0>(acc, f[I], (uint32_t)d, (uint32_t)(d >> 32)), ...);
 }
-#if LF_TRI16_BF16
+#if LF_TRI16_BF16 || (defined(LF_TRI90_KERNELS_ONLY) && LF_OI16_BF16)
 template <int OFF, int SD = 1>
 T90_DEVI void mma64r_bf(float (&d)[32], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
   if constexpr (SD == 0) {
@@ -1574,14 +1582,15 @@ inline std::pair<uint8_t*, float>& getTriInW8(const std::string& Tn) {
   return w8;
 }
 inline const __nv_bfloat16* getCachedBF16(const half* wp, size_t e) {
-  static LF_TLS std::map<const half*, __nv_bfloat16*> cache;
+  static LF_TLS std::map<std::pair<const half*, size_t>, __nv_bfloat16*> cache;
   static LF_TLS const bool hookB = (FORGET_HOOKS.push_back([] { cache.clear(); }), true);
   (void)hookB;
-  auto it = cache.find(wp);
+  const auto key = std::make_pair(wp, e);
+  auto it = cache.find(key);
   if (it != cache.end()) return it->second;
   __nv_bfloat16* dst = wpool<__nv_bfloat16>(e);
   t90H2BfK<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(wp, dst, e);
-  cache.emplace(wp, dst);
+  cache.emplace(key, dst);
   return dst;
 }
 inline std::set<std::tuple<const void*, int, int, int>>& zeroedPlanes() {
@@ -1663,7 +1672,7 @@ LF_ONCE_H void triIn(const float* pair, const float* mask, const std::string& Tn
       e.body_tiles = p.num_tiles;
       e.tm_t2 = p.tm_z;
     }
-#if LF_TRI16_BF16
+#if LF_TRI16_BF16 && defined(LF_EF2_MAIN_TU)
     const bool useBf16 = approxAllowed(2);
 #else
     const bool useBf16 = false;
@@ -1683,7 +1692,7 @@ LF_ONCE_H void triIn(const float* pair, const float* mask, const std::string& Tn
       : e.tm_ab;
     e.num_tiles = halveLast(e.num_tiles, sms, e.half0);
     if (useBf16) {
-#if LF_TRI16_BF16
+#if LF_TRI16_BF16 && defined(LF_EF2_MAIN_TU)
       static thread_local std::set<int> attrDevsB;
       if (!attrDevsB.count(dev)) {
         smemAttrNamed((triIn90K<false, false, false, InEdgeParams, true>), smemOf<false>(), "tri90::triIn90K<edge,bf16>");

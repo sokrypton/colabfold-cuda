@@ -11,9 +11,11 @@
 //   [224..224.25) : bars (20 mbarriers = 160 B <= 256 B)
 #define LF_EF2_BUILD 1
 #define LF_TRI90_KERNELS_ONLY 1
+#if !defined(LF_OI16_SHARED)
+#define LF_OI16_EF2_TU 1
+#endif
 #include "../../af3/src/tu_common.cuh"
 #include <array>
-#include <map>
 #include <cuda_fp8.h>
 #include "triin90.cuh"
 #include "live256_gran.h"
@@ -28,13 +30,18 @@ namespace tri90 {
 #define LF_EF2_TRIOUTIN16_OPT 1
 #endif
 #ifndef LF_OI16_OPT
+#if !defined(LF_OI16_SHARED)
 #define LF_OI16_OPT 1
+#else
+#define LF_OI16_OPT 0
 #endif
-#ifndef LF_OI16_BF16
-#define LF_OI16_BF16 1   // native bf16x2 LN (fma.rn.bf16x2) + wgmma.f32.bf16.bf16 + SMEM bf16x2 sGiB/sGoB
 #endif
 #ifndef LF_OI16_L2H
+#if !defined(LF_OI16_SHARED)
 #define LF_OI16_L2H 1    // L2 evict_first on streaming X/Z/ZO/AB + evict_last(0.5) on reused weights wOut/wIn
+#else
+#define LF_OI16_L2H 0
+#endif
 #endif
 #ifndef LF_OI16_BFSTATS
 #define LF_OI16_BFSTATS 1 // packed bf16x2 sum/sum2 stats in LN
@@ -96,11 +103,7 @@ T90_DEVI void oi16_mma32(float (&d)[16], const uint32_t (&a)[4], uint32_t lo, ui
   if constexpr (SD == 0) {
     asm volatile(
       "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %20, %22;\nmov.b64 ds, {l, %21};\n"
-#if LF_OI16_BF16
-      "wgmma.mma_async.sync.aligned.m64n32k16.f32.bf16.bf16 "
-#else
       "wgmma.mma_async.sync.aligned.m64n32k16.f32.f16.f16 "
-#endif
       "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15}, {%16, %17, %18, %19}, ds, 0, 1, 1, 0;\n}\n"
       : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3]), "=f"(d[4]), "=f"(d[5]), "=f"(d[6]), "=f"(d[7]),
         "=f"(d[8]), "=f"(d[9]), "=f"(d[10]), "=f"(d[11]), "=f"(d[12]), "=f"(d[13]), "=f"(d[14]), "=f"(d[15])
@@ -108,11 +111,7 @@ T90_DEVI void oi16_mma32(float (&d)[16], const uint32_t (&a)[4], uint32_t lo, ui
   } else {
     asm volatile(
       "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %20, %22;\nmov.b64 ds, {l, %21};\n"
-#if LF_OI16_BF16
-      "wgmma.mma_async.sync.aligned.m64n32k16.f32.bf16.bf16 "
-#else
       "wgmma.mma_async.sync.aligned.m64n32k16.f32.f16.f16 "
-#endif
       "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15}, {%16, %17, %18, %19}, ds, 1, 1, 1, 0;\n}\n"
       : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]),
         "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15])
@@ -120,6 +119,26 @@ T90_DEVI void oi16_mma32(float (&d)[16], const uint32_t (&a)[4], uint32_t lo, ui
   }
 }
 #if LF_OI16_BF16
+template <int OFF, int SD = 1>
+T90_DEVI void oi16_mma32bf(float (&d)[16], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
+  if constexpr (SD == 0) {
+    asm volatile(
+      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %20, %22;\nmov.b64 ds, {l, %21};\n"
+      "wgmma.mma_async.sync.aligned.m64n32k16.f32.bf16.bf16 "
+      "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15}, {%16, %17, %18, %19}, ds, 0, 1, 1, 0;\n}\n"
+      : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3]), "=f"(d[4]), "=f"(d[5]), "=f"(d[6]), "=f"(d[7]),
+        "=f"(d[8]), "=f"(d[9]), "=f"(d[10]), "=f"(d[11]), "=f"(d[12]), "=f"(d[13]), "=f"(d[14]), "=f"(d[15])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+  } else {
+    asm volatile(
+      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %20, %22;\nmov.b64 ds, {l, %21};\n"
+      "wgmma.mma_async.sync.aligned.m64n32k16.f32.bf16.bf16 "
+      "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15}, {%16, %17, %18, %19}, ds, 1, 1, 1, 0;\n}\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]),
+        "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+  }
+}
 template <int OFF, int SD = 1>
 T90_DEVI void oi16_mma128bf(float (&d)[64], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
   if constexpr (SD == 0) {
@@ -167,12 +186,20 @@ T90_DEVI void oi16_tma3s_h(const CUtensorMap* m, const void* src, int c0, int c1
                :: "l"(m), "r"(smem_u32(src)), "r"(c0), "r"(c1), "r"(c2), "l"(pol) : "memory");
 }
 #endif
-template <int... Is>
+template <bool BF16, int... Is>
 T90_DEVI void oi16_chain32_(float (&acc)[16], const uint32_t (&f)[KS][4], uint32_t lo, uint32_t hi, std::integer_sequence<int, Is...>) {
-  (oi16_mma32<(Is >> 2) * 4096 + (Is & 3) * 32, Is ? 1 : 0>(acc, f[Is], lo, hi), ...);
+#if LF_OI16_BF16
+  if constexpr (BF16) {
+    (oi16_mma32bf<(Is >> 2) * 4096 + (Is & 3) * 32, Is ? 1 : 0>(acc, f[Is], lo, hi), ...);
+  } else
+#endif
+  {
+    (oi16_mma32<(Is >> 2) * 4096 + (Is & 3) * 32, Is ? 1 : 0>(acc, f[Is], lo, hi), ...);
+  }
 }
+template <bool BF16>
 T90_DEVI void oi16_chain32(float (&acc)[16], const uint32_t (&f)[KS][4], uint64_t desc) {
-  oi16_chain32_(acc, f, (uint32_t)desc, (uint32_t)(desc >> 32), std::make_integer_sequence<int, KS>{});
+  oi16_chain32_<BF16>(acc, f, (uint32_t)desc, (uint32_t)(desc >> 32), std::make_integer_sequence<int, KS>{});
 }
 
 
@@ -825,9 +852,9 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
         wgmma_fence();
 #if LF_EF2_HACC
         if constexpr (HACC) { oi16_chain32H(agH, fz, smem_desc(sW_u + (uint32_t)(s * 32768))); }
-        else { oi16_chain32(ag, fz, smem_desc(sW_u + (uint32_t)(s * 32768))); }
+        else { oi16_chain32<BF16>(ag, fz, smem_desc(sW_u + (uint32_t)(s * 32768))); }
 #else
-        oi16_chain32(ag, fz, smem_desc(sW_u + (uint32_t)(s * 32768)));
+        oi16_chain32<BF16>(ag, fz, smem_desc(sW_u + (uint32_t)(s * 32768)));
 #endif
         wgmma_commit();
       };
@@ -871,9 +898,9 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
         wgmma_fence();
 #if LF_EF2_HACC
         if constexpr (HACC) { oi16_chain32H(apH, fx, smem_desc(sW_u + (uint32_t)(s * 32768 + 16384))); }
-        else { oi16_chain32(ap, fx, smem_desc(sW_u + (uint32_t)(s * 32768 + 16384))); }
+        else { oi16_chain32<BF16>(ap, fx, smem_desc(sW_u + (uint32_t)(s * 32768 + 16384))); }
 #else
-        oi16_chain32(ap, fx, smem_desc(sW_u + (uint32_t)(s * 32768 + 16384)));
+        oi16_chain32<BF16>(ap, fx, smem_desc(sW_u + (uint32_t)(s * 32768 + 16384)));
 #endif
         wgmma_commit();
 
@@ -1019,13 +1046,13 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
         wgmma_fence();
 #if LF_EF2_HACC
         if constexpr (HACC) { chain128fH(acc, fa, smem_desc(sW128_u + (uint32_t)(s * 65536)), std::make_integer_sequence<int, KS>{}); }
-        else { chain128f(acc, fa, smem_desc(sW128_u + (uint32_t)(s * 65536)), std::make_integer_sequence<int, KS>{}); }
-#elif LF_OI16_BF16
-        if constexpr (BF16) { oi16_chain128bf(acc, fa, smem_desc(sW128_u + (uint32_t)(s * 65536)), std::make_integer_sequence<int, KS>{}); }
-        else                { chain128f(acc, fa, smem_desc(sW128_u + (uint32_t)(s * 65536)), std::make_integer_sequence<int, KS>{}); }
-#else
-        chain128f(acc, fa, smem_desc(sW128_u + (uint32_t)(s * 65536)), std::make_integer_sequence<int, KS>{});
+        else
 #endif
+#if LF_OI16_BF16
+        if constexpr (BF16) { oi16_chain128bf(acc, fa, smem_desc(sW128_u + (uint32_t)(s * 65536)), std::make_integer_sequence<int, KS>{}); }
+        else
+#endif
+        { chain128f(acc, fa, smem_desc(sW128_u + (uint32_t)(s * 65536)), std::make_integer_sequence<int, KS>{}); }
         wgmma_commit();
       };
 
@@ -1211,60 +1238,21 @@ static CUtensorMap oi16Map3(CUtensorMapDataType t, const void* ptr, std::array<u
   return m;
 }
 
-#if LF_OI16_BF16
-__global__ void oi16_h2bf_k(const half* __restrict__ src, __nv_bfloat16* __restrict__ dst, size_t n) {
-  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) dst[i] = __float2bfloat16(__half2float(src[i]));
-}
-static const __nv_bfloat16* oi16CachedBF16(const half* src, size_t n, cudaStream_t s) {
-  static std::map<const half*, __nv_bfloat16*> cache;
-  auto it = cache.find(src);
-  if (it != cache.end()) return it->second;
-  __nv_bfloat16* dst = nullptr;
-  if (cudaMalloc(&dst, n * sizeof(__nv_bfloat16)) != cudaSuccess) {
-    fprintf(stderr, "triOutIn90F16K: cudaMalloc BF16 weight cache failed\n"); exit(1);
-  }
-  oi16_h2bf_k<<<(unsigned)((n + 255) / 256), 256, 0, s>>>(src, dst, n);
-  cache.emplace(src, dst);
-  return dst;
-}
-__global__ void oi16_pack_gb_k(const float* __restrict__ g, const float* __restrict__ b, uint2* __restrict__ dst) {
-  int i = threadIdx.x;
-  if (i < CZ / 2) {
-    __nv_bfloat162 gv = __floats2bfloat162_rn(g[2 * i], g[2 * i + 1]);
-    __nv_bfloat162 bv = __floats2bfloat162_rn(b[2 * i], b[2 * i + 1]);
-    dst[i] = make_uint2(*reinterpret_cast<const uint32_t*>(&gv), *reinterpret_cast<const uint32_t*>(&bv));
-  }
-}
-static const uint2* oi16CachedGB(const float* g, const float* b, cudaStream_t s) {
-  static std::map<const float*, uint2*> cache;
-  auto it = cache.find(g);
-  if (it != cache.end()) return it->second;
-  uint2* dst = nullptr;
-  if (cudaMalloc(&dst, (CZ / 2) * sizeof(uint2)) != cudaSuccess) {
-    fprintf(stderr, "triOutIn90F16K: cudaMalloc GB cache failed\n"); exit(1);
-  }
-  oi16_pack_gb_k<<<1, CZ / 2, 0, s>>>(g, b, dst);
-  cache.emplace(g, dst);
-  return dst;
-}
-#endif
-
 static void tu_triOutIn16LaunchImpl(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* ab,
                                     const half* wOut, const half* wIn,
                                     const float* gi, const float* bi, const float* go, const float* bo,
                                     const float* gin, const float* bin,
-                                    int L, int Lp, int sms, cudaStream_t s, bool hacc, unsigned* ovf, int live, bool approx) {
+                                    int L, int Lp, int sms, cudaStream_t s, bool hacc, unsigned* ovf, int live, const OI16Packed* packed) {
   const uint64_t n = (uint64_t)L, np = (uint64_t)Lp;
   const uint64_t planesX = (live > 0 && live < CZ) ? (uint64_t)live : (uint64_t)CZ;   // (TMA zero-fills planes [live, CZ))
 #if LF_OI16_BF16
-  const bool useBf16 = !hacc && approx;
-  const void* wOutPtr = useBf16 ? (const void*)oi16CachedBF16(wOut, (size_t)2 * CZ * CZ, s) : (const void*)wOut;
-  const void* wInPtr  = useBf16 ? (const void*)oi16CachedBF16(wIn, (size_t)NAB * 64 * CZ, s) : (const void*)wIn;
-  const uint2* ginbPtr = useBf16 ? oi16CachedGB(gin, bin, s) : nullptr;
+  const bool useBf16 = !hacc && packed != nullptr;
+  const void* wOutPtr = useBf16 ? (const void*)packed->out : (const void*)wOut;
+  const void* wInPtr  = useBf16 ? (const void*)packed->in : (const void*)wIn;
+  const uint2* ginbPtr = useBf16 ? packed->norm : nullptr;
   const CUtensorMapDataType wDtype = useBf16 ? CU_TENSOR_MAP_DATA_TYPE_BFLOAT16 : CU_TENSOR_MAP_DATA_TYPE_FLOAT16;
 #else
-  const bool useBf16 = false;
+  (void)packed;
   const void* wOutPtr = wOut;
   const void* wInPtr  = wIn;
   const CUtensorMapDataType wDtype = CU_TENSOR_MAP_DATA_TYPE_FLOAT16;
@@ -1306,12 +1294,16 @@ static void tu_triOutIn16LaunchImpl(const __nv_bfloat16* prod, float* pair, __nv
     p.eps = 1e-5f;
 #if LF_EF2_HACC
     if (hacc) { OI16ParamsH ph{}; static_cast<OI16Params&>(ph) = p; ph.ovf = ovf; static thread_local bool rFH = false; launchOI16(triOutIn90F16K<OI16ParamsH, true, false>, ph, (unsigned)std::min(ph.num_tiles, sms), s, rFH); return; }
+#if LF_OI16_BF16
     if (useBf16) { static thread_local bool rFB = false; launchOI16(triOutIn90F16K<OI16Params, false, true>, p, (unsigned)std::min(p.num_tiles, sms), s, rFB); return; }
+#endif
     static thread_local bool rF = false;
     launchOI16(triOutIn90F16K<OI16Params, false, false>, p, (unsigned)std::min(p.num_tiles, sms), s, rF);
 #else
     (void)hacc; (void)ovf;
+#if LF_OI16_BF16
     if (useBf16) { static thread_local bool rFB = false; launchOI16(triOutIn90F16K<OI16Params, true>, p, (unsigned)std::min(p.num_tiles, sms), s, rFB); return; }
+#endif
     static thread_local bool rF = false;
     launchOI16(triOutIn90F16K<OI16Params, false>, p, (unsigned)std::min(p.num_tiles, sms), s, rF);
 #endif
@@ -1368,11 +1360,15 @@ static void tu_triOutIn16LaunchImpl(const __nv_bfloat16* prod, float* pair, __nv
                         {16, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
 #if LF_EF2_HACC
     if (hacc) { OI16EParamsH ph{}; static_cast<OI16EParams&>(ph) = p; ph.ovf = ovf; static thread_local bool rEH = false; launchOI16(triOutIn90F16K<OI16EParamsH, true, false>, ph, (unsigned)std::min(ph.num_tiles, sms), s, rEH); return; }
+#if LF_OI16_BF16
     if (useBf16) { static thread_local bool rEB = false; launchOI16(triOutIn90F16K<OI16EParams, false, true>, p, (unsigned)std::min(p.num_tiles, sms), s, rEB); return; }
+#endif
     static thread_local bool rE = false;
     launchOI16(triOutIn90F16K<OI16EParams, false, false>, p, (unsigned)std::min(p.num_tiles, sms), s, rE);
 #else
+#if LF_OI16_BF16
     if (useBf16) { static thread_local bool rEB = false; launchOI16(triOutIn90F16K<OI16EParams, true>, p, (unsigned)std::min(p.num_tiles, sms), s, rEB); return; }
+#endif
     static thread_local bool rE = false;
     launchOI16(triOutIn90F16K<OI16EParams, false>, p, (unsigned)std::min(p.num_tiles, sms), s, rE);
 #endif
@@ -1388,30 +1384,44 @@ static void tu_triOutIn16LaunchImpl(const __nv_bfloat16* prod, float* pair, __nv
 #endif
 #if LF_EF2_HACC
   if (hacc) { OI16ParamsH ph{}; static_cast<OI16Params&>(ph) = p; ph.ovf = ovf; static thread_local bool rBH = false; launchOI16(triOutIn90F16K<OI16ParamsH, true, false>, ph, (unsigned)std::min(ph.num_tiles, sms), s, rBH); return; }
+#if LF_OI16_BF16
   if (useBf16) { static thread_local bool rBB = false; launchOI16(triOutIn90F16K<OI16Params, false, true>, p, (unsigned)std::min(p.num_tiles, sms), s, rBB); return; }
+#endif
   static thread_local bool rB = false;
   launchOI16(triOutIn90F16K<OI16Params, false, false>, p, (unsigned)std::min(p.num_tiles, sms), s, rB);
 #else
+#if LF_OI16_BF16
   if (useBf16) { static thread_local bool rBB = false; launchOI16(triOutIn90F16K<OI16Params, true>, p, (unsigned)std::min(p.num_tiles, sms), s, rBB); return; }
+#endif
   static thread_local bool rB = false;
   launchOI16(triOutIn90F16K<OI16Params, false>, p, (unsigned)std::min(p.num_tiles, sms), s, rB);
 #endif
 }
 
+#if defined(LF_OI16_SHARED)
 void tu_triOutIn16Launch(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* ab,
                          const half* wOut, const half* wIn,
                          const float* gi, const float* bi, const float* go, const float* bo,
                          const float* gin, const float* bin,
-                         int L, int Lp, int sms, cudaStream_t s, int live, bool approx) {
-  tu_triOutIn16LaunchImpl(prod, pair, ab, wOut, wIn, gi, bi, go, bo, gin, bin, L, Lp, sms, s, false, nullptr, live, approx);
+                         int L, int Lp, int sms, cudaStream_t s, int live) {
+  tu_triOutIn16LaunchImpl(prod, pair, ab, wOut, wIn, gi, bi, go, bo, gin, bin, L, Lp, sms, s, false, nullptr, live, nullptr);
 }
+#else
+void tu_triOutIn16Launch(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* ab,
+                         const half* wOut, const half* wIn,
+                         const float* gi, const float* bi, const float* go, const float* bo,
+                         const float* gin, const float* bin,
+                         int L, int Lp, int sms, cudaStream_t s, int live, const OI16Packed* packed) {
+  tu_triOutIn16LaunchImpl(prod, pair, ab, wOut, wIn, gi, bi, go, bo, gin, bin, L, Lp, sms, s, false, nullptr, live, packed);
+}
+#endif
 #if LF_EF2_HACC
 void tu_triOutIn16LaunchHacc(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* ab,
                              const half* wOut, const half* wIn,
                              const float* gi, const float* bi, const float* go, const float* bo,
                              const float* gin, const float* bin,
                              int L, int Lp, int sms, cudaStream_t s, unsigned* ovf) {
-  tu_triOutIn16LaunchImpl(prod, pair, ab, wOut, wIn, gi, bi, go, bo, gin, bin, L, Lp, sms, s, true, ovf, 0, false);
+  tu_triOutIn16LaunchImpl(prod, pair, ab, wOut, wIn, gi, bi, go, bo, gin, bin, L, Lp, sms, s, true, ovf, 0, nullptr);
 }
 #endif
 #endif

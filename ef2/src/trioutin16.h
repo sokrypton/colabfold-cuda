@@ -15,7 +15,18 @@
 #define LF_EF2_OUTIN16 1
 #endif
 #ifndef LF_EF2_OUTIN16_MINL
+#if defined(LF_EF2_MAIN_TU)
 #define LF_EF2_OUTIN16_MINL 192
+#else
+#define LF_EF2_OUTIN16_MINL 350
+#endif
+#endif
+#ifndef LF_OI16_BF16
+#if defined(LF_EF2_MAIN_TU) || defined(LF_OI16_EF2_TU)
+#define LF_OI16_BF16 1
+#else
+#define LF_OI16_BF16 0
+#endif
 #endif
 #ifndef LF_TRANS256_HACC
 #define LF_TRANS256_HACC 1   // (Protenix-2 in 16 bits with --approx, the model scored with it: TRANS256_MODEL)
@@ -29,13 +40,19 @@
 #endif
 
 namespace tri90 {
+// Owned by the caller's weight pool. The launch consumes these addresses
+// synchronously when it constructs the kernel arguments.
+struct OI16Packed {
+  const __nv_bfloat16 *out, *in;
+  const uint2* norm;
+};
 #if LF_EF2_OUTIN16 && defined(LF_EF2_MAIN_TU)
 #if defined(LF_BUILD_NO_H90_ATTN) && LF_BUILD_NO_H90_ATTN
 inline void tu_triOutIn16Launch(const __nv_bfloat16*, float*, __nv_bfloat16*,
                                 const half*, const half*,
                                 const float*, const float*, const float*, const float*,
                                 const float*, const float*,
-                                int, int, int, cudaStream_t, int, bool = false) { std::fprintf(stderr, "%s requires an sm_90a image\n", __func__); std::exit(1); }
+                                int, int, int, cudaStream_t, int, const OI16Packed*) { std::fprintf(stderr, "%s requires an sm_90a image\n", __func__); std::exit(1); }
 #if LF_EF2_HACC
 inline void tu_triOutIn16LaunchHacc(const __nv_bfloat16*, float*, __nv_bfloat16*,
                                     const half*, const half*,
@@ -48,7 +65,7 @@ void tu_triOutIn16Launch(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* 
                          const half* wOut, const half* wIn,
                          const float* gi, const float* bi, const float* go, const float* bo,
                          const float* gin, const float* bin,
-                         int L, int Lp, int sms, cudaStream_t s, int live, bool approx = false);
+                         int L, int Lp, int sms, cudaStream_t s, int live, const OI16Packed* packed);
 #if LF_EF2_HACC
 void tu_triOutIn16LaunchHacc(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* ab,
                              const half* wOut, const half* wIn,

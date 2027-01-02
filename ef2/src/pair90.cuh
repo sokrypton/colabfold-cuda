@@ -6270,6 +6270,34 @@ inline void zeroPlane16(__nv_bfloat16* ab, int L, int Lp) {
   const size_t tailBytes = (size_t)(Lp - L) * rowBytes;
   CK(cudaMemset2DAsync(reinterpret_cast<uint8_t*>(ab) + (size_t)L * rowBytes, planeBytes, 0, tailBytes, (size_t)2 * CZ, STREAM));
 }
+#if LF_OI16_BF16
+__global__ void oi16_pack_gb_k(const float* __restrict__ g, const float* __restrict__ b, uint2* __restrict__ dst)
+#if LF_OWN(0)
+{
+  int i = threadIdx.x;
+  if (i < CZ / 2) {
+    __nv_bfloat162 gv = __floats2bfloat162_rn(g[2 * i], g[2 * i + 1]);
+    __nv_bfloat162 bv = __floats2bfloat162_rn(b[2 * i], b[2 * i + 1]);
+    dst[i] = make_uint2(*reinterpret_cast<const uint32_t*>(&gv), *reinterpret_cast<const uint32_t*>(&bv));
+  }
+}
+#else
+;
+#endif
+inline const uint2* oi16PackedNorm(const float* g, const float* b) {
+  static LF_TLS std::map<std::pair<const float*, const float*>, uint2*> cache;
+  static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] { cache.clear(); }), true);
+  (void)hook;
+  const auto key = std::make_pair(g, b);
+  auto it = cache.find(key);
+  if (it != cache.end()) return it->second;
+  static_assert(sizeof(uint2) == 4 * sizeof(__nv_bfloat16));
+  auto* dst = reinterpret_cast<uint2*>(wpool<__nv_bfloat16>(2 * CZ));
+  oi16_pack_gb_k<<<1, CZ / 2, 0, STREAM>>>(g, b, dst);
+  cache.emplace(key, dst);
+  return dst;
+}
+#endif
 inline bool triOutIn16(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* ab, int L, int Lp,
                        const std::string& OutN, const std::string& InN) {
   if (!(PAIR16 && tri90::use(L) && smCount() >= 114)) return false;
@@ -6285,11 +6313,21 @@ inline bool triOutIn16(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* ab
     return true;
   }
 #endif
+  const float* gin = TRI90_F(InN + "leftNormInputScale");
+  const float* bin = TRI90_F(InN + "leftNormInputOffset");
+  const OI16Packed* packed = nullptr;
+#if LF_OI16_BF16
+  OI16Packed weights{};
+  if (approxAllowed(2)) {
+    weights = {getCachedBF16(ow.wp, (size_t)2 * CZ * CZ),
+               getCachedBF16(wIn, (size_t)NAB * 64 * CZ), oi16PackedNorm(gin, bin)};
+    packed = &weights;
+  }
+#endif
   tu_triOutIn16Launch(prod, pair, ab, ow.wp, wIn,
                       TRI90_F(OutN + "leftNormInputScale"), TRI90_F(OutN + "leftNormInputOffset"),
                       TRI90_F(OutN + "centerNormScale"), TRI90_F(OutN + "centerNormOffset"),
-                      TRI90_F(InN + "leftNormInputScale"), TRI90_F(InN + "leftNormInputOffset"),
-                      L, Lp, smCount(), STREAM, 0, approxAllowed(2));
+                      gin, bin, L, Lp, smCount(), STREAM, 0, packed);
   return true;
 }
 #endif

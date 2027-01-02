@@ -55,7 +55,9 @@ template __global__ void tri90::transIn90SRK<1024, true>(const __grid_constant__
 template __global__ void tri90::transIn90SRK<512, false>(const __grid_constant__ tri90::TParams);
 template __global__ void tri90::transIn90SRK<512, true>(const __grid_constant__ tri90::TParams);
 template __global__ void tri90::triIn90K<false, false, false, tri90::InEdgeParams, false>(const __grid_constant__ tri90::InEdgeParams);
+#if LF_TRI16_BF16
 template __global__ void tri90::triIn90K<false, false, false, tri90::InEdgeParams, true>(const __grid_constant__ tri90::InEdgeParams);
+#endif
 template __global__ void tri90::triIn90K<false, true, false, tri90::Params>(const __grid_constant__ tri90::Params);
 template __global__ void tri90::triIn90K<false, true, true, tri90::Params>(const __grid_constant__ tri90::Params);
 template __global__ void tri90::triIn90K<true, false, false, tri90::Params>(const __grid_constant__ tri90::Params);

@@ -5,6 +5,7 @@
 #ifndef LF_TRANS256_HACC
 #define LF_TRANS256_HACC 0
 #endif
+#define LF_OI16_SHARED 1  // Original FP16 interface and defaults.
 #include "../../ef2/src/trioutin16_tu.cu"
 #if LF_BE2_PAIR16_ENV
 #include <cstdlib>
