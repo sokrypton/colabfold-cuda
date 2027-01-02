@@ -2332,7 +2332,8 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   }
   const float* gateLut = HAS_GATE_LUT ? reinterpret_cast<const float*>(smem + O_GLUT) : nullptr;
   constexpr int O_GSM = O_GLUT + (HAS_GATE_LUT ? 1024 : 0);
-  constexpr bool GSTAGE = GSMEM && (LF_FL8_GSMEM == 2);
+  // Direct gate loads ignore the staged words. Keep the selected Q slot count.
+  constexpr bool GSTAGE = GSMEM && (LF_FL8_GSMEM == 2) && LF_FL8_GPRE;
   static_assert(!GSTAGE || O_GSM + 8 * 4096 <= 232448, "gsmem region");
   static_assert(!GSTAGE || !IS_P8 || O_GLUT + 8 * 4096 <= SMEM8T_P8, "paired gate tile exceeds launch allocation");
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
