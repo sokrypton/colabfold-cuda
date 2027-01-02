@@ -1336,7 +1336,7 @@ bool readyRr6(int cc) {
       (void)cudaGetLastError();
       return false;
     }
-    if (sms != 188) return false;
+    if (sms != 188 && sms != 170) return false;
   }
   if (!prepRr6Kernel(af2Flash16_12Rr6K<half, false>) ||
       !prepRr6Kernel(af2Flash16_12Rr6K<half, true>) ||
