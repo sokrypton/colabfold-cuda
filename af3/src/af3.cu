@@ -1351,7 +1351,8 @@ static int foldMain(int argc, char** argv) {
     trim16::rf3 = (m == "rosettafold3" || (LF_TRIM16_OB0 && m == "openbind0")) && !fp8Asked90() && !proc().f32 && lfmath::allowApprox() && hopperKernels();
 #endif
 #endif
-    bytes16::FULL = LF_Q8O8_16_FULL && m == "openbind0";
+    bytes16::FULL = LF_Q8O8_16_FULL && m == "openbind0" && ccOf() == 90 && !jobUses8Bit() && !proc().f32 && approxAllowed(2) &&
+                    !sparseAllowed();
     bytes16::OWN = bytes16::MODEL = bytes16::FULL || m == "boltz2" || m == "mol1" || m == "opendde" || m == "rosettafold3";
     pairfuse80::BIAS_CHAIN_MODEL = m == "rosettafold3";
 #if LF_RF3_GT3_HACC

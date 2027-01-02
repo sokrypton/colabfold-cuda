@@ -1,10 +1,13 @@
 #pragma once
 #include "q16_storage.h"
 #include <stdint.h>
-// Default-off macro enabling full-range 16-bit Q8/O8/COL_O8 (L=385..400, >=577) across OB0/Boltz-2/RF3
-// under --no-fp8 --approx, declining the last Pairformer trunk block. One-byte storage decoded to FP16 before every product.
+// 16-bit Q8/O8/COL_O8 at full range (L=385..400, >=577) for OpenBind-0 in dense --no-fp8 --approx=2 on Hopper, declining the
+// last Pairformer trunk block. One-byte storage decoded to FP16 before every product. On since FoldBench round R49.
 #ifndef LF_Q8O8_16_FULL
-#define LF_Q8O8_16_FULL 0
+#define LF_Q8O8_16_FULL 1
+#endif
+#if LF_Q8O8_16_FULL != 0 && LF_Q8O8_16_FULL != 1
+#error "LF_Q8O8_16_FULL must be 0 or 1"
 #endif
 // Low FP16 bits rounded away in the 16-bit triangle attention's keys, values and queries (Hopper, --no-fp8 --approx; NaN and Inf kept).
 // 6, 8, 8 = the bits WARP keeps (#1170, there by truncation of shifted keys). Fewer switching bits: clock at the power limit
