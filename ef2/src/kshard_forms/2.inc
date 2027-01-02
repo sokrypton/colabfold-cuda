@@ -82,6 +82,10 @@ template __global__ void tk90::tok90R3OneWaveK<false, tk90::R2TailParams, true, 
 template __global__ void tk90::tok90R3OneWaveK<false, tk90::R2TailParams, true, 9, true>(const __grid_constant__ tk90::R2TailParams);
 template __global__ void tk90::tok90R3OneWaveK<true, tk90::R2TailParams, true, 9, false>(const __grid_constant__ tk90::R2TailParams);
 template __global__ void tk90::tok90R3OneWaveK<true, tk90::R2TailParams, true, 9, true>(const __grid_constant__ tk90::R2TailParams);
+#if LF_EF2_HACC
+template __global__ void tri90::triOutTrans90F16HK<tri90::FEdgeParamsH, 1024>(const __grid_constant__ tri90::FEdgeParamsH);
+template __global__ void tri90::triOutTrans90F16HK<tri90::FParamsH, 1024>(const __grid_constant__ tri90::FParamsH);
+#endif
 template __global__ void tri90::triOutTrans90F16K<tri90::FEdgeParams, 1024, false>(const __grid_constant__ tri90::FEdgeParams);
 #if LF_TRI16_BF16
 template __global__ void tri90::triOutTrans90F16K<tri90::FEdgeParams, 1024, true>(const __grid_constant__ tri90::FEdgeParams);

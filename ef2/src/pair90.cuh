@@ -6167,8 +6167,15 @@ LF_ONCE_EF2T bool triOutTrans16(const __nv_bfloat16* prod, float* pair, int L, i
   const TriOutW& ow = getTriOutW(TriN, false);
   const TransW& tw = getTransW(TransN, TI_in, false);
   using tc5a::map3;
-#if LF_TRI16_BF16
-  const bool useBf16 = (TI_in == tri90::TI) && approxAllowed(2);
+  // Both HACC kernels consume FP16 weights. Decide before filling the
+  // maps, and use the same decision for both edge and full tiles.
+#if LF_EF2_HACC && defined(LF_EF2_MAIN_TU)
+  unsigned* const ovf = TI_in == tri90::TI ? ef2HaccOvf() : nullptr;
+#else
+  [[maybe_unused]] constexpr unsigned* ovf = nullptr;
+#endif
+#if LF_TRI16_BF16 && defined(LF_EF2_MAIN_TU)
+  const bool useBf16 = !ovf && (TI_in == tri90::TI) && approxAllowed(2);
 #else
   const bool useBf16 = false;
 #endif
@@ -6209,7 +6216,7 @@ LF_ONCE_EF2T bool triOutTrans16(const __nv_bfloat16* prod, float* pair, int L, i
 #endif
     }
 #if LF_EF2_HACC && defined(LF_EF2_MAIN_TU)
-    if (unsigned* ovf = ef2HaccOvf()) {
+    if (ovf) {
       FEdgeParamsH ph{}; static_cast<FEdgeParams&>(ph) = p; ph.ovf = ovf;
       static LF_TLS bool a1H = false; if (!a1H) { smemAttrNamed((triOutTrans90F16HK<FEdgeParamsH, tri90::TI>), (size_t)F16_SMEM, "tri90::triOutTrans90F16HK<e>"); a1H = true; }
       triOutTrans90F16HK<FEdgeParamsH, tri90::TI><<<(unsigned)std::min(ph.num_tiles, sms), NTHR, F16_SMEM, STREAM>>>(ph);
@@ -6240,7 +6247,7 @@ LF_ONCE_EF2T bool triOutTrans16(const __nv_bfloat16* prod, float* pair, int L, i
 #endif
   }
 #if LF_EF2_HACC && defined(LF_EF2_MAIN_TU)
-  if (unsigned* ovf = ef2HaccOvf()) {
+  if (ovf) {
     FParamsH ph{}; static_cast<FParams&>(ph) = p; ph.ovf = ovf;
     static LF_TLS bool a1H = false; if (!a1H) { smemAttrNamed((triOutTrans90F16HK<FParamsH, tri90::TI>), (size_t)F16_SMEM_BASE, "tri90::triOutTrans90F16HK"); a1H = true; }
     triOutTrans90F16HK<FParamsH, tri90::TI><<<(unsigned)std::min(ph.num_tiles, sms), NTHR, F16_SMEM_BASE, STREAM>>>(ph);
