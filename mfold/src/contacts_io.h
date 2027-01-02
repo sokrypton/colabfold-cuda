@@ -1,14 +1,35 @@
 #pragma once
 #include <algorithm>
+#include <atomic>
+#include <cfenv>
+#include <charconv>
+#include <clocale>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
+
+// 1: a full ranking is a radix sort, and contacts.json's scores are std::to_chars' (on several threads when there are
+// many). 0: std::sort, and snprintf on the calling thread. The ranking and the file's bytes are the same either way.
+#ifndef LF_MFOLD_CONTACTS_IO_FAST
+#define LF_MFOLD_CONTACTS_IO_FAST 1
+#endif
+
+// The hot host loops keep -O3 when the file around them is compiled with less (build.sh: nvcc -O1).
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__CUDA_ARCH__)
+#define LF_MFOLD_CONTACTS_IO_O3 __attribute__((optimize("O3")))
+#else
+#define LF_MFOLD_CONTACTS_IO_O3
+#endif
 
 namespace mfold {
 
@@ -76,15 +97,177 @@ inline bool rankedEntryBefore(const RankedEntry& a, const RankedEntry& b) noexce
   return a.j < b.j;
 }
 
-inline void appendUInt(std::string& out, std::uint64_t v) {
-  char buf[24];
-  char* end = buf + sizeof(buf);
+// Fewer pairs than this are left to std::sort, which needs no second buffer.
+constexpr std::size_t kRadixMinPairs = 256;
+
+// Every pair (i, j >= i + minSep), best score first, equal keys in row-major order: a stable LSD radix sort of
+// (key, i << 15 | j) records, which are made in row-major order. `pairs` is the first buffer and one scratch the second;
+// a byte that every key shares costs no pass, and no scratch when all four do. Needs L <= 32768 and total > 0.
+LF_MFOLD_CONTACTS_IO_O3
+inline void radixRankAllPairs(std::vector<std::pair<int, int>>& pairs, const float* score, int L, int minSep,
+                              std::size_t total) {
+  pairs.resize(total);
+  std::pair<int, int>* src = pairs.data();
+  std::size_t h[4][256] = {};
+  std::size_t idx = 0;
+  for (int i = 0; i < L - minSep; ++i) {
+    const float* row = score + (std::size_t)i * (std::size_t)L;
+    for (int j = i + minSep; j < L; ++j) {
+      const std::uint32_t key = contactScoreSortKey(row[j]);
+      src[idx].first = (int)key;
+      src[idx].second = (i << 15) | j;
+      ++idx;
+      ++h[0][key & 0xffu];
+      ++h[1][(key >> 8) & 0xffu];
+      ++h[2][(key >> 16) & 0xffu];
+      ++h[3][key >> 24];
+    }
+  }
+  const std::uint32_t firstKey = static_cast<std::uint32_t>(src[0].first);
+  std::vector<std::pair<int, int>> scratch;
+  std::pair<int, int>* dst = nullptr;
+  bool inScratch = false;
+  for (int p = 0; p < 4; ++p) {
+    const int shift = p * 8;
+    std::size_t* at = h[p];
+    if (at[(firstKey >> shift) & 0xffu] == total) continue;
+    if (!dst) {
+      scratch.resize(total);
+      dst = scratch.data();
+    }
+    std::size_t sum = 0;
+    for (int b = 0; b < 256; ++b) {
+      const std::size_t n = at[b];
+      at[b] = sum;
+      sum += n;
+    }
+    for (std::size_t k = 0; k < total; ++k)
+      dst[at[(static_cast<std::uint32_t>(src[k].first) >> shift) & 0xffu]++] = src[k];
+    std::swap(src, dst);
+    inScratch = !inScratch;
+  }
+  if (inScratch) pairs.swap(scratch);
+  for (auto& p : pairs) p = {p.second >> 15, p.second & 32767};
+}
+
+// True when std::to_chars(general, 6) writes what snprintf("%.6g") would: round-to-nearest and a '.' decimal point.
+inline bool contactsUseToChars() {
+#if LF_MFOLD_CONTACTS_IO_FAST && defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+  if (std::fegetround() != FE_TONEAREST) return false;
+  const std::lconv* lc = std::localeconv();
+  return lc != nullptr && lc->decimal_point != nullptr && lc->decimal_point[0] == '.' && lc->decimal_point[1] == '\0';
+#else
+  return false;
+#endif
+}
+
+inline std::size_t decimalDigits(std::uint32_t v) noexcept {
+  std::size_t n = 1;
+  while (v >= 10u) {
+    v /= 10u;
+    ++n;
+  }
+  return n;
+}
+
+LF_MFOLD_CONTACTS_IO_O3
+inline char* putUInt(char* out, std::uint32_t v) noexcept {
+  char buf[10];
+  char* const end = buf + sizeof(buf);
   char* p = end;
   do {
-    *--p = (char)('0' + (v % 10ULL));
-    v /= 10ULL;
-  } while (v != 0ULL);
-  out.append(p, (std::size_t)(end - p));
+    *--p = (char)('0' + v % 10u);
+    v /= 10u;
+  } while (v != 0u);
+  while (p != end) *out++ = *p++;
+  return out;
+}
+
+// pairs[k0, k1) as "[i, j]", 1-based, each but the file's first after ", ": at most 7 + 2 * decimalDigits(L) bytes a pair.
+LF_MFOLD_CONTACTS_IO_O3
+inline char* formatPairs(char* out, const std::pair<int, int>* pairs, std::size_t k0, std::size_t k1) noexcept {
+  for (std::size_t k = k0; k < k1; ++k) {
+    if (k) {
+      *out++ = ',';
+      *out++ = ' ';
+    }
+    *out++ = '[';
+    out = putUInt(out, (std::uint32_t)pairs[k].first + 1u);
+    *out++ = ',';
+    *out++ = ' ';
+    out = putUInt(out, (std::uint32_t)pairs[k].second + 1u);
+    *out++ = ']';
+  }
+  return out;
+}
+
+// "%.6g" of a float is at most 12 bytes ("-3.40282e+38", "-0.000123456") with a '.'; a locale's decimal point may be
+// longer, so snprintf's text has num's 31. ", " goes before either.
+constexpr std::size_t kToCharsMax = 12;
+constexpr std::size_t kSnprintfMax = 31;
+
+// The scores of pairs[k0, k1) as "%.6g", or null when not finite. nullptr if one could not be formatted.
+LF_MFOLD_CONTACTS_IO_O3
+inline char* formatScores(char* out, const std::pair<int, int>* pairs, std::size_t k0, std::size_t k1,
+                          const float* score, std::size_t nRes, bool useToChars) {
+  (void)useToChars;
+  for (std::size_t k = k0; k < k1; ++k) {
+    if (k) {
+      *out++ = ',';
+      *out++ = ' ';
+    }
+    const float v = score[(std::size_t)pairs[k].first * nRes + (std::size_t)pairs[k].second];
+    if (!isFiniteFloat(v)) {
+      std::memcpy(out, "null", 4);
+      out += 4;
+      continue;
+    }
+#if LF_MFOLD_CONTACTS_IO_FAST && defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+    if (useToChars) {
+      const auto r = std::to_chars(out, out + kToCharsMax, (double)v, std::chars_format::general, 6);
+      if (r.ec != std::errc()) return nullptr;
+      out = r.ptr;
+      continue;
+    }
+#endif
+    char num[kSnprintfMax + 1];
+    const int n = std::snprintf(num, sizeof num, "%.6g", (double)v);
+    if (n < 0 || (std::size_t)n >= sizeof(num)) return nullptr;
+    std::memcpy(out, num, (std::size_t)n);
+    out += n;
+  }
+  return out;
+}
+
+// fn(c) for every c < nChunks, on the caller and up to nThreads - 1 threads, all joined when this returns. A thread that
+// cannot be started leaves its chunks to the others; what fn throws is rethrown here, after the join.
+template <class Fn>
+inline void forChunks(std::size_t nChunks, std::size_t nThreads, const Fn& fn) {
+  std::atomic<std::size_t> next{0};
+  std::mutex errMtx;
+  std::exception_ptr err;
+  auto drain = [&] {
+    try {
+      for (std::size_t c; (c = next.fetch_add(1)) < nChunks;) fn(c);
+    } catch (...) {
+      std::lock_guard<std::mutex> lk(errMtx);
+      if (!err) err = std::current_exception();
+    }
+  };
+  {
+    struct Joined {
+      std::vector<std::thread> th;
+      ~Joined() {
+        for (auto& t : th) t.join();
+      }
+    } workers;
+    try {
+      for (std::size_t t = 1; t < nThreads; ++t) workers.th.emplace_back(drain);
+    } catch (...) {
+    }
+    drain();
+  }
+  if (err) std::rethrow_exception(err);
 }
 
 }  // namespace contacts_detail
@@ -105,6 +288,12 @@ inline std::vector<std::pair<int, int>> rankContactPairs(const std::vector<float
   // For a full ranking, use the return vector as temporary (key, row-major pair).
   // Both indices fit in 15 bits at the program's 2,000-residue limit.
   if (L <= 32768 && (top <= 0 || (std::size_t)top >= total)) {
+#if LF_MFOLD_CONTACTS_IO_FAST
+    if (total >= contacts_detail::kRadixMinPairs) {
+      contacts_detail::radixRankAllPairs(pairs, score.data(), L, minSep, total);
+      return pairs;
+    }
+#endif
     pairs.reserve(total);
     for (int i = 0; i < L - minSep; ++i) {
       const float* row = score.data() + (std::size_t)i * nRes;
@@ -156,59 +345,69 @@ inline bool writeContactsJson(FILE* f, const std::string& entryId, int L, int mi
       throw std::out_of_range("writeContactsJson: pair index out of bounds for L/score");
   }
   const std::string escaped = jsonEscape(entryId);
-  constexpr std::size_t kFlushBytes = 65536;
-  std::string buf;
-  buf.reserve(std::min<std::size_t>(kFlushBytes + 1024, escaped.size() + 128 + pairs.size() * 24));
-  auto flushBuf = [&]() -> bool {
-    if (buf.empty()) return true;
-    const std::size_t n = std::fwrite(buf.data(), 1, buf.size(), f);
-    const bool ok = (n == buf.size());
-    buf.clear();
-    return ok;
+  const std::size_t count = pairs.size();
+  const bool useToChars = contacts_detail::contactsUseToChars();
+
+  // The lists are formatted a wave at a time into one buffer, each wave's chunks side by side in it and written in order:
+  // 4,096 pairs on this thread, or 262,144 in 16 chunks over several (~4 MB at L = 2,000). snprintf's rounding mode and
+  // locale are this thread's, so it never leaves it.
+  constexpr std::size_t kMaxChunks = 16;
+  std::size_t nThreads = 1;
+  if (useToChars && count >= 32768)
+    nThreads = std::min<std::size_t>(8, std::max<std::size_t>(1, std::thread::hardware_concurrency() / 2));
+  const std::size_t chunkPairs = nThreads > 1 ? 16384 : 4096;
+  const std::size_t wavePairs = nThreads > 1 ? kMaxChunks * chunkPairs : chunkPairs;
+  const std::size_t maxPairText = 7 + 2 * contacts_detail::decimalDigits((std::uint32_t)L);
+  const std::size_t maxScoreText = 2 + (useToChars ? contacts_detail::kToCharsMax : contacts_detail::kSnprintfMax);
+  const std::size_t bufBytes = std::min(count, wavePairs) * std::max(maxPairText, maxScoreText);
+  const std::unique_ptr<char[]> buf(new char[bufBytes + 1]);
+
+  // format(out, k0, k1) writes the text of pairs [k0, k1), at most maxText bytes each, and returns its end
+  const auto writeList = [&](std::size_t maxText, const auto& format) -> bool {
+    constexpr std::size_t kFailed = std::numeric_limits<std::size_t>::max();
+    std::size_t len[kMaxChunks];
+    for (std::size_t w0 = 0; w0 < count; w0 += wavePairs) {
+      const std::size_t w1 = std::min(count, w0 + wavePairs);
+      const std::size_t nChunks = (w1 - w0 + chunkPairs - 1) / chunkPairs;
+      const auto formatChunk = [&](std::size_t c) {
+        char* const begin = buf.get() + c * chunkPairs * maxText;
+        const std::size_t k0 = w0 + c * chunkPairs;
+        const char* const end = format(begin, k0, std::min(w1, k0 + chunkPairs));
+        len[c] = end ? (std::size_t)(end - begin) : kFailed;
+      };
+      if (nThreads > 1)
+        contacts_detail::forChunks(nChunks, std::min(nThreads, nChunks), formatChunk);
+      else
+        formatChunk(0);
+      for (std::size_t c = 0; c < nChunks; ++c) {
+        if (len[c] == kFailed) return false;
+        if (std::fwrite(buf.get() + c * chunkPairs * maxText, 1, len[c], f) != len[c]) return false;
+      }
+    }
+    return true;
   };
+  const auto writeText = [&](const char* s, std::size_t n) { return std::fwrite(s, 1, n, f) == n; };
 
   {
     char hdr[160];
-    buf += "{\"entry_id\": \"";
-    buf += escaped;
     const int n = std::snprintf(hdr, sizeof hdr,
                                 "\", \"n_residues\": %d, \"min_seq_separation\": %d, \"method\": \"pairwise\",\n"
                                 " \"n_ensemble\": %d, \"pairs\": [",
                                 L, minSep, ensemble);
     if (n < 0 || (std::size_t)n >= sizeof(hdr)) return false;
-    buf.append(hdr, (std::size_t)n);
-    if (buf.size() >= kFlushBytes && !flushBuf()) return false;
+    const std::string head = "{\"entry_id\": \"" + escaped + std::string(hdr, (std::size_t)n);
+    if (!writeText(head.data(), head.size())) return false;
   }
-
-  for (std::size_t k = 0; k < pairs.size(); ++k) {
-    if (k) buf.append(", ", 2);
-    buf.push_back('[');
-    contacts_detail::appendUInt(buf, (std::uint64_t)pairs[k].first + 1ULL);
-    buf.append(", ", 2);
-    contacts_detail::appendUInt(buf, (std::uint64_t)pairs[k].second + 1ULL);
-    buf.push_back(']');
-    if (buf.size() >= kFlushBytes && !flushBuf()) return false;
-  }
-
-  buf.append("],\n \"score\": [", 14);
-  if (buf.size() >= kFlushBytes && !flushBuf()) return false;
-
-  for (std::size_t k = 0; k < pairs.size(); ++k) {
-    if (k) buf.append(", ", 2);
-    const float v = score[(std::size_t)pairs[k].first * nRes + (std::size_t)pairs[k].second];
-    if (isFiniteFloat(v)) {
-      char num[32];
-      const int n = std::snprintf(num, sizeof num, "%.6g", (double)v);
-      if (n < 0 || (std::size_t)n >= sizeof(num)) return false;
-      buf.append(num, (std::size_t)n);
-    } else {
-      buf.append("null", 4);
-    }
-    if (buf.size() >= kFlushBytes && !flushBuf()) return false;
-  }
-
-  buf.append("]}\n", 3);
-  if (!flushBuf()) return false;
+  if (!writeList(maxPairText, [&](char* out, std::size_t k0, std::size_t k1) {
+        return contacts_detail::formatPairs(out, pairs.data(), k0, k1);
+      }))
+    return false;
+  if (!writeText("],\n \"score\": [", 14)) return false;
+  if (!writeList(maxScoreText, [&](char* out, std::size_t k0, std::size_t k1) {
+        return contacts_detail::formatScores(out, pairs.data(), k0, k1, score.data(), nRes, useToChars);
+      }))
+    return false;
+  if (!writeText("]}\n", 3)) return false;
   return std::ferror(f) == 0;
 }
 
