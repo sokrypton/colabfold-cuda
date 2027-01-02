@@ -684,8 +684,10 @@ int main() {
       MemHog oomHog;
       const bool oomMemOk = oomHog.holdBytes(8ull << 20, 32ull << 20, false);
       negOk &= oomMemOk;
+      const size_t oomNeed = (bfBefore.have > bfBefore.used
+          ? (bfBefore.have - bfBefore.used) / sizeof(__nv_bfloat16) : 0) + 1024;
       negOk &= expectJobFail("M1 wpool<bf16> OOM", [&] {
-        (void)be2::wpool<__nv_bfloat16>(1024);
+        (void)be2::wpool<__nv_bfloat16>(oomNeed);
       });
       const WPoolState bfAfter = wpoolState<__nv_bfloat16>();
       negOk &= (bfAfter.chunk == bfBefore.chunk && bfAfter.used == bfBefore.used && bfAfter.have == bfBefore.have);

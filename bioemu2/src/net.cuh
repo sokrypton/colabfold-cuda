@@ -98,11 +98,12 @@ inline const float* Popt(const std::string& n) { return hasP(n) ? P(n) : nullptr
 // (`wide`).
 inline bool GEMM_HALF = false;
 struct WPoolState { char* chunk = nullptr; size_t used = 0, have = 0; };
-template <class T> inline WPoolState& wpoolState() { static WPoolState st; return st; }
-template <class T> inline T* wpool(size_t n) {
-  if (n > (SIZE_MAX - 255) / sizeof(T)) lfFailJob("BioEmu2: weight pool allocation size overflow");
-  auto& st = wpoolState<T>();
-  const size_t bytes = (n * sizeof(T) + 255) / 256 * 256;
+inline WPoolState& wpoolStateShared() { static WPoolState st; return st; }
+template <class T = void> inline WPoolState& wpoolState() { return wpoolStateShared(); }
+inline void* wpoolBytes(size_t rawBytes) {
+  if (rawBytes > SIZE_MAX - 255) lfFailJob("BioEmu2: weight pool allocation size overflow");
+  auto& st = wpoolStateShared();
+  const size_t bytes = (rawBytes + 255) / 256 * 256;
   if (st.used > st.have || bytes > st.have - st.used) {
     const size_t want = std::max<size_t>(bytes, (size_t)256 << 20);
     char* next = nullptr;
@@ -118,10 +119,30 @@ template <class T> inline T* wpool(size_t n) {
     st.have = want;
     st.used = 0;
   }
-  T* p = (T*)(st.chunk + st.used); st.used += bytes; return p;
+  void* p = st.chunk + st.used; st.used += bytes; return p;
+}
+template <class T> inline T* wpool(size_t n) {
+  if (n > (SIZE_MAX - 255) / sizeof(T)) lfFailJob("BioEmu2: weight pool allocation size overflow");
+  return static_cast<T*>(wpoolBytes(n * sizeof(T)));
+}
+inline size_t wpoolAllocBytesRaw(std::initializer_list<size_t> rawSizes) {
+  const auto& st = wpoolStateShared();
+  size_t used = st.used, have = st.have, alloc = 0;
+  for (size_t raw : rawSizes) {
+    if (raw == 0) continue;
+    if (raw > SIZE_MAX - 255) return SIZE_MAX;
+    const size_t bytes = ((raw + 255) / 256) * 256;
+    if (used > have || bytes > have - used) {
+      have = std::max<size_t>(bytes, (size_t)256 << 20);
+      alloc = alloc > SIZE_MAX - have ? SIZE_MAX : alloc + have;
+      used = 0;
+    }
+    used += bytes;
+  }
+  return alloc;
 }
 template <class T> inline size_t wpoolAllocBytes(std::initializer_list<size_t> counts) {
-  const auto& st = wpoolState<T>();
+  const auto& st = wpoolStateShared();
   size_t used = st.used, have = st.have, alloc = 0;
   for (size_t n : counts) {
     if (n == 0) continue;
@@ -2340,8 +2361,12 @@ inline void s2qMixerHalf(const float* a, float* q, const float* tAtom, const flo
   const bool fbUseHalfW3 = fbPlain || fbInterleaved8;
   const size_t fbW3HalfNeed = fbUseHalfW3 && !mirrors<half>().count(w3Ptr) ? (size_t)Co * (size_t)I : 0;
   const size_t fbW3Bf16Need = !fbUseHalfW3 && !mirrors<__nv_bfloat16>().count(w3Ptr) ? (size_t)Co * (size_t)I : 0;
-  const size_t fbMirrorExtra = addSat(wpoolAllocBytes<half>({fbW12Need, fbW3HalfNeed}),
-                                      wpoolAllocBytes<__nv_bfloat16>({fbW3Bf16Need}));
+  const size_t fbMirrorExtra = (fbW12Need > (SIZE_MAX - 255) / sizeof(half) ||
+                                fbW3HalfNeed > (SIZE_MAX - 255) / sizeof(half) ||
+                                fbW3Bf16Need > (SIZE_MAX - 255) / sizeof(__nv_bfloat16))
+      ? SIZE_MAX
+      : wpoolAllocBytesRaw({fbW12Need * sizeof(half), fbW3HalfNeed * sizeof(half),
+                            fbW3Bf16Need * sizeof(__nv_bfloat16)});
   auto extraFor = [](const char* name, size_t bytes) -> size_t {
     if (bytes == 0) return 0;
     auto it = SCRATCH.find(heldAs(name));
