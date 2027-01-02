@@ -1,4 +1,4 @@
-"""List AF3 or BioEmu-2 units wholly behind a literal default-off switch.
+"""List translation units wholly behind a literal default-off switch.
 
 This recognizes one source layout, independent of the target architectures.
 Keep anything else, in particular host stubs in an outer #else. No nvcc

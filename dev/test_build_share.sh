@@ -452,6 +452,17 @@ bioemu2_optin() {
   run "$r" bioemu2 --define=LF_EXAMPLE=1 || { cat "$r/out" "$r/build.log"; exit 1; }
   want "BioEmu-2 explicitly enabled" "$(grep -c '^bioemu2 example_tu$' "$r/bin/calls")" 1
 }
+ef2_optin() {
+  local r test_archs=80; r="$(sandbox ef2_optin)"
+  mkdir -p "$r/dev"
+  cp "$here/dev/optin_units.py" "$r/dev/"
+  cp "$here/ef2/src/ef2rhad8.h" "$here/ef2/src/ef2rhad8_tu.cu" "$r/ef2/src/"
+  run "$r" ef2 || { cat "$r/out" "$r/build.log"; exit 1; }
+  want "EF2 dormant" "$(grep -c '^ef2 ef2rhad8_tu$' "$r/bin/calls")" 0
+  want "EF2 shared projection" "$(grep -c '^ef2 glu256_80_tu$' "$r/bin/calls")" 1
+  run "$r" ef2 --define=LF_EF2_DN8=1 || { cat "$r/out" "$r/build.log"; exit 1; }
+  want "EF2 explicitly enabled" "$(grep -c '^ef2 ef2rhad8_tu$' "$r/bin/calls")" 1
+}
 dormant_list() {        # every job admission scans the job folder for tickets: the list of dormant units is not one
   local r; r="$(sandbox dormant)"
   mkdir -p "$r/dev"; mkfifo "$r/bin/listed" "$r/bin/scanned"; : > "$r/bin/first"; : > "$r/bin/second"
@@ -464,5 +475,5 @@ dormant_list() {        # every job admission scans the job folder for tickets: 
   want "dormant unit compiles" "$(grep -c ' flash90_two_tu$' "$r/bin/calls")" 0
   want "other units compile" "$(grep -c ' flash90_one_tu$' "$r/bin/calls")" 1
 }
-pids=(); for t in both alone failing options targets shard_retry wide_mode dormant_list bioemu2_optin; do $t & pids+=($!); done
+pids=(); for t in both alone failing options targets shard_retry wide_mode dormant_list bioemu2_optin ef2_optin; do $t & pids+=($!); done
 ok=0; for p in "${pids[@]}"; do wait "$p" || ok=1; done; [ $ok = 0 ] && echo "PASS test_build_share"
