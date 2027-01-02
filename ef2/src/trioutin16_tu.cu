@@ -1019,6 +1019,9 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
         wgmma_fence();
 #if LF_EF2_HACC
         if constexpr (HACC) { chain128fH(acc, fa, smem_desc(sW128_u + (uint32_t)(s * 65536)), std::make_integer_sequence<int, KS>{}); }
+#if LF_OI16_BF16
+        else if constexpr (BF16) { oi16_chain128bf(acc, fa, smem_desc(sW128_u + (uint32_t)(s * 65536)), std::make_integer_sequence<int, KS>{}); }
+#endif
         else { chain128f(acc, fa, smem_desc(sW128_u + (uint32_t)(s * 65536)), std::make_integer_sequence<int, KS>{}); }
 #elif LF_OI16_BF16
         if constexpr (BF16) { oi16_chain128bf(acc, fa, smem_desc(sW128_u + (uint32_t)(s * 65536)), std::make_integer_sequence<int, KS>{}); }
@@ -1216,8 +1219,16 @@ __global__ void oi16_h2bf_k(const half* __restrict__ src, __nv_bfloat16* __restr
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) dst[i] = __float2bfloat16(__half2float(src[i]));
 }
+static std::map<const half*, __nv_bfloat16*>& oi16BfCache() {
+  static thread_local std::map<const half*, __nv_bfloat16*> cache;
+  return cache;
+}
+static std::map<std::pair<const float*, const float*>, uint2*>& oi16GbCache() {
+  static thread_local std::map<std::pair<const float*, const float*>, uint2*> cache;
+  return cache;
+}
 static const __nv_bfloat16* oi16CachedBF16(const half* src, size_t n, cudaStream_t s) {
-  static std::map<const half*, __nv_bfloat16*> cache;
+  auto& cache = oi16BfCache();
   auto it = cache.find(src);
   if (it != cache.end()) return it->second;
   __nv_bfloat16* dst = nullptr;
@@ -1237,18 +1248,28 @@ __global__ void oi16_pack_gb_k(const float* __restrict__ g, const float* __restr
   }
 }
 static const uint2* oi16CachedGB(const float* g, const float* b, cudaStream_t s) {
-  static std::map<const float*, uint2*> cache;
-  auto it = cache.find(g);
+  auto& cache = oi16GbCache();
+  const auto key = std::make_pair(g, b);
+  auto it = cache.find(key);
   if (it != cache.end()) return it->second;
   uint2* dst = nullptr;
   if (cudaMalloc(&dst, (CZ / 2) * sizeof(uint2)) != cudaSuccess) {
     fprintf(stderr, "triOutIn90F16K: cudaMalloc GB cache failed\n"); exit(1);
   }
   oi16_pack_gb_k<<<1, CZ / 2, 0, s>>>(g, b, dst);
-  cache.emplace(g, dst);
+  cache.emplace(key, dst);
   return dst;
 }
 #endif
+
+void tu_triOutIn16Forget() {
+#if LF_OI16_BF16
+  for (auto& kv : oi16BfCache()) cudaFree(kv.second);
+  oi16BfCache().clear();
+  for (auto& kv : oi16GbCache()) cudaFree(kv.second);
+  oi16GbCache().clear();
+#endif
+}
 
 static void tu_triOutIn16LaunchImpl(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* ab,
                                     const half* wOut, const half* wIn,
@@ -1258,7 +1279,7 @@ static void tu_triOutIn16LaunchImpl(const __nv_bfloat16* prod, float* pair, __nv
   const uint64_t n = (uint64_t)L, np = (uint64_t)Lp;
   const uint64_t planesX = (live > 0 && live < CZ) ? (uint64_t)live : (uint64_t)CZ;   // (TMA zero-fills planes [live, CZ))
 #if LF_OI16_BF16
-  const bool useBf16 = !hacc && approx;
+  const bool useBf16 = !hacc && approx && LF_OI16_ACTIVE;
   const void* wOutPtr = useBf16 ? (const void*)oi16CachedBF16(wOut, (size_t)2 * CZ * CZ, s) : (const void*)wOut;
   const void* wInPtr  = useBf16 ? (const void*)oi16CachedBF16(wIn, (size_t)NAB * 64 * CZ, s) : (const void*)wIn;
   const uint2* ginbPtr = useBf16 ? oi16CachedGB(gin, bin, s) : nullptr;
@@ -1398,6 +1419,13 @@ static void tu_triOutIn16LaunchImpl(const __nv_bfloat16* prod, float* pair, __nv
 #endif
 }
 
+void tu_triOutIn16Launch(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* ab,
+                         const half* wOut, const half* wIn,
+                         const float* gi, const float* bi, const float* go, const float* bo,
+                         const float* gin, const float* bin,
+                         int L, int Lp, int sms, cudaStream_t s, int live) {
+  tu_triOutIn16LaunchImpl(prod, pair, ab, wOut, wIn, gi, bi, go, bo, gin, bin, L, Lp, sms, s, false, nullptr, live, false);
+}
 void tu_triOutIn16Launch(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* ab,
                          const half* wOut, const half* wIn,
                          const float* gi, const float* bi, const float* go, const float* bo,

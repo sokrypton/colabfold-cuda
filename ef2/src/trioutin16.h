@@ -35,7 +35,13 @@ inline void tu_triOutIn16Launch(const __nv_bfloat16*, float*, __nv_bfloat16*,
                                 const half*, const half*,
                                 const float*, const float*, const float*, const float*,
                                 const float*, const float*,
-                                int, int, int, cudaStream_t, int, bool = false) { std::fprintf(stderr, "%s requires an sm_90a image\n", __func__); std::exit(1); }
+                                int, int, int, cudaStream_t, int) { std::fprintf(stderr, "%s requires an sm_90a image\n", __func__); std::exit(1); }
+inline void tu_triOutIn16Launch(const __nv_bfloat16*, float*, __nv_bfloat16*,
+                                const half*, const half*,
+                                const float*, const float*, const float*, const float*,
+                                const float*, const float*,
+                                int, int, int, cudaStream_t, int, bool) { std::fprintf(stderr, "%s requires an sm_90a image\n", __func__); std::exit(1); }
+inline void tu_triOutIn16Forget() {}
 #if LF_EF2_HACC
 inline void tu_triOutIn16LaunchHacc(const __nv_bfloat16*, float*, __nv_bfloat16*,
                                     const half*, const half*,
@@ -48,7 +54,13 @@ void tu_triOutIn16Launch(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* 
                          const half* wOut, const half* wIn,
                          const float* gi, const float* bi, const float* go, const float* bo,
                          const float* gin, const float* bin,
-                         int L, int Lp, int sms, cudaStream_t s, int live, bool approx = false);
+                         int L, int Lp, int sms, cudaStream_t s, int live);
+void tu_triOutIn16Launch(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* ab,
+                         const half* wOut, const half* wIn,
+                         const float* gi, const float* bi, const float* go, const float* bo,
+                         const float* gin, const float* bin,
+                         int L, int Lp, int sms, cudaStream_t s, int live, bool approx);
+void tu_triOutIn16Forget();
 #if LF_EF2_HACC
 void tu_triOutIn16LaunchHacc(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* ab,
                              const half* wOut, const half* wIn,

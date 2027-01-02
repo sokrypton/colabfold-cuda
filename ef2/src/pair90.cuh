@@ -6166,7 +6166,7 @@ LF_ONCE_EF2T bool triOutTrans16(const __nv_bfloat16* prod, float* pair, int L, i
   const TriOutW& ow = getTriOutW(TriN, false);
   const TransW& tw = getTransW(TransN, TI_in, false);
   using tc5a::map3;
-#if LF_TRI16_BF16
+#if LF_TRI16_BF16 && defined(LF_EF2_MAIN_TU)
   const bool useBf16 = (TI_in == tri90::TI) && approxAllowed(2);
 #else
   const bool useBf16 = false;
@@ -6176,9 +6176,11 @@ LF_ONCE_EF2T bool triOutTrans16(const __nv_bfloat16* prod, float* pair, int L, i
     p.tm_z  = map3p(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, gd.nc, gd.nr}, {(uint64_t)CZ * 2, gd.nc * CZ * 2}, {64, BJ, BI},
                     CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
     if (useBf16) {
+#if LF_TRI16_BF16 && defined(LF_EF2_MAIN_TU)
       p.tm_w  = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, getCachedBF16(ow.wp, (size_t)2 * CZ * CZ), {(uint64_t)CZ, (uint64_t)2 * CZ, 1}, {(uint64_t)CZ * 2, (uint64_t)2 * CZ * CZ * 2}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
       p.tm_w1 = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, getCachedBF16(tw.w1, (size_t)2 * TI_in * CZ), {(uint64_t)CZ, (uint64_t)2 * TI_in, 1}, {(uint64_t)CZ * 2, (uint64_t)2 * TI_in * CZ * 2}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
       p.tm_w2 = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, getCachedBF16(tw.w2, (size_t)CZ * TI_in), {(uint64_t)TI_in, (uint64_t)CZ, 1}, {(uint64_t)TI_in * 2, (uint64_t)CZ * TI_in * 2}, {64, 256, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+#endif
     } else {
       p.tm_w  = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ow.wp, {(uint64_t)CZ, (uint64_t)2 * CZ, 1}, {(uint64_t)CZ * 2, (uint64_t)2 * CZ * CZ * 2}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
       p.tm_w1 = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, tw.w1, {(uint64_t)CZ, (uint64_t)2 * TI_in, 1}, {(uint64_t)CZ * 2, (uint64_t)2 * TI_in * CZ * 2}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -6216,7 +6218,7 @@ LF_ONCE_EF2T bool triOutTrans16(const __nv_bfloat16* prod, float* pair, int L, i
     }
 #endif
     if (useBf16) {
-#if LF_TRI16_BF16
+#if LF_TRI16_BF16 && defined(LF_EF2_MAIN_TU)
       static bool a1b = false; if (!a1b) { smemAttrNamed((triOutTrans90F16K<FEdgeParams, tri90::TI, true>), (size_t)F16_SMEM, "tri90::triOutTrans90F16K<e,bf16>"); a1b = true; }
       triOutTrans90F16K<FEdgeParams, tri90::TI, true><<<(unsigned)std::min(p.num_tiles, sms), NTHR, F16_SMEM, STREAM>>>(p);
 #endif
@@ -6247,7 +6249,7 @@ LF_ONCE_EF2T bool triOutTrans16(const __nv_bfloat16* prod, float* pair, int L, i
   }
 #endif
   if (useBf16) {
-#if LF_TRI16_BF16
+#if LF_TRI16_BF16 && defined(LF_EF2_MAIN_TU)
     static bool a1b = false; if (!a1b) { smemAttrNamed((triOutTrans90F16K<FParams, tri90::TI, true>), (size_t)F16_SMEM, "tri90::triOutTrans90F16K<bf16>"); a1b = true; }
     triOutTrans90F16K<FParams, tri90::TI, true><<<(unsigned)std::min(p.num_tiles, sms), NTHR, F16_SMEM, STREAM>>>(p);
 #endif
@@ -6272,6 +6274,8 @@ inline void zeroPlane16(__nv_bfloat16* ab, int L, int Lp) {
 inline bool triOutIn16(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* ab, int L, int Lp,
                        const std::string& OutN, const std::string& InN) {
   if (!(PAIR16 && tri90::use(L) && smCount() >= 114)) return false;
+  static LF_TLS const bool oi16Hook = (FORGET_HOOKS.push_back([] { tu_triOutIn16Forget(); }), true);
+  (void)oi16Hook;
   const TriOutW& ow = getTriOutW(OutN, false);
   half* wIn = getTriInW16(InN);
 #if LF_EF2_HACC && defined(LF_EF2_MAIN_TU)

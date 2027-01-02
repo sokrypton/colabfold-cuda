@@ -1656,14 +1656,16 @@ LF_ONCE_H void triIn(const float* pair, const float* mask, const std::string& Tn
       e.body_tiles = p.num_tiles;
       e.tm_t2 = p.tm_z;
     }
-#if LF_TRI16_BF16
+#if LF_TRI16_BF16 && defined(LF_EF2_MAIN_TU)
     const bool useBf16 = approxAllowed(2);
 #else
     const bool useBf16 = false;
 #endif
     if (useBf16) {
+#if LF_TRI16_BF16 && defined(LF_EF2_MAIN_TU)
       e.tm_w = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, getCachedBF16(wp, (size_t)NAB * 64 * CZ), {CZ, NAB * 64, 1}, {CZ * 2, NAB * 64 * CZ * 2},
                     {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+#endif
     } else {
       e.tm_w = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wp, {CZ, NAB * 64, 1}, {CZ * 2, NAB * 64 * CZ * 2},
                     {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -1676,7 +1678,7 @@ LF_ONCE_H void triIn(const float* pair, const float* mask, const std::string& Tn
       : e.tm_ab;
     e.num_tiles = halveLast(e.num_tiles, sms, e.half0);
     if (useBf16) {
-#if LF_TRI16_BF16
+#if LF_TRI16_BF16 && defined(LF_EF2_MAIN_TU)
       static thread_local std::set<int> attrDevsB;
       if (!attrDevsB.count(dev)) {
         smemAttrNamed((triIn90K<false, false, false, InEdgeParams, true>), smemOf<false>(), "tri90::triIn90K<edge,bf16>");
