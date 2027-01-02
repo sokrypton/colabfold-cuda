@@ -1512,6 +1512,18 @@ inline void adaLN(const Denoiser& d, float* a, TY* out, int e, const std::string
 #ifndef LF_EF2_TOK_GEMM
 #define LF_EF2_TOK_GEMM 1
 #endif
+// Ragged short lengths (--define=LF_EF2_RAGGED1W=1): the samples' rows just past 1,024 (5 samples of 205 to 230 tokens on 132
+// SMs) fell off two one-wave forms onto forms that take as long as twice the rows. The q|k|v|g GEMM keeps runF16Qkv's 3 x 144
+// tiles (ef2gemm90::qkv144OneWave) and the transition's widening AF3's 192 x 96 SwiGLU tiles (upsw90::runCtF16) while either
+// fills one wave, where useCtF16 asked 75% of the SMs (96 of 132 at 1,025 rows). H100 SXM, 16-bit: the two GEMMs 11.7 -> 9.8 and
+// 13.5 -> 10.4 us a block at 205 tokens; the warm sampler 133 -> 128 ms there and 145 -> 139 at 230, every file the same
+#ifndef LF_EF2_RAGGED1W
+#define LF_EF2_RAGGED1W 0
+#endif
+inline bool upCtOneWave(int T, int C, int Hd) {
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  return LF_EF2_RAGGED1W && hopperKernels() && C == 768 && Hd == 1536 && T >= 960 && (T + 191) / 192 * (Hd / 96) <= sms;
+}
 inline bool tokGemm90(int M, const half* y) { return LF_EF2_TOK_GEMM && hopperKernels() && M >= 64 && M <= 4096 && ((uintptr_t)y & 15) == 0; }
 inline bool tokProj90(const half* x, const half* w, half* y, int M, int K, int N) {
   if (!tokGemm90(M, y) || N != 768 || (K != 768 && K != 1536)) return false;
@@ -1580,7 +1592,8 @@ LF_ONCE_EF2H void tokenBlock(const Denoiser& d, float* a, int b, int S = 1)
     // (the projection written f16 by the GEMM itself: it was f32 rows and a conversion pass, 2.7 us a block of every step)
     half* qh = scratch<half>("tb.qkvgh", (size_t)(T + 128) * 4 * C);    // (padding: the last query block's rows)
 #endif
-    if (ef2gemm90::useF16Qkv(T, C, 4 * C)) ef2gemm90::runF16Qkv(xh, ptc::kMajor(Wh(wq), C, 4 * C), qh, T);
+    if (LF_EF2_RAGGED1W && ef2gemm90::qkv144OneWave(T, C, 4 * C)) ef2gemm90::runQkv144(xh, ptc::kMajor(Wh(wq), C, 4 * C), qh, T);
+    else if (ef2gemm90::useF16Qkv(T, C, 4 * C)) ef2gemm90::runF16Qkv(xh, ptc::kMajor(Wh(wq), C, 4 * C), qh, T);
     else if (tokQkvg90(xh, Wh(wq), qh, T, C, 4 * C)) {}
     else if ((C & 7) == 0) ltGemm(xh, Wh(wq), qh, true, T, C, 4 * C, nullptr, false, 0.f);
     else {
@@ -1637,7 +1650,7 @@ LF_ONCE_EF2H void tokenBlock(const Denoiser& d, float* a, int b, int S = 1)
     if (oH && upsw90::useF16(T, C, Hd)) {
       // (AF3's rule for the same 768 -> 2 x 1,536 widening: one block an SM where the rows allow, else 192 x 192 where a wave fills)
       if (LF_EF2_UP_CT && C == 768 && Hd == 1536 && (((uintptr_t)gh & 15) == 0) &&
-          (upsw90::oneWaveF16(T, C, Hd) || upsw90::useCtF16(T, C, Hd))) {
+          (upsw90::oneWaveF16(T, C, Hd) || upsw90::useCtF16(T, C, Hd) || upCtOneWave(T, C, Hd))) {
         upsw90::runCtF16(xh, upsw90::packUpW16Ct(Fh(B + "transition/swishWeights"), C, Hd), gh, T, C, Hd);
       } else {
         const half* wUp = upsw90::packUpW16(Fh(B + "transition/swishWeights"), C, Hd);
