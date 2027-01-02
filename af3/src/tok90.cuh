@@ -49,6 +49,9 @@ inline void tokBiasE8Exact(int n) {
 #ifndef LF_TOK_R400
 #define LF_TOK_R400 1                    // (with --approx at 385 to 400 tokens: tok90r400.cuh, one block an SM)
 #endif
+#ifndef LF_TOK_5WG_ODD
+#define LF_TOK_5WG_ODD 0
+#endif
 #ifndef LF_TOK_LONG_HACC
 #define LF_TOK_LONG_HACC 1
 #endif
@@ -4199,6 +4202,7 @@ __global__ void __launch_bounds__(Lay5Wg::THREADS, 1) tok90_5wgK(const __grid_co
   uint64_t* qEmpty = qFull + 1;
   const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), lane = tid & 31, n = p.n;
   const int QT = (n + BQ - 1) / BQ, tiles = (n + BK - 1) / BK, Wd = p.heads * D;
+  const int QTe = QT + (QT & 1);      // (an odd count: each head padded to pairs, the last pair's second tile past n; LF_TOK_5WG_ODD)
   if (tid == 0) {
     for (int s = 0; s < NST; ++s) { barInit(full + s, 1); barInit(empty + s, 20); }
     barInit(qFull, 1); barInit(qEmpty, 20);
@@ -4217,7 +4221,7 @@ __global__ void __launch_bounds__(Lay5Wg::THREADS, 1) tok90_5wgK(const __grid_co
       uint32_t u = 0, k = 0, pph = 0, pStOff = 0;
       int ps = 0;
       for (int item = (int)blockIdx.x; item < p.items; item += (int)gridDim.x, ++k) {
-        const int h = item / QT, loc = item - h * QT;
+        const int h = item / QTe, loc = item - h * QTe;
         const int qBase = (loc & ~1), hi = (loc & 1);
         const int r0 = hi * 2, r1 = r0 + 1;
         if (k > 0) barWait(qEmpty, (k - 1) & 1);
@@ -4281,7 +4285,7 @@ __global__ void __launch_bounds__(Lay5Wg::THREADS, 1) tok90_5wgK(const __grid_co
     else { so += STAGE_B; sd += STAGE_D; }
   };
   for (int item = (int)blockIdx.x; item < p.items; item += (int)gridDim.x, ++k) {
-    const int h = item / QT, loc = item - h * QT;
+    const int h = item / QTe, loc = item - h * QTe;
     const int qBase = (loc & ~1), hi = (loc & 1);
     const int row = (wg < 4) ? (hi * 2 + (wg >> 1)) : 4;
     const int qt = qBase + ((wg < 4) ? (wg & 1) : hi);
@@ -10191,8 +10195,12 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
     }
   }
   static const bool tok5wg = true; // 0=off; auto-fires when 5-WG drops a wave (1000: 3->2, 1400: 4->3 on 132 SMs)
-  const int items5 = heads * QT;
-  const bool use5wg = tok5wg && rows == 5 && (QT & 1) == 0 && QT >= 10 && ((items5 + sms - 1) / sms < (origItems + sms - 1) / sms);
+  // (LF_TOK_5WG_ODD) An odd count of query tiles where no 6-WG form applies (QT % 6 of 3 or 5: 897-960, 1,281-1,344 and 1,409-1,472
+  // tokens) pads each head to an even count. The last pair's second tile lies past n: its Q, gate and bias rows load as zeros (TMA)
+  // and every store is masked (i < n). 900 tokens x 5 on 132 SMs: 320 items of the 2 x 2 form (3 rounds) -> 256 (2)
+  const int QT5 = QT + ((LF_TOK_5WG_ODD && (QT % 6 == 3 || QT % 6 == 5)) ? 1 : 0);
+  const int items5 = heads * QT5;
+  const bool use5wg = tok5wg && rows == 5 && (QT5 & 1) == 0 && QT >= 10 && ((items5 + sms - 1) / sms < (origItems + sms - 1) / sms);
   static const bool tokPack = true;
   const int QGP = QT / 2;
   const bool has2H = (QT & 3) == 1;
