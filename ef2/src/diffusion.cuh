@@ -1848,6 +1848,7 @@ inline void freeDenoiser(Denoiser& d) {
     if (p) CK(cudaFree(p));
   freeAtoms(d.atoms);
   d.biases.clear();
+  ++MEM_GEN;
 }
 inline void setLevel(const Denoiser& d, float t) {
   NoiseLevel lv = noiseLevel(t, d.sigma);
@@ -1855,5 +1856,5 @@ inline void setLevel(const Denoiser& d, float t) {
 }
 inline void denoise(const Denoiser& d, const float* xNoisy, float t, float* xDenoised, bool check = false, int S = 1) {
   setLevel(d, t);
-  denoiseAtLevel(d, xNoisy, xDenoised, check);
+  denoiseAtLevel(d, xNoisy, xDenoised, check, S);
 }

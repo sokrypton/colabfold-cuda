@@ -332,6 +332,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
         if (*p) { cudaFree(*p); *p = nullptr; }
       }
       if (*eOwned && *e) { cudaFree(*e); *e = nullptr; *eOwned = false; }
+      if (any) ++MEM_GEN;
     }
   } freeAll{&hidden, &lmZ, &sInputs, &zi, &z, &ziRows, &ziCols, &sTok, &xd, &zOwned};
   EF2_ZS = nullptr; EF2_QLO = EF2_QROWS = 0; EF2_SPLIT = false;
@@ -667,7 +668,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   {
     if (retryProjections(split)) {
       if (mg::RANK == 0) fprintf(stderr, "warning: EF2 projection overflowed, folding trunk again with float sums\n");
-#if LF_EF2_TRIPROD8H_PROD8_SM89
+#if LF_EF2_TRIPROD8H_PROD8_SM89 || LF_EF2_PROD8_SM12 || LF_EF2_PROD8_SM89
       prodCalState().reset();
 #endif
       if (split) z = shardedTrunkEf2(T, C, passes, seed, opts);
@@ -679,13 +680,15 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   }
 #endif
   EF2_PASS_MSA = nullptr; EF2_ZI16 = nullptr;
-  if (lmZ) { CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(lmZ)); lmZ = nullptr; }
+  if (lmZ) { CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(lmZ)); lmZ = nullptr; ++MEM_GEN; }
   if (profile) { CK(cudaStreamSynchronize(STREAM)); trace.stop(25); }
   CK(cudaStreamSynchronize(STREAM));
   say("trunk %.1f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
   mem("trunk");
-  if (zi) { CK(cudaFree(zi)); zi = nullptr; }
-  for (float** p : { &ziRows, &ziCols, &sTok }) if (*p) { CK(cudaFree(*p)); *p = nullptr; }
+  bool freedTrunk = false;
+  if (zi) { CK(cudaFree(zi)); zi = nullptr; freedTrunk = true; }
+  for (float** p : { &ziRows, &ziCols, &sTok }) if (*p) { CK(cudaFree(*p)); *p = nullptr; freedTrunk = true; }
+  if (freedTrunk) ++MEM_GEN;
   if (tight) releaseScratch();
   }
   if (o.saveEmbeddings && !warm) {
@@ -836,13 +839,17 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   // (a bf16 trunk pair waits in host memory through the sampler, which never reads it: the confidence head takes it
   // back, widened)
   bool shareKept = false; __nv_bfloat16* z16Kept = nullptr;
-  if (EF2_ZS) { shareKept = parkShareEf2(T, C); z = nullptr; zOwned = false; }      // (each rank its share, in its own host memory, or kept)
-  else if (EF2_Z16) {
+  if (EF2_ZS) { shareKept = parkShareEf2(T, C); z = nullptr; zOwned = false; ++MEM_GEN; }      // (each rank its share, in its own host memory, or kept)
+  else if (noConfidence) {
+    bool freedPostTrunk = false;
+    if (zOwned && z) { CK(cudaDeviceSynchronize()); CK(cudaFree(z)); z = nullptr; zOwned = false; freedPostTrunk = true; }
+    if (sInputs) { if (!freedPostTrunk) CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(sInputs)); sInputs = nullptr; freedPostTrunk = true; }
+    if (freedPostTrunk) ++MEM_GEN;
+  } else if (EF2_Z16) {
     // (kept on the device where there is the room for it and five pairs more beside it - the head's residual and its
     // triangle's operands, gate and product - else parked: pinning 4.5 GB was 3.1 s of a 2,964-token fold on 40 GB)
     if (roomFor(5 * (size_t)T * T * C * 2)) z16Kept = reinterpret_cast<__nv_bfloat16*>(z);
-    else if (noConfidence) { CK(cudaDeviceSynchronize()); CK(cudaFree(z)); z = nullptr; zOwned = false; }     // (nobody takes it back - CODEX)
-    else { parkToHost(z, (size_t)T * T * C * 2); zOwned = false; }
+    else { parkToHost(z, (size_t)T * T * C * 2); zOwned = false; ++MEM_GEN; }
   }
   std::vector<std::vector<float>> moreCoords;
   if (external) {
@@ -1093,8 +1100,10 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   if (!external && !writeFailed && !stagedOutput(opts.confidenceMode)) say("-> %s\n", out.c_str());
   // everything given back, so a warm-up leaves the real fold the card it had
   CK(cudaStreamSynchronize(STREAM));
-  if (zOwned && z) { CK(cudaFree(z)); z = nullptr; zOwned = false; }
-  for (float** p : {&sInputs, &xd, &hidden}) if (*p) { CK(cudaFree(*p)); *p = nullptr; }
+  bool freedEnd = false;
+  if (zOwned && z) { CK(cudaFree(z)); z = nullptr; zOwned = false; freedEnd = true; }
+  for (float** p : {&sInputs, &xd, &hidden}) if (*p) { CK(cudaFree(*p)); *p = nullptr; freedEnd = true; }
+  if (freedEnd) ++MEM_GEN;
   if (tight) releaseScratch();
   return writeFailed ? 1 : 0;
 }
