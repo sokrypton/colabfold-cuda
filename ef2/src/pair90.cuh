@@ -1945,8 +1945,10 @@ inline int outputMode(int L) {
   if (!fp8TriHopper()) return 0;
 #ifdef LF_EF2_BUILD
   // ESMFold2 on Hopper (>= 114 SMs) packs both gate and output projection in E4M3 from 256 tokens
-  // (keep short inputs on mode 1 per H100A's 24-seed 83-token 6MRR GOL audit).
-  if (L >= 256 && smCount() >= 114 && !fullKeeps16()) return 3;
+  // (keep short inputs on mode 1 per H100A's 24-seed 83-token 6MRR GOL audit). The full model with --approx=2: from 193, where the
+  // edge waves of the output kernels begin (@yoakiyama's question, Fable's timing).
+  const int from = approxAllowed(2) && isFullEf2() ? 193 : 256;
+  if (L >= from && smCount() >= 114 && !fullKeeps16()) return 3;
 #endif
   return 1;
 }
