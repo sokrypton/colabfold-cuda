@@ -9,11 +9,11 @@
 // OR the extension bits to add devices. They have no effect without the master switch.
 #pragma once
 #ifndef LF_EF2_MX8_SM12
-#define LF_EF2_MX8_SM12 0
+#define LF_EF2_MX8_SM12 1
 #endif
 // 1 = sm_121a (GB10), 2 = other sm_120a GeForce, 4 = non-GeForce sm_120a.
 #ifndef LF_EF2_MX8_SM12_EXT
-#define LF_EF2_MX8_SM12_EXT 0
+#define LF_EF2_MX8_SM12_EXT 2
 #endif
 #if LF_EF2_MX8_SM12_EXT < 0 || LF_EF2_MX8_SM12_EXT > 7
 #error "LF_EF2_MX8_SM12_EXT must be in 0..7"
