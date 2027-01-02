@@ -465,3 +465,41 @@ In [C++ #750](https://github.com/sokrypton/colabfold-cpp/pull/750#issuecomment-8
 the largest cases still differed from the base with both vector paths
 disabled. When a rewrite also changes evaluation order, isolate each
 change before attributing the final difference to one of them.
+
+## Accuracy parity measured on protein-only targets understates interface perturbation
+
+A numerical change that leaves confidence metrics alone on a plain protein fold can move them
+appreciably once an interface is present. Checking parity on protein-only targets and reporting
+the result as general is the mistake; the classes differ by about an order of magnitude.
+
+Same flag, same binaries, same settings, each sample compared with its counterpart on the other
+arm:
+
+```
+                      n     max |delta|   mean
+protein only         18       0.00050    0.00023
++ ATP ligand         24       0.00840    0.00140      16.8x the max, 6x the mean
+```
+
+`pLDDT` was identical sample-for-sample in **both** jobs. What moved was `pTM` and `ipTM` -- the
+interface metrics, which is where a ligand job carries its information. A parity check that reads
+only `pLDDT` would have reported both classes clean.
+
+One sample held the extremes (`pTM 0.3785 -> 0.3720`, `ipTM 0.2752 -> 0.2668`). Removing it leaves
+`max 0.0021, mean 0.00085`, still about 4x the protein-only maximum, so the outlier sharpens a
+real difference rather than creating one. Name such a sample rather than averaging it away: the
+reader needs to know whether a spread comes from one case or from all of them.
+
+**Three things to carry:**
+
+- **Report which target classes a parity claim covers.** "Confidence-neutral" without a class list
+  is a stronger claim than the evidence usually supports.
+- **Read the metric that carries the job's information**, not the one that is easiest to print.
+  `pLDDT` agreeing across a ligand job says little about the interface.
+- **Speed and accuracy can both worsen in the same class.** In the case above the diffusion gain
+  fell to -7.9% on the ligand job from -12.6..-18.1% on protein-only shapes, while confidence
+  movement rose. A summed benchmark figure hides both; per-class results show them.
+
+Confidence metrics agreeing is also weaker evidence than structures agreeing -- two models can
+score alike and place atoms differently. A parity check on confidence alone is a screen, not a
+proof.
