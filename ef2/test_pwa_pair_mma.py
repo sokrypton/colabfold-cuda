@@ -103,25 +103,59 @@ __global__ void refLayerNorm256K(const B16* __restrict__ x, half* __restrict__ y
 }
 
 __global__ void refPwaSoftmaxK(const float* __restrict__ flat, float* __restrict__ w, int T, int heads) {
-  int bh = blockIdx.x, h = bh / T, i = bh % T;
-  __shared__ float sm[128];
+  // Exact production reduction tree from ef2/src/msa.cuh::pwaSoftmaxK (128 threads, 4 warps)
+  const size_t rowId = blockIdx.x;
+  const int h = (int)(rowId / T), i = (int)(rowId % T);
+  float* out = w + rowId * T;
+  __shared__ float red[32];
   float mx = -INFINITY;
-  for (int j = threadIdx.x; j < T; j += blockDim.x) mx = fmaxf(mx, flat[((size_t)i * T + j) * heads + h]);
-  sm[threadIdx.x] = mx; __syncthreads();
-  for (int d = blockDim.x / 2; d; d >>= 1) { if (threadIdx.x < d) sm[threadIdx.x] = fmaxf(sm[threadIdx.x], sm[threadIdx.x + d]); __syncthreads(); }
-  mx = sm[0];
-  __syncthreads();
-  float sum = 0.f;
   for (int j = threadIdx.x; j < T; j += blockDim.x) {
-    float e = expf(flat[((size_t)i * T + j) * heads + h] - mx);
-    w[((size_t)h * T + i) * T + j] = e;
-    sum += e;
+    float v = flat[((size_t)i * T + j) * heads + h];
+    out[j] = v;
+    mx = fmaxf(mx, v);
   }
-  sm[threadIdx.x] = sum; __syncthreads();
-  for (int d = blockDim.x / 2; d; d >>= 1) { if (threadIdx.x < d) sm[threadIdx.x] += sm[threadIdx.x + d]; __syncthreads(); }
-  float inv = 1.f / sm[0];
+  for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
+  if ((threadIdx.x & 31) == 0) red[threadIdx.x / 32] = mx;
   __syncthreads();
-  for (int j = threadIdx.x; j < T; j += blockDim.x) w[((size_t)h * T + i) * T + j] *= inv;
+  if (threadIdx.x < 32) {
+    float v = threadIdx.x < blockDim.x / 32 ? red[threadIdx.x] : -INFINITY;
+    for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(~0u, v, o));
+    if (threadIdx.x == 0) red[0] = v;
+  }
+  __syncthreads(); mx = red[0]; __syncthreads();
+  float s = 0.f;
+  for (int j = threadIdx.x; j < T; j += blockDim.x) { float e = expf(out[j] - mx); out[j] = e; s += e; }
+  for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+  if ((threadIdx.x & 31) == 0) red[threadIdx.x / 32] = s;
+  __syncthreads();
+  if (threadIdx.x < 32) {
+    float v = threadIdx.x < blockDim.x / 32 ? red[threadIdx.x] : 0.f;
+    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
+    if (threadIdx.x == 0) red[0] = v;
+  }
+  __syncthreads();
+  float inv = 1.f / red[0];
+  for (int j = threadIdx.x; j < T; j += blockDim.x) out[j] *= inv;
+}
+
+// Single-warp softmax matching pwa_pair_mma.cuh (for isolating softmax reduction vs GEMM)
+__global__ void fused1WarpSoftmaxK(const float* __restrict__ flat, half* __restrict__ wh, int T, int pad) {
+  const int rowId = blockIdx.x, h = rowId / T, i = rowId % T, lane = threadIdx.x;
+  extern __shared__ float row[];
+  float mx = -INFINITY;
+  for (int j = lane; j < T; j += 32) { float v = flat[((size_t)i * T + j) * 8 + h]; row[j] = v; mx = fmaxf(mx, v); }
+  for (int d = 16; d; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, d));
+  float s = 0.f;
+  for (int j = lane; j < T; j += 32) { float e = expf(row[j] - mx); row[j] = e; s += e; }
+  for (int d = 16; d; d >>= 1) s += __shfl_xor_sync(~0u, s, d);
+  __syncwarp();
+  const float inv = 1.f / s;
+  half* out = wh + (size_t)rowId * pad;
+  for (int j = lane * 2; j < pad; j += 64) {
+    float v0 = (j < T) ? row[j] * inv : 0.f;
+    float v1 = (j + 1 < T) ? row[j + 1] * inv : 0.f;
+    *reinterpret_cast<__half2*>(out + j) = __floats2half2_rn(v0, v1);
+  }
 }
 
 __global__ void refPwaWeightsHK(const float* __restrict__ w, half* __restrict__ wh, int T, int Tp, size_t rowsN) {
@@ -240,7 +274,48 @@ static void runCase(cublasHandle_t H, int T, bool hopper, int edgeMode, bool use
   CK(cudaFree(dSc)); CK(cudaFree(dOf)); CK(cudaFree(dFlat)); CK(cudaFree(dWgt));
 }
 
+static void runSoftmaxIsolation() {
+  // Isolate production 4-warp pwaSoftmaxK vs 1-warp fused softmax on IDENTICAL logits
+  // including KITE's adversarial T=65 case: exp = {1, 2^-24, 2^-24} at j={0, 32, 33}
+  const int T = 65, pad = 128;
+  const size_t P = (size_t)T * T;
+  std::vector<float> hFlat(P * 8, -100.f);
+  hFlat[0 * 8 + 0] = 0.f;
+  hFlat[32 * 8 + 0] = logf(ldexpf(1.f, -24));
+  hFlat[33 * 8 + 0] = logf(ldexpf(1.f, -24));
+  std::mt19937 rng(777u);
+  std::normal_distribution<float> dist(0.f, 2.f);
+  for (int i = 1; i < T; ++i)
+    for (int j = 0; j < T; ++j)
+      for (int h = 0; h < 8; ++h)
+        hFlat[((size_t)i * T + j) * 8 + h] = dist(rng);
+
+  float *dFlat, *dWgt; half *dWhProd, *dWh1W;
+  CK(cudaMalloc(&dFlat, P * 8 * 4));
+  CK(cudaMalloc(&dWgt, (size_t)8 * P * 4));
+  CK(cudaMalloc(&dWhProd, (size_t)8 * T * pad * 2));
+  CK(cudaMalloc(&dWh1W, (size_t)8 * T * pad * 2));
+  CK(cudaMemcpy(dFlat, hFlat.data(), P * 8 * 4, cudaMemcpyHostToDevice));
+  refPwaSoftmaxK<<<(unsigned)(8 * T), 128>>>(dFlat, dWgt, T, 8);
+  refPwaWeightsHK<<<(unsigned)(((size_t)8 * T * pad + 255) / 256), 256>>>(dWgt, dWhProd, T, pad, (size_t)8 * T);
+  fused1WarpSoftmaxK<<<(unsigned)(8 * T), 32, (size_t)T * 4>>>(dFlat, dWh1W, T, pad);
+  CK(cudaDeviceSynchronize());
+  std::vector<half> r0((size_t)8 * T * pad), r1((size_t)8 * T * pad);
+  CK(cudaMemcpy(r0.data(), dWhProd, r0.size() * 2, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(r1.data(), dWh1W, r1.size() * 2, cudaMemcpyDeviceToHost));
+  int maxUlp = 0, nDiff = 0;
+  for (size_t k = 0; k < r0.size(); ++k) {
+    int u = halfUlp(*(uint16_t*)&r0[k], *(uint16_t*)&r1[k]);
+    if (u) ++nDiff;
+    maxUlp = std::max(maxUlp, u);
+  }
+  printf("  [softmax-iso T=65 identical logits] 4-warp vs 1-warp: maxUlp=%d nDiff=%d/%zu\n", maxUlp, nDiff, r0.size());
+  if (maxUlp > 1) { fprintf(stderr, "FAIL softmax isolation\n"); exit(1); }
+  CK(cudaFree(dFlat)); CK(cudaFree(dWgt)); CK(cudaFree(dWhProd)); CK(cudaFree(dWh1W));
+}
+
 int main(int argc, char** argv) {
+  runSoftmaxIsolation();
   const bool useCublas = !(argc > 1 && strcmp(argv[1], "--nocublas") == 0);
   cublasHandle_t H = nullptr;
   if (useCublas) CB(cublasCreate(&H));

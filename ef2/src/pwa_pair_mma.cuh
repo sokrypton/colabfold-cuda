@@ -174,6 +174,7 @@ pwaPairMmaK(const B16* __restrict__ pair, const float* __restrict__ scale, const
       }
 #pragma unroll
       for (int d = 16; d; d >>= 1) s += __shfl_xor_sync(~0u, s, d);
+      __syncwarp();  // order lane j's row[j] write before another lane's half2 read
       const float inv = 1.f / s;
       half* out = wh + ((size_t)h * T + i) * pad;
       for (int j = lane * 2; j < pad; j += 64) {
