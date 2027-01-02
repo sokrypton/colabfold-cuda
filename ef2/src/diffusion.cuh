@@ -1592,7 +1592,7 @@ LF_ONCE_EF2H void tokenBlock(const Denoiser& d, float* a, int b, int S = 1)
     // (the projection written f16 by the GEMM itself: it was f32 rows and a conversion pass, 2.7 us a block of every step)
     half* qh = scratch<half>("tb.qkvgh", (size_t)(T + 128) * 4 * C);    // (padding: the last query block's rows)
 #endif
-    if (LF_EF2_RAGGED1W && ef2gemm90::qkv144OneWave(T, C, 4 * C)) ef2gemm90::runQkv144(xh, ptc::kMajor(Wh(wq), C, 4 * C), qh, T);
+    if (LF_EF2_RAGGED1W && (T <= 1024 || tokGemm90(T, qh)) && ef2gemm90::qkv144OneWave(T, C, 4 * C)) ef2gemm90::runQkv144(xh, ptc::kMajor(Wh(wq), C, 4 * C), qh, T);
     else if (ef2gemm90::useF16Qkv(T, C, 4 * C)) ef2gemm90::runF16Qkv(xh, ptc::kMajor(Wh(wq), C, 4 * C), qh, T);
     else if (tokQkvg90(xh, Wh(wq), qh, T, C, 4 * C)) {}
     else if ((C & 7) == 0) ltGemm(xh, Wh(wq), qh, true, T, C, 4 * C, nullptr, false, 0.f);
@@ -1650,7 +1650,7 @@ LF_ONCE_EF2H void tokenBlock(const Denoiser& d, float* a, int b, int S = 1)
     if (oH && upsw90::useF16(T, C, Hd)) {
       // (AF3's rule for the same 768 -> 2 x 1,536 widening: one block an SM where the rows allow, else 192 x 192 where a wave fills)
       if (LF_EF2_UP_CT && C == 768 && Hd == 1536 && (((uintptr_t)gh & 15) == 0) &&
-          (upsw90::oneWaveF16(T, C, Hd) || upsw90::useCtF16(T, C, Hd) || upCtOneWave(T, C, Hd))) {
+          (upsw90::oneWaveF16(T, C, Hd) || upsw90::useCtF16(T, C, Hd) || (LF_EF2_RAGGED1W && upCtOneWave(T, C, Hd)))) {
         upsw90::runCtF16(xh, upsw90::packUpW16Ct(Fh(B + "transition/swishWeights"), C, Hd), gh, T, C, Hd);
       } else {
         const half* wUp = upsw90::packUpW16(Fh(B + "transition/swishWeights"), C, Hd);
