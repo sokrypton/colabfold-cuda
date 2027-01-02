@@ -17,6 +17,8 @@ EF2_UPSTREAM_URL="https://github.com/sokrypton/colabfold-cuda.git"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REPO_COMMON="$(git -C "${REPO_ROOT}" rev-parse --path-format=absolute --git-common-dir)"
 BUILD_DIR="${1:-/tmp/warp-ef2-build}"
+# git -C changes the base for worktree add. Keep all paths relative to the caller.
+if [[ "${BUILD_DIR}" != /* ]]; then BUILD_DIR="${PWD}/${BUILD_DIR}"; fi
 JOBS="${2:-16}"
 
 echo "[build-ef2-warp] repo=${REPO_ROOT}"
@@ -24,10 +26,16 @@ echo "[build-ef2-warp] ef2=${EF2_SHA} (branch ${EF2_BRANCH}, base B87 ${EF2_BASE
 echo "[build-ef2-warp] cpp=${EF2_CPP_SHA}"
 echo "[build-ef2-warp] dir=${BUILD_DIR} jobs=${JOBS}"
 
-if ! git -C "${REPO_ROOT}" cat-file -e "${EF2_SHA}^{commit}" 2>/dev/null; then
-  git -C "${REPO_ROOT}" fetch origin "${EF2_BRANCH}" 2>/dev/null || \
+has_ef2_pin() {
+  git -C "${REPO_ROOT}" cat-file -e "${EF2_SHA}^{commit}" 2>/dev/null
+}
+
+if ! has_ef2_pin; then
+  # A fork can fetch successfully but still be behind the pinned commit.
+  if ! git -C "${REPO_ROOT}" fetch origin "${EF2_BRANCH}" 2>/dev/null || ! has_ef2_pin; then
     git -C "${REPO_ROOT}" fetch "${EF2_UPSTREAM_URL}" "${EF2_BRANCH}"
-  git -C "${REPO_ROOT}" cat-file -e "${EF2_SHA}^{commit}"
+    git -C "${REPO_ROOT}" cat-file -e "${EF2_SHA}^{commit}"
+  fi
 fi
 
 if [ -e "${BUILD_DIR}" ]; then
