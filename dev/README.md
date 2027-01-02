@@ -465,3 +465,49 @@ In [C++ #750](https://github.com/sokrypton/colabfold-cpp/pull/750#issuecomment-8
 the largest cases still differed from the base with both vector paths
 disabled. When a rewrite also changes evaluation order, isolate each
 change before attributing the final difference to one of them.
+
+## Measure at the level the change acts on, not the level users feel
+
+Total fold time is the number a user experiences, so it is the right number to report. It is the
+wrong number to *diagnose* with, because it cannot separate a stage-specific change that
+underperformed from one that was diluted.
+
+A diffusion-path flag on `sm_89`, same two pins, warm mirrored ABBA:
+
+```
+total fold time     120 tok  -3.82%      394 tok  -2.50%     "the gain shrinks with length"
+```
+
+Four ABBA sets supported that reading, with clean separation at both lengths. It is wrong. Two
+breakdown runs per arm:
+
+```
+                    off            on          delta      sd(off/on)
+120 tok  diffusion  112.83 ms      100.27 ms   -11.14%    3.44 / 0.21
+394 tok  diffusion  280.33 ms      229.63 ms   -18.09%    0.51 / 0.25
+120 tok  trunk      182.17 ms      180.07 ms    -1.15%    5.36 / 0.40   (noise)
+394 tok  trunk     1092.80 ms     1096.80 ms    +0.37%    n=1           (noise)
+```
+
+The flag gets **stronger** with length. What shrinks is diffusion's share of the fold, because
+trunk scales worse with token count:
+
+```
+120 tokens   trunk 57.0% of total, diffusion 35.2%
+394 tokens   trunk 76.5% of total, diffusion 19.6%
+```
+
+An 18% cut to a fifth of the runtime is a smaller headline than an 11% cut to a third of it. The
+change improved and the reported number fell.
+
+**Two consequences worth carrying:**
+
+- **Report the total, diagnose with the stage.** One breakdown per arm costs two runs and answers
+  what more repeats of the total never will. More precision at the wrong level buys nothing.
+- **A disagreement between two cards may be a disagreement about workload mix.** Comparing a
+  stage-specific flag across setups without the stage shares compares two different questions.
+  Before attributing a gap to hardware, check what fraction of each fold the changed stage
+  occupies.
+
+The flat stage is as informative as the moving one: trunk unchanged in both directions is the
+control that says nothing else drifted between the arms.
