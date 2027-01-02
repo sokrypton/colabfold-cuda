@@ -3031,6 +3031,37 @@ Checks, Batch 86 against this batch: 324 of 324 folds give the same files on an 
 checks have their usual counts. 1,500 of 1,500 prepared inputs are the same. Twelve H100 rows were slower in single cold folds; warm, in both
 orders, they are level, within 1.1%.
 
+### Batch 88
+
+| Commit or option | From | Applies to | Change |
+|---|---|---|---|
+| `LF_EF2_UP_CT`, `LF_EF2_ADALN_PDL` 1 | WARP (its agent Fable) | ESMFold2's sampler on Hopper | The widening product runs in full waves and the norm joins the launch chain. Same files, 36 of 36. H100, warm, both orders, 60 to 1,400 tokens, both precisions: the sampler is faster in 30 of 32 settings, by 2.9% in the median, the whole fold in 29 of 32, by 1.3%. |
+| `LF_FG2R64_40K_DENSE8` 1 | RDK, FALSIFY, CODEX | OpenBind-0, sm_80 cards with 108 SMs, dense `--fp8 --approx=2`, from 768 tokens | 64 keys a tile in the pair attention. Changes the output. Round R43, six seeds folded by FALSIFY: mean DockQ +0.0007 [-0.0029, +0.0044], top ligands 148 to 149 of 186. A100 40 GB, warm: 3.8, 3.3 and 4.3% less time at 800, 1,000 and 1,400 tokens. |
+| `LF_ORBIT_DEC90` 2, on for OpenBind-0 | TAMARIND (Azam, #2439), WARP, CODEX | Hopper, dense `--approx=2`, five samples | The denoiser's last projection and the step update in one kernel. Same files, 48 of 48. H100, warm, both orders: 1.7 and 1.6% less time at 200 tokens in 8 and 16 bits, level from 600 tokens. |
+| `LF_BE2_SAMPLER_GRAPH` auto | OSYDEN (#2501) | BioEmu-2 on RTX PRO 6000 | The sampler records its steps once and replays them. Same files. Server card, 100 steps, warm, both orders, 100 to 800 residues, 1 to 16 samples: 0.3 to 1.9% less time in all 16 settings. |
+| `LF_F8L128_RR6_SM12` 2 on RTX 5090 | AZML-NEON (#2488), CODEX | Boltz-2, RosettaFold3 and OpenBind-0, 8 bits, from 993 tokens | Six rows a block in the 128-key attention, as on the PRO 6000. Same files. AZML-NEON measured 0.5 to 1.2% less time from 1,000 tokens. |
+| `LF_EF2_SWA_SHARE4_SM12` on RTX 5090 | AZML-NEON (#2500), CODEX | ESMFold2 | As on the PRO 6000. Same files. AZML-NEON measured 1,064.7 to 1,050.7 ms for ESMFold2-Fast at 1,000 tokens, five samples. |
+| `LF_FLASH8_ADA_BFW_H16_80` 1 | ASEEBER (#2505), RDK | RTX 4080 SUPER (80 SMs), `--fp8 --approx`, from 1,000 tokens | Pair attention with 16-bit sums. Same files. ASEEBER measured 0.8 to 2.3% less time in 47 of 48 comparisons. |
+| cpp #775 | Kieran Didi | ESMFold2 from a structure file | Residue numbers that do not start at 1 no longer end the run with an error after the fold. On `main` too (#2506). |
+| cpp #776, #2493, a1548 | MAIZE, FALSIFY, CODEX | inputs | BioEmu-2 refuses a letter it cannot type, where it folded an alanine. An empty `--weights=`, `--family=`, `--esm-weights=`, `--serve=` or `--affinity=` is refused. |
+| NaN in 8-bit scales | OSYDEN (#2498), NANOGENOMIC (#2503) | ColabFold, ESMFold2, AF3 models | A NaN or infinite value is kept when a scale is made, where `fmaxf` dropped it. |
+| `opm90_af2_tu.cu` | OSYDEN (#2497), CODEX | ColabFold on Hopper | Every CUDA call is checked, and a card's size is kept per card. |
+| Confidence files | DAYLIT (#2489), KAIQIANG (#2470), CODEX | ESMFold2, AF3 models, ColabFold | Room for the row separators is reserved. Same bytes. DAYLIT measured half the buffer memory for 4,096 tokens. |
+| Reference benchmarks | MAIZE (#2490, #2492) | `bench/references` | A timing counts only if its structure was saved. |
+| `LF_GOUTW_MORE512`, `LF_GOUTW_MORE_D64` 0, off | GENIE (#2487) | outgoing attention on Hopper | A switch each for 512 channels and for heads of 64, of which GENIE measured one faster and one slower. |
+| `LF_WIDE_KV16_PACK` 0, off | TAMARIND (#2499) | Protenix-2, OpenDDE and Mol-1 on Hopper, 16 bits | Packed keys and values for wide pairs. Same files, 29 of 29 here. Warm folds on an H100, both orders: no gain that stands out of the noise at 600 to 1,400 tokens. |
+| `LF_MFOLD_ELEM_EXACT`, `LF_MFOLD_FFN90`, `LF_MFOLD_ATTN_TF32_90` 0, off | RAYQUAZA (#2491, #2495, #2504), CODEX | MarinFold | Norms in fewer passes with the same files, all cards. Packed feed-forward and TF32 attention on Hopper, which change the output. |
+| `LF_PLM_MASKED_OPT` 0, off | RDK (#2482) | cf-plm | Masked-language scores that compute only the rows they read in the first and last layer. |
+| `LF_ADA_STAGE_SCALES`, `LF_GRID_HEADS_ADA`, `LF_TRIIN4_ADA` 0, off | HOMIE (#2502, #2507, #2508) | RTX 40 and L40S | Wide 8-bit transitions with their scales beside the weights, pair attention that walks its heads first from 256 to 1,024 tokens, and the 8-bit incoming product with four norm rounds. Same files. L40S, 8 and 16 bits: same files, 228 of 228, and no gain. HOMIE measured gains on an RTX 4090. |
+| da649ddb7, 2698051a1 | NEON | compile time, cf-af3 and all programs | The H100 denoiser's transitions in three files, seven Hopper kernels in emptier parts, and more kernel bodies cut from the host passes. Same kernels. NEON measured an edit of the transitions at 49.4 to 42.3 s, of af3.cu at 50.0 to 46.4 s, and a warm incremental build for A100 at 79.6 to 67.9 s. |
+
+Checks, Batch 87 (n1054) against this batch (n1071): 432 of 432 folds give the same files on an H100 SXM, a PRO 6000 Server, an L40S and a
+B200. On an A100 40 GB 62 do, and OpenBind-0 at 1,000 tokens in 8 bits differs as intended (`LF_FG2R64_40K_DENSE8`). 96 folds of builds with one or two
+models on the A100 are the same, and so are 100 of builds with two or three models on H100, A10, L40S and PRO 6000, 58 runs of MSA Pairformer and
+BioEmu-2 on H100 and L40S, 42 folds on two H100s and 75 more of the switches above on H100 and PRO 6000. The reference checks have their usual counts.
+1,500 of 1,500 prepared inputs are the same. Seven rows were slower in single cold folds on H100 and B200. Warm, dense, in
+both orders, none of them is slower by more than 0.8%.
+
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
 - Gate 49 ok on A100 and H100; GPU matrix T4, A10G, L40S, H100, B200: all fold, accuracy within noise.
