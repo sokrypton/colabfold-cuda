@@ -20,8 +20,8 @@
 #error "LF_AF2_FLASH8_128_SM12 must be 0 or 1"
 #endif
 #ifndef LF_AF2_FLASH8_RR6_SM12
-// The automatic path is limited to 188-SM SM120 by readyRR6. Keep the
-// older 128-row override and explicit RR6=0/1 builds working as before.
+// The automatic path is limited to 170-SM and 188-SM SM120 by readyRR6. Keep
+// the older 128-row override and explicit RR6=0/1 builds working as before.
 #define LF_AF2_FLASH8_RR6_SM12 (!LF_AF2_FLASH8_128_SM12)
 namespace af2flash8 { constexpr bool RR6_AUTO = true; }
 #else
