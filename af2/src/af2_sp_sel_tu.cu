@@ -589,36 +589,27 @@ __global__ void __launch_bounds__(256, LONG64 ? 2 : 4) af2SpSoftWgmmaK(
           wgWait0();
           fenceR16(d);
 
+          // Check the raw score before replacing masked components: a masked
+          // -Inf is valid, but a masked NaN or +Inf must still force dense.
+#pragma unroll
+          for (int i = 0; i < 16; ++i) {
+            const bool liveRow = ((i & 1) == 0) ? (m0 < rowsQ) : (m1 < rowsQ);
+            if (liveRow) { badBits |= isBadH2(d[i], (mInf >> (2 * i)) & 3u); }
+          }
           if (mInf != 0u) {
-            constexpr uint32_t kNegInfH = 0xfc00u;
 #pragma unroll
             for (int i = 0; i < 16; ++i) {
               const bool liveRow = ((i & 1) == 0) ? (m0 < rowsQ) : (m1 < rowsQ);
-              const uint32_t b0 = (mInf >> (2 * i)) & 1u;
-              const uint32_t b1 = (mInf >> (2 * i + 1)) & 1u;
-              if (liveRow && (b0 | b1)) {
-                if (b0) {
-                  const uint32_t lo = d[i] & 0xffffu;
-                  if (((lo & 0x7fffu) > 0x7c00u) || (lo == 0x7c00u)) { badBits = 1u; }
-                  d[i] = (d[i] & 0xffff0000u) | kNegInfH;
-                }
-                if (b1) {
-                  const uint32_t hi = d[i] >> 16;
-                  if (((hi & 0x7fffu) > 0x7c00u) || (hi == 0x7c00u)) { badBits = 1u; }
-                  d[i] = (d[i] & 0x0000ffffu) | (kNegInfH << 16);
-                }
-              }
+              const uint32_t mask = (mInf >> (2 * i)) & 3u;
+              if (liveRow && (mask & 1u)) { d[i] = (d[i] & 0xffff0000u) | 0xfc00u; }
+              if (liveRow && (mask & 2u)) { d[i] = (d[i] & 0x0000ffffu) | 0xfc000000u; }
             }
           }
 
           __half2 hmx0 = *reinterpret_cast<__half2*>(&d[0]);
           __half2 hmx1 = *reinterpret_cast<__half2*>(&d[1]);
-          if (m0 < rowsQ) { badBits |= isBadH2(d[0], mInf & 3u); }
-          if (m1 < rowsQ) { badBits |= isBadH2(d[1], (mInf >> 2) & 3u); }
 #pragma unroll
           for (int n8 = 1; n8 < 8; ++n8) {
-            if (m0 < rowsQ) { badBits |= isBadH2(d[2 * n8],     (mInf >> (4 * n8)) & 3u); }
-            if (m1 < rowsQ) { badBits |= isBadH2(d[2 * n8 + 1], (mInf >> (4 * n8 + 2)) & 3u); }
             hmx0 = __hmax2(hmx0, *reinterpret_cast<__half2*>(&d[2 * n8]));
             hmx1 = __hmax2(hmx1, *reinterpret_cast<__half2*>(&d[2 * n8 + 1]));
           }
