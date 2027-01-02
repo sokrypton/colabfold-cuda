@@ -442,7 +442,14 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
 #endif
   split = mg::WORLD > 1 || splitOne;
   EF2_SPLIT = split;
-  if (splitOne) say("one card short of room for the whole pairs: the row-split form on its one rank\n");
+  if (splitOne) {
+    say("one card short of room for the whole pairs: the row-split form on its one rank\n");
+    // This form streams z_init (streamZ below), and the alignment's encoder is the pass that replaces
+    // z_init, so neither of its call sites is reached: a released model that has one folds without it.
+    // The several-GPU form of the same streamed z_init refuses that pairing outright just below, so
+    // say it here rather than drop a model stage in silence.
+    if (hasMsaEncoder()) say("the alignment's encoder does not run in this form\n");
+  }
   if (mg::WORLD > 1) {
     // several GPUs: the trunk sharded by rows (mgtrunk.cuh) - with the streamed z_init, and one room for every rank's
     // short-of-room choices (af3's, common.cuh); the sampler's steps uncaptured (a fence cannot be in a graph: sampler.cuh)
