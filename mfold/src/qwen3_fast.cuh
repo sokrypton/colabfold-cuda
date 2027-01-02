@@ -19,6 +19,13 @@
 #define LF_MFOLD_FAST 0
 #endif
 
+#ifndef LF_MFOLD_FAST_90
+#define LF_MFOLD_FAST_90 0
+#endif
+#if LF_MFOLD_FAST_90 != 0 && LF_MFOLD_FAST_90 != 1
+#error "LF_MFOLD_FAST_90 must be 0 or 1"
+#endif
+
 #ifndef LF_MFOLD_BATCH_MAX
 #define LF_MFOLD_BATCH_MAX 8
 #endif
@@ -49,6 +56,14 @@ namespace mfold_fast {
 
 using bf16 = __nv_bfloat16;
 using bf162 = __nv_bfloat162;
+
+}  // namespace mfold_fast
+
+#if LF_MFOLD_FAST_90
+#include "qwen3_fast90.cuh"
+#endif
+
+namespace mfold_fast {
 
 // ----------------------------------------------------------------------------- M.hostOnly pre-load
 inline bool isBlockLinearKey(const std::string& name) {
@@ -785,18 +800,31 @@ inline void forwardBatch(const mfold::Config& c, const int* ids, int B, int P, i
       addRmsNormBf16K<<<(unsigned)rowsTot, 256, 0, STREAM>>>(x, proj, xn, lw.attnNorm, (int)rowsTot, C, c.rmsEps);
     }
     gemmBf16(xn, lw.qkv, qkv, rowsTot, C, qkvCols);
+#if LF_MFOLD_FAST_90
+    if (!fast90::tryQkNormRopeStash(qkv, K, V, lw.qNorm, lw.kNorm, cosSin, (int)rowsTot, cacheRows,
+                                     c.heads, c.kvHeads, D, c.rmsEps)) {
+#endif
     dim3 g((unsigned)rowsTot, c.heads + 2 * c.kvHeads);
     qkNormRopeStashBf16K<<<g, qkThreads, D * sizeof(float), STREAM>>>(
         qkv, K, V, lw.qNorm, lw.kNorm, cosSin, (int)rowsTot, cacheRows, c.heads, c.kvHeads, D, c.rmsEps);
+#if LF_MFOLD_FAST_90
+    }
+#endif
 
     const bool last = (l + 1 == nLayers);
     const int qRowOff = last ? (P - 1) : 0;
     const int qRows = last ? (L + 1) : cacheRows;
     const size_t qTot = (size_t)B * qRows;
 
+#if LF_MFOLD_FAST_90
+    if (!fast90::tryAttn(qkv, K, V, ctx, qRowOff, qRows, cacheRows, P, B, c.heads, c.kvHeads, D, qkvCols, scale)) {
+#endif
     dim3 ga(blocks(qRows, 16), c.kvHeads, B);
     flashGqa4TreeBf16K<<<ga, 128, 0, STREAM>>>(
         qkv, K, V, ctx, qRowOff, qRows, cacheRows, P, c.heads, c.kvHeads, qkvCols, scale);
+#if LF_MFOLD_FAST_90
+    }
+#endif
 
     if (last && B > 1) {
       bf16* xTail = scratch<bf16>("mf.xtail", qTot * C);
