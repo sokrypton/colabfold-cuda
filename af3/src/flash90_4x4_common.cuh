@@ -240,6 +240,7 @@ static inline SplitTail computeSplitTail(int n, int rows, int heads, int G) {
 static inline int gcdHost(int a, int b) { while (b) { int t = a % b; a = b; b = t; } return a; }
 
 static inline BalSched computeBalSchedGS(int items, int G, int h, int s) {
+  if (h <= 0 || s <= 0 || G <= 0 || items <= G) return {};
   static thread_local std::map<std::tuple<int, int, int, int>, BalSched> cache;
   auto key = std::make_tuple(items, G, h, s);
   auto itC = cache.find(key);
@@ -247,7 +248,6 @@ static inline BalSched computeBalSchedGS(int items, int G, int h, int s) {
   BalSched bs{};
   const int q = h + s;
   constexpr int w = 3;
-  if (h <= 0 || s <= 0 || G <= 0 || items <= G) return cache[key] = bs;
   const int K = items / G, E = items % G;
   if (E <= 0) return cache[key] = bs;
   const int totW = (items / q) * (w * q + h);
