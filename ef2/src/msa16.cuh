@@ -215,6 +215,12 @@ __global__ void opmSplitE4TK(const half* __restrict__ x, const float* __restrict
 #include "opm_in_fuse.cuh"
 #endif
 // Preserve source locations in disabled builds, including __LINE__ in CK and CB below.
+// Upper bound in MiB for the direct Hopper product buffer (WARP / Fable, 564923129).
+// With enough headroom, 1024 cuts eight launches to two at 1,000 tokens. Keep
+// the 256 MiB cap by default, as later memory decisions can see this scratch.
+#ifndef LF_EF2_OPM_CHUNK_MB
+#define LF_EF2_OPM_CHUNK_MB 256
+#endif
 #line 158
 inline void outerProductMean(B16* pair, const B16* base, const B16* m, const float* mask, const float* count, int S, int T, int Cm, int C, const std::string& Bn) {
   const int Hh = (int)M.meta("meta/opmHidden");
@@ -256,7 +262,14 @@ inline void outerProductMean(B16* pair, const B16* base, const B16* m, const flo
 #line 174
   const bool direct = T >= 128 && hopperKernels();
   const size_t per = (size_t)T * (direct ? (size_t)Hh * Hh : (size_t)(2 * Hh * Hh + C)) * 2;        // a query row's products (and update)
+#if LF_EF2_OPM_CHUNK_MB > 256
+  const size_t small = (size_t)256 << 20, wide = (size_t)LF_EF2_OPM_CHUNK_MB << 20;
+  const size_t plane = direct && wide > small && (size_t)T * per > small && roomFor(wide, {"msa.opmPh"}) ? wide : small;
+  const int Bi = (int)std::max<size_t>(1, std::min<size_t>(T, plane / per));
+#else
   const int Bi = (int)std::max<size_t>(1, std::min<size_t>(T, ((size_t)256 << 20) / per));
+#endif
+#line 177
 #if (LF_EF2_OPM_DIRECT80 || LF_TC5_EF2_OPM) && defined(LF_EF2_MAIN_TU)
   // Keep the non-Hopper contraction shapes. Check the actual P address before dropping either temporary or the copy.
   half* P = scratch<half>("msa.opmPh", (size_t)Bi * T * Hh * Hh);
