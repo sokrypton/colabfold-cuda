@@ -113,7 +113,8 @@ inline FILE* processErr() { return stderr; }
 // most 25, so a 27th chain on wrote as Z beside the 26th and every reader merged them (45 copies of 6MRR: 26 chains)
 inline char pdbChain(int k) {
   static const char CHAINS[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-  return CHAINS[k % 62];
+  const int m = k % 62;
+  return CHAINS[m < 0 ? m + 62 : m];
 }
 
 static const char* RESTYPE3[21] = {"ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE", "LEU",

@@ -117,17 +117,17 @@ inline void appendAtomNameField(std::string& out, const char* atomName) {
 }
 
 // Formats the 8-byte residue sequence + insertion/padding field used by AF2 final PDB output.
-inline void formatResField(char out[8], int resSeq) noexcept {
+inline void formatResField(char out[8], int64_t resSeq) noexcept {
   int val;
   size_t width;
   if (resSeq >= -999 && resSeq <= 9999) {
-    val = resSeq;
+    val = (int)resSeq;
     width = 4;
   } else if (resSeq >= -9999 && resSeq <= 99999) {
-    val = resSeq;
+    val = (int)resSeq;
     width = 5;
   } else {
-    val = ((resSeq % 100000) + 100000) % 100000;
+    val = (int)(((resSeq % 100000LL) + 100000LL) % 100000LL);
     width = 5;
   }
   char buf[24];
@@ -171,7 +171,7 @@ inline void appendAf2PdbAtomLine(std::string& out, int serial, const char* atomN
   out.append("  1.00", 6);
   af2_pdb_detail::appendFixed2Width(out, (double)bfactor, 6);
   out.append("           ", 11);
-  out.push_back(atomName[0]);
+  out.push_back(atomName[0] ? atomName[0] : ' ');
   out.push_back('\n');
 }
 
@@ -197,7 +197,7 @@ inline void appendAf2PassPdbAtomLine(std::string& out, int serial, const char* a
   out.append("  1.00", 6);
   af2_pdb_detail::appendFixed2Width(out, (double)bfactor, 6);
   out.append("           ", 11);
-  out.push_back(atomName[0]);
+  out.push_back(atomName[0] ? atomName[0] : ' ');
   out.push_back('\n');
 }
 
@@ -206,20 +206,22 @@ inline std::string formatAf2Pdb(int L, const int* asym, int firstAsym, const int
                                 const char* const* atom37, const char* const* restype3,
                                 char (*chainFn)(int)) {
   std::string pdb;
-  pdb.reserve((size_t)L * 8 * 82);
+  if (L > 0) pdb.reserve((size_t)L * 8 * 82);
   int serial = 1;
   char resField[8];
   for (int i = 0; i < L; ++i) {
     if (i > 0 && asym[i] != asym[i - 1]) pdb.append("TER\n", 4);
     const int aa = std::min(std::max(aatype[i], 0), 20);
-    const char chain = chainFn(asym[i] - firstAsym);
-    af2_pdb_detail::formatResField(resField, ri[i] + 1);
+    const int64_t chainDelta = (int64_t)asym[i] - (int64_t)firstAsym;
+    const char chain = chainFn((int)(((chainDelta % 62LL) + 62LL) % 62LL));
+    af2_pdb_detail::formatResField(resField, (int64_t)ri[i] + 1LL);
     const char* resName = restype3[aatype[i] > 19 ? 20 : aa];
     const float b = plddt[i];
     for (int a = 0; a < 37; ++a) {
       if (mask37[aa * 37 + a] == 0.f) continue;
       const float* p = &pos[((size_t)i * 37 + a) * 3];
-      const int s = (serial++) % 100000;
+      const int s = serial;
+      if (++serial == 100000) serial = 0;
       appendAf2PdbAtomLine(pdb, s, atom37[a], resName, chain, resField, 8,
                            (double)p[0], (double)p[1], (double)p[2], b);
     }
