@@ -1570,7 +1570,7 @@ inline int ofoldMainImpl(int argc, char** argv) {
   return code;
 }
 
-#if LF_OFOLD_OWN(0)
+#if !defined(LF_OFOLD_SHARD) || LF_OFOLD_SHARD == 0
 int ofoldMain(int argc, char** argv) { return ofoldMainImpl(argc, argv); }
 #else
 [[maybe_unused]] static int ofoldPartMain(int argc, char** argv) { return ofoldMainImpl(argc, argv); }

@@ -1548,7 +1548,7 @@ for port in "${ports[@]}"; do
             af2:kshard5_tu.cu\ *-DLF_AF2_SEER_SM12=1\ *|af2:kshard5_tu.cu\ *-DLF_AF2_SEER_SM12\ *) ;;
             *) how=listed_shard full_mib=$unit_mib unit_mib=2816 ;;
           esac
-        elif [ -n "$use_dcut" ] && [ -n "$dcut" ] && [[ "$port:${x##*/}" == af3:trunk_driver_tu.cu || "$port:${x##*/}" == af3:pair_driver_tu.cu || "$port:${x##*/}" == af3:heads_driver_tu.cu || "$port:${x##*/}" == af3:diffusion_driver_tu.cu || "$port:${x##*/}" == af2:evoformer_driver_tu.cu || "$port:${x##*/}" == ef2:trunk_driver_tu.cu || "$port:${x##*/}" == ef2:heads_driver_tu.cu ]]; then
+        elif [ -n "$use_dcut" ] && [ -n "$dcut" ] && [[ "$port:${x##*/}" == af3:trunk_driver_tu.cu || "$port:${x##*/}" == af3:pair_driver_tu.cu || "$port:${x##*/}" == af3:heads_driver_tu.cu || "$port:${x##*/}" == af3:diffusion_driver_tu.cu || "$port:${x##*/}" == af3:ofold_driver_tu.cu || "$port:${x##*/}" == af2:evoformer_driver_tu.cu || "$port:${x##*/}" == ef2:trunk_driver_tu.cu || "$port:${x##*/}" == ef2:heads_driver_tu.cu ]]; then
           how=cut_driver
         fi
         # AF2 needs its own object if --models left that source out of AF3.

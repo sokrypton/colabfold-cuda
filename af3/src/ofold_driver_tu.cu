@@ -1,8 +1,18 @@
-// OFold driver and private kernels. As in af3.cu, the flash80 implementation lives in its own unit;
-// pairfuse80 kernels compile in kshard8_tu.cu and lin80/moe kernels compile in kshard9_tu.cu.
+// OFold driver. Every OFold kernel stands in kshard8_tu.cu (LF_OFOLD_ZERO_PART = 8 + pairfuse80),
+// kshard9_tu.cu (lin80/moe), ofold_flash80_tu.cu, or ofold_moe90_tu.cu; the driver's device pass is empty.
 #ifndef LF_OFOLD_SHARD
 #define LF_OFOLD_SHARD 0
 #endif
+#define LF_OFOLD_ZERO_PART 8
+#ifndef LF_KSHARD
+#define LF_KSHARD 0
+#endif
+#ifndef LF_ZERO_PART
+#define LF_ZERO_PART 6
+#endif
+#if defined(__CUDA_ARCH__) && LF_OFOLD_SHARD == 0
+// Nothing for the device compiler: every kernel launched here stands in kshard8_tu.cu, kshard9_tu.cu, or ofold_*_tu.cu.
+#else
 #if LF_OFOLD_SHARD == 0
 #define LF_HOST_UNIT 2
 #endif
@@ -24,7 +34,7 @@ int ofo::ofoldMain(int, char**) { fprintf(stderr, "this cf-af3 was built without
 #else
 #include "ofold.cuh"
 
-#if LF_OFOLD_OWN(0)
+#if LF_OFOLD_SHARD == 0
 void ofo::configurePrecision(ProcessSettings& s) {
   // Save the explicit --no-fp8 request before deriving OFold's effective precision.
 #if LF_OFOLD_MX8_LT && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
@@ -66,3 +76,4 @@ void ofo::configurePrecision(ProcessSettings& s) {
 }
 #endif
 #endif      // LF_BUILD_NO_OFOLD
+#endif      // !(defined(__CUDA_ARCH__) && LF_OFOLD_SHARD == 0)
