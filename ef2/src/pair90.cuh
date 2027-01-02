@@ -3627,6 +3627,9 @@ __global__ void __launch_bounds__(256) unpackPairTailK(__nv_bfloat16* __restrict
 #ifndef LF_EF2_EARLYX
 #define LF_EF2_EARLYX 2
 #endif
+#ifndef LF_EF2_RES_PRE
+#define LF_EF2_RES_PRE 1  // with LF_EF2_LN_KEPT: triOutTrans90K adds the residual first (idea: Fable), so that the next pair tile loads during the transition
+#endif
 #ifndef LF_EF2_LN_KEPT
 #define LF_EF2_LN_KEPT 1  // with LF_EF2_LN_PACKED: triOutTrans90K's third LayerNorm on the registers the gated update leaves
 #endif
@@ -3666,6 +3669,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
   static_assert(!P8 || E8P);
   // the transition's LayerNorm on the updated rows still in registers: no second read, no regrouping of rows (W1's K in the registers' order)
   constexpr bool LN_KEPT = LF_EF2_LN_KEPT && FAST_LN == 2 && P8 && !TAIL;
+  constexpr bool RES_PRE = LN_KEPT && LF_EF2_RES_PRE;      // the residual opens the down projection's sums: sZ is free from the gate on
 #if LF_EF2_OT_MCAST
   constexpr bool OT_MCAST = MCAST;      // (launched as clusters of two and never otherwise)
   constexpr int OT_C = OT_MCAST ? 2 : 1;
@@ -4303,10 +4307,21 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
         }
       }
     }
-    fence_proxy_async();
-    named_bar_sync(bar, 128);
     {
       float out[128];
+      if constexpr (RES_PRE) {
+        const float up = 1.f / p.inv2;             // (a power of two)
+#pragma unroll
+        for (int h = 0; h < 16; ++h) {
+          uint32_t r[4]; ldsm_x4(r, sZ_u + (uint32_t)(h >> 2) * CHUNK_BYTES + swz128((uint32_t)(rho0 + r8 + 8 * (m & 1)), 2u * (uint32_t)(16 * (h & 3) + 8 * (m >> 1))));
+#pragma unroll
+          for (int j = 0; j < 4; ++j) { out[8 * h + 2 * j] = bflo(r[j]) * up; out[8 * h + 2 * j + 1] = bfhi(r[j]) * up; }
+        }
+        fence_regs(out);
+      }
+      fence_proxy_async();
+      named_bar_sync(bar, 128);
+      if constexpr (RES_PRE) if (elect) mbar_arrive(zEmpty);     // (the group is past its last read of sZ: fence and barrier above)
       auto step = [&](int j, bool first) {
         const int s1 = w1c & 1, s2 = w2c & 1;
         const uint32_t w1 = sW_u + s1 * 32768;
@@ -4363,7 +4378,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
         {
           const uint64_t d3 = smem_desc64(w2);
           const uint32_t lo = (uint32_t)d3, hi = (uint32_t)(d3 >> 32);
-          if (first) { mma256r8<0, 0>(out, hf[0], lo, hi); } else { mma256r8<0, 1>(out, hf[0], lo, hi); }
+          if (first && !RES_PRE) { mma256r8<0, 0>(out, hf[0], lo, hi); } else { mma256r8<0, 1>(out, hf[0], lo, hi); }
           mma256r8<32, 1>(out, hf[1], lo, hi);
         }
         wgmma_commit();
@@ -4371,9 +4386,14 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
         for (int s = 0; s < 2; ++s) fence_regs(hf[s]);
         ++w1c; ++w2c;
       };
+      if constexpr (RES_PRE) {                     // (every product adds: one body for all steps)
+#pragma unroll 1
+        for (int j = 0; j < TI / BH; ++j) step(j, j == 0);
+      } else {
       step(0, true);
 #pragma unroll 1
       for (int j = 1; j < TI / BH; ++j) step(j, false);
+      }
       wgmma_wait0();
       fence_regs(out);
       __syncwarp();
@@ -4391,16 +4411,21 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
         const uint32_t col = (uint32_t)(16 * (h & 3) + 8 * (m >> 1));
         const uint32_t off = (uint32_t)(h >> 2) * CHUNK_BYTES + swz128(row, 2u * col);
         uint32_t r[4];
+        if constexpr (RES_PRE) {
+#pragma unroll
+          for (int j = 0; j < 4; ++j) r[j] = pack_bf16(out[8 * h + 2 * j] * p.inv2, out[8 * h + 2 * j + 1] * p.inv2);
+        } else {
         ldsm_x4(r, sZ_u + off);
 #pragma unroll
         for (int j = 0; j < 4; ++j)
           r[j] = pack_bf16(bflo(r[j]) + out[8 * h + 2 * j] * p.inv2, bfhi(r[j]) + out[8 * h + 2 * j + 1] * p.inv2);
+        }
         stsm_x4(sW_u + off, r[0], r[1], r[2], r[3]);
       }
       fence_proxy_async();
       named_bar_sync(bar, 128);
       if (elect) {
-        mbar_arrive(zEmpty);                              // sZ free immediately -> next tile's sZ loads in parallel with TMA store from sW!
+        if constexpr (!RES_PRE) mbar_arrive(zEmpty);                              // sZ free immediately -> next tile's sZ loads in parallel with TMA store from sW!
         if constexpr (TAIL) {
           if (isTail) {
 #pragma unroll
