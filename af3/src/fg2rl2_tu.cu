@@ -103,22 +103,61 @@ __device__ __forceinline__ __half2 f2h2_rd(float x) {
 #endif
 #endif
 
+#if FG2RL2_ST3_DEV && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && \
+    defined(LF_GRID_HEADS_ADA) && LF_GRID_HEADS_ADA && defined(LF_GRID_TAIL32_ADA) && LF_GRID_TAIL32_ADA
+#define FG2RL2_TAIL32_DEV 1
+#else
+#define FG2RL2_TAIL32_DEV 0
+#endif
+
+#if FG2RL2_TAIL32_DEV
+template <bool tail, class OT, bool NOGATE>
+__device__ __forceinline__ void grid2RStage3(const half* __restrict__ qkvg, const half* __restrict__ bias, int biasStride,
+                   OT* __restrict__ out, int n, int heads, float scale, const float* __restrict__ qBias,
+                   size_t rowsTotal, size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
+                   int sw, unsigned* __restrict__ pvOvf) {
+#else
 template <class OT, bool NOGATE>
 __global__ void __launch_bounds__(WARPS * RR * 32, MINB)
 flashGrid2RL2Sm12K(const half* __restrict__ qkvg, const half* __restrict__ bias, int biasStride,
                    OT* __restrict__ out, int n, int heads, float scale, const float* __restrict__ qBias,
                    size_t rowsTotal, size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
                    int sw, unsigned* __restrict__ pvOvf) {
+#endif
 #if FG2RL2_ST3_DEV
-  constexpr int D = 32, LDK = 32, NTR = WARPS * 32;
+#if !FG2RL2_TAIL32_DEV
+  constexpr bool tail = false;
+#endif
+  // The final 1-32 queries use two warps per head. Two neighboring heads
+  // share a block, each with two 10 KiB stages inside the existing 48 KiB.
+  constexpr int D = 32, LDK = 32, NTR = tail ? 64 / RR : WARPS * 32;
+  constexpr int biasRows = NTR * RR / 4;
+  constexpr int copies = BK * 4 / NTR;
+  constexpr size_t stageBytes = tail ? RR * 2 * BK * LDK * 2 + 32 * LDB * 2 : STAGE;
+  static_assert(!tail || 4 * stageBytes <= 3 * STAGE);
   constexpr float SPEC_RISE = LF_SPEC_RISE16;
   extern __shared__ __align__(16) unsigned char smem[];
-  const uint32_t sb = su(smem);
-  const int tid = (int)threadIdx.x;
+  // Only the first 128 threads take the tail path. They use a counted
+  // barrier after each asynchronous wait and before reusing a stage.
+  auto sync = []() {
+    if constexpr (tail) asm volatile("bar.sync 1, 128;" ::: "memory");
+    else __syncthreads();
+  };
+  const int group = tail ? threadIdx.x / 64 : 0;
+  const uint32_t sb = su(smem + group * 2 * stageBytes);
+  const int tid = threadIdx.x - group * 64;
   const int rg = tid / NTR, tr = tid % NTR;
   const int warp = tr >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
 
   auto decodeBlock = [&](int& hOut, size_t& rlOut, bool& liveOut, int& q0Out) {
+    if constexpr (tail) {
+      hOut = (blockIdx.y & 7u) + group;
+      rlOut = (blockIdx.y >> 3) * RR + rg;
+      liveOut = rlOut < rowsTotal;
+      if (!liveOut) rlOut = rowsTotal - 1;
+      q0Out = (n / BQ) * BQ;
+      return;
+    }
     const size_t perHead = (rowsTotal + RR - 1) / RR;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && LF_GRID_HEADS_ADA
     // Eight-head form of sw < 0, avoiding a runtime divide and remainder.
@@ -164,7 +203,7 @@ flashGrid2RL2Sm12K(const half* __restrict__ qkvg, const half* __restrict__ bias,
     bDst0 = sb + (uint32_t)(RR * 2 * BK * LDK * 2 + (qi0 * LDB + bSwz(qi0, c8)) * 2);
     const int bLiveRows = n - (q0 + qi0);
     bOk0 = 0 < bLiveRows;
-    bOk1 = 64 < bLiveRows;
+    bOk1 = biasRows < bLiveRows;
     bElemOff0 = ((size_t)h * (size_t)n + (size_t)(q0 + qi0)) * (size_t)biasStride + (size_t)(c8 * 8);
 
     warpLive = (q0 + warp * 16 * MT) < n;
@@ -190,6 +229,43 @@ flashGrid2RL2Sm12K(const half* __restrict__ qkvg, const half* __restrict__ bias,
 
   const int Wd = heads * D;
   const size_t kvStep = (size_t)BK * posStride;
+#if FG2RL2_TAIL32_DEV
+  const size_t bRowStep = (size_t)biasRows * biasStride;
+
+  auto issueFullOff = [&](uint32_t soff) {
+#pragma unroll
+    for (int u = 0; u < copies; ++u) {
+      const int row = u * (NTR / 4);
+      const size_t src = kvElemOff + (size_t)row * posStride;
+      const uint32_t dst = kDst0 + soff + row * LDK * 2;
+      const half* kp = qkvg + src;
+      cpAsync16A(dst, kp);
+      cpAsync16A(dst + (uint32_t)(BK * LDK * 2), kp + Wd);
+    }
+    cpAsync16(bDst0 + soff, bOk0 ? (bias + bElemOff0) : bias, bOk0);
+    cpAsync16(bDst0 + soff + (uint32_t)(biasRows * LDB * 2), bOk1 ? (bias + bElemOff0 + bRowStep) : bias, bOk1);
+    cpCommit();
+    kvElemOff += kvStep; bElemOff0 += BK;
+  };
+  auto issueLastOff = [&](int j0, uint32_t soff) {
+#pragma unroll
+    for (int u = 0; u < copies; ++u) {
+      const int row = u * (NTR / 4);
+      const size_t src = kvElemOff + (size_t)row * posStride;
+      const uint32_t dst = kDst0 + soff + row * LDK * 2;
+      const bool kOk = (j0 + (tr >> 2) + row) < n;
+      cpAsync16(dst, kOk ? (qkvg + src) : qkvg, kOk);
+      cpAsync16(dst + (uint32_t)(BK * LDK * 2), kOk ? (qkvg + src + Wd) : qkvg, kOk);
+    }
+    const bool jOk = (j0 + (tid & 3) * 8) < n;
+    const bool ok0 = bOk0 && jOk;
+    const bool ok1 = bOk1 && jOk;
+    cpAsync16(bDst0 + soff, ok0 ? (bias + bElemOff0) : bias, ok0);
+    cpAsync16(bDst0 + soff + (uint32_t)(biasRows * LDB * 2), ok1 ? (bias + bElemOff0 + bRowStep) : bias, ok1);
+    cpCommit();
+  };
+
+#else
   const size_t bRowStep64 = (size_t)64 * (size_t)biasStride;
 
   auto issueFullOff = [&](uint32_t soff) {
@@ -213,10 +289,13 @@ flashGrid2RL2Sm12K(const half* __restrict__ qkvg, const half* __restrict__ bias,
     cpCommit();
   };
 
+#endif
   const int tiles = (n + BK - 1) / BK;
   if (tiles > 1) issueFullOff(0u); else issueLastOff(0, 0u);
-  if (tiles > 2) issueFullOff((uint32_t)STAGE);
-  else if (tiles == 2) issueLastOff(BK, (uint32_t)STAGE);
+  if constexpr (!tail) {
+    if (tiles > 2) issueFullOff((uint32_t)STAGE);
+    else if (tiles == 2) issueLastOff(BK, (uint32_t)STAGE);
+  }
 
   uint32_t o[MT][4][2] = {};
   float mx[MT][2], lsum[MT][4] = {};
@@ -238,7 +317,7 @@ flashGrid2RL2Sm12K(const half* __restrict__ qkvg, const half* __restrict__ bias,
     constexpr bool LAST  = decltype(isLastTag)::value;
     constexpr int IK = decltype(issueKindTag)::value;
     if constexpr (!LAST) cpWait<1>(); else cpWait<0>();
-    __syncthreads();
+    sync();
     if (warpLive) {
       const int liveKeys = LAST ? (n - tile * BK) : BK;
       uint32_t sh[MT][BK / 8][2];
@@ -372,7 +451,19 @@ flashGrid2RL2Sm12K(const half* __restrict__ qkvg, const half* __restrict__ bias,
   using K1 = std::integral_constant<int, 1>;
   using K2 = std::integral_constant<int, 2>;
   constexpr uint32_t S0 = 0u, S1 = (uint32_t)STAGE, S2 = (uint32_t)(2 * STAGE);
-  if (tiles == 1) {
+  if constexpr (tail) {
+    // Stage 0 is already in flight. Issue one tile ahead, then wait for
+    // every warp to finish reading before reusing its stage.
+    for (int tile = 0; tile < tiles; ++tile) {
+      const uint32_t cur = (tile & 1) * stageBytes, next = stageBytes - cur;
+      if (tile + 2 < tiles) issueFullOff(next);
+      else if (tile + 1 < tiles) issueLastOff((tile + 1) * BK, next);
+      if (!tile) runTile(tile, cur, 0, std::true_type{}, std::false_type{}, K0{});
+      else if (tile + 1 == tiles) runTile(tile, cur, 0, std::false_type{}, std::true_type{}, K0{});
+      else runTile(tile, cur, 0, std::false_type{}, std::false_type{}, K0{});
+      if (tile + 1 < tiles) sync();
+    }
+  } else if (tiles == 1) {
     runTile(0, S0, S0, std::true_type{}, std::true_type{}, K0{});
   } else if (tiles == 2) {
     runTile(0, S0, S2, std::true_type{}, std::false_type{}, K0{});
@@ -395,11 +486,11 @@ flashGrid2RL2Sm12K(const half* __restrict__ qkvg, const half* __restrict__ bias,
     runTile(tile, (uint32_t)st * (uint32_t)STAGE, 0u, std::false_type{}, std::true_type{}, K0{});
   }
 
-  __syncthreads();
+  sync();
   int h, q0; size_t rl; bool live;
   decodeBlock(h, rl, live, q0);
   if (!warpLive || !live) return;
-  uint8_t* Os = smem + (size_t)(tid >> 5) * (16 * 64);
+  uint8_t* Os = smem + (size_t)(threadIdx.x >> 5) * (16 * 64);
   auto cv = [](float x, float y) {
     if constexpr (std::is_same_v<OT, half>) return __floats2half2_rn(x, y);
     else return __floats2bfloat162_rn(x, y);
@@ -451,6 +542,29 @@ flashGrid2RL2Sm12K(const half* __restrict__ qkvg, const half* __restrict__ bias,
     __syncwarp();
   }
   if (__any_sync(0xFFFFFFFFu, bad != 0u) && lane == 0 && pvOvf) atomicExch(pvOvf, 1u);
+#if FG2RL2_TAIL32_DEV
+}
+
+template <class OT, bool NOGATE>
+__global__ void __launch_bounds__(WARPS * RR * 32, MINB)
+flashGrid2RL2Sm12K(const half* __restrict__ qkvg, const half* __restrict__ bias, int biasStride,
+                   OT* __restrict__ out, int n, int heads, float scale, const float* __restrict__ qBias,
+                   size_t rowsTotal, size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
+                   int sw, unsigned* __restrict__ pvOvf) {
+  if constexpr (!NOGATE && std::is_same_v<OT, __nv_bfloat16>) {
+    if (heads == 8 && sw == 0 && n >= 512 && n <= 1024 && posStride == 1024 &&
+        n % BQ != 0 && n % BQ <= 32 && blockIdx.x + 1 == gridDim.x &&
+        gridDim.y == ((rowsTotal + RR - 1) / RR) * 8) {
+      // Even head blocks own two adjacent heads. Full query tiles stay unchanged.
+      if ((blockIdx.y & 1u) || threadIdx.x >= 128) return;
+      grid2RStage3<true, OT, NOGATE>(qkvg, bias, biasStride, out, n, heads, scale, qBias, rowsTotal,
+                              rowStride, posStride, outRowStride, outPosStride, sw, pvOvf);
+      return;
+    }
+  }
+  grid2RStage3<false, OT, NOGATE>(qkvg, bias, biasStride, out, n, heads, scale, qBias, rowsTotal,
+                              rowStride, posStride, outRowStride, outPosStride, sw, pvOvf);
+#endif
 #elif FG2RL2_DEV
   constexpr int D = 32, LDK = 32, NT = WARPS * RR * 32, NTR = WARPS * 32;
   extern __shared__ __align__(16) unsigned char smem[];
