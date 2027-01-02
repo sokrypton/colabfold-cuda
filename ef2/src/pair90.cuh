@@ -3631,7 +3631,10 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
 #if LF_TRI90
   constexpr bool TAIL = MODE == 1, EDGE = MODE == 2, WIDE64 = E8P || EDGE, BORROW_X = !E8P && EDGE;
 #if LF_EF2_OT_MCAST
-  constexpr bool OT_MCAST = (MODE == 0) && E8P && P8 && EARLY_X && FAST_LN;
+  // Mode 3 has the same full tiles as mode 0, with a two-CTA launch.
+  // Keep the single-CTA EARLY_X specialization for a declined cluster.
+  constexpr bool OT_MCAST = MODE == 3;
+  static_assert(!OT_MCAST || (E8P && P8 && EARLY_X && FAST_LN), "multicast requires the full FP8 early-X form");
   constexpr int OT_C = OT_MCAST ? 2 : 1;
 #endif
   static_assert(!P8 || E8P);
@@ -4637,7 +4640,7 @@ LF_ONCE_EF2T bool triOutTrans8(const uint8_t* prod8, float* pair, int L, int Lp,
     if constexpr (fastLn) {
       if (LF_EF2_EARLYX && (LF_EF2_HOPPER_WAVE_GEN ? sms >= 114 : sms == 132) && (p.half0 || LF_EF2_EARLYX == 2)) {
 #if LF_EF2_OT_MCAST
-        auto k = triOutTrans90K<0, FParams, true, true, true, true>;
+        auto k = triOutTrans90K<3, FParams, true, true, true, true>;
         cudaLaunchConfig_t cfg{};
         cfg.gridDim = dim3((unsigned)sms, 1, 1);
         cfg.blockDim = dim3(NTHR, 1, 1);
@@ -4664,10 +4667,9 @@ LF_ONCE_EF2T bool triOutTrans8(const uint8_t* prod8, float* pair, int L, int Lp,
           }
         }
         if (useMcast) CK(cudaLaunchKernelEx(&cfg, k, p));
-        else launchP(triOutTrans90K<0, FParams, true, true, false, true>);
-#else
-        launchP(triOutTrans90K<0, FParams, true, true, true, true>);
+        else
 #endif
+          launchP(triOutTrans90K<0, FParams, true, true, true, true>);
       } else launchP(triOutTrans90K<0, FParams, true, true, false, true>);
     } else {
       launchP(triOutTrans90K<0, FParams, true, true, false, false>);
