@@ -15,7 +15,7 @@
 #endif
 #ifndef LF_AF2_FLASH16_RR6_SM12
 // Preserve explicit RR4-only builds and the original RR6=0/1 controls.
-// Only the automatic choice is limited to SM120 devices with 188 SMs.
+// Only the automatic choice is limited to SM120 devices with 170 or 188 SMs.
 #define LF_AF2_FLASH16_RR6_SM12 (!LF_AF2_FLASH16_RR4_SM12)
 namespace af2flash16 { constexpr bool RR6_AUTO = true; }
 #else
