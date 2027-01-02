@@ -67,8 +67,8 @@ def forms(obj, *, skip_cub=False):
     out = set()
     for x in subprocess.run(['c++filt'], input='\n'.join(found), capture_output=True, text=True, check=True).stdout.splitlines():
         x = re.sub(r'\b(?:CUB|THRUST)_\d+(?:_\d+)*(?:_\w+?)?_NS::', '', x)      # (an inline namespace named after the target card)
-        # PLM's driver compiles the SAE sort itself. The same CUB kernels appear incidentally in each
-        # full part. Their names and policy types vary by toolkit, so never pin them in the part lists.
+        # PLM's sae_tu.cu owns the SAE sort. Leave incidental CUB forms out of the numbered
+        # workers' lists because the toolkit chooses their names and policy types.
         if skip_cub and x.startswith('void cub::'):
             continue
         m = re.match(r'^void ((?:\w+::)*(\w+))<', x)

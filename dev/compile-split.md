@@ -3,7 +3,7 @@
 The compiler used to finish most of the small files and then spend minutes on one driver.
 A single kernel definition in an included header can expand into hundreds of compiled versions.
 We separated a few components behind small interfaces and divided the remaining expensive
-definitions across five to twelve numbered workers. Each program still produces one executable.
+definitions across six to twelve numbered workers. Each program still produces one executable.
 
 ## Follow a kernel from source to object
 
@@ -54,10 +54,12 @@ Count only the numbered `kshardN_tu.cu` files in the middle column.
 | [MSAP](../msap/src/msap.cu) | 6 | Worker 6 |
 | [BioEmu-2](../bioemu2/src/bioemu2.cu), [RFD4-Proteina](../rfd4p/src/rfd4p.cu) | 6 | Worker 6 |
 | [ESMFold2](../ef2/src/ef2.cu) | 8 | Worker 6 |
-| [PLM](../plm/src/plm.cu) | 5 | Driver |
+| [PLM](../plm/src/plm.cu) | 6 | Worker 6 |
 
-The six drivers that define `LF_ZERO_PART` as 6 leave an empty file for the device compiler.
-Their host passes still launch kernels. ESMFold2 also defines `LF_MORE_PARTS`, so
+All seven drivers define `LF_ZERO_PART` as 6. Their device passes are empty.
+Their host passes still launch kernels. PLM's [SAE worker](../plm/src/sae_tu.cu)
+owns the four SAE kernels and CUB's segmented sort. It is separate from the
+six numbered PLM workers. ESMFold2 also defines `LF_MORE_PARTS`, so
 `LF_OWN2(n, m)` selects worker `m` there and owner `n` elsewhere.
 
 `LF_OWN3(n, ef2, af3)` lets ESMFold2 and AF3 choose different workers while other
