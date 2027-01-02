@@ -3532,6 +3532,9 @@ static_assert(F_SMEM <= 232448, "triOutTrans90K shared memory");
 struct FParams {
   CUtensorMap tm_x, tm_z, tm_w, tm_w8, tm_w1, tm_w2, tm_o;
   const float *gi, *bi, *go, *bo, *gt, *bt;
+#if LF_TRI16_BF16
+  const uint2* gtb;
+#endif
   int nr, nc, tiles_j, num_tiles;
   float eps, epsX, invG, invP, inv1, inv2, cnScale, swScale;
   int half0;                              // tileAt's (triin90.cuh)
@@ -5587,6 +5590,9 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90F16K(const __grid_consta
       i0 = at.i0; j0 = at.j0;
     }
     // ---- Phase 1: 16-bit WIDE64 triOutG<0> (4 x m64n64k16, 0 C7517) + EARLY_X -> updates sZ in-place
+#if LF_TRI16_BF16
+    float sa_t = 0.f, sb_t = 0.f, sa2_t = 0.f, sb2_t = 0.f;
+#endif
     {
       mbar_wait(cw ? xRead : xFull, t & 1);
       uint32_t fx[KS][4];
@@ -5655,6 +5661,9 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90F16K(const __grid_consta
         fence_regs(ap);
         __syncwarp();
         if (lane == 0) mbar_arrive(p1Empty + sp);
+#if LF_TRI16_BF16
+        uint32_t a1 = 0u, a2 = 0u, b1 = 0u, b2 = 0u;
+#endif
 #pragma unroll
         for (int h = 0; h < 4; ++h) {
 #pragma unroll
@@ -5662,8 +5671,22 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90F16K(const __grid_consta
             const int u = 8 * h + 2 * j;
             r[h][j] = pack_bf16(bflo(r[h][j]) + ap[u] * ag[u], bfhi(r[h][j]) + ap[u + 1] * ag[u + 1]);
           }
+#if LF_TRI16_BF16
+          if constexpr (BF16) {
+            a1 = t90_addbf2(a1, r[h][0]); a2 = t90_fmabf2(r[h][0], r[h][0], a2);
+            a1 = t90_addbf2(a1, r[h][2]); a2 = t90_fmabf2(r[h][2], r[h][2], a2);
+            b1 = t90_addbf2(b1, r[h][1]); b2 = t90_fmabf2(r[h][1], r[h][1], b2);
+            b1 = t90_addbf2(b1, r[h][3]); b2 = t90_fmabf2(r[h][3], r[h][3], b2);
+          }
+#endif
           stsm_x4(base + swz128(row, (uint32_t)(32 * h + 16 * (m >> 1))), r[h][0], r[h][1], r[h][2], r[h][3]);
         }
+#if LF_TRI16_BF16
+        if constexpr (BF16) {
+          sa_t  += bflo(a1) + bfhi(a1); sb_t  += bflo(b1) + bfhi(b1);
+          sa2_t += bflo(a2) + bfhi(a2); sb2_t += bflo(b2) + bfhi(b2);
+        }
+#endif
       }
 #pragma unroll
       for (int ks = 0; ks < KS; ++ks) { fence_regs(fz[ks]); fence_regs(fx[ks]); }
@@ -5672,60 +5695,38 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90F16K(const __grid_consta
     if (lane == 0) mbar_arrive(m1Done);
     named_bar_sync(3, 256);
 
-    // ---- Phase 2a: 16-lane half-warp LayerNorm(sZ) -> sX
+    // ---- Phase 2a: 16-lane half-warp LayerNorm(sZ) -> sX (BF16 uses Phase-1 stats + ldsm/stsm + Fable residual preload into out[128])
+    float out[128];
     {
       constexpr int LANES = 16, ROWS = 2;
       if constexpr (BF16) {
 #if LF_TRI16_BF16
-        uint2 gb[8];
+        const int q = lane & 3;
+        const float mA = quad_sum(sa_t) * (1.f / CZ), mB = quad_sum(sb_t) * (1.f / CZ);
+        const float rA = rsqrtf_(fmaxf(0.f, quad_sum(sa2_t) * (1.f / CZ) - mA * mA) + p.eps);
+        const float rB = rsqrtf_(fmaxf(0.f, quad_sum(sb2_t) * (1.f / CZ) - mB * mB) + p.eps);
+        const uint32_t rA2 = pack_bf16(rA, rA), nA2 = pack_bf16(-mA * rA, -mA * rA);
+        const uint32_t rB2 = pack_bf16(rB, rB), nB2 = pack_bf16(-mB * rB, -mB * rB);
+        const uint32_t row = (uint32_t)(rho0 + r8 + 8 * (m & 1));
 #pragma unroll
-        for (int e = 0; e < 8; ++e) {
-          const int c = 8 * (lane % LANES) + 2 * (e & 3) + (e >> 2) * (8 * LANES);
-          const float2 g2 = __ldg(reinterpret_cast<const float2*>(p.gt + c));
-          const float2 b2 = __ldg(reinterpret_cast<const float2*>(p.bt + c));
-          gb[e] = make_uint2(pack_bf16(g2.x, g2.y), pack_bf16(b2.x, b2.y));
+        for (int ks = 0; ks < KS; ++ks) {
+          const uint32_t off = (uint32_t)(ks >> 2) * CHUNK_BYTES + swz128(row, (uint32_t)(((ks & 3) * 16 + ((m & 2) ? 8 : 0)) * 2));
+          uint32_t rv[4];
+          ldsm_x4(rv, sZ_u + off);
+          out[8 * ks + 0] = bflo(rv[0]); out[8 * ks + 1] = bfhi(rv[0]);
+          out[8 * ks + 2] = bflo(rv[1]); out[8 * ks + 3] = bfhi(rv[1]);
+          out[8 * ks + 4] = bflo(rv[2]); out[8 * ks + 5] = bfhi(rv[2]);
+          out[8 * ks + 6] = bflo(rv[3]); out[8 * ks + 7] = bfhi(rv[3]);
+          const int k0 = 8 * ks + q;
+          const uint2 p0 = __ldg(p.gtb + k0);
+          const uint2 p1 = __ldg(p.gtb + k0 + 4);
+          rv[0] = t90_fmabf2(t90_fmabf2(rv[0], rA2, nA2), p0.x, p0.y);
+          rv[1] = t90_fmabf2(t90_fmabf2(rv[1], rB2, nB2), p0.x, p0.y);
+          rv[2] = t90_fmabf2(t90_fmabf2(rv[2], rA2, nA2), p1.x, p1.y);
+          rv[3] = t90_fmabf2(t90_fmabf2(rv[3], rB2, nB2), p1.x, p1.y);
+          stsm_x4(sX_u + off, rv[0], rv[1], rv[2], rv[3]);
         }
-#pragma unroll
-        for (int u4 = 0; u4 < 16; u4 += 4) {
-          uint4 xv[4];
-          uint32_t s_b[4], s2_b[4];
-#pragma unroll
-          for (int k = 0; k < 4; ++k) {
-            const int trow = rho0 + u4 + (k % ROWS) * 2 + lane / LANES;
-            const int col = (lane % LANES) + (k / ROWS) * LANES;
-            const uint4 x = lds128(sZ_u + (uint32_t)(col >> 3) * 16384u + swz128((uint32_t)trow, (uint32_t)((col & 7) * 16)));
-            xv[k] = x;
-            s_b[k]  = t90_addbf2(t90_addbf2(x.x, x.y), t90_addbf2(x.z, x.w));
-            s2_b[k] = t90_fmabf2(x.x, x.x, t90_fmabf2(x.y, x.y, t90_fmabf2(x.z, x.z, t90_fmabf2(x.w, x.w, 0u))));
-          }
-          const uint32_t s0b = t90_addbf2(s_b[0], s_b[2]), s1b = t90_addbf2(s_b[1], s_b[3]);
-          const uint32_t q0b = t90_addbf2(s2_b[0], s2_b[2]), q1b = t90_addbf2(s2_b[1], s2_b[3]);
-          float s0 = bflo(s0b) + bfhi(s0b), s1 = bflo(s1b) + bfhi(s1b);
-          float q0 = bflo(q0b) + bfhi(q0b), q1 = bflo(q1b) + bfhi(q1b);
-#pragma unroll
-          for (int o = 8; o; o >>= 1) {
-            s0 += __shfl_xor_sync(0xffffffffu, s0, o); s1 += __shfl_xor_sync(0xffffffffu, s1, o);
-            q0 += __shfl_xor_sync(0xffffffffu, q0, o); q1 += __shfl_xor_sync(0xffffffffu, q1, o);
-          }
-          const float m0 = s0 * (1.f / CZ), m1 = s1 * (1.f / CZ);
-          const float r0 = rsqrtf_(fmaxf(0.f, q0 * (1.f / CZ) - m0 * m0) + p.eps);
-          const float r1 = rsqrtf_(fmaxf(0.f, q1 * (1.f / CZ) - m1 * m1) + p.eps);
-          const uint32_t r2[2] = { pack_bf16(r0, r0), pack_bf16(r1, r1) };
-          const uint32_t n2[2] = { pack_bf16(-m0 * r0, -m0 * r0), pack_bf16(-m1 * r1, -m1 * r1) };
-#pragma unroll
-          for (int k = 0; k < 4; ++k) {
-            const int trow = rho0 + u4 + (k % ROWS) * 2 + lane / LANES;
-            const int col = (lane % LANES) + (k / ROWS) * LANES;
-            const int off = (k / ROWS) * 4;
-            const uint32_t rr = r2[k & 1], nn = n2[k & 1];
-            uint4 h;
-            h.x = t90_fmabf2(t90_fmabf2(xv[k].x, rr, nn), gb[off + 0].x, gb[off + 0].y);
-            h.y = t90_fmabf2(t90_fmabf2(xv[k].y, rr, nn), gb[off + 1].x, gb[off + 1].y);
-            h.z = t90_fmabf2(t90_fmabf2(xv[k].z, rr, nn), gb[off + 2].x, gb[off + 2].y);
-            h.w = t90_fmabf2(t90_fmabf2(xv[k].w, rr, nn), gb[off + 3].x, gb[off + 3].y);
-            sts128(sX_u + (uint32_t)(col >> 3) * 16384u + swz128((uint32_t)trow, (uint32_t)((col & 7) * 16)), h);
-          }
-        }
+        fence_regs(out);
 #endif
       } else {
         constexpr int CHANNELS = 16;
@@ -5786,11 +5787,13 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90F16K(const __grid_consta
     }
     fence_proxy_async();
     named_bar_sync(bar, 128);
+#if LF_TRI16_BF16
+    if constexpr (BF16) { if (elect) mbar_arrive(zEmpty); }
+#endif
 
     // ---- Phase 2b: 16-bit SwiGLU W1a/W1b/W2 + residual add from sZ -> sW -> TMA store
     // Uses SD=0 ("=f") on W1a/W1b and peeled j=0 on W2 -> zero non-wgmma accumulator defs (0 C7515/C7511).
     {
-      float out[128];
       auto step = [&](int j, bool first) {
         const uint32_t u = (uint32_t)t * NHC + (uint32_t)j;
         float a[32], b[32];
@@ -5863,7 +5866,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90F16K(const __grid_consta
           const uint32_t lo = (uint32_t)d3, hi = (uint32_t)(d3 >> 32);
 #if LF_TRI16_BF16
           if constexpr (BF16) {
-            if (first) { mma256r_bf_sd<0, 0>(out, hf[0], lo, hi); } else { mma256r_bf_sd<0, 1>(out, hf[0], lo, hi); }
+            mma256r_bf_sd<0, 1>(out, hf[0], lo, hi);
             mma256r_bf_sd<32, 1>(out, hf[1], lo, hi);
             mma256r_bf_sd<64, 1>(out, hf[2], lo, hi);
             mma256r_bf_sd<96, 1>(out, hf[3], lo, hi);
@@ -5893,21 +5896,37 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90F16K(const __grid_consta
       if (lane == 0) mbar_arrive(wEmpty + 2);
       named_bar_sync(3, 256);
       const uint32_t row = (uint32_t)(rho0 + r8 + 8 * (m & 1));
+#if LF_TRI16_BF16
+      if constexpr (BF16) {
 #pragma unroll
-      for (int h = 0; h < 16; ++h) {
-        const uint32_t col = (uint32_t)(16 * (h & 3) + 8 * (m >> 1));
-        const uint32_t off = (uint32_t)(h >> 2) * CHUNK_BYTES + swz128(row, 2u * col);
-        uint32_t r[4];
-        ldsm_x4(r, sZ_u + off);
+        for (int h = 0; h < 16; ++h) {
+          const uint32_t col = (uint32_t)(16 * (h & 3) + 8 * (m >> 1));
+          const uint32_t off = (uint32_t)(h >> 2) * CHUNK_BYTES + swz128(row, 2u * col);
+          stsm_x4(sW_u + off,
+                  pack_bf16(out[8 * h + 0], out[8 * h + 1]),
+                  pack_bf16(out[8 * h + 2], out[8 * h + 3]),
+                  pack_bf16(out[8 * h + 4], out[8 * h + 5]),
+                  pack_bf16(out[8 * h + 6], out[8 * h + 7]));
+        }
+      } else
+#endif
+      {
 #pragma unroll
-        for (int j = 0; j < 4; ++j)
-          r[j] = pack_bf16(bflo(r[j]) + out[8 * h + 2 * j], bfhi(r[j]) + out[8 * h + 2 * j + 1]);
-        stsm_x4(sW_u + off, r[0], r[1], r[2], r[3]);
+        for (int h = 0; h < 16; ++h) {
+          const uint32_t col = (uint32_t)(16 * (h & 3) + 8 * (m >> 1));
+          const uint32_t off = (uint32_t)(h >> 2) * CHUNK_BYTES + swz128(row, 2u * col);
+          uint32_t r[4];
+          ldsm_x4(r, sZ_u + off);
+#pragma unroll
+          for (int j = 0; j < 4; ++j)
+            r[j] = pack_bf16(bflo(r[j]) + out[8 * h + 2 * j], bfhi(r[j]) + out[8 * h + 2 * j + 1]);
+          stsm_x4(sW_u + off, r[0], r[1], r[2], r[3]);
+        }
       }
       fence_proxy_async();
       named_bar_sync(bar, 128);
       if (elect) {
-        mbar_arrive(zEmpty);
+        if constexpr (!BF16) mbar_arrive(zEmpty);
         if constexpr (EDGE) {
           if (isEdge) {
 #pragma unroll
@@ -6476,6 +6495,35 @@ inline unsigned* ef2HaccOvf() {
 #endif
 }
 #endif
+#if LF_TRI16_BF16 && defined(LF_EF2_MAIN_TU)
+__global__ void f16PackGBK(const float* __restrict__ g, const float* __restrict__ b, uint2* __restrict__ out)
+#if LF_OWN(0)
+{
+  const int tid = (int)threadIdx.x;
+  if (tid < CZ / 2) {
+    const __nv_bfloat162 g2 = __floats2bfloat162_rn(g[2 * tid], g[2 * tid + 1]);
+    const __nv_bfloat162 b2 = __floats2bfloat162_rn(b[2 * tid], b[2 * tid + 1]);
+    out[tid] = make_uint2(*reinterpret_cast<const uint32_t*>(&g2), *reinterpret_cast<const uint32_t*>(&b2));
+  }
+}
+#else
+;
+#endif
+inline const uint2* getCachedGB(const float* g, const float* b) {
+  static LF_TLS std::map<std::pair<const float*, const float*>, uint2*> cache;
+  static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] {
+    for (auto& kv : cache) if (kv.second) cudaFree(kv.second);
+    cache.clear();
+  }), true);
+  (void)hook;
+  auto& d = cache[{g, b}];
+  if (!d) {
+    CK(cudaMalloc(&d, (size_t)(CZ / 2) * sizeof(uint2)));
+    f16PackGBK<<<1, CZ / 2, 0, STREAM>>>(g, b, d);
+  }
+  return d;
+}
+#endif
 LF_ONCE_EF2T bool triOutTrans16(const __nv_bfloat16* prod, float* pair, int L, int Lp,
                           const std::string& TriN, const std::string& TransN, int TI_in = tri90::TI)
 #if LF_BODY_EF2T
@@ -6522,6 +6570,9 @@ LF_ONCE_EF2T bool triOutTrans16(const __nv_bfloat16* prod, float* pair, int L, i
     p.gi = TRI90_F(TriN + "leftNormInputScale");     p.bi = TRI90_F(TriN + "leftNormInputOffset");
     p.go = TRI90_F(TriN + "centerNormScale");        p.bo = TRI90_F(TriN + "centerNormOffset");
     p.gt = TRI90_F(TransN + "inputLayerNormScale");  p.bt = TRI90_F(TransN + "inputLayerNormOffset");
+#if LF_TRI16_BF16 && defined(LF_EF2_MAIN_TU)
+    p.gtb = useBf16 ? getCachedGB(p.gt, p.bt) : nullptr;
+#endif
     p.nr = (int)gd.nr; p.nc = (int)gd.nc; p.eps = 1e-5f;
   };
   if (useEdge) {

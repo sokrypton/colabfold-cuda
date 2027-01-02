@@ -197,6 +197,27 @@ T90_DEVI void oi16_chain32H(uint32_t (&acc)[8], const uint32_t (&f)[KS][4], uint
 #endif
 
 #if LF_OI16_BF16
+T90_DEVI void oi16_ln_frag_with_stats_bf(uint32_t (&fa)[KS][4], uint32_t sA, int rho0, const uint2* gb, int lane, float eps, float sa, float sb, float sa2, float sb2) {
+  const int mat = lane >> 3, r8 = lane & 7, row = rho0 + r8 + ((mat & 1) ? 8 : 0), q = lane & 3;
+#pragma unroll
+  for (int ks = 0; ks < KS; ++ks)
+    ldsm_x4(fa[ks], sA + (uint32_t)(ks >> 2) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)(((ks & 3) * 16 + ((mat & 2) ? 8 : 0)) * 2)));
+  const float mA = quad_sum(sa) * (1.f / CZ), mB = quad_sum(sb) * (1.f / CZ);
+  const float rA = rsqrtf_(fmaxf(0.f, quad_sum(sa2) * (1.f / CZ) - mA * mA) + eps);
+  const float rB = rsqrtf_(fmaxf(0.f, quad_sum(sb2) * (1.f / CZ) - mB * mB) + eps);
+  const uint32_t rA2 = oi16_bf2(rA, rA), nA2 = oi16_bf2(-mA * rA, -mA * rA);
+  const uint32_t rB2 = oi16_bf2(rB, rB), nB2 = oi16_bf2(-mB * rB, -mB * rB);
+#pragma unroll
+  for (int ks = 0; ks < KS; ++ks) {
+    const int k0 = 8 * ks + q;
+    const uint2 p0 = __ldg(gb + k0);
+    const uint2 p1 = __ldg(gb + k0 + 4);
+    fa[ks][0] = oi16_fmabf2(oi16_fmabf2(fa[ks][0], rA2, nA2), p0.x, p0.y);
+    fa[ks][1] = oi16_fmabf2(oi16_fmabf2(fa[ks][1], rB2, nB2), p0.x, p0.y);
+    fa[ks][2] = oi16_fmabf2(oi16_fmabf2(fa[ks][2], rA2, nA2), p1.x, p1.y);
+    fa[ks][3] = oi16_fmabf2(oi16_fmabf2(fa[ks][3], rB2, nB2), p1.x, p1.y);
+  }
+}
 T90_DEVI void oi16_ln_regs_bf_smem(uint32_t (&fa)[KS][4], uint32_t sGB_u, int lane, float eps) {
   const int q = lane & 3;
 #if LF_OI16_BFSTATS
@@ -572,10 +593,10 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
         const bool isEdge = decodeTile(tile, j0, i0);
         const bool split = splitTile(tile);
         if (it > 0) mbar_wait(xFree, (it - 1) & 1);
-        mbar_expect(xFull, split ? 32768 : 65536);
         const CUtensorMap* xm = &p.tm_x;
         int jStep = 1;
         if constexpr (EDGE) { if (isEdge) { xm = &p.tm_xe; jStep = 4; } }
+        mbar_expect(xFull, split ? 32768 : 65536);
 #pragma unroll
         for (int cw = 0; cw < 2; ++cw) {
           if (cw && split) continue;
@@ -699,6 +720,9 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
 
     // ---- Phase 1: 16-bit RS-WGMMA outgoing triOutG<0> (8 x m64n32k16 or 4 x m64n64k16)
     float sa_in = 0.f, sb_in = 0.f;
+#if LF_OI16_BF16
+    float sa2_in = 0.f, sb2_in = 0.f;
+#endif
 #if LF_EF2_HACC
     uint32_t bad = 0;
 #endif
@@ -785,14 +809,29 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
           mbar_arrive(p1Empty + sp);
           if (b == 3) mbar_arrive(p1Done);
         }
+#if LF_OI16_BF16
+        uint32_t a1 = 0u, a2 = 0u, b1 = 0u, b2 = 0u;
+#endif
         auto upd = [&](uint32_t (&rv)[4], int h) {
 #pragma unroll
           for (int j = 0; j < 4; ++j) {
             const int u = 8 * h + 2 * j;
             rv[j] = pack_bf16(bflo(rv[j]) + ap[u] * ag[u], bfhi(rv[j]) + ap[u + 1] * ag[u + 1]);
           }
+#if LF_OI16_BF16
+          if constexpr (BF16) {
+            a1 = oi16_addbf2(a1, rv[0]); a2 = oi16_fmabf2(rv[0], rv[0], a2);
+            a1 = oi16_addbf2(a1, rv[2]); a2 = oi16_fmabf2(rv[2], rv[2], a2);
+            b1 = oi16_addbf2(b1, rv[1]); b2 = oi16_fmabf2(rv[1], rv[1], b2);
+            b1 = oi16_addbf2(b1, rv[3]); b2 = oi16_fmabf2(rv[3], rv[3], b2);
+          } else {
+            sa_in += (bflo(rv[0]) + bfhi(rv[0])) + (bflo(rv[2]) + bfhi(rv[2]));
+            sb_in += (bflo(rv[1]) + bfhi(rv[1])) + (bflo(rv[3]) + bfhi(rv[3]));
+          }
+#else
           sa_in += (bflo(rv[0]) + bfhi(rv[0])) + (bflo(rv[2]) + bfhi(rv[2]));
           sb_in += (bflo(rv[1]) + bfhi(rv[1])) + (bflo(rv[3]) + bfhi(rv[3]));
+#endif
           stsm_x4(base + swz128(row, (uint32_t)(32 * h + 16 * (m >> 1))), rv[0], rv[1], rv[2], rv[3]);
         };
         upd(r0, 0);
@@ -801,6 +840,12 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
         ldsm_x4(r1, base + swz128(row, (uint32_t)(96 + 16 * (m >> 1))));
         upd(r0, 2);
         upd(r1, 3);
+#if LF_OI16_BF16
+        if constexpr (BF16) {
+          sa_in  += bflo(a1) + bfhi(a1); sb_in  += bflo(b1) + bfhi(b1);
+          sa2_in += bflo(a2) + bfhi(a2); sb2_in += bflo(b2) + bfhi(b2);
+        }
+#endif
       };
 #pragma unroll 1
       for (int b = 0; b < 4; ++b) runP1(b);
@@ -976,7 +1021,13 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
 #endif
       uint32_t fa[KS][4];
 #if LF_OI16_BF16
-      if constexpr (BF16) { oi16_ln_frag_with_sum_bf(fa, sZ_u, rho0, p.ginb, lane, p.eps, sa_in, sb_in); }
+      if constexpr (BF16) {
+#if LF_OI16_ACTIVE
+        oi16_ln_frag_with_stats_bf(fa, sZ_u, rho0, p.ginb, lane, p.eps, sa_in, sb_in, sa2_in, sb2_in);
+#else
+        oi16_ln_frag_with_sum_bf(fa, sZ_u, rho0, p.ginb, lane, p.eps, sa_in, sb_in);
+#endif
+      }
       else                { oi16_ln_frag_with_sum(fa, sZ_u, rho0, p.gin, p.bin, lane, p.eps, sa_in, sb_in); }
 #else
       oi16_ln_frag_with_sum(fa, sZ_u, rho0, p.gin, p.bin, lane, p.eps, sa_in, sb_in);
