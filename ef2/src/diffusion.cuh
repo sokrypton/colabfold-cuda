@@ -1035,13 +1035,18 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
 
 // one denoiser call: x_noisy [A, 3] at the noise level in d.level -> x_denoised [A, 3]; nothing here
 // reads the host, so the sampler captures it once and replays it at every level
-inline void denoiseAtLevel(const Denoiser& d, const float* xNoisy, float* xDenoised, bool check = false) {
+// part: 0 the whole step; 1 its conditioning alone (the single at this noise level and every block's projections of it:
+// no coordinate enters, so the samples of one trunk share it); 2 the rest, for one sample's coordinates
+inline void denoiseAtLevel(const Denoiser& d, const float* xNoisy, float* xDenoised, bool check = false, int part = 0) {
   struct Restore { bool was = GEMM16; ~Restore() { GEMM16 = was; } } restore;
   GEMM16 = FAST;
   int T = d.T, A = d.A, Ct = d.Ct; const AtomCtx& ac = d.atoms.ctx; int Ca = ac.C;
   float* single = d.single;
-  conditioningSingle(d, single);
-  singleProjections(d);
+  if (part != 2) {
+    conditioningSingle(d, single);
+    singleProjections(d);
+  }
+  if (part == 1) return;
   if (check) checkOracle("diffusion conditioning single", single, (size_t)T * Ct, "o/cond/single");
   float* r6 = scratch<float>("dn.r6", (size_t)A * 6);
   coordsInputK<float><<<blocks((size_t)A * 6), 256, 0, STREAM>>>(xNoisy, d.level, r6, A);
