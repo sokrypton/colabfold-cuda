@@ -42,14 +42,18 @@ inline void shardedBlocksEf2(mg::Shared& S, size_t held, int T, int C, const std
   // ONE rank holds every row: its share is the whole bf16 pair [T][T][C] (rowsOf's rows from 0, stride T C - EF2_Z16's
   // form), so the ordinary trunk's blocks run on it in place (their Hopper and FP8 kernels, their own room checks),
   // where the sharded triangle's portable kernels ran 2.7x the ordinary trunk at 2,048 tokens
-  if (mg::WORLD == 1 && held == (size_t)T * T && from < to) {
+  // (only where the ordinary blocks take a bf16 pair - the fast fused forms at C = 256, as ef2.cu's bf16 admission:
+  //  below them, or under --f32, a forced split would reach float paths that read the share as f32)
+  if (mg::WORLD == 1 && held == (size_t)T * T && from < to && FAST && C == 256 && T >= fused256MinTokens() && fused256Fits()) {
     const size_t P = (size_t)T * T;
     float* ones = scratch<float>("split1.mask", P);
     fillK<<<blocks(P), 256, 0, STREAM>>>(ones, 1.f, P);
-    const float* wasOnes = tri90::ONES_MASK; const bool wasZ16 = EF2_Z16;
+    struct Restore {       // (restored however the blocks return, a failed job's throw included)
+      const float* ones; bool z16;
+      ~Restore() { tri90::ONES_MASK = ones; EF2_Z16 = z16; }
+    } restore{ tri90::ONES_MASK, EF2_Z16 };
     tri90::ONES_MASK = ones; EF2_Z16 = true;
     trunkBlocks(reinterpret_cast<float*>(S.local), ones, T, C, prefix, from, to);
-    EF2_Z16 = wasZ16; tri90::ONES_MASK = wasOnes;
     return;
   }
 #endif
