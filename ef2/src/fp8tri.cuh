@@ -3,6 +3,10 @@
 #pragma once
 #include "fp8tri.h"
 
+#ifndef LF_EF2_TRIIN8_SHORT_4090
+#define LF_EF2_TRIIN8_SHORT_4090 0
+#endif
+
 namespace f8t {
 using F8 = __nv_fp8_e4m3;
 // the e4m3 tiles of a triangle's weights (tileTriIn's f16 tiles at 16 columns, [tile][k][16], built into scratch as
@@ -59,7 +63,15 @@ inline bool triIn(const std::string& Tn, const float* pair, const float* mask, c
 #if LF_EF2_TRIIN8_H16 && LF_EF2_TRANS12 && defined(LF_EF2_MAIN_TU) && defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
   if (form() == TILES4) ovf = ef2tr12::halfSumsOvf();
 #endif
-  CK(launchTriIn8_256(form(), PAIR16, ovf, pair, mask, lnScale, lnOffset, w.wt, w.inv, a, b, t2, n, np, cs, r, STREAM));
+  int selected = form();
+#if LF_EF2_TRIIN8_SHORT_4090 && defined(LF_EF2_MAIN_TU)
+  // RTX 4090: WHOLE8 and TILES4 both stage 128 rows in 32 KiB. WHOLE8 fits two blocks per SM.
+  // Padding 177 tokens to 192 takes the grid from 242 to 288 blocks, past the 256 resident slots.
+  if (selected == TILES4 && !ovf && PAIR16 && !rm.J && n >= 80 && n <= 176 && np <= 176 &&
+      ccOf() == 89 && gemm16Sms() == 128)
+    selected = WHOLE8;
+#endif
+  CK(launchTriIn8_256(selected, PAIR16, ovf, pair, mask, lnScale, lnOffset, w.wt, w.inv, a, b, t2, n, np, cs, r, STREAM));
   return true;
 }
 }  // namespace f8t
