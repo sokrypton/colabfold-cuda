@@ -98,6 +98,10 @@ template __global__ void tri90::triOutTrans90K<0, tri90::FParams, true, true, fa
 template __global__ void tri90::triOutTrans90K<0, tri90::FParams, true, true, false, 2>(const __grid_constant__ tri90::FParams);
 template __global__ void tri90::triOutTrans90K<0, tri90::FParams, true, true, true, true>(const __grid_constant__ tri90::FParams);
 template __global__ void tri90::triOutTrans90K<0, tri90::FParams, true, true, true, 2>(const __grid_constant__ tri90::FParams);
+#if LF_EF2_OT_MCAST
+template __global__ void tri90::triOutTrans90K<0, tri90::FParams, true, true, true, 1, true>(const __grid_constant__ tri90::FParams);
+template __global__ void tri90::triOutTrans90K<0, tri90::FParams, true, true, true, 2, true>(const __grid_constant__ tri90::FParams);
+#endif
 template __global__ void tri90::triOutTrans90K<1, tri90::FTailParams, false, false, false, false>(const __grid_constant__ tri90::FTailParams);
 template __global__ void tri90::triOutTrans90K<1, tri90::FTailParams, true, false, false, false>(const __grid_constant__ tri90::FTailParams);
 template __global__ void tri90::triOutTrans90K<1, tri90::FTailParams, true, true, false, false>(const __grid_constant__ tri90::FTailParams);
