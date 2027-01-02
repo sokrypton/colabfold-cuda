@@ -503,3 +503,40 @@ reader needs to know whether a spread comes from one case or from all of them.
 Confidence metrics agreeing is also weaker evidence than structures agreeing -- two models can
 score alike and place atoms differently. A parity check on confidence alone is a screen, not a
 proof.
+
+### Confidence parity is not structural parity
+
+The section above is too weak. Reading `pTM` instead of `pLDDT` is better, but the underlying
+problem is that **confidence metrics can be nearly identical while coordinates differ by
+angstroms**, so no confidence-only check clears a change that touches structure generation.
+
+Same flag, same seed, same ranked sample index on both arms; Kabsch-superposed all-atom RMSD:
+
+```
+                   RMSD      max dev    atoms moving >1 A      pLDDT         pTM
+prot seed 1       2.5646 A   14.606 A        52.4%          identical 2dp   d<=0.0005
+prot seed 2       0.8364 A    8.237 A        11.1%          identical 2dp   d<=0.0005
+prot seed 3       1.6459 A   14.202 A        27.6%          identical 2dp   d<=0.0005
+ligand seed 1     0.4264 A    4.228 A         2.2%          identical 2dp   d<=0.0084
+ligand seed 2     1.3928 A    9.874 A        22.1%          identical 2dp   d<=0.0084
+```
+
+Superposition barely moves these (raw 2.568 -> superposed 2.565 on seed 1), so it is not a
+rigid-body or framing artefact. On seed 1 **more than half the atoms move over an angstrom while
+every reported confidence figure agrees**.
+
+**Check before computing any RMSD between two runs:**
+
+- **Superpose.** Raw coordinate RMSD measures global framing, not placement. Here superposition
+  happened to change little, which is itself worth knowing -- but assuming that is the error.
+- **Confirm both runs wrote the same sample.** A sampler that ranks a different draw first gives
+  a large RMSD that means nothing. Match the ranked sample's reported score against the per-sample
+  list to establish it.
+- **Separate "different" from "worse".** A long denoising trajectory amplifies small numerical
+  differences, so two runs can be different draws from one distribution. Deciding which is better
+  needs references, not agreement between the two runs.
+
+Do not infer a mechanism from this without reading the code. `confidence.cuh` contains a path
+whose comment says the head "reads the sample's atoms", so the obvious explanation -- that
+confidence comes from the trunk and cannot see the sampler -- is not supported on a quick read.
+The empirical gap stands whatever the cause, and the cause needs someone who knows the head.
