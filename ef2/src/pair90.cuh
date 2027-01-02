@@ -4740,6 +4740,12 @@ static_assert(OI_SMEM <= 232448, "triOutIn90K shared memory over sm_90's 227 KB"
 #if LF_EF2_OI_FWD132 != 0 && LF_EF2_OI_FWD132 != 1
 #error "LF_EF2_OI_FWD132 must be 0 or 1"
 #endif
+#ifndef LF_EF2_OI_EDGE_COST
+#define LF_EF2_OI_EDGE_COST 0  // opt-in cost-aware Hopper edge gate for triOutIn8 (host-only, 0-byte exact)
+#endif
+#if LF_EF2_OI_EDGE_COST != 0 && LF_EF2_OI_EDGE_COST != 1
+#error "LF_EF2_OI_EDGE_COST must be 0 or 1"
+#endif
 #if LF_TRI90 && (LF_EF2_L2H || LF_EF2_OI_FWD132)
 T90_DEVI uint64_t oi_evict_last() { uint64_t pol; asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;\n" : "=l"(pol)); return pol; }
 T90_DEVI void oi_tma_load_3d_h(void* dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2, uint64_t pol) {
@@ -5232,7 +5238,18 @@ LF_ONCE_EF2T bool triOutIn8(const uint8_t* prod8, float* pair, uint8_t* ab, int 
 #else
   constexpr bool fastLn = false;
 #endif
+#if LF_EF2_OI_EDGE_COST
+  const bool edgeFwd = ((LF_EF2_HOPPER_WAVE_GEN ? sms >= 114 : sms == 114) && L >= 320);
+  const bool nonEdgeFwd = (LF_EF2_HOPPER_WAVE_GEN && sms >= 114 && L >= 320) ||
+                          (LF_EF2_OI_FWD132 && sms >= 114 && L >= 512);
+  // On 32B-aligned prod8/ab strides where OIParams runs FORWARD=true + L2H (~7.5-9% faster/wave
+  // than OIEParams<false,true>+L2H) and L > 800, require edge wave savings to clear the per-wave
+  // overhead. Keeps OIEParams on L <= 800 and on 16 mod 32 unaligned strides (pld & 31) != 0.
+  const float edgeCost = (nonEdgeFwd && !edgeFwd && sms == 132 && (pld & 31) == 0 && L > 800) ? 1.07f : 1.0f;
+  if (edgeOiOn && eh && wavesOf(edge_tiles, sms) * edgeCost < wavesOf(full_tiles, sms)) {
+#else
   if (edgeOiOn && eh && wavesOf(edge_tiles, sms) < wavesOf(full_tiles, sms)) {
+#endif
     OIEParams p{};
     fillBase(p);
     p.tiles_i = L / BJ;
