@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -22,6 +23,45 @@
 // The files are the same bytes either way. From opus-55-opt-h100 (its host tail; the overlap SanggeunParrk's #316).
 #ifndef LF_HOST_TAIL
 #define LF_HOST_TAIL 1
+#endif
+
+// 1: rows are written eight (AVX-512F) or four (AVX2) values at a time where the machine has them, asked at run time. 0: one
+// at a time. The text is the same bytes either way.
+#ifndef LF_MATRIXJSON_SIMD
+#define LF_MATRIXJSON_SIMD 1
+#endif
+
+#if LF_MATRIXJSON_SIMD && defined(__x86_64__) && !defined(__CUDA_ARCH__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(__CUDACC__) && defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 13 && !defined(_AMXTILEINTRIN_H_INCLUDED)
+#define _AMXTILEINTRIN_H_INCLUDED 1  // nvcc 12.x does not know GCC 13+ AMX builtins; nothing here uses AMX
+#endif
+#include <immintrin.h>
+#define LF_MATRIXJSON_X86 1
+#else
+#define LF_MATRIXJSON_X86 0
+#endif
+
+#if LF_MATRIXJSON_X86 && ((defined(__clang__) && __clang_major__ >= 10) || (!defined(__clang__) && __GNUC__ >= 9))
+#define LF_MATRIXJSON_X86_AVX512 1
+#else
+#define LF_MATRIXJSON_X86_AVX512 0
+#endif
+
+// (attributes stay behind macros: dev/host_cut.py keeps a function whole when its head spells one out. optimize comes before
+// target: after it, GCC 13 at -O1 forgets the target and refuses the intrinsics. No noinline: a compiler does not inline a
+// function into one without its target anyway, and GCC warns of it on the inline declarations host_cut.py leaves)
+#if defined(__GNUC__) && !defined(__clang__)
+#define LF_MATRIXJSON_O3 __attribute__((optimize("O3")))
+#define LF_MATRIXJSON_AVX2_ATTR __attribute__((optimize("O3"), target("avx2")))
+#define LF_MATRIXJSON_AVX512_ATTR __attribute__((optimize("O3"), target("avx512f")))
+#elif defined(__clang__)
+#define LF_MATRIXJSON_O3
+#define LF_MATRIXJSON_AVX2_ATTR __attribute__((target("avx2")))
+#define LF_MATRIXJSON_AVX512_ATTR __attribute__((target("avx512f")))
+#else
+#define LF_MATRIXJSON_O3
+#define LF_MATRIXJSON_AVX2_ATTR
+#define LF_MATRIXJSON_AVX512_ATTR
 #endif
 
 // The confidence files use fixed two-place decimals. Store the separator
@@ -43,9 +83,7 @@ inline const Fields& fieldsTable() {
   return fields;
 }
 
-#if defined(__GNUC__) && !defined(__clang__)
-__attribute__((optimize("O3")))
-#endif
+LF_MATRIXJSON_O3
 inline char* appendField(char* out, float v, const Fields& fields) {
   if (v >= 0 && v < 99.99f && !std::signbit(v)) {
     // Scaling binary32 by 100 is exact in binary64. Round half to
@@ -66,37 +104,184 @@ inline char* appendField(char* out, float v, const Fields& fields) {
   return out;
 }
 
-// one row's values, ", "-separated (no brackets)
-#if defined(__GNUC__) && !defined(__clang__)
-__attribute__((optimize("O3")))
+namespace detail {
+
+// Fields with its text moved to the front of the word: "d.dd, " (6 bytes) below 1000, "dd.dd, " (7) from there, zeros after.
+// One eight-byte copy a value, from an offset that does not depend on it.
+struct FastFields {
+  alignas(64) uint64_t word[10000]{};
+  FastFields() noexcept {
+    for (unsigned i = 0; i < 10000u; ++i) {
+      char text[8] = {};
+      char* p = text;
+      if (i >= 1000u) *p++ = (char)('0' + i / 1000u);
+      *p++ = (char)('0' + i / 100u % 10u);
+      *p++ = '.';
+      *p++ = (char)('0' + i / 10u % 10u);
+      *p++ = (char)('0' + i % 10u);
+      *p++ = ',';
+      *p++ = ' ';
+      std::memcpy(&word[i], text, 8);
+    }
+  }
+};
+
+inline const FastFields& fastFieldsTable() noexcept {
+  static const FastFields fields;
+  return fields;
+}
+
+enum class SimdLevel : int { Scalar = 0, Avx2 = 1, Avx512 = 2 };
+
+inline SimdLevel detectSimdLevel() noexcept {
+#if LF_MATRIXJSON_X86_AVX512
+  if (__builtin_cpu_supports("avx512f")) return SimdLevel::Avx512;
 #endif
-inline void appendRow(std::string& json, const float* row, int n) {
+#if LF_MATRIXJSON_X86
+  if (__builtin_cpu_supports("avx2")) return SimdLevel::Avx2;
+#endif
+  return SimdLevel::Scalar;
+}
+
+inline SimdLevel activeSimdLevel() noexcept {
+  static const SimdLevel level = detectSimdLevel();
+  return level;
+}
+
+// The row writers below share their rules. A value takes the table when its bits are below 99.99f's as an integer (so it is
+// not negative, -0, infinite or NaN), else appendField. The buffer is flushed only BEFORE a value or a group is written -
+// so the last ", " is always still in it to be dropped - and with room for the longest text that may follow: 66 bytes a
+// value. That holds for the values left after the last group too: a group of long values may end near the buffer's end.
+LF_MATRIXJSON_O3
+inline void appendRowSpanScalar(std::string& json, const float* row, int n) {
   if (n <= 0) return;
+  const FastFields& ff = fastFieldsTable();
   const Fields& fields = fieldsTable();
   char buf[8192];
   char* out = buf;
   for (int k = 0; k < n; ++k) {
-    if (out - buf > (int)sizeof(buf) - 66) { json.append(buf, out); out = buf; }
+    if (out - buf > (int)sizeof(buf) - 72) { json.append(buf, out); out = buf; }
+    const float v = row[k];
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, 4);
+    if (__builtin_expect(bits < 0x42c7fae1u, 1)) {
+      const double x = (double)v * 100.0;      // (exact, and rounded half to even: appendField)
+      uint32_t q = (uint32_t)(x + 0.5);
+      q -= (uint32_t)(q - x == 0.5) & (q & 1u);
+      std::memcpy(out, &ff.word[q], 8);
+      out += 7u - (uint32_t)(q < 1000u);
+    } else {
+      out = appendField(out, v, fields);
+    }
+  }
+  json.append(buf, out - 2);
+}
+
+#if LF_MATRIXJSON_X86
+LF_MATRIXJSON_AVX2_ATTR
+inline void appendRowSpanAvx2(std::string& json, const float* row, int n) {
+  if (n <= 0) return;
+  const FastFields& ff = fastFieldsTable();
+  const Fields& fields = fieldsTable();
+  const __m128i vNeg1 = _mm_set1_epi32(-1);
+  const __m128i vLim = _mm_set1_epi32(0x42c7fae1);      // 99.99f
+  const __m256d v100 = _mm256_set1_pd(100.0);
+  char buf[8192];
+  char* out = buf;
+  int k = 0;
+  for (; k + 4 <= n; k += 4) {
+    if (out - buf > (int)sizeof(buf) - 280) { json.append(buf, out); out = buf; }
+    const __m128i vs = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + k));
+    const __m128i ok = _mm_and_si128(_mm_cmpgt_epi32(vs, vNeg1), _mm_cmpgt_epi32(vLim, vs));
+    if (__builtin_expect(_mm_movemask_ps(_mm_castsi128_ps(ok)) == 0xF, 1)) {
+      const __m256d xd = _mm256_mul_pd(_mm256_cvtps_pd(_mm_castsi128_ps(vs)), v100);
+      const __m128i qi = _mm256_cvtpd_epi32(_mm256_round_pd(xd, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+      alignas(16) uint32_t qs[4];
+      _mm_store_si128(reinterpret_cast<__m128i*>(qs), qi);
+      for (int m = 0; m < 4; ++m) {
+        const uint32_t q = qs[m];
+        std::memcpy(out, &ff.word[q], 8);
+        out += 7u - (uint32_t)(q < 1000u);
+      }
+    } else {
+      for (int m = 0; m < 4; ++m) out = appendField(out, row[k + m], fields);
+    }
+  }
+  for (; k < n; ++k) {
+    if (out - buf > (int)sizeof(buf) - 72) { json.append(buf, out); out = buf; }
     out = appendField(out, row[k], fields);
   }
-  if (out - buf >= 2) json.append(buf, out - 2);
+  json.append(buf, out - 2);
 }
-#if defined(__GNUC__) && !defined(__clang__)
-__attribute__((optimize("O3")))
 #endif
-inline void appendRows(std::string& json, const float* values, int n, int i0, int i1) {
+
+#if LF_MATRIXJSON_X86_AVX512
+LF_MATRIXJSON_AVX512_ATTR
+inline void appendRowSpanAvx512(std::string& json, const float* row, int n) {
+  if (n <= 0) return;
+  const FastFields& ff = fastFieldsTable();
   const Fields& fields = fieldsTable();
+  const __m256i vNeg1 = _mm256_set1_epi32(-1);
+  const __m256i vLim = _mm256_set1_epi32(0x42c7fae1);      // 99.99f
+  const __m512d v100 = _mm512_set1_pd(100.0);
   char buf[8192];
+  char* out = buf;
+  int k = 0;
+  for (; k + 8 <= n; k += 8) {
+    if (out - buf > (int)sizeof(buf) - 544) { json.append(buf, out); out = buf; }
+    const __m256i vs = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + k));
+    const __m256i ok = _mm256_and_si256(_mm256_cmpgt_epi32(vs, vNeg1), _mm256_cmpgt_epi32(vLim, vs));
+    if (__builtin_expect(_mm256_movemask_ps(_mm256_castsi256_ps(ok)) == 0xFF, 1)) {
+      const __m512d xd = _mm512_mul_pd(_mm512_cvtps_pd(_mm256_castsi256_ps(vs)), v100);
+      const __m256i qi = _mm512_cvtpd_epi32(_mm512_roundscale_pd(xd, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+      alignas(32) uint32_t qs[8];
+      _mm256_store_si256(reinterpret_cast<__m256i*>(qs), qi);
+      for (int m = 0; m < 8; ++m) {
+        const uint32_t q = qs[m];
+        std::memcpy(out, &ff.word[q], 8);
+        out += 7u - (uint32_t)(q < 1000u);
+      }
+    } else {
+      for (int m = 0; m < 8; ++m) out = appendField(out, row[k + m], fields);
+    }
+  }
+  for (; k < n; ++k) {
+    if (out - buf > (int)sizeof(buf) - 72) { json.append(buf, out); out = buf; }
+    out = appendField(out, row[k], fields);
+  }
+  json.append(buf, out - 2);
+}
+#endif
+
+// (a level the machine does not have is brought down to the one it has)
+inline void appendRowWithLevel(std::string& json, const float* row, int n, SimdLevel req) {
+  const SimdLevel level = std::min(req, activeSimdLevel());
+#if LF_MATRIXJSON_X86_AVX512
+  if (level == SimdLevel::Avx512) { appendRowSpanAvx512(json, row, n); return; }
+#endif
+#if LF_MATRIXJSON_X86
+  if (level == SimdLevel::Avx2) { appendRowSpanAvx2(json, row, n); return; }
+#endif
+  (void)level;
+  appendRowSpanScalar(json, row, n);
+}
+
+inline void appendRowsWithLevel(std::string& json, const float* values, int n, int i0, int i1, SimdLevel req) {
   for (int i = i0; i < i1; ++i) {
     json += i ? ",\n  [" : "[";
-    char* out = buf;
-    for (int k = 0; k < n; ++k) {
-      if (out - buf > (int)sizeof(buf) - 66) { json.append(buf, out); out = buf; }
-      out = appendField(out, values[(size_t)i * n + k], fields);
-    }
-    if (out - buf >= 2) json.append(buf, out - 2);
+    if (n > 0) appendRowWithLevel(json, values + (size_t)i * n, n, req);
     json += ']';
   }
+}
+
+}  // namespace detail
+
+// one row's values, ", "-separated (no brackets)
+inline void appendRow(std::string& json, const float* row, int n) {
+  detail::appendRowWithLevel(json, row, n, detail::activeSimdLevel());
+}
+inline void appendRows(std::string& json, const float* values, int n, int i0, int i1) {
+  detail::appendRowsWithLevel(json, values, n, i0, i1, detail::activeSimdLevel());
 }
 inline void append(std::string& json, const std::vector<float>& values, int n) {
   json += '[';
