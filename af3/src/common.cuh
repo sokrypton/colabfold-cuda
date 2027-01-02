@@ -733,8 +733,15 @@ inline int spHole16EnvC() { static const int v = getenv("AF3_FL_SP_HOLE16") ? at
 //  tokens the selector keeps every tile and only costs its own time - at 200 tokens it is a 2.8 pct loss - so
 //  neither mode reaches there. Floor and cut stay at the n >= 769 values: the 577..768 band's cut of 75 measured
 //  slower at 400 and 600.)
-inline int sp8_400Env() { static const int v = getenv("AF3_FL_SP_8_400") ? atoi(getenv("AF3_FL_SP_8_400")) : 0; return v; }
-inline bool sp8_400On(int n) { const int v = sp8_400Env(); return v == 1 ? (n >= 449 && n <= 576) : (v == 2 && n >= 353 && n <= 576); }
+inline LF_TLS bool SP_MONO_400 = false;
+inline int sp8_400Env() { static const int v = getenv("AF3_FL_SP_8_400") ? atoi(getenv("AF3_FL_SP_8_400")) : 3; return v; }
+inline bool sp8_400On(int n) {
+  const int v = sp8_400Env();
+  if (v == 1) return n >= 449 && n <= 576;
+  if (v == 2) return n >= 353 && n <= 576;
+  if (v == 3) return SP_MONO_400 && n >= 353 && n <= 576;
+  return false;
+}
 inline bool sp8_600On(int n) { static const int v = getenv("AF3_FL_SP_8_600") ? atoi(getenv("AF3_FL_SP_8_600")) : 1; return v > 0 && n >= 577 && n <= 768; }
 inline bool spLenOk(int n, bool is8) { return n >= spMinNEnv() || (is8 && sp8_600On(n)) || (is8 && sp8_400On(n)) || (!is8 && sp16_600Env() > 0 && (sp16_600LenOk(n) || (spHole16EnvC() >= 2 && n >= 577 && n <= 768))); }
 inline int spConfEnv() { static const int v = getenv("AF3_FL_SP_CONF") ? atoi(getenv("AF3_FL_SP_CONF")) : 1; return v; }

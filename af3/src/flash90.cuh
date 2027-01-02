@@ -3761,15 +3761,32 @@ struct Rule {
     } else { fprintf(stderr,"Expected AF3_FL_SP_COVER=0|stock|worstNN or cap without FLEX\n"); lfExit(1); }
   }
 };
-inline void select(int slot, int& diag, int& k, int& threshold, int& floor) {
+inline void select(int slot, int n, int& diag, int& k, int& threshold, int& floor) {
   static const Rule rule;
-  if (rule.floor < 0 || currentPass != 1 || slot < 4 || slot >= SP_CONF_SLOT_BASE) return;
+  static const int extra = getenv("AF3_FL_SP_COVER_EXTRA") ? atoi(getenv("AF3_FL_SP_COVER_EXTRA")) : 5;
+  static const int minSlot400 = getenv("AF3_FL_SP_400_MINSLOT") ? atoi(getenv("AF3_FL_SP_400_MINSLOT")) : 96;
+  if (rule.floor < 0) return;
+  const bool isMsa = (slot >= 112 && slot < 120);
+  const bool isConf = (slot >= SP_CONF_SLOT_BASE && slot < SP_CONF_SLOT_BASE + SP_CONF_SLOT_CNT);
+  const bool isMain = (slot >= 4 && slot < SP_CONF_SLOT_BASE);
+  if (isMain) {
+    if (n <= 576 && slot < minSlot400) return;
+    if (currentPass != 1 && !((extra & 4) && currentPass == 0 && n > 576)) return;
+  } else if (isMsa) {
+    if (!(extra & 1) || n <= 576) return;
+    if (currentPass != 1 && !((extra & 4) && currentPass == 0)) return;
+  } else if (isConf) {
+    if (!(extra & 2)) return;
+  } else {
+    return;
+  }
   // (ONE protein chain only: on six assemblies of several chains the rule took DockQ from .260 to .216 over 12 seeds x 5 (ORBIT), one of
   //  them lower on 12 of 12. Every complex keeps the stock masks, whatever the environment asks for)
   // (a job with a short partner - any asym id below AF3_FL_SP_SHORT tokens: ligand, peptide, short chain - or a chain with
   //  fewer than AF3_FL_SP_COVER_ROWS alignment rows keeps the stock masks. AF3_FL_SP_COVER=0|stock: off everywhere)
+  const bool diagOk = isConf ? (diag == 3 || diag == 2) : (diag == 2);
   const bool active = SP_SHORT_TILES == 0u && !SP_THIN_MSA && SP_TWO_CHAINS == 1 && SP_ONE_PROTEIN &&
-                      spSelEnv() == 3u && spPoolEnv() == 50 && diag == 2;
+                      spSelEnv() == 3u && spPoolEnv() == 50 && diagOk;
   if (rule.trace && slot == 4)
     fprintf(stderr,"[AF3_FL_SP_COVER] chains=%d short=%u thin=%d active=%d keep=2 floor=%d ratio=%d two=%d\n",
             SP_TWO_CHAINS, SP_SHORT_TILES, int(SP_THIN_MSA), int(active), rule.floor, rule.flex, rule.two);
@@ -3919,7 +3936,7 @@ inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, i
       if (spSoftSetXcActive) spSoftSetXcActive(spXcArg);
       int wgDiag = psSel.tailHB, wgMin = psSel.tailHA, wgThr = spThrUse, wgFloor = spFloorUse;
       if (is8 && spReuse() && SPARSE_SELECT_PASS && SP_SLOT == GATE_OUT.spKey)
-        sprint::select(SP_SLOT, wgDiag, wgMin, wgThr, wgFloor);
+        sprint::select(SP_SLOT, pIn.n, wgDiag, wgMin, wgThr, wgFloor);
       if ((!spLast2 || spNrLastEnv(is8) == 2) && spSoftWgmmaSelect && spSoftWgmmaSelect(
               psSel.qBias, qPtr, kPtr, qLayout, kStrideInfo, kvRg4,
               reinterpret_cast<uint32_t*>(psSel.out), pIn.n, pIn.heads,

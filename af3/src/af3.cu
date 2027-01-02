@@ -1078,6 +1078,7 @@ static int foldMain(int argc, char** argv) {
       // (the covered rule needs an alignment behind it: a chain with fewer than AF3_FL_SP_COVER_ROWS own rows keeps the stock masks)
       fl90::SP_THIN_MSA = fp8TriHopper() && fl90::spCoverRowsEnv() > 0 && !msaChainsReach(t, fl90::spCoverRowsEnv());
       fl90::SP_ONE_PROTEIN = false;
+      fl90::SP_MONO_400 = false;
       if (M.has("batch.asymId")) {
         const int* as = M.i("batch.asymId"); bool one = t.n > 0;
         for (int i = 1; i < t.n && one; ++i) one = as[i] == as[0];
@@ -1085,6 +1086,7 @@ static int foldMain(int argc, char** argv) {
           if (one && M.has(k)) { const int* v = M.i(k); for (int i = 0; i < t.n && one; ++i) one = v[i] == 0; }
         fl90::SP_ONE_PROTEIN = one;
       }
+      fl90::SP_MONO_400 = fl90::SP_ONE_PROTEIN && fl90::SP_TWO_CHAINS == 1 && fl90::SP_SHORT_TILES == 0u && !fl90::SP_THIN_MSA;
       if (fl90::spLm64Env() > 0 && t.n <= 2048) {
         const int r4All = (t.n + 3) & ~3;
         const int bD0 = (t.n + 7) & ~7;
