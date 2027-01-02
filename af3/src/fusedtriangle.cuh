@@ -346,25 +346,51 @@ __global__ void tileTriIn3K(const half* __restrict__ Wp, const half* __restrict_
 #else
 ;
 #endif
+struct TriInTileEntry { half* p = nullptr; bool eager = false; };
+struct TriInTileState {
+  std::map<std::pair<const half*, int>, TriInTileEntry> tiles;
+  std::vector<half*> chunks;
+  size_t used = 0, have = 0;
+  bool hooked = false;
+};
+inline TriInTileState& triInTileState() {
+  static LF_TLS TriInTileState st;
+  if (!st.hooked) {
+    FORGET_HOOKS.push_back([] {
+      TriInTileState& s = triInTileState();
+      for (half* p : s.chunks) CK(cudaFreeAsync(p, STREAM));
+      s.chunks.clear();
+      s.tiles.clear();
+      s.used = s.have = 0;
+    });
+    st.hooked = true;
+  }
+  return st;
+}
+inline const half* findTriInTilesWarm(const half* Wp, int NC = 16) {
+  auto& st = triInTileState();
+  auto it = st.tiles.find({Wp, NC});
+  return (it != st.tiles.end() && it->second.eager) ? it->second.p : nullptr;
+}
 inline const half* triInTiles(const half* Wp, const half* Wgate, const half* Wg, int C, int NC = 16) {
-  static LF_TLS std::map<std::pair<const half*, int>, half*> tiles;
-  static LF_TLS std::vector<half*> chunks; static LF_TLS size_t used = 0, have = 0;
-  static LF_TLS bool hooked = false;
-  if (!hooked) {
-    FORGET_HOOKS.push_back([] { for (half* p : chunks) CK(cudaFreeAsync(p, STREAM)); chunks.clear(); tiles.clear(); used = have = 0; });
-    hooked = true;
+  auto& st = triInTileState();
+  auto it = st.tiles.find({Wp, NC});
+  if (it != st.tiles.end()) {
+    if (!it->second.eager && !capturingNow()) it->second.eager = true;
+    return it->second.p;
   }
-  auto it = tiles.find({Wp, NC});
-  if (it != tiles.end()) return it->second;
   size_t n = (triInTileHalves(C) + 127) / 128 * 128;
-  if (used + n > have) {
-    have = std::max<size_t>(n, (size_t)8 << 20);
-    chunks.push_back(poolAllocT<half>(have)); used = 0;
+  if (st.used + n > st.have) {
+    st.have = std::max<size_t>(n, (size_t)8 << 20);
+    st.chunks.push_back(poolAllocT<half>(st.have));
+    st.used = 0;
   }
-  half* out = chunks.back() + used; used += n;
+  half* out = st.chunks.back() + st.used;
+  st.used += n;
   size_t n8 = (size_t)5 * C * C / 8;
   tileTriIn3K<<<(unsigned)((n8 + 255) / 256), 256, 0, STREAM>>>(Wp, Wgate, Wg, C, NC, out);
-  return tiles[{Wp, NC}] = out;
+  st.tiles[{Wp, NC}] = TriInTileEntry{out, !capturingNow()};
+  return out;
 }
 
 constexpr int TI_NC = 32;

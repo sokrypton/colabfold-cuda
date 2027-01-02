@@ -2918,9 +2918,18 @@ inline bool pdlUse() {
 // Test-only builds with -DLF_TEST_GRAPH_OOM=1 may set LF_TEST_GRAPH_OOM=<1-based ord[,ord...]|all> (monotonic per-thread
 // ordinal across refusable successes, including warm-up and earlier --serve jobs); default builds expose no env knob.
 LF_ONCE_O bool lfInstantiateGraphOrRefuse(cudaGraphExec_t* exec, cudaGraph_t g, cudaStream_t stream,
-                                       bool allowRefuse)
+                                       bool allowRefuse, bool forceRefuse = false)
 #if LF_BODY_O
 {
+  if (forceRefuse) {
+    CK(cudaGraphDestroy(g));
+    *exec = nullptr;
+    CK(cudaStreamSynchronize(stream));
+    for (int i = 0; i < 4; ++i)
+      if (PDL_PACK_STREAM[i] == stream) PDL_PACK_PENDING[i] = false;
+    if (!allowRefuse) lfFailJob("graph capture skipped a required launch");
+    return false;
+  }
   cudaError_t made = cudaGraphInstantiate(exec, g, 0);
   CK(cudaGraphDestroy(g));
 #if defined(LF_TEST_GRAPH_OOM) && LF_TEST_GRAPH_OOM

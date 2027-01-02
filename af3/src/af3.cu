@@ -3430,12 +3430,16 @@ static int foldMain(int argc, char** argv) {
 #if LF_GLU256_80
         if (fast && t.C == 256) glu256_80::prepare();
 #endif
+#if LF_TRIIN256_LDGB
+        if (fast && t.C == 256) triin256_ldgb::ensureReady();
+#endif
         const auto prevCaptured = SLOT_CAPTURED;
 #if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
         const char* const prevScribble = SCRIBBLE_LAST;
 #endif
         pdlClearPack();
         cudaGraph_t g = nullptr;
+        bool triLdgBMiss = false;
         {
 #if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
           seer_wide_safe::CaptureScope wideSafeCap;
@@ -3443,9 +3447,15 @@ static int foldMain(int argc, char** argv) {
 #if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && LF_SPARSE_GRID80_WIDE_SAFE != 0 && (!defined(LF_AF2_ONLY) || LF_AF2_ONLY == 0)
           sg80_wide_safe::CaptureScope sg80SafeCap;
 #endif
+#if LF_TRIIN256_LDGB
+          triin256_ldgb::CaptureMissScope triLdgBCap;
+#endif
           g = lfCaptureJobGraph(STREAM, [&] { recyclePass(); });
+#if LF_TRIIN256_LDGB
+          triLdgBMiss = triin256_ldgb::hadCaptureMiss();
+#endif
         }
-        if (!lfInstantiateGraphOrRefuse(&trunkGraph, g, STREAM, !shardGraph)) {
+        if (!lfInstantiateGraphOrRefuse(&trunkGraph, g, STREAM, !shardGraph, triLdgBMiss)) {
           graphRefused = true;
           SLOT_CAPTURED = prevCaptured;
 #if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1

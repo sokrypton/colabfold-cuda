@@ -1361,7 +1361,7 @@ for port in "${ports[@]}"; do
         af3:sparsegrid80_tu.cu)
           [ -z "$omit_sparsegrid80" ] || continue ;;
         af3:chernoff32_seer_tu.cu|af3:fg2r48l2_tu.cu|af3:fg2rl2_tu.cu|af3:pairh16_sm86_tu.cu|af3:pair_mla_tu.cu|\
-        af3:glu256_80_tu.cu|ef2:glu256_80_tu.cu|\
+        af3:glu256_80_tu.cu|af3:triin256_ldgb_tu.cu|ef2:glu256_80_tu.cu|\
         af2:af2_pairfuse80_tu.cu|af2:af2flash16_12_tu.cu|af2:af2triout12_tu.cu|af2:af2_flash80_tu.cu|af2:af2_msa_sm8x_tu.cu)
           [ -z "$omit_sm8x_120" ] || continue ;;
         af3:flash_d16_sp_tu.cu)
