@@ -2192,6 +2192,9 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   if (saveOutput &&
       writeConfidences(out, AF2_P16 ? prevPair : t.pair, L, mask37, aatype, asym, ri, firstAsym, plddt, pae, ptm, iptm, mean,
                        chainScores, chainLayout)) { release(); return 1; }
+  // All GPU fold tensors have been downloaded/consumed; release per-fold buffers before --relax
+  // so OpenMM Amber relaxation does not share VRAM with dead MSA/extra/pair/prevPair allocations.
+  release();
   printf("mean pLDDT %.2f  pTM %.4f", mean, ptm);
   if (chains) printf("  ipTM %.4f", iptm);
   printf("  -> %s  (%d passes, %.1f ms)\n", out.c_str(), ran, foldMs);
