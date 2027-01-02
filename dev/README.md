@@ -465,3 +465,48 @@ In [C++ #750](https://github.com/sokrypton/colabfold-cpp/pull/750#issuecomment-8
 the largest cases still differed from the base with both vector paths
 disabled. When a rewrite also changes evaluation order, isolate each
 change before attributing the final difference to one of them.
+
+## Not every `.h` is a header: filter fragments before sweeping
+
+Compiling each header standalone is a cheap way to sweep for warnings, and it found one real fix.
+It also produced one convincing false lead, because some `.h` files here are **include fragments**
+meant to be pulled into a namespace by a specific parent, not translation units of their own.
+
+The false lead had everything a finding has:
+
+```
+dialect.h:206  warning: comparison with string literal results in unspecified behavior [-Waddress]
+dialect.h:205  note: 'std::string_view' is defined in header '<string_view>';
+                     this is probably fixable by adding '#include <string_view>'
+```
+
+plus a convention to point at -- **34 of the 36 headers that use `std::string_view` include it
+explicitly**. "Four headers break a clear convention" is a tidy claim with evidence behind it.
+
+Opening the file ended it:
+
+```
+no #pragma once, no include guard
+"(included by tables.h inside namespace lf, after FamilyFlags)"
+only tables.h includes it
+```
+
+Adding the suggested include would have put a system header inside `namespace lf` -- strictly
+worse than the warning. The other three headers that use `string_view` without including it
+compile standalone fine through transitive includes, so they were never candidates either.
+
+**The filter, one line, before any standalone-compile sweep:**
+
+```bash
+grep -LE '#pragma once|#ifndef [A-Z_]+_H' featurise/*.h   # fragments: skip these
+```
+
+A fragment has no guard, by construction, because including it twice is already a bug its parent
+prevents.
+
+**Why this is worth its own entry.** It was the third time in one session that a harness produced
+evidence-shaped noise: nine build commands truncated at a line wrap and exiting 127, a base arm
+built from the wrong branch giving 213 compile errors, and this. Each time the tool worked
+correctly and measured something other than what was being asked. Before reading a failure as a
+finding, confirm the instrument was pointed at the right thing -- the noise does not arrive looking
+like noise.
