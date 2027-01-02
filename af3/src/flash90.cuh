@@ -4129,8 +4129,13 @@ inline bool prepareSeer16(int n, bool af2Eight = false) {
   constexpr size_t scores = (size_t)seer::SELECTOR_HEADS * seer::MAX_TILES16 * seer::MAX_TILES16;
   // The AF2 eight-bit opt-in reserves its ticket before graph capture. A busy
   // card must not silently change this selector into a dense pass.
-  const size_t bytes = 2 * blockElems * sizeof(half) + scores * sizeof(float) + seer::SP_BUF64_BYTES +
-                       (af2Eight ? sizeof(uint32_t) : 0);
+  // Each live four-row group owns four heads of 64 mask words. Keep enough
+  // space for the legacy fallback, and keep the AF2 ticket at its fixed offset.
+  const size_t groups = (n + 3) / 4;
+  const size_t maskBytes = 16 * sizeof(uint32_t) + groups * seer::SELECTOR_HEADS * seer::MAX_TILES16 * sizeof(uint64_t);
+  const size_t tailBytes = af2Eight ? seer::SP_BUF64_BYTES + sizeof(uint32_t)
+                                    : std::max(maskBytes, seer::SP_BUF_BYTES);
+  const size_t bytes = 2 * blockElems * sizeof(half) + scores * sizeof(float) + tailBytes;
   if (!af2Eight && !roomFor(bytes)) return false;
   half* q = nullptr;
   ++MEM_GEN;
