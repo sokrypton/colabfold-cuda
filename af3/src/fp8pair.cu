@@ -280,6 +280,7 @@ static thread_local const float* gLastTrunkTileMass = nullptr;
 static thread_local const float* gLastTrunkTileEnt = nullptr;
 static thread_local int gLastTrunkTiles = 0;
 static thread_local bool gExportTrunk = false;
+static thread_local uint64_t gTrunkExportGen = 0;
 
 template <bool IS8, bool KSPEC, bool OPT = false>
 __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
@@ -965,6 +966,12 @@ extern "C" const float* spSoftGetTrunkTileMass() { return spsw::gLastTrunkTileMa
 extern "C" const float* spSoftGetTrunkTileEnt()  { return spsw::gLastTrunkTileEnt; }
 extern "C" int spSoftGetTrunkTiles()             { return spsw::gLastTrunkTiles; }
 extern "C" void spSoftSetTrunkExport(bool on)    { spsw::gExportTrunk = on; }
+extern "C" void spSoftClearTrunkExport() {
+  spsw::gLastTrunkTileMass = nullptr;
+  spsw::gLastTrunkTileEnt = nullptr;
+  spsw::gLastTrunkTiles = 0;
+}
+extern "C" uint64_t spSoftGetTrunkExportGen()    { return spsw::gTrunkExportGen; }
 
 extern "C" bool spSoftWgmmaSelect(
     const void* smpPtr,
@@ -975,6 +982,7 @@ extern "C" bool spSoftWgmmaSelect(
     uint32_t shKey, uint32_t shAll,
     int poolPct, int thrPct, float massFloor, float qkScale,
     bool is8, cudaStream_t stream, int nr, int stag) {
+  spSoftClearTrunkExport();
   static const int mode = getenv("AF3_FL_SP_SOFT_WGMMA") ? atoi(getenv("AF3_FL_SP_SOFT_WGMMA")) : 1;
   if (mode <= 0) return false;
   int dev = 0;
@@ -1028,7 +1036,7 @@ extern "C" bool spSoftWgmmaSelect(
     if (!e || !*e) return -1.0f;
     char* end = nullptr;
     const float v = strtof(e, &end);
-    return (end != e && *end == ' ' && v >= 0.f && v <= 1.f) ? v : -1.0f;
+    return (end != e && *end == '\0' && v >= 0.f && v <= 1.f) ? v : -1.0f;
   }();
   static const int entNoShAll = getenv("AF3_FL_SP_ENT_NO_SHALL")
       ? (atoi(getenv("AF3_FL_SP_ENT_NO_SHALL")) ? 1 : 0)
@@ -1044,10 +1052,7 @@ extern "C" bool spSoftWgmmaSelect(
     spsw::gLastTrunkTileMass = dMass;
     spsw::gLastTrunkTileEnt = dEnt;
     spsw::gLastTrunkTiles = tiles;
-  } else {
-    spsw::gLastTrunkTileMass = nullptr;
-    spsw::gLastTrunkTileEnt = nullptr;
-    spsw::gLastTrunkTiles = 0;
+    ++spsw::gTrunkExportGen;
   }
   const spsw::SpEntCfg entCfg{entMode, entGamma, entEps, (entMode > 0) ? (entNoShAll | entMaxPool) : 0};
 
