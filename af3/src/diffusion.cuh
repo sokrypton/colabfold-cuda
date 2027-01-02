@@ -9470,6 +9470,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
 #else
         const bool upHybOn = false;
 #endif
+#if LF_STRIP192_GEN && !defined(LF_EF2_BUILD)
+        const bool upStripGenOn = up128x256Env >= 1 && upsw90::strip192GenTakes((int)grows, upSms);
+#else
+        constexpr bool upStripGenOn = false;
+#endif
         const bool up192x256On = up192x256Env >= 2 || (up192x256Env == 1 && 4 * upW192_256 <= 3 * upW192_192);
         const bool down8Off = !(fp8Denoiser() && true);
         if (nr8) {
@@ -9542,7 +9547,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           upSwF16Done = true;
         } else if (!up8 && !tok && C == 768 && I == 1536 &&
                    down8Off &&
-                   !up && hopperKernels() && grows > 1536 && (up128x256On || upHybOn) &&
+                   !up && hopperKernels() && grows > 1536 && (up128x256On || upHybOn || upStripGenOn) &&
                    (((uintptr_t)at(gated, I) & 15) == 0)) {
           const half* wUp = upsw90::packUpW16(Wh(w1), C, I, 2, true);
           upsw90::runF16_128x256(at(tn, C), wUp, at(gated, I), (int)grows, C, I);

@@ -4109,6 +4109,30 @@ inline const half* packUpW16(const half* w, int K, int Hd, int parts = 2, bool p
   return dst;
 }
 #endif
+#ifndef LF_STRIP192_GEN
+#define LF_STRIP192_GEN 0
+#endif
+#if LF_STRIP192_GEN != 0 && LF_STRIP192_GEN != 1
+#error "LF_STRIP192_GEN must be 0 or 1"
+#endif
+#if LF_STRIP192_GEN && !defined(LF_EF2_BUILD)
+inline bool strip192GenPlan(int M, int sms, int& strips, int& k192, int& k128, int& stripH) {
+  if (sms != 132) return false;
+  if (!((M > 3072 && M <= 3520) || (M > 5184 && M <= 5632) || M > 7040)) return false;
+  strips = sms / 12;
+  const int S = (M + strips - 1) / strips;
+  const int R = (S + 191) / 192;
+  k128 = std::min(R, (192 * R - S) / 64);
+  k192 = R - k128;
+  if (k192 < 1 || k128 < 1) return false;
+  stripH = k192 * 192 + k128 * 128;
+  return true;
+}
+inline bool strip192GenTakes(int M, int sms) {
+  int strips = 0, k192 = 0, k128 = 0, stripH = 0;
+  return strip192GenPlan(M, sms, strips, k192, k128, stripH);
+}
+#endif
 #if !defined(LF_AF3_MAIN_TU)
 inline void makeMap2D128F16(CUtensorMap* m, const void* ptr, int rows, int cols, int boxR, int boxC) {
   cuuint64_t dims[2] = { (cuuint64_t)cols, (cuuint64_t)rows };
@@ -4436,6 +4460,234 @@ upSwigluF16_Strip192_128WsPersistK(const __grid_constant__ UpStrip16P p)
 ;
 #endif
 
+#if LF_STRIP192_GEN && !defined(LF_EF2_BUILD)
+// General (k192, k128) 11-strip per N256 column persistent FP16 SwiGLU (132 SMs, HACC, 0-ULP).
+struct UpStrip16GenP {
+  CUtensorMap tmX96, tmX64, tmW;
+  half* out;
+  int T, Hd, K, strips, stripH, k192, k128;
+};
+template <int ST, int KFIX = 768>
+__global__ void __launch_bounds__(512, 1)
+upSwigluF16_Strip192_128GenWsPersistK(const __grid_constant__ UpStrip16GenP p)
+#if LF_OWN2(0, 8)
+{
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  constexpr int BM = 192, BN = 256, BK = 64, HALF = 128;
+  constexpr int AB = BM * BK * 2, AB128 = 128 * BK * 2, BB = BN * BK * 2;
+  constexpr int SB192 = AB + BB, SB128 = AB128 + BB;
+  extern __shared__ __align__(1024) uint8_t sm[];
+  uint8_t* sA = sm;
+  uint8_t* sB = sm + ST * AB;
+  uint64_t* full = reinterpret_cast<uint64_t*>(sm + ST * SB192);
+  uint64_t* empty = full + ST;
+
+  const int tid = threadIdx.x, wg_all = __shfl_sync(~0u, tid >> 7, 0), lane = tid & 31;
+  const int nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
+  const int b = (int)blockIdx.x;
+  const int nt = b / p.strips, strip = b - nt * p.strips;
+  const int mBase = strip * p.stripH, n0 = nt * BN, c0 = nt * HALF;
+  if (mBase >= p.T) return;
+  const int m128Base = mBase + p.k192 * 192;
+  const int rem192 = (p.T - mBase + 191) / 192;
+  const int nT192 = (rem192 < p.k192) ? rem192 : p.k192;
+  const int rem128 = (m128Base < p.T) ? ((p.T - m128Base + 127) / 128) : 0;
+  const int nT128 = (rem128 < p.k128) ? rem128 : p.k128;
+
+  if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n prefetch.tensormap [%2];\n"
+                 :: "l"(&p.tmX96), "l"(&p.tmX64), "l"(&p.tmW));
+#pragma unroll
+    for (int s = 0; s < ST; ++s) { mbar_init(full + s, 1); mbar_init(empty + s, 12); }
+    fence_barrier_init();
+  }
+  __syncthreads();
+
+  if (wg_all == 0) {
+    if (tid >= 32) return;
+    unsigned el;
+    asm volatile("{ .reg .pred p; elect.sync _|p, 0xffffffff; selp.u32 %0, 1, 0, p; }\n" : "=r"(el) :: "memory");
+    if (el) {
+      int u = 0;
+      auto produceTile = [&](bool is192, int m0) {
+        const int sb = is192 ? SB192 : SB128;
+        auto loadA = [&](int s, int ch) {
+          if (is192) {
+            tma_load_2d(sA + s * AB,               &p.tmX96, full + s, ch * BK, m0);
+            tma_load_2d(sA + s * AB + 96 * BK * 2, &p.tmX96, full + s, ch * BK, m0 + 96);
+          } else {
+            tma_load_2d(sA + s * AB,               &p.tmX64, full + s, ch * BK, m0);
+            tma_load_2d(sA + s * AB + 64 * BK * 2, &p.tmX64, full + s, ch * BK, m0 + 64);
+          }
+        };
+        if (u == 0) {
+          mbar_expect(full + 0, sb);
+          tma_load_2d(sB,                &p.tmW, full + 0, 0, n0);
+          tma_load_2d(sB + 128 * BK * 2, &p.tmW, full + 0, 0, n0 + 128);
+          PDL_WAIT();
+          PDL_TRIGGER();
+          loadA(0, 0);
+          ++u;
+#pragma unroll
+          for (int s = 1; s < ST; ++s) {
+            mbar_expect(full + s, sb);
+            tma_load_2d(sB + s * BB,                &p.tmW, full + s, s * BK, n0);
+            tma_load_2d(sB + s * BB + 128 * BK * 2, &p.tmW, full + s, s * BK, n0 + 128);
+            loadA(s, s);
+            ++u;
+          }
+#pragma unroll 1
+          for (int ch = ST; ch < nch; ++ch, ++u) {
+            const int s = u % ST;
+            mbar_wait(empty + s, ((u / ST) - 1) & 1);
+            mbar_expect(full + s, sb);
+            loadA(s, ch);
+            tma_load_2d(sB + s * BB,                &p.tmW, full + s, ch * BK, n0);
+            tma_load_2d(sB + s * BB + 128 * BK * 2, &p.tmW, full + s, ch * BK, n0 + 128);
+          }
+        } else {
+#pragma unroll 1
+          for (int ch = 0; ch < nch; ++ch, ++u) {
+            const int s = u % ST;
+            if (u >= ST) mbar_wait(empty + s, ((u / ST) - 1) & 1);
+            mbar_expect(full + s, sb);
+            loadA(s, ch);
+            tma_load_2d(sB + s * BB,                &p.tmW, full + s, ch * BK, n0);
+            tma_load_2d(sB + s * BB + 128 * BK * 2, &p.tmW, full + s, ch * BK, n0 + 128);
+          }
+        }
+      };
+#pragma unroll 1
+      for (int ti = 0; ti < nT192; ++ti) produceTile(true, mBase + ti * 192);
+#pragma unroll 1
+      for (int ti = 0; ti < nT128; ++ti) produceTile(false, m128Base + ti * 128);
+    }
+    return;
+  }
+
+  const int cw = __shfl_sync(~0u, wg_all - 1, 0), wiw = (tid >> 5) & 3;
+  const int g = lane >> 2, tig = lane & 3;
+  const uint32_t sA_u = smem_u32(sA) + (uint32_t)cw * (uint32_t)(64 * BK * 2);
+  const uint32_t sB_u = smem_u32(sB);
+  half* out = p.out;
+
+  auto storeTileH = [&](uint32_t (&acc)[64], int m0) {
+    const int r0 = m0 + cw * 64 + wiw * 16 + g, r1 = r0 + 8;
+#pragma unroll
+    for (int side = 0; side < 2; ++side) {
+      const int row = side ? r1 : r0, o = side ? 1 : 0;
+      if (row < p.T) {
+        half* dst = out + (size_t)row * p.Hd + c0 + tig * 8;
+#pragma unroll
+        for (int gg = 0; gg < 4; ++gg) {
+          const int b0 = gg * 16, v0 = b0 + 8;
+          *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(
+              sv_h2(acc[b0+o+0], acc[v0+o+0]),
+              sv_h2(acc[b0+o+2], acc[v0+o+2]),
+              sv_h2(acc[b0+o+4], acc[v0+o+4]),
+              sv_h2(acc[b0+o+6], acc[v0+o+6]));
+        }
+      }
+    }
+  };
+
+  auto issueH = [&](uint32_t (&acc)[64], int s, auto sdTag) {
+    constexpr int SD = decltype(sdTag)::value;
+    const uint64_t da = desc_sw128(sA_u + (uint32_t)(s * AB));
+    const uint64_t db = desc_sw128(sB_u + (uint32_t)(s * BB));
+    wgmma_fence();
+    wgmma_ss_n256k16_f16h<SD>(acc, da,        db);
+    wgmma_ss_n256k16_f16h<1>(acc,  da + 2ull, db + 2ull);
+    wgmma_ss_n256k16_f16h<1>(acc,  da + 4ull, db + 4ull);
+    wgmma_ss_n256k16_f16h<1>(acc,  da + 6ull, db + 6ull);
+    wgmma_commit();
+  };
+
+  if (cw == 2 && nT192 == 0) return;
+  const int myBar = 1 + cw, nxtBar3 = 1 + (cw == 2 ? 0 : cw + 1);
+  if (cw != 0) pp_bar_sync(myBar, 256);
+  int u = 0;
+  const int nPairs = nch >> 1;
+
+#pragma unroll 1
+  for (int ti = 0; ti < nT192; ++ti) {
+    const bool more192 = (ti + 1 < nT192);
+    const bool hasNext = more192 || (nT128 > 0);
+    const int m0 = mBase + ti * 192;
+    uint32_t accH[64];
+    auto pairBody3 = [&](auto sdTag, const int pr) {
+      const int s0 = u % ST, p0 = (u / ST) & 1; ++u;
+      mbar_wait(full + s0, p0);
+      issueH(accH, s0, sdTag);
+      const int s1 = u % ST, p1 = (u / ST) & 1; ++u;
+      mbar_wait(full + s1, p1);
+      issueH(accH, s1, std::integral_constant<int, 1>{});
+      wgmma_wait1();
+      if (lane == 0) mbar_arrive(empty + s0);
+      if (pr + 1 < nPairs) {
+        pp_bar_arrive(nxtBar3, 256);
+        wgmma_wait0();
+        if (lane == 0) mbar_arrive(empty + s1);
+        pp_bar_sync(myBar, 256);
+      } else {
+        if (cw < 2 || hasNext) pp_bar_arrive(nxtBar3, 256);
+        wgmma_wait0();
+        if (lane == 0) mbar_arrive(empty + s1);
+        storeTileH(accH, m0);
+        if (hasNext && (more192 || cw < 2)) pp_bar_sync(myBar, 256);
+      }
+    };
+    pairBody3(std::integral_constant<int, 0>{}, 0);
+#pragma unroll 1
+    for (int pr = 1; pr < nPairs; ++pr) pairBody3(std::integral_constant<int, 1>{}, pr);
+  }
+  if (cw == 2 || nT128 == 0) return;
+
+  const int nxtBar2 = (cw == 0) ? 2 : 1;
+  auto arrEmpty2 = [&](int s) {
+    if (lane == 0) {
+      if (cw == 0) mbar_arrive_cnt(empty + s, 2);
+      else         mbar_arrive(empty + s);
+    }
+  };
+#pragma unroll 1
+  for (int ti = 0; ti < nT128; ++ti) {
+    const bool hasNext = (ti + 1 < nT128);
+    const int m0 = m128Base + ti * 128;
+    uint32_t accH[64];
+    auto pairBody2 = [&](auto sdTag, const int pr) {
+      const int s0 = u % ST, p0 = (u / ST) & 1; ++u;
+      mbar_wait(full + s0, p0);
+      issueH(accH, s0, sdTag);
+      const int s1 = u % ST, p1 = (u / ST) & 1; ++u;
+      mbar_wait(full + s1, p1);
+      issueH(accH, s1, std::integral_constant<int, 1>{});
+      wgmma_wait1();
+      arrEmpty2(s0);
+      if (pr + 1 < nPairs) {
+        pp_bar_arrive(nxtBar2, 256);
+        wgmma_wait0();
+        arrEmpty2(s1);
+        pp_bar_sync(myBar, 256);
+      } else {
+        if (cw == 0 || hasNext) pp_bar_arrive(nxtBar2, 256);
+        wgmma_wait0();
+        arrEmpty2(s1);
+        storeTileH(accH, m0);
+        if (hasNext) pp_bar_sync(myBar, 256);
+      }
+    };
+    pairBody2(std::integral_constant<int, 0>{}, 0);
+#pragma unroll 1
+    for (int pr = 1; pr < nPairs; ++pr) pairBody2(std::integral_constant<int, 1>{}, pr);
+  }
+#endif
+}
+#else
+;
+#endif
+#endif
+
 #ifndef LF_DG16_HYB192
 #define LF_DG16_HYB192 1
 #endif
@@ -4684,6 +4936,25 @@ UPSW_IMPL void runF16_128x256(const half* x, const half* wPerm32, half* out, int
       return;
     }
   }
+#if LF_STRIP192_GEN && !defined(LF_EF2_BUILD)
+  if (K == 768 && Hd == 1536) {
+    int strips = 0, k192 = 0, k128 = 0, stripH = 0;
+    if (strip192GenPlan(T, sms, strips, k192, k128, stripH)) {
+      constexpr int smem3 = 4 * (192 * BK * 2 + 256 * BK * 2) + 128;
+      static_assert(smem3 <= 232448, "upSwigluF16_Strip192_128GenWsPersistK smem");
+      UpStrip16GenP ps{};
+      makeMap2D128F16(&ps.tmX96, x, T, K, 96, BK);
+      makeMap2D128F16(&ps.tmX64, x, T, K, 64, BK);
+      makeMap2D128F16(&ps.tmW, wPerm32, 2 * Hd, K, 128, BK);
+      ps.out = out; ps.T = T; ps.Hd = Hd; ps.K = K;
+      ps.strips = strips; ps.stripH = stripH; ps.k192 = k192; ps.k128 = k128;
+      static LF_TLS bool asg = false;
+      if (!asg) { CK(cudaFuncSetAttribute(upSwigluF16_Strip192_128GenWsPersistK<4, 768>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem3)); asg = true; }
+      pdlLaunch(upSwigluF16_Strip192_128GenWsPersistK<4, 768>, dim3((unsigned)(12 * strips)), dim3(512), smem3, ps);
+      return;
+    }
+  }
+#endif
 #if LF_DG16_HYB192
   if (K == 768 && Hd == 1536) {
     const int m192 = (T + 191) / 192;
