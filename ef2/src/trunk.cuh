@@ -1886,21 +1886,122 @@ LF_ONCE_EF2T bool blocks16Hopper(float* pair, const float* mask, int L, int C, c
 #else
 ;
 #endif
+// ---- the unfused pair block on a bf16-stored pair (PAIR16: EF2_Z16's bf16 pair, the confidence z16 stack) ----
+// gateMulAddHK's arithmetic on a bf16 pair: pair += out * sigmoid(gate) (gate half, row stride ld; each sum rounded
+// to bf16 once, as the fused pair kernels round when they write the pair)
+__global__ void gateMulAddHBfK(__nv_bfloat16* __restrict__ pair, const float* __restrict__ out, const half* __restrict__ gate,
+                               size_t pairs, int C, int ld)
+#if LF_OWN(0)
+{
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if ((C & 3) == 0 && (ld & 3) == 0 && ((uintptr_t)pair & 7) == 0 && ((uintptr_t)out & 15) == 0 && ((uintptr_t)gate & 7) == 0) {
+    int c4 = C >> 2, ld4 = ld >> 2;
+    size_t n4 = pairs * (size_t)c4;
+    if (t >= n4) return;
+    size_t r; int c;
+    if ((c4 & (c4 - 1)) == 0) { c = (int)(t & (size_t)(c4 - 1)); r = t >> (__ffs(c4) - 1); }
+    else if (n4 <= UINT32_MAX) { unsigned u = (unsigned)t, uc = (unsigned)c4, q = u / uc; r = q; c = (int)(u - q * uc); }
+    else { r = t / c4; c = (int)(t % c4); }
+    uint2 p2 = reinterpret_cast<const uint2*>(pair)[t];
+    float2 p0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&p2.x));
+    float2 p1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&p2.y));
+    float4 o = __ldg(reinterpret_cast<const float4*>(out) + t);
+    uint2 g2 = __ldg(reinterpret_cast<const uint2*>(gate) + r * (size_t)ld4 + c);
+    float2 g0 = __half22float2(*reinterpret_cast<const half2*>(&g2.x));
+    float2 g1 = __half22float2(*reinterpret_cast<const half2*>(&g2.y));
+    p0.x += o.x / (1.f + __expf(-g0.x)); p0.y += o.y / (1.f + __expf(-g0.y));
+    p1.x += o.z / (1.f + __expf(-g1.x)); p1.y += o.w / (1.f + __expf(-g1.y));
+    __nv_bfloat162 b0 = __floats2bfloat162_rn(p0.x, p0.y), b1 = __floats2bfloat162_rn(p1.x, p1.y);
+    uint2 res; res.x = *reinterpret_cast<uint32_t*>(&b0); res.y = *reinterpret_cast<uint32_t*>(&b1);
+    reinterpret_cast<uint2*>(pair)[t] = res;
+    return;
+  }
+  const size_t n = pairs * (size_t)C, stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t i = t; i < n; i += stride) {
+    size_t r = i / (size_t)C; int c = (int)(i % (size_t)C);
+    float v = __bfloat162float(pair[i]) + out[i] / (1.f + __expf(-__half2float(gate[r * (size_t)ld + c])));
+    pair[i] = __float2bfloat16(v);
+  }
+}
+#else
+;
+#endif
+// triangleFast's arithmetic on a bf16-stored pair: bf16 pair -> half xn (layerNormVK), the same native f16 cuBLASLt /
+// batched f16 GEMMs, half planes, f32 product, then gateMulAddHBfK back into the bf16 pair. Same scratch and geometry.
+// C is 256 only (the layerNormVK<256, ...> width is fixed here, as triangleFast's layerNormH fixes it): the caller
+// guards C == 256.
+inline void triangleFastBf16(float* pairF, const float* mask, int L, int C, const std::string& Tn, bool outgoing) {
+  using B16 = __nv_bfloat16;
+  B16* pair = reinterpret_cast<B16*>(pairF);
+  size_t P = (size_t)L * L;
+  half* xn = scratch<half>("ftri.xn", P * C);
+  layerNormVK<256, B16, half><<<(P + 7) / 8, 256, 0, STREAM>>>(pair, xn, P, F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"));
+  half* pg = scratch<half>("ftri.pg", P * 5 * C);
+  std::string pgg = concatColumns("f/" + Tn + "projGateGating~", C,
+                                  {{"f/" + Tn + "projection", 2 * C, false},
+                                   {"f/" + Tn + "gate", 2 * C, false},
+                                   {"f/" + Tn + "gatingLinear", C, false}});
+  ltGemm(xn, Wh(pgg), pg, true, P, C, 5 * C, nullptr, false, 0.f);
+  int Lp = (L + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
+  half* a = scratch<half>("ftri.a", plane * C); half* b = scratch<half>("ftri.b", plane * C);
+  triSplitHK<<<dim3((unsigned)((plane + 31) / 32), C / 32), dim3(32, 8), 0, STREAM>>>(pg, mask, a, b, plane, C, L, Lp);
+  float* prod = scratch<float>("ftri.prod", plane * C);
+  const float one = 1.f, zero = 0.f;
+  if (outgoing)
+    CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_T, CUBLAS_OP_N, Lp, Lp, Lp, &one, b, CUDA_R_16F, Lp, plane, a, CUDA_R_16F, Lp,
+                                  plane, &zero, prod, CUDA_R_32F, Lp, plane, C, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+  else
+    CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_T, Lp, Lp, Lp, &one, a, CUDA_R_16F, Lp, plane, b, CUDA_R_16F, Lp,
+                                  plane, &zero, prod, CUDA_R_32F, Lp, plane, C, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+  half* cn = scratch<half>("ftri.cn", P * C);
+  centerNormHK<<<(unsigned)((P + 31) / 32), 256, (size_t)C * 33 * 4, STREAM>>>(prod, cn, P, C, F(Tn + "centerNormScale"),
+                                                                              F(Tn + "centerNormOffset"), L, Lp);
+  float* out = scratch<float>("ftri.out", P * C);
+  ltGemm(cn, Fh(Tn + "outputProjection"), out, false, P, C, C, nullptr, false, 0.f);
+  gateMulAddHBfK<<<blocks((C & 3) == 0 ? P * (size_t)(C >> 2) : P * C), 256, 0, STREAM>>>(pair, out, pg + 4 * C, P, C, 5 * C);
+}
+// transitionFast's arithmetic on a bf16 pair, a chunk of rows at a time: bf16 rows -> half xn -> native f16 GEMM
+// (f16 hidden) -> swiglu -> native f16 down projection into an f32 chunk -> added into the bf16 pair (addIntoBf16K).
+// C is 256 only (layerNormVK<256, ...> fixed here): the caller guards C == 256. The f32 chunk is ftr.o32, the name
+// and size transition256's T4/low-memory PAIR16 branch already uses (min(P, chunk) * C floats).
+inline void transitionFastBf16(float* pairF, size_t P, int C, const std::string& Tn) {
+  using B16 = __nv_bfloat16;
+  B16* pb = reinterpret_cast<B16*>(pairF);
+  int I = (int)dimOf("f/" + Tn + "transition2", 0);
+  size_t chunk = std::max<size_t>(1, ((size_t)128 << 20) / (3 * (size_t)I));
+  bool chunked = shortPair(P, C);
+  half* xn = scratch<half>("ftr.xn", (chunked ? std::min(P, chunk) : P) * C);
+  if (!chunked) layerNormVK<256, B16, half><<<(P + 7) / 8, 256, 0, STREAM>>>(pb, xn, P, F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"));
+  half* h = scratch<half>("ftr.h", std::min(P, chunk) * 2 * I); half* g = scratch<half>("ftr.g", std::min(P, chunk) * I);
+  float* o = scratch<float>("ftr.o32", std::min(P, chunk) * C);
+  for (size_t r0 = 0; r0 < P; r0 += chunk) {
+    size_t r = std::min(chunk, P - r0);
+    if (chunked) layerNormVK<256, B16, half><<<(r + 7) / 8, 256, 0, STREAM>>>(pb + r0 * C, xn, r, F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"));
+    ltGemm(xn + (chunked ? 0 : r0 * C), Fh(Tn + "transition1"), h, true, r, C, 2 * I, nullptr, false, 0.f);
+    swigluH(h, g, r, I);
+    ltGemm(g, Fh(Tn + "transition2"), o, false, r, I, C, nullptr, false, 0.f);
+    addIntoBf16K<<<blocks(r * C / 4), 256, 0, STREAM>>>(reinterpret_cast<const float4*>(o), reinterpret_cast<uint2*>(pb + r0 * C), r * C / 4);
+  }
+}
 LF_ONCE_EF2T void trunkBlock(float* pair, const float* mask, int L, int C, const std::string& prefix, int b)
 #if LF_BODY_EF2T
 {
   std::string B = prefix + "/" + std::to_string(b) + "/";
   bool keepLp16 = false;
   // V100 (sm_70, m8Runnable()): the C=256 fused256 forms issue mma16816, which below sm_75 is emulated in software
-  // (af3/src/flash.cuh, mma1688Emu). Profile at 261 tokens: 97% of the trunk's GPU time was in the three emulated
-  // kernels; warm trunk 4.77 s at 261 tokens against 0.05 s at 68 tokens, whose length takes the unfused cuBLASLt
-  // path below. So at these lengths and this pair run the unfused path too. PAIR16 marks a bf16-stored pair
-  // (EF2_Z16's bf16 pair, ef2Pair16's p16 buffer, the MSA program's bf16 pair) and keeps its existing path; so does
-  // every image whose loaded code is sm_75 or newer (m8Runnable() false). No new kernels or weights: the L<80
-  // folds' triangleFast / transitionFast / triangleBlockedEf2, only the dispatch here (their sums may round
-  // differently from the fused forms). The budget is triangleFast's seven ftri buffers; transitionFast's
-  // chunk-capped ftr buffers fit the same slots (within roomFor's spare).
-  if (FAST && C == 256 && L >= fused256MinTokens() && fused256Fits() && m8Runnable() && !PAIR16) {
+  // (af3/src/flash.cuh, mma1688Emu); with a bf16-stored pair their transition also sends its bf16 GEMM to cuBLAS's
+  // fp32 emulation (measured 90% + 7% of the trunk's GPU time at 1,290 tokens). So at these lengths run the unfused
+  // cuBLASLt path the L<80 folds take. An f32 pair takes triangleFast / transitionFast (or triangleBlockedEf2 when
+  // roomFor declines). PAIR16 marks a bf16-stored pair (EF2_Z16's bf16 pair, the confidence z16 stack): it takes
+  // triangleFastBf16 / transitionFastBf16 above, which keep the pair bf16 and read/write it through the existing
+  // layerNormVK<256, __nv_bfloat16, half> and addIntoBf16K with the same native f16 GEMMs; when roomFor declines it
+  // falls through to the existing shortPair / blocked / fused paths below, unchanged. gateMulAddHBfK is
+  // gateMulAddHK's arithmetic on a bf16 pair; no new weights or parameters. Their sums may round differently from the
+  // fused forms. Every image whose loaded code is sm_75 or newer (m8Runnable() false) and every L < 80 keeps its
+  // existing path. The budget is triangleFast's seven ftri buffers; transitionFast's and transitionFastBf16's
+  // chunk-capped ftr buffers (for the bf16 helper including ftr.o32, at most min(P, chunk) * C floats, ~45 MB at
+  // C=256) fit the same slots within roomFor's spare.
+  if (FAST && C == 256 && L >= fused256MinTokens() && fused256Fits() && m8Runnable()) {
     const int Lp = (L + 7) / 8 * 8;
     const size_t h = (size_t)L * L * C * sizeof(half);
     const size_t hp = (size_t)Lp * Lp * C * sizeof(half);
@@ -1908,16 +2009,26 @@ LF_ONCE_EF2T void trunkBlock(float* pair, const float* mask, int L, int C, const
       {"ftri.a", hp}, {"ftri.b", hp}, {"ftri.prod", 2 * hp}, {"ftri.xn", h},
       {"ftri.pg", 5 * h}, {"ftri.cn", h}, {"ftri.out", 2 * h}
     });
-    if (fits) {
-      triangleFast(pair, mask, L, C, B + "triangleMultiplicationOutgoing/", true);
-      triangleFast(pair, mask, L, C, B + "triangleMultiplicationIncoming/", false);
+    if (PAIR16) {                     // a bf16-stored pair: the same unfused arithmetic, native f16 GEMMs (helpers above)
+      if (fits) {
+        triangleFastBf16(pair, mask, L, C, B + "triangleMultiplicationOutgoing/", true);
+        triangleFastBf16(pair, mask, L, C, B + "triangleMultiplicationIncoming/", false);
+        transitionFastBf16(pair, (size_t)L * L, C, B + "pairTransition/");
+        return;
+      }
+      // no room for the whole form: fall through to the existing shortPair / blocked / fused paths below
     } else {
-      releaseScratch({ "ftri." });
-      triangleBlockedEf2(pair, mask, L, C, B + "triangleMultiplicationOutgoing/", true);
-      triangleBlockedEf2(pair, mask, L, C, B + "triangleMultiplicationIncoming/", false);
+      if (fits) {
+        triangleFast(pair, mask, L, C, B + "triangleMultiplicationOutgoing/", true);
+        triangleFast(pair, mask, L, C, B + "triangleMultiplicationIncoming/", false);
+      } else {
+        releaseScratch({ "ftri." });
+        triangleBlockedEf2(pair, mask, L, C, B + "triangleMultiplicationOutgoing/", true);
+        triangleBlockedEf2(pair, mask, L, C, B + "triangleMultiplicationIncoming/", false);
+      }
+      transitionFast(pair, (size_t)L * L, C, B + "pairTransition/");
+      return;
     }
-    transitionFast(pair, (size_t)L * L, C, B + "pairTransition/");
-    return;
   }
   // on a card short of room, the triangles in output blocks where the whole forms would not fit with room
   // to spare (the transitions already go a chunk of rows at a time)
