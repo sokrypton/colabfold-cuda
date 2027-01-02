@@ -978,6 +978,9 @@ LF_ONCE_T void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int ld
 #ifndef LF_LT16_OFFGRID
 #define LF_LT16_OFFGRID 1
 #endif
+#ifndef LF_LT16_130100
+#define LF_LT16_130100 0
+#endif
 inline bool ltOffGridVer(size_t ltVer) { return ltVer == 120804 || ltVer == 130101; }
 inline bool ltStripTile(size_t ltVer, uint32_t tile) {
 #if defined(CUBLAS_VER_MAJOR) && ((CUBLAS_VER_MAJOR == 12 && CUBLAS_VER_MINOR == 8) || (CUBLAS_VER_MAJOR == 13 && CUBLAS_VER_MINOR == 1))
@@ -999,7 +1002,7 @@ inline bool ltStripTile(size_t ltVer, uint32_t tile) {
 inline bool ltBenchWidth(int m) { return m == 400 || m == 416 || m == 608 || m == 800 || m == 1008 || m == 1024 || m == 1200 || m == 1408; }
 inline bool ltOffGridTile201(size_t ltVer, cublasLtHandle_t lt, cublasLtMatmulDesc_t op, cublasLtMatrixLayout_t la, cublasLtMatrixLayout_t lb,
                              cublasLtMatrixLayout_t lc, cublasLtMatrixLayout_t ld, cublasLtMatmulAlgo_t* algo) {
-  if (!ltOffGridVer(ltVer)) return false;
+  if (!ltOffGridVer(ltVer) && !(LF_LT16_130100 && ltVer == 130100)) return false;
   cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
   size_t ws = 0;
   CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
@@ -1087,7 +1090,11 @@ LF_ONCE_T bool bf16ContractLt(int np, int ldA, size_t csA, int ldC, size_t csC, 
   static const size_t ltVer = cublasLtGetVersion();
   // Exhaustively verified across all 46 off-grid np widths in [592, 1408) on cuBLASLt 12.8.4 (capped <1408 to avoid
   // >1408 regressions like 1856/2144); m=1072 (L=1057..1072) and m=1344 (=7*192, L=1329..1344) keep StridedEx on 12.8.4.
-  const bool tryOffGrid = LF_LT16_OFFGRID && !wantTile && np >= 592 && np < 1408 && !ltBenchWidth(np) && ltOffGridVer(ltVer) &&
+  // C447, ORBIT's L=1201 BF16 plan. Select by the contraction
+  // dimensions, leaving other widths and both FP8 callers alone.
+  const bool only201 = LF_LT16_130100 && ltVer == 130100 && sxm && sms == 132 && np == 1216 && ldA == 1216;
+  const bool tryOffGrid = LF_LT16_OFFGRID && !wantTile && np >= 592 && np < 1408 && !ltBenchWidth(np) &&
+                          (ltOffGridVer(ltVer) || only201) &&
                           !(ltVer == 120804 && (np == 1072 || np == 1344));
   if (!wantTile && !tryOffGrid) return false;
   struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t l; cublasLtMatmulAlgo_t algo; bool ok; };
@@ -1108,8 +1115,12 @@ LF_ONCE_T bool bf16ContractLt(int np, int ldA, size_t csA, int ldC, size_t csC, 
     if (tryOffGrid) {
       if (np > 1008 && np != 1200)
         pl.ok = ltOffGridTile201(ltVer, lt, pl.op, pl.l, pl.l, pl.l, pl.l, &pl.algo);
-      if (!pl.ok)
+      if (!pl.ok && !only201)
         pl.ok = ltFirstPlain(ltVer, lt, pl.op, pl.l, pl.l, pl.l, pl.l, 8, np, &pl.algo);
+#if LF_LT16_130100 == 2
+      if (only201) fprintf(stderr, "bf16ContractLt: Lt 13.1.0 %d x %d, %s\n", np, ldA,
+                           pl.ok ? "tile 201" : "original fallback");
+#endif
       if (!pl.ok) {
         CB(cublasLtMatrixLayoutDestroy(pl.l));
         CB(cublasLtMatmulDescDestroy(pl.op));
