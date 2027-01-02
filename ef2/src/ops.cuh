@@ -85,6 +85,41 @@ inline const void* biasFor(const float* bias, int n, bool asHalf) {
   toHalfK<<<blocks(n), 256, 0, STREAM>>>(bias, h, n);
   return copies[bias] = h;
 }
+// FALSIFY, A100. With cuBLASLt 12.2.5 the zero-workspace heuristic can
+// choose just six 256x64 CTAs for a short token output projection. Giving
+// the search more room exposes faster plans that still need no workspace.
+// Keep this a plan-cache miss only. Different algorithms can round differently.
+#ifndef LF_EF2_LT_SHORT80
+#define LF_EF2_LT_SHORT80 1
+#endif
+#if LF_EF2_LT_SHORT80 != 0 && LF_EF2_LT_SHORT80 != 1
+#error "LF_EF2_LT_SHORT80 must be 0 or 1"
+#endif
+#if LF_EF2_LT_SHORT80 && defined(LF_EF2_MAIN_TU)
+inline void shortProjection80(const LtPlan& p, cublasLtMatmulPreference_t pref, cublasLtMatmulHeuristicResult_t& best) {
+  uint32_t tile = 0;
+  size_t n = 0;
+  if (cublasLtMatmulAlgoConfigGetAttribute(&best.algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &n)
+          != CUBLAS_STATUS_SUCCESS || n != sizeof(tile) || tile != CUBLASLT_MATMUL_TILE_256x64) return;
+  // The preference is discarded immediately below. Keep the no-reduction mask.
+  size_t room = (size_t)32 << 20;
+  if (cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &room, sizeof(room))
+          != CUBLAS_STATUS_SUCCESS) return;
+  cublasLtMatmulHeuristicResult_t alt[8];
+  int count = 0;
+  if (cublasLtMatmulAlgoGetHeuristic(LT, p.op, p.a, p.b, p.c, p.c, pref, 8, alt, &count) != CUBLAS_STATUS_SUCCESS) return;
+  for (int i = 0; i < count; ++i) {
+    if (alt[i].state != CUBLAS_STATUS_SUCCESS || alt[i].workspaceSize != 0) continue;
+    uint32_t split = 0;
+    if (cublasLtMatmulAlgoConfigGetAttribute(&alt[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &n)
+            != CUBLAS_STATUS_SUCCESS || n != sizeof(tile) || tile == CUBLASLT_MATMUL_TILE_256x64) continue;
+    if (cublasLtMatmulAlgoConfigGetAttribute(&alt[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &split, sizeof(split), &n)
+            != CUBLAS_STATUS_SUCCESS || n != sizeof(split) || split > 1) continue;
+    best = alt[i];
+    return;
+  }
+}
+#endif
 inline void ltGemm(const half* X, const half* Wt, void* Y, bool yHalf, size_t rows, int in, int out, const float* biasF,
                    bool relu, float beta, int ldx = 0, int ldy = 0) {
   if (ldx == 0) ldx = in;
@@ -116,6 +151,13 @@ inline void ltGemm(const half* X, const half* Wt, void* Y, bool yHalf, size_t ro
       fprintf(stderr, "cuBLASLt heuristic %d for %zu x %d x %d, f16 out %d, epilogue %d\n", (int)hs, rows, in, out, yHalf, epi);
       lfExit(1);
     }
+#if LF_EF2_LT_SHORT80 && defined(LF_EF2_MAIN_TU)
+    // rows includes the current sample batch. Never key this on the unbatched length.
+    if (got > 0 && res[0].state == CUBLAS_STATUS_SUCCESS && res[0].workspaceSize == 0 &&
+        rows >= 18 && rows < 128 && (rows & 7) && yHalf && !epi && beta == 0.f &&
+        out == 768 && (in == 768 || in == 1536) && ldx == in && ldy == out && ccOf() == 80 && gemm16Sms() == 108)
+      shortProjection80(p, pref, res[0]);
+#endif
     CB(cublasLtMatmulPreferenceDestroy(pref));
     if (got <= 0 || res[0].state != CUBLAS_STATUS_SUCCESS || res[0].workspaceSize != 0) {
       fprintf(stderr, "no cuBLASLt algorithm for %zu x %d x %d (cuBLASLt %zu, offers %d, first state %d)\n",
