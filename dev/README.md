@@ -487,15 +487,26 @@ different files can never be byte-identical**, however identical the structures 
 a finding, that is a false positive with a plausible story attached ("a scratch release changed
 the output").
 
-**Write both arms to the same path and copy between runs:**
+**Use the same filename stem in separate fresh directories.** The writer strips the directory
+and the final extension before setting both fields, so `base/m.cif` and `head/m.cif` both carry
+`data_m` and `_entry.id 'm'` and can match byte for byte:
 
 ```bash
+tmp=$(mktemp -d) || exit 1
 for arm in base head; do
-  ./$arm/cf-af3 ... --out="$tmp/same.cif" >/dev/null 2>&1
-  cp "$tmp/same.cif" "$tmp/same-$arm.cif"
+  mkdir "$tmp/$arm" || exit 1
+  "./$arm/cf-af3" "$@" --out="$tmp/$arm/m.cif" || exit 1
+  test -s "$tmp/$arm/m.cif" || exit 1
 done
-cmp -s "$tmp/same-base.cif" "$tmp/same-head.cif" && echo BYTE-IDENTICAL
+cmp "$tmp/base/m.cif" "$tmp/head/m.cif"
 ```
+
+**Not one path reused across runs.** Writing both arms to a single file and copying it aside
+after each run has a false-PASS mode: if the second run fails before writing, the copy step
+duplicates the first run's file and `cmp` reports BYTE-IDENTICAL. The loop above cannot do that --
+each arm writes to its own directory, `|| exit 1` stops on a failed run, `test -s` catches an
+empty file, and both originals survive for inspection when they differ. (Thanks to PLUMB for
+both corrections; the reused-path version was what this note first recommended.)
 
 **The general form, which is worth more than this one field:** any identifier an output carries
 that is derived from *how the run was invoked* -- path, job name, timestamp, hostname, device
