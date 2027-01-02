@@ -2765,6 +2765,18 @@ __device__ __forceinline__ void sgCp16z(uint32_t dst, const void* src, bool ok) 
   else sgStZero16(dst);
 }
 
+// The fixed consumer waits for each async copy group before reading its tile.
+#ifndef LF_SPARSE_GRID80_WIDE_ASYNC_ZERO
+#define LF_SPARSE_GRID80_WIDE_ASYNC_ZERO 0
+#endif
+__device__ __forceinline__ void sgFixedCp16(uint32_t dst, const void* src, bool valid) {
+#if LF_SPARSE_GRID80_WIDE_ASYNC_ZERO && __CUDA_ARCH__ == 800
+  sgCp16(dst, src, valid);
+#else
+  sgCp16z(dst, src, valid);
+#endif
+}
+
 __device__ __forceinline__ void sgCpCommit() {
   asm volatile("cp.async.commit_group;" ::: "memory");
 }
@@ -3427,13 +3439,13 @@ sparseFlash80K(
       const bool ok = phys < n;
       const half* p = SG80_FIXED_QKV_AT(ok ? phys : 0) + Wd + kvCol0;
       const uint32_t dstK = kvBase + (uint32_t)(sgKvSwizzle(row, kvCol0) * 2);
-      sgCp16z(dstK, p, ok);
-      sgCp16z(dstK + (uint32_t)(BK_SLAB * D * 2), p + Wd, ok);
+      sgFixedCp16(dstK, p, ok);
+      sgFixedCp16(dstK + (uint32_t)(BK_SLAB * D * 2), p + Wd, ok);
     }
     const int physK0 = loadBlk(slab * 8 + bKb) * 8;
     const uint32_t bSm0 = smBase + stOff + (uint32_t)KV_BYTES + (uint32_t)((bQi0 * 64 + ((bKb ^ (bQi0 & 7)) << 3)) * 2);
-    sgCp16z(bSm0, biasRow(bOk0 ? q0 + bQi0 : 0) + physK0, bOk0);
-    sgCp16z(bSm0 + (uint32_t)(16 * 64 * 2), biasRow(bOk1 ? q0 + bQi0 + 16 : 0) + physK0, bOk1);
+    sgFixedCp16(bSm0, biasRow(bOk0 ? q0 + bQi0 : 0) + physK0, bOk0);
+    sgFixedCp16(bSm0 + (uint32_t)(16 * 64 * 2), biasRow(bOk1 ? q0 + bQi0 + 16 : 0) + physK0, bOk1);
     sgCpCommit();
   };
 
@@ -3607,7 +3619,7 @@ sparseFlash80K(
       // The final warp barrier covers only gate sectors issued by this same warp.
       const int qr = warpGate ? warp * 16 + (lane >> 2) + k * 8 : kvRow0 + k * 16;
       const bool ok = (q0 + qr) < n;
-      sgCp16z(gBase + (uint32_t)((qr * D + kvCol0) * 2),
+      sgFixedCp16(gBase + (uint32_t)((qr * D + kvCol0) * 2),
               SG80_FIXED_QKV_AT(ok ? q0 + qr : 0) + 3 * Wd + kvCol0, ok);
     }
     sgCpCommit();
