@@ -3673,7 +3673,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
 #if LF_EF2_OT_MCAST
   constexpr bool OT_MCAST = MCAST;      // (launched as clusters of two and never otherwise)
   constexpr int OT_C = OT_MCAST ? 2 : 1;
-  static_assert(!MCAST || (MODE == 0 && E8P && P8 && EARLY_X && FAST_LN != 0), "the cluster form is the full-tile FP8 kernel's");
+  static_assert(!MCAST || (!TAIL && E8P && P8 && (EARLY_X || EDGE) && FAST_LN != 0), "the cluster forms are the FP8 kernel's, full tiles or edge");
 #else
   static_assert(!MCAST);
 #endif
@@ -4680,6 +4680,29 @@ LF_ONCE_EF2T bool triOutTrans8(const uint8_t* prod8, float* pair, int L, int Lp,
     p.nr = (int)gd.nr; p.nc = (int)gd.nc;
     p.eps = 1e-5f; p.epsX = 1e-5f * pScale * pScale; p.invG = 1.f / (16.f * ow.sg); p.invP = 1.f / (cnScale * ow.sp); p.inv1 = 1.f / (16.f * tw.s1); p.inv2 = 1.f / (swScale * tw.s2); p.cnScale = cnScale; p.swScale = swScale;
   };
+#if LF_EF2_OT_MCAST
+  // Clusters of two CTAs, where the card holds a full wave of them (asked once a device and kernel); false: not launched
+  auto launchPairs = [&](auto k, const auto& p, std::atomic<int8_t> (&ok)[64], const char* name) {
+    if (p.num_tiles < sms || (sms & 1)) return false;
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = dim3((unsigned)sms, 1, 1); cfg.blockDim = dim3(NTHR, 1, 1); cfg.dynamicSmemBytes = (size_t)F_SMEM; cfg.stream = STREAM;
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeClusterDimension; attr.val.clusterDim = {2u, 1u, 1u};
+    cfg.attrs = &attr; cfg.numAttrs = 1;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    int8_t v = ok[dev].load(std::memory_order_relaxed);
+    if (v == 0) {
+      smemAttrNamed(k, (size_t)F_SMEM, name);
+      int maxClust = 0;
+      v = (cudaOccupancyMaxActiveClusters(&maxClust, (const void*)k, &cfg) == cudaSuccess && maxClust * 2 == sms) ? 1 : -1;
+      ok[dev].store(v, std::memory_order_relaxed);
+    }
+    if (v < 0) return false;
+    CK(cudaLaunchKernelEx(&cfg, k, p));
+    return true;
+  };
+#endif
   if (useEdge) {
     FEdgeParams p{};
     fillBase(p);
@@ -4696,18 +4719,28 @@ LF_ONCE_EF2T bool triOutTrans8(const uint8_t* prod8, float* pair, int L, int Lp,
       if (attrs.insert((const void*)k).second) smemAttrNamed(k, (size_t)F_SMEM, "tri90::triOutTrans90K<edge,e8,p8>");
       k<<<(unsigned)std::min(p.num_tiles, sms), NTHR, F_SMEM, STREAM>>>(p);
     };
+    auto launchEF = [&](auto ex, auto ln) {            // (the edge's cluster form: @bviggiano's too)
+      constexpr bool EX = decltype(ex)::value; constexpr int LN = decltype(ln)::value;
+#if LF_EF2_OT_MCAST
+      static std::atomic<int8_t> ok[64]{};
+      if constexpr (LN == 1)                           // (the packed form is level or slower as clusters here: GH200, 600 and 604 tokens)
+      if (launchPairs(triOutTrans90K<2, FEdgeParams, true, true, EX, LN, true>, p, ok, "tri90::triOutTrans90K<edge,e8,p8,mcast>")) return;
+#endif
+      launchE(triOutTrans90K<2, FEdgeParams, true, true, EX, LN>);
+    };
+    using Exact = std::integral_constant<int, 1>; using Packed = std::integral_constant<int, 2>;
 #ifdef LF_EF2_BUILD
     if (lnPacked()) {
       if (LF_EF2_LN_KEPT) keepOrder(p);
-      if (earlyX && eh == 8) launchE(triOutTrans90K<2, FEdgeParams, true, true, true, 2>); else launchE(triOutTrans90K<2, FEdgeParams, true, true, false, 2>);
+      if (earlyX && eh == 8) launchEF(std::true_type{}, Packed{}); else launchEF(std::false_type{}, Packed{});
       return true;
     }
 #endif
     if (earlyX && eh == 8) {
-      if constexpr (fastLn) { launchE(triOutTrans90K<2, FEdgeParams, true, true, true, true>); }
+      if constexpr (fastLn) { launchEF(std::true_type{}, Exact{}); }
       else                  { launchE(triOutTrans90K<2, FEdgeParams, true, true, true, false>); }
     } else {
-      if constexpr (fastLn) { launchE(triOutTrans90K<2, FEdgeParams, true, true, false, true>); }
+      if constexpr (fastLn) { launchEF(std::false_type{}, Exact{}); }
       else                  { launchE(triOutTrans90K<2, FEdgeParams, true, true, false, false>); }
     }
     return true;
@@ -4725,26 +4758,8 @@ LF_ONCE_EF2T bool triOutTrans8(const uint8_t* prod8, float* pair, int L, int Lp,
     auto launchF = [&](auto ln) {
       constexpr int LN = decltype(ln)::value;
 #if LF_EF2_OT_MCAST
-      if (p.num_tiles >= sms && (sms & 1) == 0) {
-        auto k = triOutTrans90K<0, FParams, true, true, true, LN, true>;
-        cudaLaunchConfig_t cfg{};
-        cfg.gridDim = dim3((unsigned)sms, 1, 1); cfg.blockDim = dim3(NTHR, 1, 1); cfg.dynamicSmemBytes = (size_t)F_SMEM; cfg.stream = STREAM;
-        cudaLaunchAttribute attr{};
-        attr.id = cudaLaunchAttributeClusterDimension; attr.val.clusterDim = {2u, 1u, 1u};
-        cfg.attrs = &attr; cfg.numAttrs = 1;
-        static std::atomic<int8_t> mcastOk[64]{};
-        int dev = 0;
-        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
-          int8_t v = mcastOk[dev].load(std::memory_order_relaxed);
-          if (v == 0) {
-            smemAttrNamed(k, (size_t)F_SMEM, "tri90::triOutTrans90K<e8,p8,mcast>");
-            int maxClust = 0;
-            v = (cudaOccupancyMaxActiveClusters(&maxClust, (const void*)k, &cfg) == cudaSuccess && maxClust * 2 == sms) ? 1 : -1;
-            mcastOk[dev].store(v, std::memory_order_relaxed);
-          }
-          if (v > 0) { CK(cudaLaunchKernelEx(&cfg, k, p)); return; }
-        }
-      }
+      static std::atomic<int8_t> ok[64]{};         // (a generic lambda's own, so one a kernel form)
+      if (launchPairs(triOutTrans90K<0, FParams, true, true, true, LN, true>, p, ok, "tri90::triOutTrans90K<e8,p8,mcast>")) return;
 #endif
       launchP(triOutTrans90K<0, FParams, true, true, true, LN>);
     };

@@ -111,3 +111,7 @@ template __global__ void tri90::triOutTrans90K<2, tri90::FEdgeParams, true, true
 template __global__ void tri90::triOutTrans90K<2, tri90::FEdgeParams, true, true, false, 2>(const __grid_constant__ tri90::FEdgeParams);
 template __global__ void tri90::triOutTrans90K<2, tri90::FEdgeParams, true, true, true, true>(const __grid_constant__ tri90::FEdgeParams);
 template __global__ void tri90::triOutTrans90K<2, tri90::FEdgeParams, true, true, true, 2>(const __grid_constant__ tri90::FEdgeParams);
+#if LF_EF2_OT_MCAST
+template __global__ void tri90::triOutTrans90K<2, tri90::FEdgeParams, true, true, false, 1, true>(const __grid_constant__ tri90::FEdgeParams);
+template __global__ void tri90::triOutTrans90K<2, tri90::FEdgeParams, true, true, true, 1, true>(const __grid_constant__ tri90::FEdgeParams);
+#endif
