@@ -6166,8 +6166,13 @@ LF_ONCE_EF2T bool triOutTrans16(const __nv_bfloat16* prod, float* pair, int L, i
   const TriOutW& ow = getTriOutW(TriN, false);
   const TransW& tw = getTransW(TransN, TI_in, false);
   using tc5a::map3;
+#if LF_EF2_HACC && defined(LF_EF2_MAIN_TU)
+  unsigned* const haccOvf = (TI_in == tri90::TI) ? ef2HaccOvf() : nullptr;
+#else
+  unsigned* const haccOvf = nullptr;
+#endif
 #if LF_TRI16_BF16 && defined(LF_EF2_MAIN_TU)
-  const bool useBf16 = (TI_in == tri90::TI) && approxAllowed(2);
+  const bool useBf16 = (TI_in == tri90::TI) && approxAllowed(2) && !haccOvf;
 #else
   const bool useBf16 = false;
 #endif
@@ -6202,18 +6207,18 @@ LF_ONCE_EF2T bool triOutTrans16(const __nv_bfloat16* prod, float* pair, int L, i
     p.tiles_j = L / BJ; p.body_tiles = edge_body; p.eh = eh; p.num_tiles = halveLast(edge_tiles, sms, p.half0);
     if (TI_in == 512) {
 #ifndef LF_EF2_BUILD
-      static bool a5 = false; if (!a5) { smemAttrNamed((triOutTrans90F16K<FEdgeParams, 512>), (size_t)F16_SMEM, "tri90::triOutTrans90F16K<e,512>"); a5 = true; }
-      triOutTrans90F16K<FEdgeParams, 512><<<(unsigned)std::min(p.num_tiles, sms), NTHR, F16_SMEM, STREAM>>>(p);
+      static bool a5 = false; if (!a5) { smemAttrNamed((triOutTrans90F16K<FEdgeParams, 512, false>), (size_t)F16_SMEM_BASE, "tri90::triOutTrans90F16K<e,512>"); a5 = true; }
+      triOutTrans90F16K<FEdgeParams, 512, false><<<(unsigned)std::min(p.num_tiles, sms), NTHR, F16_SMEM_BASE, STREAM>>>(p);
       return true;
 #else
       return false;
 #endif
     }
 #if LF_EF2_HACC && defined(LF_EF2_MAIN_TU)
-    if (unsigned* ovf = ef2HaccOvf()) {
-      FEdgeParamsH ph{}; static_cast<FEdgeParams&>(ph) = p; ph.ovf = ovf;
-      static LF_TLS bool a1H = false; if (!a1H) { smemAttrNamed((triOutTrans90F16HK<FEdgeParamsH, tri90::TI>), (size_t)F16_SMEM, "tri90::triOutTrans90F16HK<e>"); a1H = true; }
-      triOutTrans90F16HK<FEdgeParamsH, tri90::TI><<<(unsigned)std::min(ph.num_tiles, sms), NTHR, F16_SMEM, STREAM>>>(ph);
+    if (haccOvf) {
+      FEdgeParamsH ph{}; static_cast<FEdgeParams&>(ph) = p; ph.ovf = haccOvf;
+      static LF_TLS bool a1H = false; if (!a1H) { smemAttrNamed((triOutTrans90F16HK<FEdgeParamsH, tri90::TI>), (size_t)F16_SMEM_BASE, "tri90::triOutTrans90F16HK<e>"); a1H = true; }
+      triOutTrans90F16HK<FEdgeParamsH, tri90::TI><<<(unsigned)std::min(ph.num_tiles, sms), NTHR, F16_SMEM_BASE, STREAM>>>(ph);
       return true;
     }
 #endif
@@ -6241,8 +6246,8 @@ LF_ONCE_EF2T bool triOutTrans16(const __nv_bfloat16* prod, float* pair, int L, i
 #endif
   }
 #if LF_EF2_HACC && defined(LF_EF2_MAIN_TU)
-  if (unsigned* ovf = ef2HaccOvf()) {
-    FParamsH ph{}; static_cast<FParams&>(ph) = p; ph.ovf = ovf;
+  if (haccOvf) {
+    FParamsH ph{}; static_cast<FParams&>(ph) = p; ph.ovf = haccOvf;
     static LF_TLS bool a1H = false; if (!a1H) { smemAttrNamed((triOutTrans90F16HK<FParamsH, tri90::TI>), (size_t)F16_SMEM_BASE, "tri90::triOutTrans90F16HK"); a1H = true; }
     triOutTrans90F16HK<FParamsH, tri90::TI><<<(unsigned)std::min(ph.num_tiles, sms), NTHR, F16_SMEM_BASE, STREAM>>>(ph);
     return true;

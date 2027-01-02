@@ -96,11 +96,7 @@ T90_DEVI void oi16_mma32(float (&d)[16], const uint32_t (&a)[4], uint32_t lo, ui
   if constexpr (SD == 0) {
     asm volatile(
       "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %20, %22;\nmov.b64 ds, {l, %21};\n"
-#if LF_OI16_BF16
-      "wgmma.mma_async.sync.aligned.m64n32k16.f32.bf16.bf16 "
-#else
       "wgmma.mma_async.sync.aligned.m64n32k16.f32.f16.f16 "
-#endif
       "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15}, {%16, %17, %18, %19}, ds, 0, 1, 1, 0;\n}\n"
       : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3]), "=f"(d[4]), "=f"(d[5]), "=f"(d[6]), "=f"(d[7]),
         "=f"(d[8]), "=f"(d[9]), "=f"(d[10]), "=f"(d[11]), "=f"(d[12]), "=f"(d[13]), "=f"(d[14]), "=f"(d[15])
@@ -108,11 +104,7 @@ T90_DEVI void oi16_mma32(float (&d)[16], const uint32_t (&a)[4], uint32_t lo, ui
   } else {
     asm volatile(
       "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %20, %22;\nmov.b64 ds, {l, %21};\n"
-#if LF_OI16_BF16
-      "wgmma.mma_async.sync.aligned.m64n32k16.f32.bf16.bf16 "
-#else
       "wgmma.mma_async.sync.aligned.m64n32k16.f32.f16.f16 "
-#endif
       "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15}, {%16, %17, %18, %19}, ds, 1, 1, 1, 0;\n}\n"
       : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]),
         "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15])
