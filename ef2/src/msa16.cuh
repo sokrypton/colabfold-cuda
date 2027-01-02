@@ -26,6 +26,19 @@
 #ifndef LF_EF2_ZI16
 #define LF_EF2_ZI16 1
 #endif
+#ifndef LF_EF2_MSA_RESIDENT
+#define LF_EF2_MSA_RESIDENT 0
+#endif
+#if LF_EF2_MSA_RESIDENT != 0 && LF_EF2_MSA_RESIDENT != 1
+#error "LF_EF2_MSA_RESIDENT must be 0 or 1"
+#endif
+#ifndef LF_EF2_MSA_PWA_CHUNK
+#define LF_EF2_MSA_PWA_CHUNK 0
+#endif
+#if LF_EF2_MSA_PWA_CHUNK != 0 && LF_EF2_MSA_PWA_CHUNK != 1
+#error "LF_EF2_MSA_PWA_CHUNK must be 0 or 1"
+#endif
+#include "opmin90.h"
 namespace msa16 {
 using B16 = __nv_bfloat16;
 inline bool on(int T, int C, int Cm, bool deterministic) {
@@ -66,6 +79,45 @@ __global__ void msaEmbedEf2Bf16V(const int* __restrict__ rows, const float* __re
 }
 #else
 ;
+#endif
+#if LF_EF2_MSA_RESIDENT
+// Indirect gather from the resident full alignment via per-(chain, slot) source indices (256 B aligned).
+__global__ void msaEmbedEf2Bf16IndirectV(const int* __restrict__ rows, const float* __restrict__ del, const float* __restrict__ mask,
+                                         const float* __restrict__ E, const float* __restrict__ fromInputs,
+                                         __nv_bfloat16* __restrict__ m, size_t count, int T, int C,
+                                         const int* __restrict__ chain, const int* __restrict__ source, int S)
+#if LF_OWN(0)
+{
+  const unsigned C4 = (unsigned)C >> 2;
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= count * C4) return;
+  const unsigned c4 = (unsigned)(t % C4);
+  const size_t row = t / C4;
+  const int token = (int)(row % T);
+  const int slot = (int)(row / T);
+  const size_t src = (size_t)__ldg(source + (size_t)__ldg(chain + token) * S + slot) * T + token;
+  const float d = __ldg(del + src);
+  float4 v = __ldg(mask + row) > 0.f
+      ? __ldg(reinterpret_cast<const float4*>(E) + (size_t)__ldg(rows + src) * C4 + c4)
+      : make_float4(0.f, 0.f, 0.f, 0.f);
+  if (d > 0.f) {
+    const float4 e33 = __ldg(reinterpret_cast<const float4*>(E) + (size_t)33 * C4 + c4);
+    v.x += e33.x; v.y += e33.y; v.z += e33.z; v.w += e33.w;
+  }
+  if (d != 0.f) {
+    const float s34 = 1.57079632679489662f * atanf(d / 3.f);
+    const float4 e34 = __ldg(reinterpret_cast<const float4*>(E) + (size_t)34 * C4 + c4);
+    v.x = fmaf(s34, e34.x, v.x); v.y = fmaf(s34, e34.y, v.y);
+    v.z = fmaf(s34, e34.z, v.z); v.w = fmaf(s34, e34.w, v.w);
+  }
+  const float4 fi = __ldg(reinterpret_cast<const float4*>(fromInputs) + (size_t)token * C4 + c4);
+  const __nv_bfloat162 b0 = __floats2bfloat162_rn(v.x + fi.x, v.y + fi.y);
+  const __nv_bfloat162 b1 = __floats2bfloat162_rn(v.z + fi.z, v.w + fi.w);
+  reinterpret_cast<uint2*>(m)[t] = make_uint2(*reinterpret_cast<const uint32_t*>(&b0), *reinterpret_cast<const uint32_t*>(&b1));
+}
+#else
+;
+#endif
 #endif
 // a weight in bf16, made once
 inline const __nv_bfloat16* Fbf(const std::string& name) {
@@ -214,12 +266,41 @@ __global__ void opmSplitE4TK(const half* __restrict__ x, const float* __restrict
 #elif LF_EF2_OPM_IN_FUSE && defined(LF_EF2_MAIN_TU)
 #include "opm_in_fuse.cuh"
 #endif
+#if LF_EF2_OPMIN90 && defined(LF_EF2_MAIN_TU)
+inline bool runOpmIn90(const B16* m, const float* mask, void* a, void* b, int S, int T, int Cm, int Hh,
+                       const std::string& Bn, bool e8) {
+  if (!(hopperKernels() && Cm == 128 && Hh == 32 && S >= 32 && T >= 16)) return false;
+  if (e8 && (S & 15) != 0) return false;
+  const float* Wproj = F(Bn + "projection");
+  static LF_TLS std::map<const float*, half*> packed;
+  static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
+  (void)hook;
+  half* wsw = nullptr;
+  auto it = packed.find(Wproj);
+  if (it != packed.end()) {
+    wsw = it->second;
+  } else {
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(STREAM, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    if (!opmin90::available(STREAM)) return false;
+    wsw = wpool<half>(128 * 64);
+    if (!opmin90::packW(Wproj, wsw, STREAM)) return false;
+    packed.emplace(Wproj, wsw);
+  }
+  const float *sc = F(Bn + "normScale"), *of = F(Bn + "normOffset");
+  return e8 ? opmin90::launchE8(m, sc, of, mask, wsw, static_cast<uint8_t*>(a), static_cast<uint8_t*>(b), S, T, 1.f, STREAM)
+            : opmin90::launchF16(m, sc, of, mask, wsw, static_cast<half*>(a), static_cast<half*>(b), S, T, 1.f, STREAM);
+}
+#endif
 // Preserve source locations in disabled builds, including __LINE__ in CK and CB below.
 #line 158
 inline void outerProductMean(B16* pair, const B16* base, const B16* m, const float* mask, const float* count, int S, int T, int Cm, int C, const std::string& Bn) {
   const int Hh = (int)M.meta("meta/opmHidden");
   const size_t rows = (size_t)S * T;
-#if LF_EF2_OPM_IN_FUSE && defined(LF_EF2_MAIN_TU)
+#if (LF_EF2_OPM_IN_FUSE || LF_EF2_OPMIN90) && defined(LF_EF2_MAIN_TU)
   const bool e8 = (fp8TriHopper() || fp8Tensor()) && (S & 15) == 0;
   half *a = nullptr, *b = nullptr; uint8_t *a8 = nullptr, *b8 = nullptr;
   if (e8) {
@@ -227,8 +308,19 @@ inline void outerProductMean(B16* pair, const B16* base, const B16* m, const flo
   } else {
     a = scratch<half>("msa.opmah", rows * Hh); b = scratch<half>("msa.opmbh", rows * Hh);
   }
+#if LF_EF2_OPMIN90
+  bool fused = e8 ? runOpmIn90(m, mask, a8, b8, S, T, Cm, Hh, Bn, true)
+                  : runOpmIn90(m, mask, a, b, S, T, Cm, Hh, Bn, false);
+#if LF_EF2_OPM_IN_FUSE
+  if (!fused) {
+    fused = e8 ? opm_in_fuse::run<true>(m, mask, a8, b8, S, T, Cm, Hh, Bn)
+               : opm_in_fuse::run<false>(m, mask, a, b, S, T, Cm, Hh, Bn);
+  }
+#endif
+#else
   const bool fused = e8 ? opm_in_fuse::run<true>(m, mask, a8, b8, S, T, Cm, Hh, Bn)
                         : opm_in_fuse::run<false>(m, mask, a, b, S, T, Cm, Hh, Bn);
+#endif
   if (!fused) {
     half* lnh = scratch<half>("msa.lnh", rows * Cm);
     layerNormVK<128, B16, half><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(m, lnh, rows, F(Bn + "normScale"), F(Bn + "normOffset"));
@@ -368,7 +460,14 @@ inline void averageHopper(B16* m, const float* w, int S, int T, const std::strin
 #if LF_EF2_PWA_PAIR_HERE
   }
 #endif
-  const int most = std::max(64, (int)(((size_t)256 << 20) / ((size_t)nPad * 256) / 8 * 8));      // 256 MB a buffer: larger chunks are no slower
+  size_t pwaCap = (size_t)256 << 20;
+#if LF_EF2_MSA_PWA_CHUNK && defined(LF_EF2_MAIN_TU)
+  if ((size_t)S * (size_t)nPad * 256 > pwaCap) {
+    const size_t want = std::min((size_t)512 << 20, (size_t)S * (size_t)nPad * 256);
+    if (roomFor(3 * want + ((size_t)512 << 20), { "msa.hv", "msa.hvg", "msa.hout" })) pwaCap = want;
+  }
+#endif
+  const int most = std::max(64, (int)(pwaCap / ((size_t)nPad * 256) / 8 * 8));      // 256 MB a buffer: larger chunks are no slower
   const int chunks = (S + most - 1) / most, Sc = std::min(S, ((S + chunks - 1) / chunks + 7) / 8 * 8);
   half *v = scratch<half>("msa.hv", (size_t)Sc * nPad * 128), *sig = scratch<half>("msa.hvg", (size_t)Sc * T * 128),
        *out = scratch<half>("msa.hout", (size_t)Sc * T * 128);

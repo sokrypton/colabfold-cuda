@@ -1393,17 +1393,59 @@ inline std::pair<uint8_t*, float>& getTriInW8(const std::string& Tn) {
   }
   return w8;
 }
+#ifndef LF_EF2_MSA_KEEP_ZPLANE
+#define LF_EF2_MSA_KEEP_ZPLANE 0
+#endif
+#if LF_EF2_MSA_KEEP_ZPLANE != 0 && LF_EF2_MSA_KEEP_ZPLANE != 1
+#error "LF_EF2_MSA_KEEP_ZPLANE must be 0 or 1"
+#endif
 inline std::set<std::tuple<const void*, int, int, int>>& zeroedPlanes() {
   static LF_TLS std::set<std::tuple<const void*, int, int, int>> zeroed;
   static LF_TLS const bool hookZ = (FORGET_HOOKS.push_back([] { zeroed.clear(); }), true);
   (void)hookZ;
   return zeroed;
 }
-inline void invalidateZeroPlane() { zeroedPlanes().clear(); }
+inline void invalidateZeroPlane() {
+#if LF_EF2_MSA_KEEP_ZPLANE && defined(LF_EF2_MAIN_TU)
+  auto it = SCRATCH.find("ftrik.ab90f8");
+  const void* kept = (it != SCRATCH.end()) ? it->second.first : nullptr;
+  if (kept) {
+    auto& z = zeroedPlanes();
+    for (auto zi = z.begin(); zi != z.end(); )
+      if (std::get<0>(*zi) != kept) zi = z.erase(zi);
+      else ++zi;
+    return;
+  }
+#endif
+  zeroedPlanes().clear();
+}
+inline uint8_t* ab90f8Buf(size_t bytes) {
+#if LF_EF2_MSA_KEEP_ZPLANE && defined(LF_EF2_MAIN_TU)
+  auto it = SCRATCH.find("ftrik.ab90f8");
+  const void* prevPtr = (it != SCRATCH.end()) ? it->second.first : nullptr;
+  const size_t prevSz = (it != SCRATCH.end()) ? it->second.second : 0;
+  if (prevPtr && prevSz >= bytes) return static_cast<uint8_t*>(it->second.first);
+  zeroedPlanes().clear();
+  if (roomFor(bytes + ((size_t)512 << 20), { "ftrik.ab90f8" }))
+    return scratch<uint8_t>("ftrik.ab90f8", bytes);
+#endif
+  return scratch<uint8_t>("ftri.ab90f8", bytes);
+}
 inline void zeroPlaneOnce(void* ab, int n, int np, int ld = 0) {
   const int pld = ld > 0 ? ld : np;
+#if LF_EF2_MSA_KEEP_ZPLANE && defined(LF_EF2_MAIN_TU)
+  const auto key = std::make_tuple((const void*)ab, n, np, pld);
+  auto& z = zeroedPlanes();
+  if (z.count(key)) return;
+  for (auto zi = z.begin(); zi != z.end(); )
+    if (std::get<0>(*zi) == (const void*)ab) zi = z.erase(zi);
+    else ++zi;
+  z.insert(key);
+  CK(cudaMemsetAsync(ab, 0, (size_t)2 * CZ * (size_t)np * (size_t)pld, STREAM));
+#else
   if (zeroedPlanes().insert(std::make_tuple((const void*)ab, n, np, pld)).second)
     CK(cudaMemsetAsync(ab, 0, (size_t)2 * CZ * (size_t)np * (size_t)pld, STREAM));
+#endif
 }
 LF_ONCE_H void triIn(const float* pair, const float* mask, const std::string& Tn, void* ab, half* t2, int n, int np, bool transpose = false, bool f8 = false, int ld = 0, float lnScale = 16.f, int rows = 0, int live = 0)
 #if LF_BODY_H

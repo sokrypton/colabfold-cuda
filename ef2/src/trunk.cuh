@@ -627,7 +627,7 @@ LF_ONCE_EF2T bool triangle8(float* pair, const float* mask, int L, int C, const 
   const float cns = ef2CnScale(), sws = fuse.empty() ? 4.f : ef2SwScale(fuse);
   auto [useBf16Cal, sc, amaxP] = wantP8 ? prodCalState().pick(Tn, t.scale) : std::make_tuple(true, 1.f, (float*)nullptr);
   if (wantP8 && !useBf16Cal) {
-    uint8_t* a = scratch<uint8_t>("ftri.ab90f8", 2 * t.plane * C); uint8_t* b = a + t.plane * C;
+    uint8_t* a = tri90::ab90f8Buf(2 * t.plane * C); uint8_t* b = a + t.plane * C;
     tri90::triIn(pair, mask == tri90::ONES_MASK ? nullptr : mask, Tn, a, nullptr, L, t.Lp, !outgoing, true, t.ld);
     const uint8_t *x = outgoing ? a : b, *y = outgoing ? b : a;
     uint8_t* prod = scratch<uint8_t>("ftri.prod8", t.plane * C);
@@ -638,7 +638,7 @@ LF_ONCE_EF2T bool triangle8(float* pair, const float* mask, int L, int C, const 
   }
   const int lp = t.Lp0;                                         // (the unpadded square: tri8PadLp widens the e4m3 arm only)
   const size_t plane16 = (size_t)lp * lp;
-  uint8_t* a = scratch<uint8_t>("ftri.ab90f8", 2 * plane16 * C); uint8_t* b = a + plane16 * C;
+  uint8_t* a = tri90::ab90f8Buf(2 * plane16 * C); uint8_t* b = a + plane16 * C;
   tri90::triIn(pair, mask == tri90::ONES_MASK ? nullptr : mask, Tn, a, nullptr, L, lp, !outgoing, true, lp);
   const uint8_t *x = outgoing ? a : b, *y = outgoing ? b : a;
   __nv_bfloat16* prod = scratch<__nv_bfloat16>("ftri.prod", plane16 * C);
@@ -1813,7 +1813,7 @@ LF_ONCE_EF2T bool blocks8(float* pair, const float* mask, int L, int C, const st
   if (prodCalState().needsCal(B(from) + "triangleMultiplicationOutgoing/")) return false;
   const Tri8 t(L);
   const float cns = ef2CnScale();
-  uint8_t* a = scratch<uint8_t>("ftri.ab90f8", 2 * t.plane * C); uint8_t* b8 = a + t.plane * C;
+  uint8_t* a = tri90::ab90f8Buf(2 * t.plane * C); uint8_t* b8 = a + t.plane * C;
   uint8_t* prod = scratch<uint8_t>("ftri.prod8", t.plane * C);
   auto in = [&](int b) { tri90::triIn(pair, nullptr, B(b) + "triangleMultiplicationOutgoing/", a, nullptr, L, t.Lp, false, true, t.ld); };
   in(from);
@@ -1852,10 +1852,17 @@ LF_ONCE_EF2T bool blocks16Hopper(float* pair, const float* mask, int L, int C, c
   const int Le = (L + 7) / 8 * 8;
   const size_t plane = (size_t)Lp * Lp;
   using B16 = __nv_bfloat16;
+#if LF_EF2_MSA_KEEP_ZPLANE
+  B16* a = tri90::ab90Buf(2 * plane * C); B16* b16 = a + plane * C;
+  B16* prod = scratch<B16>("ftri.prod", plane * C);
+  const bool flat = (Lp == L && (L & 7) == 0);
+  tri90::zeroPlane16Once(a, L, Lp);
+#else
   B16* a = scratch<B16>("ftri.ab90", 2 * plane * C); B16* b16 = a + plane * C;
   B16* prod = scratch<B16>("ftri.prod", plane * C);
   const bool flat = (Lp == L && (L & 7) == 0);
   tri90::zeroPlane16(a, L, Lp);
+#endif
   auto contractT = [&](const B16* x, const B16* y) {
     if (Lp != L) {
       bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, Le, Le, Le, 1.f, x, Lp, plane, y, Lp, plane, prod, Lp, plane, C);
@@ -1961,10 +1968,22 @@ LF_ONCE_EF2T void trunkBlock(float* pair, const float* mask, int L, int C, const
 #endif
       return false;
     };
+#if LF_EF2_MSA_KEEP_ZPLANE && defined(LF_EF2_MAIN_TU)
+    if (hop ? !roomFor(3 * plane16 * C * 2, { "ftri.ab90", "ftri.ab90f8", "ftrik.ab90", "ftrik.ab90f8", "ftri.prod", "ftri.prod8" })
+#else
     if (hop ? !roomFor(3 * plane16 * C * 2, { "ftri.ab90", "ftri.ab90f8", "ftri.prod", "ftri.prod8" })
+#endif
         : f8 ? !fitsF8()
             : !roomFor(5 * plane * C * 2, { "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.pg", "ftri.cn", "ftri.out" })) {
+#if LF_EF2_MSA_KEEP_ZPLANE && defined(LF_EF2_MAIN_TU)
+      releaseScratch({ "ftri.", "ftrik." });
+      tri90::invalidateZeroPlane();
+#if LF_EF2_OUTIN16
+      tri90::invalidateZeroPlane16();
+#endif
+#else
       releaseScratch({ "ftri." });
+#endif
       if (C == 256 && L >= fused256MinTokens() && fused256Fits() &&
           (bf16Mma() || PAIR16)) {      // (a T4: the fused blocks where its pair is 16-bit - ef2.cu, EF2_Z16)
         triangleBlockedFusedEf2(pair, mask, L, C, B + "triangleMultiplicationOutgoing/", true);

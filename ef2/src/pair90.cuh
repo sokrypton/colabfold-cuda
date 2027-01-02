@@ -6088,6 +6088,40 @@ inline void zeroPlane16(__nv_bfloat16* ab, int L, int Lp) {
   const size_t tailBytes = (size_t)(Lp - L) * rowBytes;
   CK(cudaMemset2DAsync(reinterpret_cast<uint8_t*>(ab) + (size_t)L * rowBytes, planeBytes, 0, tailBytes, (size_t)2 * CZ, STREAM));
 }
+#if LF_EF2_MSA_KEEP_ZPLANE
+inline std::set<std::tuple<const void*, int, int>>& zeroedPlanes16() {
+  static LF_TLS std::set<std::tuple<const void*, int, int>> zeroed;
+  static LF_TLS const bool hookZ16 = (FORGET_HOOKS.push_back([] { zeroed.clear(); }), true);
+  (void)hookZ16;
+  return zeroed;
+}
+inline void invalidateZeroPlane16() { zeroedPlanes16().clear(); }
+inline __nv_bfloat16* ab90Buf(size_t elems) {
+  const size_t bytes = elems * sizeof(__nv_bfloat16);
+  auto it = SCRATCH.find("ftrik.ab90");
+  const void* prevPtr = (it != SCRATCH.end()) ? it->second.first : nullptr;
+  const size_t prevSz = (it != SCRATCH.end()) ? it->second.second : 0;
+  if (prevPtr && prevSz >= bytes) return static_cast<__nv_bfloat16*>(it->second.first);
+  zeroedPlanes16().clear();
+  if (roomFor(bytes + ((size_t)512 << 20), { "ftrik.ab90" }))
+    return scratch<__nv_bfloat16>("ftrik.ab90", elems);
+  return scratch<__nv_bfloat16>("ftri.ab90", elems);
+}
+inline void zeroPlane16Once(__nv_bfloat16* ab, int L, int Lp) {
+  if (Lp <= L) return;
+  auto it = SCRATCH.find("ftrik.ab90");
+  if (it != SCRATCH.end() && it->second.first == (const void*)ab) {
+    const auto key = std::make_tuple((const void*)ab, L, Lp);
+    auto& z = zeroedPlanes16();
+    if (z.count(key)) return;
+    for (auto zi = z.begin(); zi != z.end(); )
+      if (std::get<0>(*zi) == (const void*)ab) zi = z.erase(zi);
+      else ++zi;
+    z.insert(key);
+  }
+  zeroPlane16(ab, L, Lp);
+}
+#endif
 inline bool triOutIn16(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* ab, int L, int Lp,
                        const std::string& OutN, const std::string& InN) {
   if (!(PAIR16 && tri90::use(L) && smCount() >= 114)) return false;

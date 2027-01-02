@@ -531,6 +531,20 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
                   if (check) gatherStateK<<<blocks((size_t)T * e.model), 256, 0, STREAM>>>(x, Idev("lm/token_to_row"),
                                                                                          hidden, T, states, k, e.model);
                 });
+#if LF_EF2_MSA_RESIDENT && defined(LF_EF2_MAIN_TU)
+  std::shared_ptr<msa16::Passes> preSt;
+  if (!warm && !check && !split && !streamZ && LF_EF2_ZI16 && parcae && hasMsaEncoder() &&
+      M.has("meta/msa_depth") && M.has("msa/rows") && M.has("msa/deletion") &&
+      (int)M.meta("meta/lmEncoderBlocks") > 0 && (int)M.meta("meta/blocks") > 0 &&
+      (int)M.meta("meta/msa_depth") > (opts.msaDepth ? opts.msaDepth : (int)M.meta("meta/msaMaxDepth")) &&
+      msa16::on(T, C, (int)M.meta("meta/msaChannels"), false)) {
+    const int resPasses = resolveTrunkPasses(
+        o.passes, !oracle.empty(), warm, M.has("meta/loops"),
+        M.has("meta/loops") ? (int)M.meta("meta/loops") : 0, parcaeRecycle());
+    preSt = std::make_shared<msa16::Passes>();
+    msa16::preDrawResident(*preSt, T, resPasses, seed, opts.msaDepth, opts.msaMask);
+  }
+#endif
   CK(cudaStreamSynchronize(STREAM));
   say("language model %.1f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
   // the resident tower is idle until the next fold: on a card without room beside it for the trunk's three pairs
@@ -586,7 +600,11 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
       const int depth = opts.msaDepth;
       __nv_bfloat16 *base = reinterpret_cast<__nv_bfloat16*>(zi), *enc = base + (size_t)T * T * C;
       zInit(T, C, sInputs, Si, (const float*)nullptr, base, false);
+#if LF_EF2_MSA_RESIDENT && defined(LF_EF2_MAIN_TU)
+      auto st = preSt ? preSt : std::make_shared<msa16::Passes>();
+#else
       auto st = std::make_shared<msa16::Passes>();
+#endif
       auto pass16 = [=](float*, int pass) { msa16::encodePass(*st, base, enc, sInputs, T, C, Si, seed, pass, depth, opts.msaMask); };
       pass16(nullptr, 0);
 #if LF_EF2_TRANS12 || LF_EF2_TRANS89_PC || LF_EF2_TRIOUT89
@@ -601,6 +619,9 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
       say("msa encoder %.1f ms (%d rows)\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - m0).count(),
           std::min((int)M.meta("meta/msa_depth"), depth));
     } else {
+#if LF_EF2_MSA_RESIDENT && defined(LF_EF2_MAIN_TU)
+    preSt.reset();
+#endif
     if (!parcae) zInitLmDropout(lmZ, (size_t)T * T * C, 0);
     zInit(T, C, sInputs, Si, parcae ? nullptr : lmZ, zi, check);
     }
@@ -686,6 +707,13 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   mem("trunk");
   if (zi) { CK(cudaFree(zi)); zi = nullptr; }
   for (float** p : { &ziRows, &ziCols, &sTok }) if (*p) { CK(cudaFree(*p)); *p = nullptr; }
+#if LF_EF2_MSA_KEEP_ZPLANE && defined(LF_EF2_MAIN_TU)
+  releaseScratch({ "ftrik." });
+  tri90::invalidateZeroPlane();
+#if LF_EF2_OUTIN16
+  tri90::invalidateZeroPlane16();
+#endif
+#endif
   if (tight) releaseScratch();
   }
   if (o.saveEmbeddings && !warm) {
@@ -1095,6 +1123,13 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   CK(cudaStreamSynchronize(STREAM));
   if (zOwned && z) { CK(cudaFree(z)); z = nullptr; zOwned = false; }
   for (float** p : {&sInputs, &xd, &hidden}) if (*p) { CK(cudaFree(*p)); *p = nullptr; }
+#if LF_EF2_MSA_KEEP_ZPLANE && defined(LF_EF2_MAIN_TU)
+  releaseScratch({ "ftrik." });
+  tri90::invalidateZeroPlane();
+#if LF_EF2_OUTIN16
+  tri90::invalidateZeroPlane16();
+#endif
+#endif
   if (tight) releaseScratch();
   return writeFailed ? 1 : 0;
 }
@@ -1465,6 +1500,12 @@ static int foldMain(int argc, char** argv) {
         PAIR16 = false; SLOT_CAPTURED.clear();
         DN_PART = 0; SCRATCH_NS = nullptr; SCRATCH_TALLY = nullptr;
         releaseScratch();
+#if LF_EF2_MSA_KEEP_ZPLANE && defined(LF_EF2_MAIN_TU)
+        tri90::invalidateZeroPlane();
+#if LF_EF2_OUTIN16
+        tri90::invalidateZeroPlane16();
+#endif
+#endif
       }
       forgetEntries(M.unload(seg));
       return code;
