@@ -3628,7 +3628,8 @@ __global__ void __launch_bounds__(256) unpackPairTailK(__nv_bfloat16* __restrict
 #define LF_EF2_EARLYX 2
 #endif
 #ifndef LF_EF2_RES_PRE
-#define LF_EF2_RES_PRE 1  // with LF_EF2_LN_KEPT: triOutTrans90K adds the residual first (idea: Fable), so that the next pair tile loads during the transition
+#define LF_EF2_RES_PRE 0  // with LF_EF2_LN_KEPT: triOutTrans90K adds the residual first. OFF, it costs accuracy where there is no alignment: 8gad's
+                         // interface .77 -> .57, 8kck .861 -> .824 (16 and 8 seeds); single chains with alignments do not show it
 #endif
 #ifndef LF_EF2_LN_KEPT
 #define LF_EF2_LN_KEPT 1  // with LF_EF2_LN_PACKED: triOutTrans90K's third LayerNorm on the registers the gated update leaves
