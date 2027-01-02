@@ -46,7 +46,7 @@
 #error "LF_DG90_SCALE_UNIFIED must be 0 or 1"
 #endif
 #ifndef LF_DG16_FULL_PREW
-#define LF_DG16_FULL_PREW 0
+#define LF_DG16_FULL_PREW 1
 #endif
 #if LF_DG16_FULL_PREW != 0 && LF_DG16_FULL_PREW != 1
 #error "LF_DG16_FULL_PREW must be 0 or 1"
