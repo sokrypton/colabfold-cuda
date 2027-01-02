@@ -520,6 +520,166 @@ inline std::vector<float> shardedContactsEf2(int T, int C, int bins, bool needCo
 #ifndef LF_EF2_SHARD_NORM
 #define LF_EF2_SHARD_NORM 2    // 1: fused C=256, 2: the scale product rounded before the offset is added, the ordinary norm's bytes
 #endif
+#ifndef LF_EF2_SHARD_CONF_SHARED
+#define LF_EF2_SHARD_CONF_SHARED 0
+#endif
+#if LF_EF2_SHARD_CONF_SHARED != 0 && LF_EF2_SHARD_CONF_SHARED != 1
+#error "LF_EF2_SHARD_CONF_SHARED must be 0 or 1"
+#endif
+
+#if LF_EF2_SHARD_CONF_SHARED
+// Immutable FP32 base + per-sample distance embedding rounded once to BF16 into zl (0-ULP).
+__global__ void distanceEmbedShard16K(const float* __restrict__ base, __nv_bfloat16* __restrict__ out16,
+                                      const float* __restrict__ x, const int* __restrict__ rep,
+                                      const float* __restrict__ edges, int nEdges,
+                                      const float* __restrict__ table, size_t q0, size_t n, int T, int C)
+#if LF_OWN(0)
+{
+  const size_t q = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  const int lane = threadIdx.x & 31;
+  if (q >= n) return;
+  const size_t ij = q0 + q;
+  const int i = (int)(ij / (size_t)T), j = (int)(ij % (size_t)T);
+  const float* a = x + (size_t)rep[i] * 3;
+  const float* b = x + (size_t)rep[j] * 3;
+  const float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
+  const float d = sqrtf(dx * dx + dy * dy + dz * dz);
+  int bucket = 0;
+  for (int e0 = 0; e0 < nEdges; e0 += 32)
+    bucket += __popc(__ballot_sync(~0u, e0 + lane < nEdges && d > edges[e0 + lane]));
+  const float4* src = reinterpret_cast<const float4*>(base + q * (size_t)C);
+  const float4* tb = reinterpret_cast<const float4*>(table + (size_t)bucket * (size_t)C);
+  uint2* dst = reinterpret_cast<uint2*>(out16 + q * (size_t)C);
+  for (int c = lane; c < C / 4; c += 32) {
+    float4 v = src[c], w = tb[c];
+    v.x += w.x; v.y += w.y; v.z += w.z; v.w += w.w;
+    const __nv_bfloat162 b0 = __floats2bfloat162_rn(v.x, v.y);
+    const __nv_bfloat162 b1 = __floats2bfloat162_rn(v.z, v.w);
+    dst[c] = make_uint2(*reinterpret_cast<const uint32_t*>(&b0), *reinterpret_cast<const uint32_t*>(&b1));
+  }
+}
+#else
+;
+#endif
+
+// Post-trunk residual add from immutable FP32 base + per-sample distance embedding:
+// zc = float(stack) + float(bf16_rn(base + distTable[bucket])), bit-identical to
+// buildRows + confPairSumK<true> without rebuilding base or holding a BF16 residual copy.
+__global__ void confPairSumDistShardK(const __nv_bfloat16* __restrict__ stack,
+                                      const float* __restrict__ base,
+                                      float* __restrict__ zc,
+                                      const float* __restrict__ x, const int* __restrict__ rep,
+                                      const float* __restrict__ edges, int nEdges,
+                                      const float* __restrict__ table,
+                                      size_t q0, size_t n, int T, int C)
+#if LF_OWN(0)
+{
+  const size_t q = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  const int lane = threadIdx.x & 31;
+  if (q >= n) return;
+  const size_t ij = q0 + q;
+  const int i = (int)(ij / (size_t)T), j = (int)(ij % (size_t)T);
+  const float* a = x + (size_t)rep[i] * 3;
+  const float* b = x + (size_t)rep[j] * 3;
+  const float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
+  const float d = sqrtf(dx * dx + dy * dy + dz * dz);
+  int bucket = 0;
+  for (int e0 = 0; e0 < nEdges; e0 += 32)
+    bucket += __popc(__ballot_sync(~0u, e0 + lane < nEdges && d > edges[e0 + lane]));
+  const uint2* st = reinterpret_cast<const uint2*>(stack + q * (size_t)C);
+  const float4* src = reinterpret_cast<const float4*>(base + q * (size_t)C);
+  const float4* tb = reinterpret_cast<const float4*>(table + (size_t)bucket * (size_t)C);
+  float4* dst = reinterpret_cast<float4*>(zc + q * (size_t)C);
+  for (int c = lane; c < C / 4; c += 32) {
+    const uint2 sraw = st[c];
+    const __nv_bfloat162 s0 = *reinterpret_cast<const __nv_bfloat162*>(&sraw.x);
+    const __nv_bfloat162 s1 = *reinterpret_cast<const __nv_bfloat162*>(&sraw.y);
+    const float2 a0 = __bfloat1622float2(s0);
+    const float2 a1 = __bfloat1622float2(s1);
+    float4 v = src[c], w = tb[c];
+    v.x += w.x; v.y += w.y; v.z += w.z; v.w += w.w;
+    const float2 f0 = __bfloat1622float2(__floats2bfloat162_rn(v.x, v.y));
+    const float2 f1 = __bfloat1622float2(__floats2bfloat162_rn(v.z, v.w));
+    dst[c] = make_float4(a0.x + f0.x, a0.y + f0.y, a1.x + f1.x, a1.y + f1.y);
+  }
+}
+#else
+;
+#endif
+
+// Owned outside SCRATCH so releaseScratch() / trimPool() never evict it across samples.
+struct SharedShardConf {
+  float* base = nullptr;
+  bool active = false;
+  bool built = false;
+  bool itmReady = false;
+  bool atomReady = false;
+  InterfaceTm itm;
+  std::vector<int> a2t;
+  int* dSlot = nullptr;
+  std::vector<float> atomMask;
+
+  void release() noexcept {
+    if (base || itm.chainOf || itm.tables || dSlot) (void)cudaStreamSynchronize(STREAM);
+    if (base)        { (void)cudaFree(base);        base = nullptr; }
+    if (itm.chainOf) { (void)cudaFree(itm.chainOf); itm.chainOf = nullptr; }
+    if (itm.tables)  { (void)cudaFree(itm.tables);  itm.tables = nullptr; }
+    if (dSlot)       { (void)cudaFree(dSlot);       dSlot = nullptr; }
+    a2t.clear();
+    atomMask.clear();
+    active = false;
+    built = false;
+    itmReady = false;
+    atomReady = false;
+  }
+  ~SharedShardConf() noexcept { release(); }
+
+  void prepare(int T, int C, int samples) {
+    if (!LF_EF2_CONF_SHARED || samples < 2 || T <= 0 || C <= 0 || (C & 3) != 0) return;
+    const int rows = sh::storedRows(T, mg::RANK);
+    const size_t held = (size_t)rows * (size_t)T;
+    if (held > SIZE_MAX / ((size_t)C * sizeof(float))) return;
+    const size_t baseBytes = held * (size_t)C * sizeof(float);
+    const size_t np = (size_t)sh::padded(T);
+    size_t triNeed = 0;
+    if (LF_SH_TRI_LOCAL && mg::WORLD == 1) {
+      if (np > SIZE_MAX / np) return;
+      const size_t plane = np * np;
+      if (plane > (SIZE_MAX - ((size_t)1 << 30)) / ((size_t)C * 8)) return;
+      triNeed = plane * (size_t)C * 8 + ((size_t)1 << 30);
+    } else {
+      triNeed = sh::wholeFormBytes(T, C, 2);
+    }
+    const size_t confWork = (size_t)T * (size_t)C * 4 + (size_t)sh::maxStored(T) * (size_t)T * 4
+                          + ((size_t)384 << 20);
+    if (baseBytes > SIZE_MAX - triNeed || baseBytes + triNeed > SIZE_MAX - confWork) return;
+    const size_t need = baseBytes + triNeed + confWork;
+    if (!mg::everyRankHas(need)) {
+      if (mg::RANK == 0 && proc().mem)
+        fprintf(stderr, "  sharded confidence shared base: skipped (need %.2f GB for %.2f GB base)\n",
+                need / 1e9, baseBytes / 1e9);
+      return;
+    }
+    bool ok = true;
+    if (baseBytes > 0) {
+      cudaError_t err = cudaMalloc(&base, baseBytes);
+      if (err != cudaSuccess) {
+        cudaGetLastError();
+        base = nullptr;
+        ok = false;
+      }
+    }
+    if (mg::WORLD > 1 && mg::minOverRanks(ok ? 1 : 0) == 0) {
+      if (base) { (void)cudaFree(base); base = nullptr; }
+      return;
+    }
+    if (!ok) return;
+    active = true;
+    if (mg::RANK == 0 && proc().mem)
+      fprintf(stderr, "  sharded confidence shared base: active (%.2f GB)\n", baseBytes / 1e9);
+  }
+};
+#endif
 
 // The confidence head across the ranks (confidence.cuh's, its EF2_Z16 form sharded): each rank builds the head's pair
 // on its rows of the trunk's - in place, a chunk of token rows at a time, the result kept as the residual (bf16, where the
@@ -532,7 +692,11 @@ inline std::vector<float> shardedContactsEf2(int T, int C, int bins, bool needCo
 // rebuilt from them a chunk at a time where it is added back (the same kernels on the same chunks: the same bits), and
 // the share is put back from them at the end
 inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int Si, const float* xDevice, bool shareKept, bool pairScores,
-                                        bool keepPair = false) {
+                                        bool keepPair = false
+#if LF_EF2_SHARD_CONF_SHARED
+                                        , SharedShardConf* shared = nullptr
+#endif
+) {
   using B16 = __nv_bfloat16;
   const int C = (int)dimOf("f/confidence/sToZ", 1), Cs = (int)dimOf("f/confidence/poolingOutput", 1);
   const size_t P = (size_t)T * T;
@@ -540,6 +704,11 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
   const int rows = sh::storedRows(T, mg::RANK);
   const size_t held = (size_t)rows * T;
   B16* zl = (B16*)EF2_ZS->local;
+#if LF_EF2_SHARD_CONF_SHARED
+  const bool shardShared = keepPair && shared && shared->active;
+#else
+  constexpr bool shardShared = false;
+#endif
   float* s = nullptr; float* r = nullptr; float* c = nullptr; float* l = nullptr; float* rr = nullptr;
   auto singles = [&] {          // (again before keepPair's rebuild: cf.* may share a slot with the blocks')
     s = scratch<float>("cf.s", (size_t)T * Si);
@@ -551,20 +720,24 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
     gemm(s, F("confidence/sToZProdIn1"), l, T, Si, C);
     gemm(s, F("confidence/sToZProdIn2"), rr, T, Si, C);
   };
+#if LF_EF2_SHARD_CONF_SHARED
+  if (!shardShared || !shared->built) singles();
+#else
   singles();
+#endif
   const int rb = (int)std::max<size_t>(1, ((size_t)64 << 20) / ((size_t)T * C * 4));   // token rows a chunk
   const size_t per = std::max<size_t>(1, std::min(held, (size_t)rb * T));
   // the residual: the head's pair rows as its blocks take them (bf16) - on the device where the trunk's share stayed
   // through the sampler, else in the share's pinned host buffer, free again once the share is back (an f32 copy pinned
   // of its own was 2.1 s of a 3.3 s head at 4,940 tokens on 8, and 35 GB of host memory a rank at 16,549)
-  B16* resid = shareKept ? dallocT<B16>(std::max<size_t>(held * C, 1)) : (B16*)EF2_SHARE_HOST.p;
+  B16* resid = shardShared ? nullptr : (shareKept ? dallocT<B16>(std::max<size_t>(held * C, 1)) : (B16*)EF2_SHARE_HOST.p);
   // (keepPair: resid holds the trunk's rows - copied there where the share was kept; the parked copy already is them)
-  if (keepPair && shareKept && held) CK(cudaMemcpyAsync(resid, zl, held * C * 2, cudaMemcpyDeviceToDevice, STREAM));
+  if (!shardShared && keepPair && shareKept && held) CK(cudaMemcpyAsync(resid, zl, held * C * 2, cudaMemcpyDeviceToDevice, STREAM));
   // the head's input rows [i0, i0 + b) into zc (f32) off the trunk's rows at src: normalised, the single and bond terms,
   // the outer product and the distance embedding
   // The ordinary norm finishes reading prodc on STREAM before the outer product fills it.
   const bool fuseNorm = LF_EF2_SHARD_NORM && C == 256;
-  auto buildRows = [&](const B16* src, size_t n, size_t q0, float* zc, float* prodc) {
+  auto buildBaseRows = [&](const B16* src, size_t n, size_t q0, float* zc, float* prodc) {
     if (fuseNorm) {
       confZNorm256K<(LF_EF2_SHARD_NORM == 2)><<<(unsigned)((n + 7) / 8), 256, 0, STREAM>>>(
           reinterpret_cast<const float*>(src), zc, F("confidence/zNorm/scale"), F("confidence/zNorm/offset"),
@@ -601,9 +774,33 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
     }
     outerProductK<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(l, rr, prodc, q0, n, T, C);
     gemm(prodc, F("confidence/sToZProdOut"), zc, n, C, C, 1.f);
+  };
+  auto buildRows = [&](const B16* src, size_t n, size_t q0, float* zc, float* prodc) {
+    buildBaseRows(src, n, q0, zc, prodc);
     distanceEmbedRowsK<<<blocks(n * 32), 256, 0, STREAM>>>(zc, xDevice, Idev("distogram_atom_idx"), F("confidence/boundaries"),
       (int)M.len("f/confidence/boundaries"), F("confidence/distanceEmbedding"), q0, n, T, C);
   };
+#if LF_EF2_SHARD_CONF_SHARED
+  if (shardShared) {
+    if (!shared->built) {
+      if (held) {
+        float* prodc = scratch<float>("cf.prodc", per * C);
+        for (int i0 = lo; i0 < lo + rows; i0 += rb) {
+          const int b = std::min(rb, lo + rows - i0);
+          const size_t n = (size_t)b * T, q0 = (size_t)i0 * T, ql = (size_t)(i0 - lo) * T;
+          buildBaseRows(zl + ql * C, n, q0, shared->base + ql * C, prodc);
+        }
+        releaseScratchStream({ "cf.prodc" });
+      }
+      shared->built = true;
+    }
+    if (held) {
+      distanceEmbedShard16K<<<(unsigned)((held + 7) / 8), 256, 0, STREAM>>>(
+          shared->base, zl, xDevice, Idev("distogram_atom_idx"), F("confidence/boundaries"),
+          (int)M.len("f/confidence/boundaries"), F("confidence/distanceEmbedding"), (size_t)lo * T, held, T, C);
+    }
+  } else
+#endif
   {
     float* zc = scratch<float>("cf.zc", per * C);
     float* prodc = scratch<float>("cf.prodc", per * C);
@@ -632,18 +829,29 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
     if (ovf) {
       if (mg::RANK == 0) fprintf(stderr, "warning: EF2 projection overflowed in confidence head, retrying with float sums\n");
       ef2tr12::OVF_OFF = true;
-      if (held) CK(cudaMemcpyAsync(zl, resid, held * C * 2, cudaMemcpyDefault, STREAM));
-      if (keepPair) {
-        releaseScratch({ "ftri.", "ftr.", "trib." });
-        singles();
-        float* rzc = scratch<float>("cf.zc", per * C);
-        float* rprod = scratch<float>("cf.prodc", per * C);
-        for (int i0 = lo; i0 < lo + rows; i0 += rb) {
-          const int b = std::min(rb, lo + rows - i0); const size_t n = (size_t)b * T, q0 = (size_t)i0 * T, ql = (size_t)(i0 - lo) * T;
-          buildRows(zl + ql * C, n, q0, rzc, rprod);
-          ef2ToBf16K<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(rzc, zl + ql * C, n * C);
+#if LF_EF2_SHARD_CONF_SHARED
+      if (shardShared) {
+        if (held) {
+          distanceEmbedShard16K<<<(unsigned)((held + 7) / 8), 256, 0, STREAM>>>(
+              shared->base, zl, xDevice, Idev("distogram_atom_idx"), F("confidence/boundaries"),
+              (int)M.len("f/confidence/boundaries"), F("confidence/distanceEmbedding"), (size_t)lo * T, held, T, C);
         }
-        releaseScratch({ "cf.zc", "cf.prodc" });
+      } else
+#endif
+      {
+        if (held) CK(cudaMemcpyAsync(zl, resid, held * C * 2, cudaMemcpyDefault, STREAM));
+        if (keepPair) {
+          releaseScratch({ "ftri.", "ftr.", "trib." });
+          singles();
+          float* rzc = scratch<float>("cf.zc", per * C);
+          float* rprod = scratch<float>("cf.prodc", per * C);
+          for (int i0 = lo; i0 < lo + rows; i0 += rb) {
+            const int b = std::min(rb, lo + rows - i0); const size_t n = (size_t)b * T, q0 = (size_t)i0 * T, ql = (size_t)(i0 - lo) * T;
+            buildRows(zl + ql * C, n, q0, rzc, rprod);
+            ef2ToBf16K<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(rzc, zl + ql * C, n * C);
+          }
+          releaseScratch({ "cf.zc", "cf.prodc" });
+        }
       }
       PAIR16 = true;
       for (int b = 0; M.has("f/confidence/blocks/" + std::to_string(b) + "/pairTransition/transition1"); ++b) {
@@ -666,10 +874,28 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
   mg::Shared& paeS = mg::shared("ef2.cf.pae", paeCount * sizeof(float));
   float* pooled = (float*)pooledS.local; double* rowsD = (double*)tmS.local; float* paeBase = (float*)paeS.local;
   // ...and each anchor's AF3 INTERFACE TM terms summed per chain, for the chain-level scores (tmInterfaceK, tmChainRowsK)
-  std::vector<int> asymH(T);
-  CK(cudaMemcpy(asymH.data(), Idev("asym_id"), T * 4, cudaMemcpyDeviceToHost));
   const double width = 32.0 / pb, d0 = 1.24 * cbrt(std::max(T, 19) - 15.0) - 1.8;
-  InterfaceTm itm = interfaceTm(asymH, pb, width);
+  InterfaceTm localItm;
+#if LF_EF2_SHARD_CONF_SHARED
+  if (shardShared) {
+    if (!shared->itmReady) {
+      std::vector<int> asymH(T);
+      CK(cudaMemcpy(asymH.data(), Idev("asym_id"), T * 4, cudaMemcpyDeviceToHost));
+      shared->itm = interfaceTm(asymH, pb, width);
+      shared->itmReady = true;
+    }
+  } else
+#endif
+  {
+    std::vector<int> asymH(T);
+    CK(cudaMemcpy(asymH.data(), Idev("asym_id"), T * 4, cudaMemcpyDeviceToHost));
+    localItm = interfaceTm(asymH, pb, width);
+  }
+  const InterfaceTm& itm =
+#if LF_EF2_SHARD_CONF_SHARED
+      shardShared ? shared->itm :
+#endif
+      localItm;
   const int nc = itm.L.nc();
   // (padded to whole 16-row shares and gathered so: a row is nc doubles, and a rank's stored rows times an odd nc is not
   // on the 16 bytes allGather moves - 117 rows of one chain at 261 tokens on 2; a share of [lo, hi) always is)
@@ -686,16 +912,27 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
     float* tmI = scratch<float>("cf.tmInterfaceRows", per);
     // Stage in xn whenever the first reader writes zc directly. On a fused rebuild xn stays
     // idle through buildRows, then confPairSum reads the rebuilt result rather than this input.
-    const bool stageInXn = keepPair ? fuseNorm : LF_EF2_CONF_SUM;
-    B16* rh = shareKept ? nullptr : reinterpret_cast<B16*>(stageInXn ? xn : zc);
+    const bool rebuildResid = keepPair && !shardShared;
+    const bool stageInXn = rebuildResid ? fuseNorm : LF_EF2_CONF_SUM;
+    B16* rh = (shareKept || shardShared) ? nullptr : reinterpret_cast<B16*>(stageInXn ? xn : zc);
     float* prodR = nullptr; B16* r16 = nullptr;
-    if (keepPair) { singles(); prodR = scratch<float>("cf.prodc", per * C); r16 = reinterpret_cast<B16*>(prodR); }
+    if (rebuildResid) { singles(); prodR = scratch<float>("cf.prodc", per * C); r16 = reinterpret_cast<B16*>(prodR); }
     for (int i0 = lo; i0 < lo + rows; i0 += rb) {
       const int b = std::min(rb, lo + rows - i0); const size_t n = (size_t)b * T, ql = (size_t)(i0 - lo) * T;
-      const B16* rs = resid + ql * C;
-      if (rh) { CK(cudaMemcpyAsync(rh, rs, n * C * 2, cudaMemcpyHostToDevice, STREAM)); rs = rh; }
-      if (keepPair) buildRows(rs, n, (size_t)i0 * T, zc, prodR);
-      confPairSum(zl + ql * C, rs, zc, xn, r16, n * C);
+#if LF_EF2_SHARD_CONF_SHARED
+      if (shardShared) {
+        confPairSumDistShardK<<<(unsigned)((n + 7) / 8), 256, 0, STREAM>>>(
+            zl + ql * C, shared->base + ql * C, zc, xDevice, Idev("distogram_atom_idx"),
+            F("confidence/boundaries"), (int)M.len("f/confidence/boundaries"),
+            F("confidence/distanceEmbedding"), (size_t)i0 * T, n, T, C);
+      } else
+#endif
+      {
+        const B16* rs = resid + ql * C;
+        if (rh) { CK(cudaMemcpyAsync(rh, rs, n * C * 2, cudaMemcpyHostToDevice, STREAM)); rs = rh; }
+        if (rebuildResid) buildRows(rs, n, (size_t)i0 * T, zc, prodR);
+        confPairSum(zl + ql * C, rs, zc, xn, r16, n * C);
+      }
       gemm(zc, F("confidence/poolingAttention"), score, n, C, 1);
       rowPoolK<<<(unsigned)b, 256, 0, STREAM>>>(zc, score, pooled + (size_t)i0 * C, T, C);
       if (M.has("f/confidence/paeNorm/scale")) {
@@ -715,31 +952,65 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
       if (!LF_EF2_PAE_SLAB)
         CK(cudaMemcpy2DAsync(paeBase + (size_t)i0 * Tp, (size_t)Tp * 4, paeD, (size_t)T * 4, (size_t)T * 4, b, cudaMemcpyDeviceToDevice, STREAM));
     }
+#if LF_EF2_SHARD_CONF_SHARED
+    if (shardShared)
+      releaseScratchStream({ "cf.zc", "cf.xn", "cf.scoreRows", "cf.paeRows", "cf.paeOutRows", "cf.tmRows1", "cf.tmInterfaceRows",
+                             "cf.prodc" });
+    else
+#endif
     releaseScratch({ "cf.zc", "cf.xn", "cf.scoreRows", "cf.paeRows", "cf.paeOutRows", "cf.tmRows1", "cf.tmInterfaceRows",
                      "cf.prodc" });
-    if (keepPair && held) CK(cudaMemcpyAsync(zl, resid, held * C * 2, cudaMemcpyDefault, STREAM));   // (the trunk's share again)
-    if (shareKept) { CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(resid)); }
+    if (!shardShared && keepPair && held) CK(cudaMemcpyAsync(zl, resid, held * C * 2, cudaMemcpyDefault, STREAM));   // (the trunk's share again)
+    if (!shardShared && shareKept) { CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(resid)); }
   }
   mg::allGather(pooledS, (size_t)lo * C * 4, (size_t)rows * C * 4);
   mg::allGather(tmS, (size_t)lo * 16, (size_t)rows * 16);
   mg::allGather(chainS, (size_t)lo * nc * 8, (size_t)(hi - lo) * nc * 8);
   if (globalS) mg::allGather(*globalS, (size_t)lo * nc * 8, (size_t)(hi - lo) * nc * 8);
-  CK(cudaFree(dChainOf)); CK(cudaFree(itm.tables));
+  if (!shardShared) { CK(cudaFree(dChainOf)); CK(cudaFree(itm.tables)); }
   if (!LF_EF2_PAE_SLAB) mg::allGather(paeS, (size_t)lo * Tp * 4, (size_t)rows * Tp * 4);
   // the single and the per-atom pLDDT (confidenceHead's, on the gathered pooling) - every rank alike
   float* single = scratch<float>("cf.single", (size_t)T * Cs);
   gemm(pooled, F("confidence/poolingOutput"), single, T, C, Cs);
   int bins = (int)dimOf("f/confidence/plddtWeight", 2), slots = (int)dimOf("f/confidence/plddtWeight", 0);
-  std::vector<int> a2t(A), slot(A);
-  CK(cudaMemcpy(a2t.data(), Idev("atom_to_token"), A * 4, cudaMemcpyDeviceToHost));
-  for (int a = 0, k = 0; a < A; ++a) { if (a > 0 && a2t[a] != a2t[a - 1]) k = 0; slot[a] = std::min(k++, slots - 1); }
-  int* dSlot = upload(slot.data(), A);
+  std::vector<int> localA2t;
+  int* dSlot = nullptr;
+#if LF_EF2_SHARD_CONF_SHARED
+  if (shardShared) {
+    if (!shared->atomReady) {
+      shared->a2t.resize(A);
+      std::vector<int> slot(A);
+      CK(cudaMemcpy(shared->a2t.data(), Idev("atom_to_token"), A * 4, cudaMemcpyDeviceToHost));
+      for (int a = 0, k = 0; a < A; ++a) { if (a > 0 && shared->a2t[a] != shared->a2t[a - 1]) k = 0; slot[a] = std::min(k++, slots - 1); }
+      shared->dSlot = upload(slot.data(), A);
+      shared->atomMask = download(W("atom_mask"), A);
+      shared->atomReady = true;
+    }
+    dSlot = shared->dSlot;
+  } else
+#endif
+  {
+    localA2t.resize(A);
+    std::vector<int> slot(A);
+    CK(cudaMemcpy(localA2t.data(), Idev("atom_to_token"), A * 4, cudaMemcpyDeviceToHost));
+    for (int a = 0, k = 0; a < A; ++a) { if (a > 0 && localA2t[a] != localA2t[a - 1]) k = 0; slot[a] = std::min(k++, slots - 1); }
+    dSlot = upload(slot.data(), A);
+  }
+  const std::vector<int>& a2t =
+#if LF_EF2_SHARD_CONF_SHARED
+      shardShared ? shared->a2t :
+#endif
+      localA2t;
   float* pa = scratch<float>("cf.pa", A);
   layerNorm(single, single, T, Cs, F("confidence/plddtNorm/scale"), F("confidence/plddtNorm/offset"));
   plddtAtomK<<<A, 64, 0, STREAM>>>(single, Idev("atom_to_token"), dSlot, F("confidence/plddtWeight"), pa, A, Cs, bins);
   Confidence out;
   out.plddtAtom = download(pa, A);
-  std::vector<float> mask_ = download(W("atom_mask"), A);
+  std::vector<float> mask_ =
+#if LF_EF2_SHARD_CONF_SHARED
+      shardShared ? shared->atomMask :
+#endif
+      download(W("atom_mask"), A);
   out.plddtToken.assign(T, 0.f);
   std::vector<float> cnt(T, 0.f);
   double wsum = 0, wtot = 0;
@@ -763,6 +1034,6 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
   double ptm = -1e30, iptm = -1e30;
   for (int i = 0; i < T; ++i) { ptm = std::max(ptm, rowsH[2 * i]); iptm = std::max(iptm, rowsH[2 * i + 1]); }
   out.ptm = ptm; out.iptm = iptm;
-  CK(cudaFree(dSlot));
+  if (!shardShared) CK(cudaFree(dSlot));
   return out;
 }
