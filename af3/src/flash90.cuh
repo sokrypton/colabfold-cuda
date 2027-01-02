@@ -4133,8 +4133,8 @@ inline bool prepareSeer16(int n, bool af2Eight = false) {
                        (af2Eight ? sizeof(uint32_t) : 0);
   if (!af2Eight && !roomFor(bytes)) return false;
   half* q = nullptr;
-  ++MEM_GEN;
-  const auto err = lfMalloc(&q, bytes);
+  // roomFor counts reclaimable pool and scratch pages. Retry with them on OOM.
+  const auto err = devMalloc(&q, bytes);
   if (!af2Eight && err == cudaErrorMemoryAllocation) { (void)cudaGetLastError(); return false; }
   CK(err);
   auto* b = reinterpret_cast<float*>(q + 2 * blockElems);
