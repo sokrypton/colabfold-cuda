@@ -194,7 +194,12 @@ template __global__ void gatedAddAdaLnW8K<2, false, 0, false>(__nv_bfloat16*, __
 template __global__ void gatedAddAdaLnW8K<2, false, 0, true>(__nv_bfloat16*, __half const*, __half const*, int, __half const*, __half const*, int, __half*, int, float, unsigned long, unsigned char*, float*);
 template __global__ void gatedAddAdaLnW8K<2, true, 0, false>(__nv_bfloat16*, __half const*, __half const*, int, __half const*, __half const*, int, __half*, int, float, unsigned long, unsigned char*, float*);
 template __global__ void gatedAddAdaLnW8K<2, true, 0, true>(__nv_bfloat16*, __half const*, __half const*, int, __half const*, __half const*, int, __half*, int, float, unsigned long, unsigned char*, float*);
-template __global__ void orbitEulerK<4>(float*, float const*, float const*, int const*, float const*, float const*, float const*, float4*, float const*, StepScalar const*, int*, int, unsigned long, unsigned long, unsigned long long);
 template __global__ void rigidAlignK<float, float>(float*, float const*, float const*, int);
 template __global__ void ropeQkK<__half>(__half*, float const*, unsigned long, int, int, int, int);
 template __global__ void ropeQkK<float>(float*, float const*, unsigned long, int, int, int, int);
+#if LF_ORBIT_DEC90
+template __global__ void orbitEulerK<4>(float*, float const*, float const*, int const*, float const*, float const*, float const*, float4*, float const*, StepScalar const*, int*, int, unsigned long, unsigned long, unsigned long long);
+#endif
+#if LF_RF3_ADAMX2_SM12 && LF_ADA_MX2_SM12
+template __global__ void adamx2_12::gatedAddAdaLnTokDualMxK<5, false>(float*, __half const*, __half const*, int, __half const*, __half const*, int, __half*, __half const*, __half const*, __half const*, __half const*, unsigned char*, unsigned int*, unsigned char*, unsigned int*, unsigned int*, int, unsigned long);
+#endif

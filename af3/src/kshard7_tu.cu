@@ -26,15 +26,4 @@ template __global__ void gatedAddAdaLnSamples80I8K<false, false, false, true, tr
     __half const*, __half const*, signed char*, float*, __half const*, __half const*, __half*);
 #endif
 #endif
-#if LF_ORBIT_DEC90
-template __global__ void orbitEulerK<4>(
-    float*, float const*, float const*, int const*, float const*, float const*, float const*,
-    float4*, float const*, StepScalar const*, int*, int, size_t, size_t,
-#if CUDART_VERSION >= 12040
-    cudaGraphConditionalHandle
-#else
-    unsigned long long
-#endif
-);
-#endif
 #endif

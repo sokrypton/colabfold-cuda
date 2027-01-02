@@ -474,12 +474,6 @@ gatedAddAdaLnTokDualMxK(float* __restrict__ act, const half* __restrict__ y, con
   __trap();
 #endif
 }
-#if defined(LF_KSHARD_EXPLICIT) && LF_KSHARD_EXPLICIT
-template __global__ void gatedAddAdaLnTokDualMxK<5, false>(
-    float*, const half*, const half*, int, const half*, const half*, int,
-    half*, const half*, const half*, const half*, const half*,
-    uint8_t*, uint32_t*, uint8_t*, uint32_t*, uint32_t*, int, size_t);
-#endif
 #else
 ;
 #endif
