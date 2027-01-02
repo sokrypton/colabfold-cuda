@@ -89,6 +89,25 @@ void check(int n) {
   }
 }
 
+// A PAIR8 reads two four-row groups. The last pair before a 64-row
+// boundary and the first pair after it each pin just one diagonal tile.
+void checkPairDiagonal() {
+  constexpr int tiles = 10, qt = tiles - 2;
+  Table<uint32_t> table{};
+  const Params p{table.header, 69};
+  // Tag 1 indexes one table per head, independent of row group.
+  table.header[0] = 1;
+  const uint32_t source = bit(4) | bit(5) | bit(6);
+  table.words[0][0][qt] = table.words[0][0][qt + 1] = source;
+  for (uint32_t diag : {2u, 10u}) {
+    table.header[1] = diag;
+    expect(read<1>(p, tiles, 56, 0, qt, false, true),
+           source | (diag == 2 ? bit(0) : bit(0) | bit(1)), tiles * 64, 56, 0, qt);
+    expect(read<1>(p, tiles, 64, 0, qt, false, true),
+           source | (diag == 2 ? bit(1) : bit(0) | bit(1) | bit(2)), tiles * 64, 64, 0, qt);
+  }
+}
+
 template<class Word>
 void checkFloor(unsigned tag) {
   Table<Word> table{};
@@ -143,6 +162,7 @@ int main() {
   check<uint64_t, 1>(1152);
   check<uint64_t, 2>(3872);
   check<uint64_t, 1>(3968);
+  checkPairDiagonal();
   std::printf("PASS Hopper8 PAIR8 mask unions (%d checks)\n", checks);
   const int unionChecks = checks;
   checkFloor<uint32_t>(2);
