@@ -18,13 +18,27 @@ except ImportError:
     sys.exit("this probe needs numpy: python3 -m pip install numpy, or run it inside the build env")
 
 
-def atoms(path):
-    """(residue label, element, x, y, z) per ATOM/HETATM, in file order."""
+BACKBONE = ("N", "CA", "C", "O")
+
+
+def atoms(path, select="all"):
+    """(residue label, element, x, y, z) per ATOM/HETATM, in file order.
+
+    Column note, because getting it wrong yields plausible numbers rather than an
+    error: in these CIFs f[2] is the ELEMENT and f[3] is the ATOM NAME. Selecting
+    on f[2] silently matches nothing for "CA" (no element is CA here) and the
+    empty selection only shows up as a crash deep inside the superposition.
+    """
     out = []
     for line in open(path):
         if line.startswith(("ATOM", "HETATM")):
             f = line.split()
             if len(f) < 13:
+                continue
+            name = f[3]
+            if select == "ca" and name != "CA":
+                continue
+            if select == "backbone" and name not in BACKBONE:
                 continue
             try:
                 res = f"{f[5]}{f[8]}" if len(f) > 8 else (f[5] if len(f) > 5 else "?")
@@ -57,11 +71,15 @@ def main():
     ap.add_argument("b")
     ap.add_argument("--per-residue", action="store_true", help="worst 10 residues by deviation")
     ap.add_argument("--no-superpose", action="store_true", help="raw coordinates (measures framing too)")
+    ap.add_argument("--select", choices=("all", "ca", "backbone"), default="all",
+                    help="atoms to compare: all (default), ca, or backbone (N CA C O)")
     args = ap.parse_args()
 
-    A, B = atoms(args.a), atoms(args.b)
+    A, B = atoms(args.a, args.select), atoms(args.b, args.select)
     if not A or not B:
-        print(f"no atoms parsed ({len(A)} vs {len(B)}) -- is this a CIF with ATOM/HETATM records?", file=sys.stderr)
+        what = f"--select {args.select} matched nothing" if args.select != "all" else "no ATOM/HETATM records"
+        print(f"{what} ({len(A)} vs {len(B)} atoms). Atom names live in column 4 of these CIFs.",
+              file=sys.stderr)
         return 1
     if len(A) != len(B):
         print(f"atom counts differ: {len(A)} vs {len(B)}. Different systems, or different sample "
@@ -86,7 +104,8 @@ def main():
     rms = math.sqrt(sum(d * d for d in dev) / n)
     over = sum(1 for d in dev if d > 1.0)
     how = "raw (NOT superposed)" if args.no_superpose else "superposed"
-    print(f"atoms {n}  RMSD {rms:.4f} A ({how})  max {max(dev):.3f} A  >1A {over} ({100.0*over/n:.1f}%)")
+    what = {"all": "atoms", "ca": "CA", "backbone": "backbone"}[args.select]
+    print(f"{what} {n}  RMSD {rms:.4f} A ({how})  max {max(dev):.3f} A  >1A {over} ({100.0*over/n:.1f}%)")
 
     if args.per_residue:
         worst = {}
