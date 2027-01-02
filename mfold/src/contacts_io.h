@@ -201,9 +201,9 @@ inline char* formatPairs(char* out, const std::pair<int, int>* pairs, std::size_
   return out;
 }
 
-// "%.6g" of a float is at most 12 bytes ("-3.40282e+38", "-0.000123456") with a '.'; a locale's decimal point may be
-// longer, so snprintf's text has num's 31. ", " goes before either.
-constexpr std::size_t kToCharsMax = 12;
+// "%.6g" of a float is at most 12 bytes ("-3.40282e+38", "-0.000123456") with a '.'; 16 leaves headroom for any
+// std::to_chars implementation, and snprintf's locale fallback keeps num's 31. ", " goes before either.
+constexpr std::size_t kToCharsMax = 16;
 constexpr std::size_t kSnprintfMax = 31;
 
 // The scores of pairs[k0, k1) as "%.6g", or null when not finite. nullptr if one could not be formatted.
@@ -225,8 +225,16 @@ inline char* formatScores(char* out, const std::pair<int, int>* pairs, std::size
 #if LF_MFOLD_CONTACTS_IO_FAST && defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
     if (useToChars) {
       const auto r = std::to_chars(out, out + kToCharsMax, (double)v, std::chars_format::general, 6);
-      if (r.ec != std::errc()) return nullptr;
-      out = r.ptr;
+      if (r.ec == std::errc()) {
+        out = r.ptr;
+        continue;
+      }
+      // Fallback if another standard library requires more scratch space than kToCharsMax.
+      char num[kSnprintfMax + 1];
+      const int n = std::snprintf(num, sizeof num, "%.6g", (double)v);
+      if (n < 0 || (std::size_t)n > kToCharsMax) return nullptr;
+      std::memcpy(out, num, (std::size_t)n);
+      out += n;
       continue;
     }
 #endif

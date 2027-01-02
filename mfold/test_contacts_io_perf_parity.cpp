@@ -421,7 +421,8 @@ void testToChars() {
     }
   }
   for (int k = 0; k < 1000000; ++k) same((float)(rng() >> 40) * 0x1p-24f);  // probabilities
-  REQUIRE(longest == mfold::contacts_detail::kToCharsMax, "the longest score is %zu bytes", longest);
+  REQUIRE(longest == 12 && longest <= mfold::contacts_detail::kToCharsMax,
+          "the longest score is %zu bytes (kToCharsMax=%zu)", longest, mfold::contacts_detail::kToCharsMax);
   std::printf("to_chars(general, 6): %zu random floats, 1900000 ties, %zu boundaries and 1000000 in [0, 1) as snprintf's\n",
               n, edges.size());
 #else
