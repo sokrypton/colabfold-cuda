@@ -2398,8 +2398,10 @@ inline int trianglePlaneM(int n);
 #endif
 // WARP C451 (16665157e). The early memory estimate and both triangle
 // directions need the same pitch, even before PAIR16 has been set.
+// OpenBind-0 in dense 8 bits at 1,617 to 1,632, 1,745 to 1,760 and 1,873 to 1,888 tokens. H100 SXM, warm: 0.6 to 1.2% less
+// time at 1,617, 1,745, 1,760 and 1,888 tokens, the same file.
 #ifndef LF_TRI8_STRIDE_LONG
-#define LF_TRI8_STRIDE_LONG 0
+#define LF_TRI8_STRIDE_LONG 1
 #endif
 #if LF_TRI8_STRIDE_LONG && defined(LF_AF3_MAIN_TU)
 inline LF_TLS bool TRI8_STRIDE_LONG_JOB = false;
