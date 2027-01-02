@@ -4518,9 +4518,12 @@ static int foldMain(int argc, char** argv) {
             lfFailJob("sp_conf: unexpected live Seer16 metadata before confidence");
           }
           const uint64_t confChainFloor = sp_conf::computeChainFloorMask(M.i("batch.asymId"), t.n);
-          const size_t elems = sp_conf::seer16Elems(t.n);
+          // VarIso appends four float square means to each token/tile in both Q and K.
+          constexpr size_t halfsPerTile = seer::meanMetaElems(1, 1);
+          const size_t elems = sp_conf::seer16Elems(t.n, halfsPerTile);
           constexpr size_t scores = (size_t)seer::SELECTOR_HEADS * seer::MAX_TILES16 * seer::MAX_TILES16;
-          const size_t bytes = sp_conf::seer16Bytes(t.n, seer::SELECTOR_HEADS, seer::MAX_TILES16, seer::SP_BUF64_BYTES);
+          const size_t bytes = sp_conf::seer16Bytes(t.n, seer::SELECTOR_HEADS, seer::MAX_TILES16,
+                                                    seer::SP_BUF64_BYTES, halfsPerTile);
           half* q = nullptr;
           ++MEM_GEN;
           const cudaError_t err = lfMalloc(&q, bytes);

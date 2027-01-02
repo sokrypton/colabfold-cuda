@@ -166,22 +166,23 @@ inline bool ampereEligible(const AmpereGate& g) noexcept {
 }
 
 // Exact Seer16 mean-buffer layout matching flash90.cuh::prepareSeer16().
-inline constexpr size_t seer16Elems(int n) noexcept {
-  if (n <= 0) return 0u;
+inline constexpr size_t seer16Elems(int n, size_t halfsPerTile = 128u) noexcept {
+  if (n <= 0 || halfsPerTile == 0u) return 0u;
   constexpr size_t kMax = ~(size_t)0;
   const size_t nu = (size_t)n;
   if (nu > kMax - 63u) return 0u;
   const size_t tiles = (nu + 63u) / 64u;
   if (nu > kMax / tiles) return 0u;
   const size_t nt = nu * tiles;
-  if (nt > kMax / 128u) return 0u;
-  return nt * 128u;
+  if (nt > kMax / halfsPerTile) return 0u;
+  return nt * halfsPerTile;
 }
 
-inline constexpr size_t seer16Bytes(int n, size_t selectorHeads, size_t maxTiles16, size_t spBuf64Bytes) noexcept {
+inline constexpr size_t seer16Bytes(int n, size_t selectorHeads, size_t maxTiles16, size_t spBuf64Bytes,
+                                    size_t halfsPerTile = 128u) noexcept {
   if (n <= 0) return 0u;
   constexpr size_t kMax = ~(size_t)0;
-  const size_t elems = seer16Elems(n);
+  const size_t elems = seer16Elems(n, halfsPerTile);
   if (elems == 0u || elems > kMax / 4u) return 0u;
   const size_t meanBytes = elems * 4u;
   if (maxTiles16 != 0u && selectorHeads > kMax / maxTiles16) return 0u;
