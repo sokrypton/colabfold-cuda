@@ -1172,9 +1172,12 @@ for port in "${ports[@]}"; do
     esac
   fi
   optin_filter=""
-  if { [ "$port" = af3 ] || [ "$port" = af2 ] || [ "$port" = bioemu2 ]; } && [ -f "$here/dev/optin_units.py" ]; then
-    optin_filter="$here/dev/optin_units.py"
-    inc_files+=("$optin_filter")
+  if [ -f "$here/dev/optin_units.py" ]; then
+    case "$port" in
+      af3|af2|ef2|bioemu2)
+        optin_filter="$here/dev/optin_units.py"
+        inc_files+=("$optin_filter") ;;
+    esac
   fi
   # (and the featuriser object the port links, by its stamp)
   objstamp=""; [ ${#link[@]} = 0 ] || objstamp="$linkwant"
