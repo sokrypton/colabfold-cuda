@@ -4740,7 +4740,13 @@ static_assert(OI_SMEM <= 232448, "triOutIn90K shared memory over sm_90's 227 KB"
 #if LF_EF2_OI_FWD132 != 0 && LF_EF2_OI_FWD132 != 1
 #error "LF_EF2_OI_FWD132 must be 0 or 1"
 #endif
-#if LF_TRI90 && (LF_EF2_L2H || LF_EF2_OI_FWD132)
+#ifndef LF_EF2_OIE_L2H
+#define LF_EF2_OIE_L2H 0  // opt-in L2::evict_last(1.0) on edge triOutIn90K<OIEParams, false> weight TMA loads (0-byte exact)
+#endif
+#if LF_EF2_OIE_L2H != 0 && LF_EF2_OIE_L2H != 1
+#error "LF_EF2_OIE_L2H must be 0 or 1"
+#endif
+#if LF_TRI90 && (LF_EF2_L2H || LF_EF2_OI_FWD132 || LF_EF2_OIE_L2H)
 T90_DEVI uint64_t oi_evict_last() { uint64_t pol; asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;\n" : "=l"(pol)); return pol; }
 T90_DEVI void oi_tma_load_3d_h(void* dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2, uint64_t pol) {
   asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1, {%3, %4, %5}], [%2], %6;\n"
@@ -4855,15 +4861,15 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P
         }
       }
     } else if (warp == 1 && lane == 0) {
-#if LF_EF2_L2H || LF_EF2_OI_FWD132
-      constexpr bool useL2H = (LF_EF2_L2H != 0) || (LF_EF2_OI_FWD132 != 0 && FORWARD && !EDGE);
+#if LF_EF2_L2H || LF_EF2_OI_FWD132 || LF_EF2_OIE_L2H
+      constexpr bool useL2H = (LF_EF2_L2H != 0) || (LF_EF2_OI_FWD132 != 0 && FORWARD && !EDGE) || (LF_EF2_OIE_L2H != 0 && EDGE && !FORWARD);
       uint64_t polL = 0;
       if constexpr (useL2H) { polL = oi_evict_last(); }
       auto ldW = [&](void* dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2) {
         if constexpr (useL2H) {
 #if LF_EF2_HOPPER_WAVE_GEN && LF_EF2_OI_FWD132 && !LF_EF2_L2H
           // Both explicitly on: the old wave selector also runs FORWARD at 320..511.
-          if (p.n < 512) { tma_load_3d(dst, m, bar, c0, c1, c2); return; }
+          if constexpr (!EDGE) if (p.n < 512) { tma_load_3d(dst, m, bar, c0, c1, c2); return; }
 #endif
           oi_tma_load_3d_h(dst, m, bar, c0, c1, c2, polL);
         } else { tma_load_3d(dst, m, bar, c0, c1, c2); }
