@@ -95,6 +95,26 @@ class CheckIfConstexprTests(unittest.TestCase):
             with self.subTest(src=src):
                 self.assertEqual(self.mod.find(src), [], src)
 
+    def test_conditional_headers_with_separate_bodies(self):
+        loop = "for (;;) { f(); }"
+        braced = "{ " + loop + " }"
+        for risky in ((), (0,), (1,), (2,), (0, 1, 2)):
+            bodies = [loop if i in risky else braced for i in range(3)]
+            src = (
+                "if constexpr\n"
+                "#if defined(FIRST)\n"
+                f"  (A) {bodies[0]}\n"
+                "#elif defined(SECOND)\n"
+                f"  (B) {bodies[1]}\n"
+                "#else\n"
+                f"  (C) {bodies[2]}\n"
+                "#endif\n"
+                "#pragma unroll\n"
+                "for (;;) g();\n"
+            )
+            with self.subTest(risky=risky):
+                self.assertEqual(self.mod.find(src), [3 + 2 * i for i in risky])
+
     def test_preprocessor_conditional_branches_caught(self):
         bad = [
             (

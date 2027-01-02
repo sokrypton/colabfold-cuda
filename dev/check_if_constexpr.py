@@ -339,16 +339,18 @@ def risky(t, i):
 def find(text):
     t, lines = blank(text), []
     for m in re.finditer(r"\bif(?:\s|\\[ \t]*\r?\n)+constexpr\b", t):
-        body = head(t, m.start())
-        for pos in risky_positions(t, body):
-            lines.append(t.count("\n", 0, pos) + 1)
-        elses = set()
-        for b in branch_starts(t, body):
-            for after in branch_starts(t, statement(t, b), prefixes=False):
-                if word(t, after) == "else" and after not in elses:
-                    elses.add(after)
-                    for pos in risky_positions(t, after + 4):
-                        lines.append(t.count("\n", 0, pos) + 1)
+        # Each preprocessor arm can supply its own condition and statement.
+        for start in branch_starts(t, m.end(), prefixes=False):
+            body = head(t, start)
+            for pos in risky_positions(t, body):
+                lines.append(t.count("\n", 0, pos) + 1)
+            elses = set()
+            for b in branch_starts(t, body):
+                for after in branch_starts(t, statement(t, b), prefixes=False):
+                    if word(t, after) == "else" and after not in elses:
+                        elses.add(after)
+                        for pos in risky_positions(t, after + 4):
+                            lines.append(t.count("\n", 0, pos) + 1)
     return sorted(set(lines))
 
 
