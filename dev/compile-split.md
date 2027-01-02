@@ -3,7 +3,7 @@
 The compiler used to finish most of the small files and then spend minutes on one driver.
 A single kernel definition in an included header can expand into hundreds of compiled versions.
 We separated a few components behind small interfaces and divided the remaining expensive
-definitions across five to nine numbered workers. Each program still produces one executable.
+definitions across five to twelve numbered workers. Each program still produces one executable.
 
 ## Follow a kernel from source to object
 
@@ -22,6 +22,9 @@ kshard6_tu.cu  includes af3.cu LF_KSHARD=6    bodies guarded by LF_OWN(0)
 kshard7_tu.cu  LF_DIFF_OWNER=1                diffusion and sampler kernels
 kshard8_tu.cu  LF_OFOLD_SHARD=8               OFold group 0, pair fusion and diffusion AdaLN
 kshard9_tu.cu  LF_OFOLD_SHARD=9               OFold dense linear and mixture of experts
+kshard10_tu.cu LF_DIFF_TC_OWNER=1             Tensor Core and auxiliary diffusion kernels
+kshard11_tu.cu includes af3.cu LF_KSHARD=11   triIn256K and other kernels
+kshard12_tu.cu includes af3.cu LF_KSHARD=12   flashGridHalf and other kernels
 ```
 
 [Worker 2](../af3/src/kshard2_tu.cu) sets its number before including the driver.
@@ -214,14 +217,18 @@ elapsed seconds per worker, with overlap between workers.
 
 The [ESMFold2 driver](../ef2/src/ef2.cu) reads model weights using [walks.inc](../ef2/src/walks.inc)
 and [small_walk.cuh](../ef2/src/small_walk.cuh) and compiles the full
-[rescoring code](../ef2/src/rescore.cuh). The workers still parse the calls in `foldInput`
-to instantiate their kernels. They only need names and types for the host operations they
-never run. File-local definitions in each worker prevent the linker from selecting one
-of those placeholders in place of the real implementation.
+[rescoring code](../ef2/src/rescore.cuh). With `LF_KSHARD_EXPLICIT=1`, the workers get their
+template arguments from [per-worker lists](../ef2/src/kshard_forms) and see declarations
+for both groups of host functions controlled by [host_once.h](../ef2/src/host_once.h).
+When the build falls back to `LF_KSHARD_EXPLICIT=0`, workers keep the inline
+definitions and use the calls in `foldInput` to instantiate kernels.
+The weight-walk placeholders are file-local so the linker cannot select them in place
+of the driver's implementation.
 
-On `sm_90a`, a worker with no assigned kernels took 52 seconds of compiler time after
-this change, down from 73 seconds. To apply the pattern elsewhere, first check that no
-worker can call the omitted code at runtime and that it supplies no device definitions.
+In the original `sm_90a` measurement, omitting host-only code reduced compiler time
+for a worker with no assigned kernels from 73 seconds to 52 seconds.
+To apply the pattern elsewhere, first check that no worker can call the omitted
+code at runtime and that it supplies no device definitions.
 
 ## Components with their own source files
 
@@ -229,7 +236,8 @@ worker can call the omitted code at runtime and that it supplies no device defin
 | --- | --- | --- |
 | OFold | [`ofold_driver_tu.cu`](../af3/src/ofold_driver_tu.cu) includes the model and owns its precision setup. | AF3's diffusion unit owns the sampler and its callbacks. [`ofold_driver.h`](../af3/src/ofold_driver.h) connects them. |
 | Sampler support | [`sampler_options.h`](../af3/src/sampler_options.h), [`sampler_shared.cuh`](../af3/src/sampler_shared.cuh) and [`sampler_pdb.cuh`](../af3/src/sampler_pdb.cuh) give both units the helpers they need. | AF3 parses the process flags. OFold saves the explicit `--no-fp8` choice before deriving its effective precision. |
-| ESMFold2 projections | [`ef2gemm90_tu.cu`](../ef2/src/ef2gemm90_tu.cu) compiles the projection launches. [`tma_encoder.cuh`](../af3/src/tma_encoder.cuh) supplies tensor-map support. | [`diffusion.cuh`](../ef2/src/diffusion.cuh) uses the small [interface](../ef2/src/ef2gemm90.h) when linked and the implementation for standalone consumers. |
+| ESMFold2 host functions | [Trunk driver](../ef2/src/trunk_driver_tu.cu) owns the `LF_ONCE_EF2T` functions. [Heads driver](../ef2/src/heads_driver_tu.cu) owns the `LF_ONCE_EF2H` functions, including the MSA encoder, sampler and confidence writer. | [Main driver](../ef2/src/ef2.cu) sees declarations for both groups. Standalone consumers without `LF_EF2_MAIN_TU` keep inline definitions. |
+| ESMFold2 Hopper projections | [Part 1](../ef2/src/ef2gemm90_tu.cu) defines the QKV and output wrappers and `ef2gemm90::project`. [Part 2](../ef2/src/ef2gemm90_b_tu.cu) defines `ef2gemm90::launchF16ZeroY192`. [`tma_encoder.cuh`](../af3/src/tma_encoder.cuh) supplies tensor-map support. | [`diffusion.cuh`](../ef2/src/diffusion.cuh) uses the small [interface](../ef2/src/ef2gemm90.h) when linked and the implementation for standalone consumers. |
 | AF3 input | [`bundle_driver_tu.cu`](../af3/src/bundle_driver_tu.cu) compiles the model weight walk. | [`bundle_driver.h`](../af3/src/bundle_driver.h) exposes it to the driver. |
 | AF3 pair track | [`pair_driver_tu.cu`](../af3/src/pair_driver_tu.cu) compiles the pair track without the MSA and template stacks. | The trunk keeps the calls. Both files include the declarations through `pairtrack.cuh`. |
 | AF3 trunk | [`trunk_driver_tu.cu`](../af3/src/trunk_driver_tu.cu) instantiates six host functions for `half` and `float`. Its device pass is empty. | [`trunk_driver.h`](../af3/src/trunk_driver.h) supplies `extern template` declarations to callers. Kernel ownership stays with the workers. |
