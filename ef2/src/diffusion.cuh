@@ -1325,7 +1325,10 @@ LF_ONCE_EF2H void singleProjections(const Denoiser& d)
 // The five samples use the same conditioning row. Keep their activations in registers
 // and their six warp sums separate, with one block-wide wait for all five reductions.
 #ifndef LF_EF2_ADALN5
-#define LF_EF2_ADALN5 0      // (off: 2 - 5% slower below 200 tokens on an H100 and B200, level above)
+#define LF_EF2_ADALN5 0      // (off on non-PDL path: 2 - 5% slower below 200 tokens on an H100 and B200, level above)
+#endif
+#ifndef LF_EF2_ADALN5_PDL
+#define LF_EF2_ADALN5_PDL 1  // (Hopper PDL NS=5 + pre-PDL_WAIT conditioning/residual hoist for S=5, T1>=192: -1.0..-2.9% sampler at 200..1400, 0-byte exact)
 #endif
 // adaLNHalf768K as a stage of the token blocks' chain: launched with pdlLaunch, PDL_WAIT as its first statement (every load
 // stays behind it) and PDL_TRIGGER so the GEMM behind it starts early. It was a plain launch that never triggered. Same
@@ -1358,11 +1361,17 @@ adaLNHalf768K(float* __restrict__ a, const float* __restrict__ g, const float* _
 #endif
   const size_t first = blockIdx.x;
   const size_t grow = (NS == 1 && T0) ? first % (size_t)T0 : first;
-#if LF_EF2_ADALN_PDL
-  PDL_WAIT();       // (every load of this kernel is behind the wait)
-  PDL_TRIGGER();
-#endif
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  // When NS > 1 under Hopper PDL, hoist step-constant conditioning loads, sigmoid MUFUs,
+  // and (when HAS_O) residual `a` loads BEFORE PDL_WAIT() so they overlap the prior GEMM epilogue.
+  // For NS == 1 (or non-PDL), keep the original wait-first order.
+  constexpr bool PRE_HOIST = (LF_EF2_ADALN_PDL && LF_EF2_ADALN5_PDL && NS > 1);
+  if constexpr (!PRE_HOIST) {
+#if LF_EF2_ADALN_PDL
+    PDL_WAIT();       // (every load of this kernel is behind the wait)
+    PDL_TRIGGER();
+#endif
+  }
   float4 updateGate;
   if constexpr (HAS_O) {
     const float4 og4 = gLoad4<GH>(og, grow, ld, tid);
@@ -1372,12 +1381,35 @@ adaLNHalf768K(float* __restrict__ a, const float* __restrict__ g, const float* _
     };
     updateGate = make_float4(sg(og4.x + ogb4.x), sg(og4.y + ogb4.y), sg(og4.z + ogb4.z), sg(og4.w + ogb4.w));
   }
+  float4 sh4, scale;
+  if constexpr (PRE_HOIST) {
+    const float4 g4 = gLoad4<GH>(g, grow, ld, tid);
+    const float4 gb4 = __ldg(reinterpret_cast<const float4*>(gb) + tid);
+    sh4 = gLoad4<GH>(sh, grow, ld, tid);
+    auto gate = [](float v) {
+      if constexpr (TANH) { return sigmH(v); } else { return 1.f + expf(-v); }
+    };
+    scale = make_float4(gate(g4.x + gb4.x), gate(g4.y + gb4.y), gate(g4.z + gb4.z), gate(g4.w + gb4.w));
+  }
   float4 x[NS];
+  if constexpr (PRE_HOIST && HAS_O) {
+    #pragma unroll
+    for (int k = 0; k < NS; ++k) {
+      const size_t row = first + (size_t)k * T0;
+      x[k] = reinterpret_cast<const float4*>(a + row * 768)[tid];
+    }
+  }
+  if constexpr (PRE_HOIST) {
+#if LF_EF2_ADALN_PDL
+    PDL_WAIT();       // (`o` — and `a` when !HAS_O — stay behind the wait)
+    PDL_TRIGGER();
+#endif
+  }
   #pragma unroll
   for (int k = 0; k < NS; ++k) {
     const size_t row = first + (size_t)k * T0;
     float4* xr = reinterpret_cast<float4*>(a + row * 768) + tid;
-    float4 x4 = *xr;
+    float4 x4 = (PRE_HOIST && HAS_O) ? x[k] : *xr;
     if constexpr (HAS_O) {
       const float4 o4 = OH ? gLoad4<true>(o, row, 768, tid) : __ldg(reinterpret_cast<const float4*>(o + row * 768) + tid);
       x4.x = __fadd_rn(x4.x, __fmul_rn(o4.x, updateGate.x));
@@ -1402,14 +1434,16 @@ adaLNHalf768K(float* __restrict__ a, const float* __restrict__ g, const float* _
     if (lane == 0) warpStat[k][warp] = make_float2(s, s2);
 #endif
   }
-  const float4 g4 = gLoad4<GH>(g, grow, ld, tid);
-  const float4 gb4 = __ldg(reinterpret_cast<const float4*>(gb) + tid);
-  const float4 sh4 = gLoad4<GH>(sh, grow, ld, tid);
-  // Keep the denominator for the original division on the non-tanh path.
-  auto gate = [](float v) {
-    if constexpr (TANH) { return sigmH(v); } else { return 1.f + expf(-v); }
-  };
-  const float4 scale = make_float4(gate(g4.x + gb4.x), gate(g4.y + gb4.y), gate(g4.z + gb4.z), gate(g4.w + gb4.w));
+  if constexpr (!PRE_HOIST) {
+    const float4 g4 = gLoad4<GH>(g, grow, ld, tid);
+    const float4 gb4 = __ldg(reinterpret_cast<const float4*>(gb) + tid);
+    sh4 = gLoad4<GH>(sh, grow, ld, tid);
+    // Keep the denominator for the original division on the non-tanh path.
+    auto gate = [](float v) {
+      if constexpr (TANH) { return sigmH(v); } else { return 1.f + expf(-v); }
+    };
+    scale = make_float4(gate(g4.x + gb4.x), gate(g4.y + gb4.y), gate(g4.z + gb4.z), gate(g4.w + gb4.w));
+  }
   __syncthreads();
 #if LF_EF2_ADALN_TWOPASS
   #pragma unroll
@@ -1480,7 +1514,11 @@ inline void adaLN(const Denoiser& d, float* a, TY* out, int e, const std::string
       if (gHalf(d)) {
         auto hp = [&](const float* q) { return reinterpret_cast<const float*>(reinterpret_cast<const half*>(d.G) + (q - d.G)); };
         const float *gate = hp(d.G + (size_t)e * C), *bias = F(B + "gateBias"), *shift = hp(d.G + (size_t)(e + 1) * C);
-        if (LF_EF2_ADALN5 && S == 5 && T1 >= 384 && (!o || oHalf)) {   // (a fifth of the blocks: 3 - 4% slower on a B200 below 200 tokens)
+        if (LF_EF2_ADALN5_PDL && LF_EF2_ADALN_PDL && hopperKernels() && S == 5 && T1 >= 192 && (!o || oHalf)) {
+          if (o) pdlLaunch(adaLNHalf768K<true, true, true, true, 5>, dim3((unsigned)T1), dim3(192), 0, a, gate, bias, shift, out, ld, o, hp(og), ogb, T1);
+          else pdlLaunch(adaLNHalf768K<false, true, true, false, 5>, dim3((unsigned)T1), dim3(192), 0, a, gate, bias, shift, out, ld,
+                         (const float*)nullptr, (const float*)nullptr, (const float*)nullptr, T1);
+        } else if (LF_EF2_ADALN5 && S == 5 && T1 >= 384 && (!o || oHalf)) {
           if (o) adaLNHalf768K<true, true, true, true, 5><<<(unsigned)T1, 192, 0, STREAM>>>(a, gate, bias, shift, out, ld, o, hp(og), ogb, T1);
           else adaLNHalf768K<false, true, true, false, 5><<<(unsigned)T1, 192, 0, STREAM>>>(a, gate, bias, shift, out, ld, nullptr, nullptr, nullptr, T1);
         } else if (LF_EF2_ADALN_PDL && o && oHalf)
@@ -1512,15 +1550,20 @@ inline void adaLN(const Denoiser& d, float* a, TY* out, int e, const std::string
 #ifndef LF_EF2_TOK_GEMM
 #define LF_EF2_TOK_GEMM 1
 #endif
-inline bool tokGemm90(int M, const half* y) { return LF_EF2_TOK_GEMM && hopperKernels() && M >= 64 && M <= 4096 && ((uintptr_t)y & 15) == 0; }
+#ifndef LF_EF2_TOK_DOWN_MAXM
+#define LF_EF2_TOK_DOWN_MAXM 7680  // (1-wave Hopper ZeroYTile/Ct/D320_ZY down projection beats cuBLASLt through L=1400, 0-byte exact)
+#endif
+inline bool tokGemm90(int M, const half* y, int maxM = 4096) {
+  return LF_EF2_TOK_GEMM && hopperKernels() && M >= 64 && M <= maxM && ((uintptr_t)y & 15) == 0;
+}
 inline bool tokProj90(const half* x, const half* w, half* y, int M, int K, int N) {
-  if (!tokGemm90(M, y) || N != 768 || (K != 768 && K != 1536)) return false;
+  if (!tokGemm90(M, y, LF_EF2_TOK_DOWN_MAXM) || N != 768 || (K != 768 && K != 1536)) return false;
   const half* km = ptc::kMajor(w, K, N);
   ef2gemm90::project(x, km, y, M, N, K);
   return true;
 }
 inline bool tokQkvg90(const half* x, const half* w, half* y, int M, int K, int N) {     // (past useF16Qkv's 1,024 rows)
-  if (!tokGemm90(M, y) || K != 768 || N != 3072 || M <= 1024) return false;
+  if (!tokGemm90(M, y, 4096) || K != 768 || N != 3072 || M <= 1024) return false;
   ef2gemm90::launchF16ZeroY192(x, ptc::kMajor<true>(w, K, N), y, M, N, K);
   return true;
 }
