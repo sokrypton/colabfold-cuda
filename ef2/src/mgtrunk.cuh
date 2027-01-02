@@ -619,12 +619,7 @@ struct SharedShardConf {
   int* dSlot = nullptr;
   std::vector<float> atomMask;
 
-  void release() noexcept {
-    if (base || itm.chainOf || itm.tables || dSlot) (void)cudaStreamSynchronize(STREAM);
-    if (base)        { (void)cudaFree(base);        base = nullptr; }
-    if (itm.chainOf) { (void)cudaFree(itm.chainOf); itm.chainOf = nullptr; }
-    if (itm.tables)  { (void)cudaFree(itm.tables);  itm.tables = nullptr; }
-    if (dSlot)       { (void)cudaFree(dSlot);       dSlot = nullptr; }
+  void resetFields() noexcept {
     a2t.clear();
     atomMask.clear();
     active = false;
@@ -632,14 +627,46 @@ struct SharedShardConf {
     itmReady = false;
     atomReady = false;
   }
-  ~SharedShardConf() noexcept { release(); }
+  // Checked normal release before finishSplit(): report any sync or free failure.
+  void release() {
+    const bool hasDev = base || itm.chainOf || itm.tables || dSlot;
+    cudaError_t firstErr = hasDev ? cudaStreamSynchronize(STREAM) : cudaSuccess;
+    auto freeChecked = [&](auto*& p) {
+      if (!p) return;
+      const cudaError_t e = cudaFree(p);
+      p = nullptr;
+      if (firstErr == cudaSuccess && e != cudaSuccess) firstErr = e;
+    };
+    freeChecked(base);
+    freeChecked(itm.chainOf);
+    freeChecked(itm.tables);
+    freeChecked(dSlot);
+    resetFields();
+    if (firstErr != cudaSuccess) {
+      if (mg::WORLD > 1) mg::abortAll();
+      CK(firstErr);
+    }
+  }
+  // Best-effort destructor cleanup (early exit / stack unwind): never throws or aborts.
+  void releaseBestEffort() noexcept {
+    if (base || itm.chainOf || itm.tables || dSlot) (void)cudaStreamSynchronize(STREAM);
+    if (base)        { (void)cudaFree(base);        base = nullptr; }
+    if (itm.chainOf) { (void)cudaFree(itm.chainOf); itm.chainOf = nullptr; }
+    if (itm.tables)  { (void)cudaFree(itm.tables);  itm.tables = nullptr; }
+    if (dSlot)       { (void)cudaFree(dSlot);       dSlot = nullptr; }
+    resetFields();
+  }
+  ~SharedShardConf() noexcept { releaseBestEffort(); }
 
   void prepare(int T, int C, int samples) {
     if (!LF_EF2_CONF_SHARED || samples < 2 || T <= 0 || C <= 0 || (C & 3) != 0) return;
+    const int maxRows = sh::maxStored(T);
+    if ((size_t)maxRows > SIZE_MAX / (size_t)T) return;
+    const size_t maxHeld = (size_t)maxRows * (size_t)T;
+    if (maxHeld > SIZE_MAX / ((size_t)C * sizeof(float))) return;
+    const size_t maxBaseBytes = maxHeld * (size_t)C * sizeof(float);
     const int rows = sh::storedRows(T, mg::RANK);
-    const size_t held = (size_t)rows * (size_t)T;
-    if (held > SIZE_MAX / ((size_t)C * sizeof(float))) return;
-    const size_t baseBytes = held * (size_t)C * sizeof(float);
+    const size_t baseBytes = (size_t)rows * (size_t)T * (size_t)C * sizeof(float);
     const size_t np = (size_t)sh::padded(T);
     size_t triNeed = 0;
     if (LF_SH_TRI_LOCAL && mg::WORLD == 1) {
@@ -650,9 +677,8 @@ struct SharedShardConf {
     } else {
       triNeed = sh::wholeFormBytes(T, C, 2);
     }
-    const size_t confWork = (size_t)T * (size_t)C * 4 + (size_t)sh::maxStored(T) * (size_t)T * 4
-                          + ((size_t)384 << 20);
-    if (baseBytes > SIZE_MAX - triNeed || baseBytes + triNeed > SIZE_MAX - confWork) return;
+    const size_t confWork = (size_t)T * (size_t)C * 4 + maxHeld * 4 + ((size_t)384 << 20);
+    if (maxBaseBytes > SIZE_MAX - triNeed || maxBaseBytes + triNeed > SIZE_MAX - confWork) return;
     const size_t need = baseBytes + triNeed + confWork;
     if (!mg::everyRankHas(need)) {
       if (mg::RANK == 0 && proc().mem)
@@ -660,20 +686,45 @@ struct SharedShardConf {
                 need / 1e9, baseBytes / 1e9);
       return;
     }
-    bool ok = true;
+    // Vote collectively across ranks before branching:
+    //   0 = fatal non-OOM cudaMalloc error (coordinated failure via CK / lfExit)
+    //   1 = cudaErrorMemoryAllocation (clean stock fallback after freeing peer buffers)
+    //   2 = success or zero-row rank (no allocation needed)
+    cudaError_t err = cudaSuccess;
+    size_t status = 2;
     if (baseBytes > 0) {
-      cudaError_t err = cudaMalloc(&base, baseBytes);
-      if (err != cudaSuccess) {
-        cudaGetLastError();
+      err = cudaMalloc(&base, baseBytes);
+      if (err == cudaErrorMemoryAllocation) {
+        (void)cudaGetLastError();
         base = nullptr;
-        ok = false;
+        status = 1;
+      } else if (err != cudaSuccess) {
+        base = nullptr;
+        status = 0;
       }
     }
-    if (mg::WORLD > 1 && mg::minOverRanks(ok ? 1 : 0) == 0) {
+    const size_t collective = mg::minOverRanks(status);
+    if (collective == 0) {
+      if (mg::WORLD > 1) mg::abortAll();
       if (base) { (void)cudaFree(base); base = nullptr; }
+      if (err != cudaSuccess && err != cudaErrorMemoryAllocation) CK(err);
+      fprintf(stderr, "CUDA non-OOM allocation failure on peer rank in sharded confidence shared base\n");
+      lfExit(1);
+    }
+    if (collective == 1) {
+      if (base) {
+        const cudaError_t fe = cudaFree(base);
+        base = nullptr;
+        if (fe != cudaSuccess) {
+          if (mg::WORLD > 1) mg::abortAll();
+          CK(fe);
+        }
+      }
+      if (mg::RANK == 0 && proc().mem)
+        fprintf(stderr, "  sharded confidence shared base: skipped (allocation OOM for %.2f GB base)\n",
+                baseBytes / 1e9);
       return;
     }
-    if (!ok) return;
     active = true;
     if (mg::RANK == 0 && proc().mem)
       fprintf(stderr, "  sharded confidence shared base: active (%.2f GB)\n", baseBytes / 1e9);
