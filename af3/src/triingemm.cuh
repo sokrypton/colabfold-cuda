@@ -431,7 +431,7 @@ __global__ void __launch_bounds__(128) triInGemmK(const half* __restrict__ X, co
     const float* __restrict__ mask, const half* __restrict__ Wg, TA* __restrict__ a, TA* __restrict__ b,
     half* __restrict__ t2, int n, int np, size_t cs, int liveAb = C / 32, unsigned* pvOvf = nullptr)
 #endif
-#if LF_OWN_AF3(2, 11)
+#if LF_OWN(2)
 {
   if constexpr ((HACC && LF_NEVER_TG_H16) ||                    // (tgH16Acquire())
                 (C == 448 && LF_NEVER_80UP_BUT_90) ||           // (triInGemm(): wide448 is widegemm80::eligibleCard(); wide90 returns via tinw90)
@@ -612,7 +612,7 @@ template <int C, class TA, bool TR = false, bool HACC = false>
 __global__ void __launch_bounds__(128) triInGemmK(const half* __restrict__ X, const float* __restrict__ pair,
     const float* __restrict__ mask, const half* __restrict__ Wg, TA* __restrict__ a, TA* __restrict__ b,
     half* __restrict__ t2, int n, int np, size_t cs, int liveAb = C / 32, unsigned* pvOvf = nullptr)
-#if LF_OWN_AF3(2, 11)
+#if LF_OWN(2)
 { triInGemmRows<C, TA, TR, HACC>(X, pair, mask, Wg, a, b, t2, n, np, cs, liveAb, pvOvf, 0); }
 #else
 ;
@@ -621,7 +621,7 @@ template <bool TR>
 __global__ void __launch_bounds__(128) triInGemmPageK(const half* __restrict__ X, const float* __restrict__ pair,
     const float* __restrict__ mask, const half* __restrict__ Wg, __nv_fp8_e4m3* __restrict__ a,
     __nv_fp8_e4m3* __restrict__ b, half* __restrict__ t2, int n, int np, size_t cs, int liveAb, size_t base)
-#if LF_OWN_AF3(2, 11)
+#if LF_OWN(2)
 {
   if constexpr (LF_NEVER_ONLY_89) LF_TRAP     // (triInGemm(): ccOf() == 89 && fp8Tensor())
   else triInGemmRows<384, __nv_fp8_e4m3, TR, false>(X, pair, mask, Wg, a, b, t2, n, np, cs, liveAb, nullptr, base);
@@ -630,7 +630,7 @@ __global__ void __launch_bounds__(128) triInGemmPageK(const half* __restrict__ X
 ;
 #endif
 // Only these two forms are outside the generated list. Emit them once even when the part is split.
-#if LF_OWN_AF3(2, 11) && LF_KSHARD_EXPLICIT && LF_KSHARD_HALF1
+#if LF_OWN(2) && LF_KSHARD_EXPLICIT && LF_KSHARD_HALF1
 template __global__ void triInGemmPageK<false>(const half*, const float*, const float*, const half*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, half*, int, int, size_t, int, size_t);
 template __global__ void triInGemmPageK<true>(const half*, const float*, const float*, const half*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, half*, int, int, size_t, int, size_t);
 #endif

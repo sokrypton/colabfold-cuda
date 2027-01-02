@@ -673,7 +673,7 @@ triOutF16K80(const __nv_bfloat16* __restrict__ prod,
              const float* __restrict__ cnScale, const float* __restrict__ cnOffset,
              const half* __restrict__ Wp, const half* __restrict__ t2,
              PT* __restrict__ pair, int L, int Lp, RectMap rm, int K)
-#if LF_OWN(3)
+#if LF_OWN_AF3(3, 12)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
   if constexpr (FIXED == 0 && LF_TRIOUT80_F16_EXT == 0) LF_TRAP      // (eligibleF16Card(); runCompact()'s FIXED forms run on every card)

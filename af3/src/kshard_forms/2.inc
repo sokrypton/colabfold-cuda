@@ -1,20 +1,4 @@
 // The kernels of kshard2_tu.cu. Written by dev/gen_kshard_forms.py.
-template __global__ void atom12fq::atomFfnQkv12K<false, false, true, false, false>(atom12fq::FfnQkvW8Args);
-template __global__ void atom12fq::atomFfnQkv12K<false, false, true, true, false>(atom12fq::FfnQkvW8Args);
-template __global__ void atom12fq::atomFfnQkv12K<false, true, false, false, false>(atom12fq::FfnQkvW8Args);
-template __global__ void atom12fq::atomFfnQkv12K<false, true, false, false, true>(atom12fq::FfnQkvW8Args);
-template __global__ void atom12fq::atomFfnQkv12K<true, true, false, false, false>(atom12fq::FfnQkvW8Args);
-template __global__ void atom12fq::atomStartQkv12K<false, false, 1>(atom12fq::StartQkvW8Args);
-template __global__ void atom12fq::atomStartQkv12K<false, false, 2>(atom12fq::StartQkvW8Args);
-template __global__ void atom12fq::atomStartQkv12K<false, true, 1>(atom12fq::StartQkvW8Args);
-template __global__ void atom12fq::atomStartQkv12K<false, true, 2>(atom12fq::StartQkvW8Args);
-template __global__ void atom12fq::atomStartQkv12K<true, false, 1>(atom12fq::StartQkvW8Args);
-template __global__ void atom12fq::atomStartQkv12K<true, false, 2>(atom12fq::StartQkvW8Args);
-template __global__ void atom80::atomQkvLn80K<false, false, false>(float*, __half const*, float const*, __half const*, float const*, float const*, float const*, float const*, float const*, float const*, __half const*, __half const*, __half const*, __half*, __half*, int, int);
-template __global__ void atom80::atomQkvLn80K<false, false, true>(float*, __half const*, float const*, __half const*, float const*, float const*, float const*, float const*, float const*, float const*, __half const*, __half const*, __half const*, __half*, __half*, int, int);
-template __global__ void atom80::atomQkvLn80K<false, true, false>(float*, __half const*, float const*, __half const*, float const*, float const*, float const*, float const*, float const*, float const*, __half const*, __half const*, __half const*, __half*, __half*, int, int);
-template __global__ void atom80::atomQkvLn80K<false, true, true>(float*, __half const*, float const*, __half const*, float const*, float const*, float const*, float const*, float const*, float const*, __half const*, __half const*, __half const*, __half*, __half*, int, int);
-template __global__ void atom80::atomQkvLn80K<true, false, false>(float*, __half const*, float const*, __half const*, float const*, float const*, float const*, float const*, float const*, float const*, __half const*, __half const*, __half const*, __half*, __half*, int, int);
 template __global__ void flash8<2, 64, 2, 3, false, false, false>(__half const*, unsigned char const*, unsigned char const*, __half const*, int, __half*, int, int, int, unsigned long, float, float const*, int, bool, bool);
 template __global__ void flash8<2, 64, 2, 3, false, true, false>(__half const*, unsigned char const*, unsigned char const*, __half const*, int, __half*, int, int, int, unsigned long, float, float const*, int, bool, bool);
 template __global__ void flash8<2, 64, 2, 3, true, false, false>(__half const*, unsigned char const*, unsigned char const*, __half const*, int, __half*, int, int, int, unsigned long, float, float const*, int, bool, bool);
@@ -41,26 +25,6 @@ template __global__ void fusedTransitionK<128, 8, false, 1, 32, __nv_bfloat16, 2
 template __global__ void fusedTransitionK<128, 8, false, 1, 32, float, 2, 1, 0>(float*, float const*, float const*, __half const*, __half const*, unsigned long, int, float const*, float const*, float const*, float const*, __half const*, float*);
 template __global__ void fusedTransitionK<64, 4, false, 1, 16, __nv_bfloat16, 2, 3, 0>(float*, float const*, float const*, __half const*, __half const*, unsigned long, int, float const*, float const*, float const*, float const*, __half const*, float*);
 template __global__ void fusedTransitionK<64, 4, false, 1, 16, float, 2, 3, 0>(float*, float const*, float const*, __half const*, __half const*, unsigned long, int, float const*, float const*, float const*, float const*, __half const*, float*);
-template __global__ void grid80::gridBiasI8Tail80K<256, __nv_bfloat16, false>(__nv_bfloat16 const*, float const*, float const*, unsigned char const*, __half*, int, int, int, int, bool, unsigned int, unsigned int, unsigned int*);
-template __global__ void grid80::gridBiasI8Tail80K<256, __nv_bfloat16, true>(__nv_bfloat16 const*, float const*, float const*, unsigned char const*, __half*, int, int, int, int, bool, unsigned int, unsigned int, unsigned int*);
-template __global__ void grid80::gridBiasI8Tail80K<320, __nv_bfloat16, false>(__nv_bfloat16 const*, float const*, float const*, unsigned char const*, __half*, int, int, int, int, bool, unsigned int, unsigned int, unsigned int*);
-template __global__ void grid80::gridBiasI8Tail80K<320, __nv_bfloat16, true>(__nv_bfloat16 const*, float const*, float const*, unsigned char const*, __half*, int, int, int, int, bool, unsigned int, unsigned int, unsigned int*);
-template __global__ void grid80::gridBiasI8Tail80K<384, __nv_bfloat16, false>(__nv_bfloat16 const*, float const*, float const*, unsigned char const*, __half*, int, int, int, int, bool, unsigned int, unsigned int, unsigned int*);
-template __global__ void grid80::gridBiasI8Tail80K<384, __nv_bfloat16, true>(__nv_bfloat16 const*, float const*, float const*, unsigned char const*, __half*, int, int, int, int, bool, unsigned int, unsigned int, unsigned int*);
-template __global__ void grid80::gridBiasI8Tail80K<448, __nv_bfloat16, false>(__nv_bfloat16 const*, float const*, float const*, unsigned char const*, __half*, int, int, int, int, bool, unsigned int, unsigned int, unsigned int*);
-template __global__ void grid80::gridBiasI8Tail80K<448, __nv_bfloat16, true>(__nv_bfloat16 const*, float const*, float const*, unsigned char const*, __half*, int, int, int, int, bool, unsigned int, unsigned int, unsigned int*);
-template __global__ void grid80::gridBiasI8Tail80K<512, __nv_bfloat16, false>(__nv_bfloat16 const*, float const*, float const*, unsigned char const*, __half*, int, int, int, int, bool, unsigned int, unsigned int, unsigned int*);
-template __global__ void grid80::gridBiasI8Tail80K<512, __nv_bfloat16, true>(__nv_bfloat16 const*, float const*, float const*, unsigned char const*, __half*, int, int, int, int, bool, unsigned int, unsigned int, unsigned int*);
-template __global__ void grid80::gridIn16Gemm80K<256, 3>(__half const*, __half const*, float const*, __half*, unsigned long, int);
-template __global__ void grid80::gridIn16Gemm80K<256, 5>(__half const*, __half const*, float const*, __half*, unsigned long, int);
-template __global__ void grid80::gridIn16Gemm80K<320, 3>(__half const*, __half const*, float const*, __half*, unsigned long, int);
-template __global__ void grid80::gridIn16Gemm80K<320, 5>(__half const*, __half const*, float const*, __half*, unsigned long, int);
-template __global__ void grid80::gridIn16Gemm80K<384, 3>(__half const*, __half const*, float const*, __half*, unsigned long, int);
-template __global__ void grid80::gridIn16Gemm80K<384, 5>(__half const*, __half const*, float const*, __half*, unsigned long, int);
-template __global__ void grid80::gridIn16Gemm80K<448, 3>(__half const*, __half const*, float const*, __half*, unsigned long, int);
-template __global__ void grid80::gridIn16Gemm80K<448, 5>(__half const*, __half const*, float const*, __half*, unsigned long, int);
-template __global__ void grid80::gridIn16Gemm80K<512, 3>(__half const*, __half const*, float const*, __half*, unsigned long, int);
-template __global__ void grid80::gridIn16Gemm80K<512, 5>(__half const*, __half const*, float const*, __half*, unsigned long, int);
 template __global__ void gridInK<128, 512, 16, __nv_bfloat16, 16, 1, 1, false, false, false, false>(float const*, float const*, float const*, __half const*, __half*, int, unsigned long, unsigned long, bool, __half const*, __half*, int, int, bool, float const*, unsigned char*, unsigned char*, unsigned long, unsigned long, unsigned int*, float, bool);
 template __global__ void gridInK<128, 512, 16, __nv_bfloat16, 16, 1, 1, true, false, false, false>(float const*, float const*, float const*, __half const*, __half*, int, unsigned long, unsigned long, bool, __half const*, __half*, int, int, bool, float const*, unsigned char*, unsigned char*, unsigned long, unsigned long, unsigned int*, float, bool);
 template __global__ void gridInK<128, 512, 16, __nv_bfloat16, 16, 1, 1, true, false, false, true>(float const*, float const*, float const*, __half const*, __half*, int, unsigned long, unsigned long, bool, __half const*, __half*, int, int, bool, float const*, unsigned char*, unsigned char*, unsigned long, unsigned long, unsigned int*, float, bool);
@@ -109,21 +73,39 @@ template __global__ void lnh90::lnh90WK<384, 2, 2>(const __grid_constant__ lnh90
 template __global__ void lnh90::lnh90WK<448, 2, 1>(const __grid_constant__ lnh90::ParamsW);
 template __global__ void lnh90::lnh90WK<512, 2, 1>(const __grid_constant__ lnh90::ParamsW);
 template __global__ void tri90::transIn90K<false, false, 1024, false>(const __grid_constant__ tri90::TParams);
-#if LF_LIVE_UNITS_256_GRAN   // (the runtime-width transitions: 128-unit live granularity at 256 channels, ef2/src/live256_gran.h)
-template __global__ void tri90::transIn90K<true, false, 0, false>(const __grid_constant__ tri90::TParams);
-template __global__ void tri90::transIn90K<true, false, 0, true>(const __grid_constant__ tri90::TParams);
-#endif
 template __global__ void tri90::transIn90K<true, false, 1024, false>(const __grid_constant__ tri90::TParams);
 template __global__ void tri90::transIn90K<true, false, 1024, true>(const __grid_constant__ tri90::TParams);
 template __global__ void tri90::transIn90K<true, false, 512, false>(const __grid_constant__ tri90::TParams);
 template __global__ void tri90::transIn90K<true, false, 512, true>(const __grid_constant__ tri90::TParams);
-#if LF_LIVE_UNITS_256_GRAN   // (the runtime-width transitions: 128-unit live granularity at 256 channels, ef2/src/live256_gran.h)
-template __global__ void tri90::transIn90SRK<0, false>(const __grid_constant__ tri90::TParams);
-template __global__ void tri90::transIn90SRK<0, true>(const __grid_constant__ tri90::TParams);
-#endif
 template __global__ void tri90::transIn90SRK<1024, false>(const __grid_constant__ tri90::TParams);
 template __global__ void tri90::transIn90SRK<1024, true>(const __grid_constant__ tri90::TParams);
 template __global__ void tri90::transIn90SRK<512, false>(const __grid_constant__ tri90::TParams);
 template __global__ void tri90::transIn90SRK<512, true>(const __grid_constant__ tri90::TParams);
 template __global__ void tri90::triOutDualTrans90F16K<false>(const __grid_constant__ tri90::DualTrans16Params);
 template __global__ void tri90::triOutDualTrans90F16K<true>(const __grid_constant__ tri90::DualTrans16Params);
+template __global__ void triInGemmK<384, __nv_bfloat16, false, false>(__half const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, int, unsigned int*);
+template __global__ void triInGemmK<384, __nv_bfloat16, false, true>(__half const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, int, unsigned int*);
+template __global__ void triInGemmK<384, __nv_fp8_e4m3, false, false>(__half const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, int, unsigned int*);
+template __global__ void triInGemmK<384, __nv_fp8_e4m3, false, true>(__half const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, int, unsigned int*);
+template __global__ void triInGemmK<384, __nv_fp8_e4m3, true, false>(__half const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, int, unsigned int*);
+template __global__ void triInGemmK<384, __nv_fp8_e4m3, true, true>(__half const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, int, unsigned int*);
+template __global__ void triInGemmK<448, __nv_bfloat16, false, false>(__half const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, int, unsigned int*);
+template __global__ void triInGemmK<448, __nv_bfloat16, false, true>(__half const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, int, unsigned int*);
+template __global__ void triInGemmK<448, __nv_fp8_e4m3, false, false>(__half const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, int, unsigned int*);
+template __global__ void triInGemmK<448, __nv_fp8_e4m3, false, true>(__half const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, int, unsigned int*);
+template __global__ void triInGemmK<448, __nv_fp8_e4m3, true, false>(__half const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, int, unsigned int*);
+template __global__ void triInGemmK<448, __nv_fp8_e4m3, true, true>(__half const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, int, unsigned int*);
+template __global__ void triInGemmK<512, __nv_bfloat16, false, false>(__half const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, int, unsigned int*);
+template __global__ void triInGemmK<512, __nv_bfloat16, false, true>(__half const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, int, unsigned int*);
+template __global__ void triInGemmK<512, __nv_fp8_e4m3, false, false>(__half const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, int, unsigned int*);
+template __global__ void triInGemmK<512, __nv_fp8_e4m3, false, true>(__half const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, int, unsigned int*);
+template __global__ void triInGemmK<512, __nv_fp8_e4m3, true, false>(__half const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, int, unsigned int*);
+template __global__ void triInGemmK<512, __nv_fp8_e4m3, true, true>(__half const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, int, unsigned int*);
+#if LF_LIVE_UNITS_256_GRAN   // (the runtime-width transitions: 128-unit live granularity at 256 channels, ef2/src/live256_gran.h)
+template __global__ void tri90::transIn90K<true, false, 0, false>(const __grid_constant__ tri90::TParams);
+template __global__ void tri90::transIn90K<true, false, 0, true>(const __grid_constant__ tri90::TParams);
+#endif
+#if LF_LIVE_UNITS_256_GRAN   // (the runtime-width transitions: 128-unit live granularity at 256 channels, ef2/src/live256_gran.h)
+template __global__ void tri90::transIn90SRK<0, false>(const __grid_constant__ tri90::TParams);
+template __global__ void tri90::transIn90SRK<0, true>(const __grid_constant__ tri90::TParams);
+#endif

@@ -1469,14 +1469,15 @@ for port in "${ports[@]}"; do
           mx8grid12_tu.cu) s=25 ;;
           mx8grid12_mpfa_tu.cu) s=10 ;;
           kshard2_tu.cu) s=60 ;;
+          kshard1_tu.cu|kshard3_tu.cu) s=58 ;;
           kshard6_tu.cu) s=55 ;;
           kshard7_tu.cu|kshard10_tu.cu|kshard11_tu.cu|kshard12_tu.cu) s=50 ;;
           heads_driver_tu.cu) s=45 ;;
           kshard5_tu.cu|pair_driver_tu.cu) s=42 ;;
           kshard4_tu.cu|diffusion_driver_tu.cu) s=40 ;;
-          kshard3_tu.cu|trunk_driver_tu.cu|ofold_driver_tu.cu) s=35 ;;
+          trunk_driver_tu.cu|ofold_driver_tu.cu) s=35 ;;
           mx8triin12_tu.cu) s=30 ;;
-          kshard1_tu.cu|kshard8_tu.cu|kshard9_tu.cu) s=20 ;;
+          kshard8_tu.cu|kshard9_tu.cu) s=20 ;;
         esac
         printf '%s %s\n' "$s" "$x"
       done | sort -s -k1,1nr)

@@ -391,7 +391,7 @@ gridIn16RegFused80K(const PT* __restrict__ pair, const float* __restrict__ sc, c
                     half* __restrict__ qkvgOut, half* __restrict__ bias,
                     int n, int stride, int heads, int Wd, bool swapBias,
                     uint32_t q0, uint32_t count, uint32_t w0, uint32_t w1)
-#if LF_OWN_AF3(2, 11)
+#if LF_OWN_AF3(2, 4)
 {
 #if defined(__CUDA_ARCH__) && (((LF_GRIDIN16_80 || defined(LF_GRIDIN16_80_STANDALONE)) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890) || ((LF_GRIDIN16_80_SM89 || defined(LF_GRIDIN16_80_STANDALONE)) && __CUDA_ARCH__ == 890))
   static_assert(supportedC(C), "wide C in {256, 320, 384, 448, 512}");

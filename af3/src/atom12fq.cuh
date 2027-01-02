@@ -51,7 +51,7 @@ struct StartQkvW8Args {
 template <bool RAW, bool CHAINED, int START_SRC>
 __global__ void __launch_bounds__(256, fitBlocks(3, QKV80_SMEM))
 atomStartQkv12K(const StartQkvW8Args p)
-#if LF_OWN(2)
+#if LF_OWN_AF3(2, 12)
 {
 #if defined(__CUDA_ARCH__) && LF_ATOM12_FQ_ARCH
   extern __shared__ __align__(16) uint8_t smem[];
@@ -389,7 +389,7 @@ static constexpr int FFN_QKV_W8_SMEM = 49152;
 template <bool UP, bool HAS_TR2, bool NO_RES, bool RAW, bool CHAINED>
 __global__ void __launch_bounds__(256, fitBlocks(2, FFN_QKV_W8_SMEM))
 atomFfnQkv12K(const FfnQkvW8Args p)
-#if LF_OWN(2)
+#if LF_OWN_AF3(2, 12)
 {
 #if defined(__CUDA_ARCH__) && LF_ATOM12_FQ_ARCH
   static_assert(!(NO_RES && HAS_TR2), "NO_RES W8 fused path requires !HAS_TR2");

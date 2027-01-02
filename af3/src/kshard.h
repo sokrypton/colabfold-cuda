@@ -24,6 +24,14 @@
 #else
 #define LF_OWN_AF3(n, m) LF_OWN(n)
 #endif
+// LF_OWN3(n, m_ef2, m_af3): part m_ef2 in ESMFold2, part m_af3 in AF3, part n elsewhere.
+#if defined(LF_MORE_PARTS)
+#define LF_OWN3(n, m_ef2, m_af3) (LF_KSHARD == (m_ef2))
+#elif defined(LF_AF3_EXTRA_PARTS)
+#define LF_OWN3(n, m_ef2, m_af3) (LF_KSHARD == (m_af3))
+#else
+#define LF_OWN3(n, m_ef2, m_af3) LF_OWN(n)
+#endif
 // LF_OWN_AF2(n, m): part n, but part m in AF2 (LF_AF2_EXTRA_PARTS: af2/src/kshard7_tu.cu & kshard8_tu.cu).
 // LF_OWN_AF2_GRID: gridInK's owner in AF2 — part 7, plus part 8 when LF_KSHARD_EXPLICIT is 1 (splits 60 forms across 7 & 8).
 #ifdef LF_AF2_EXTRA_PARTS
@@ -37,6 +45,7 @@
 #define LF_OWN(n) 1
 #define LF_OWN2(n, m) 1
 #define LF_OWN_AF3(n, m) 1
+#define LF_OWN3(n, m_ef2, m_af3) 1
 #define LF_OWN_AF2(n, m) 1
 #define LF_OWN_AF2_GRID 1
 #endif

@@ -704,7 +704,7 @@ template <int C, int WARPS, class TP, bool BIAS = false, class PT = float, int S
 __global__ void __launch_bounds__(WARPS * 32) triOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
     const float* __restrict__ cnOffset, const half* __restrict__ Wout, const half* __restrict__ t2,
     float* __restrict__ pair, int n, int np, size_t cs, TriOutAux<TP, BIAS> __restrict__ aux)
-#if LF_OWN(3)
+#if LF_OWN_AF3(3, 12)
 {
   // triOutLaunch returns after triOutPK whenever the persistent tile fits.
   if constexpr (LF_ON_SM90A && WARPS <= 8 && sizeof(TP) <= 4) LF_TRAP

@@ -22,7 +22,7 @@ DRIVERS.append("af3/src/diffusion_driver_tu.cu")
 DRIVERS.append("af3/src/ofold_driver_tu.cu")
 
 OWNER_ATOM = re.compile(
-    r"^(?:LF_OWN\s*\(\s*\d+\s*\)|LF_OWN2\s*\(\s*\d+\s*,\s*\d+\s*\)|LF_OWN_AF3\s*\(\s*\d+\s*,\s*\d+\s*\)|LF_OWN_AF2\s*\(\s*\d+\s*,\s*\d+\s*\)|LF_OWN_AF2_GRID"
+    r"^(?:LF_OWN\s*\(\s*\d+\s*\)|LF_OWN2\s*\(\s*\d+\s*,\s*\d+\s*\)|LF_OWN3\s*\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*\)|LF_OWN_AF3\s*\(\s*\d+\s*,\s*\d+\s*\)|LF_OWN_AF2\s*\(\s*\d+\s*,\s*\d+\s*\)|LF_OWN_AF2_GRID"
     r"|LF_OFOLD_OWN\s*\(\s*\d+\s*\)"
     r"|LF_OWN_DIFF|LF_OWN_DIFF_TC|LF_KSHARD\s*==\s*\d+|\d+\s*==\s*LF_KSHARD)$"
 )

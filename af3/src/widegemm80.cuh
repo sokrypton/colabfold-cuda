@@ -643,7 +643,7 @@ triInBlockedGemm80K(const half* __restrict__ X, const float* __restrict__ mask, 
                     int n, int np, int fullAb1, int liveAb1, int nT, size_t planeCs,
                     size_t qBase, size_t cnt, int rmI0, int rmJ, int rmJ0, size_t rmSize,
                     unsigned* pvOvf = nullptr)
-#if LF_OWN_AF3(4, 12)
+#if LF_OWN_AF3(4, 1)
 {
   if constexpr (LF_NEVER_80UP_BUT_90 || (HACC && LF_NEVER_TG_H16)) LF_TRAP      // (eligibleCard(); tgH16Acquire())
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800

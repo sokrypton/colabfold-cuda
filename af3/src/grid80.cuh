@@ -730,7 +730,7 @@ gridBiasI8Tail80K(const PT* __restrict__ pair, const float* __restrict__ sc, con
                   int n, int stride, int heads, int Wd, bool swapBias,
                   uint32_t q0, uint32_t count,
                   unsigned* __restrict__ ovf = nullptr)
-#if LF_OWN2(2, 1)
+#if LF_OWN3(2, 1, 5)
 {
 #if defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890) || (LF_GRID80_I8_SM89 && __CUDA_ARCH__ == 890))
   static_assert(C == 256 || C == 320 || C == 384 || C == 448 || C == 512, "wide C");
@@ -1028,7 +1028,7 @@ template <int C, int STAGES>
 __global__ void __launch_bounds__(128, 2)
 gridIn16Gemm80K(const half* __restrict__ X16, const half* __restrict__ Wslab,
                 const float* __restrict__ gateBias, half* __restrict__ qkvgOut, size_t prs, int Wd)
-#if LF_OWN2(2, 6)
+#if LF_OWN3(2, 6, 5)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   constexpr int KC = C / 32;
