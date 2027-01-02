@@ -144,7 +144,6 @@ __global__ void __launch_bounds__(128, 6) af2BiasSmpK(
   const int qlS0 = (8 < qCnt) ? 8 : (qCnt - 1);
   const int qlS1 = (40 < qCnt) ? 40 : (qCnt - 1);
 
-  __shared__ uint32_t sWarpBad[4];
   uint32_t localBad = 0u;
 
   auto packSampleRow = [&](int sub, uint16_t u0, uint16_t u1) {
@@ -260,10 +259,7 @@ __global__ void __launch_bounds__(128, 6) af2BiasSmpK(
     }
   }
 
-  const uint32_t wBad = __any_sync(~0u, localBad) ? 1u : 0u;
-  if (lane == 0) { sWarpBad[warp] = wBad; }
-  __syncthreads();
-  if (tid == 0 && (sWarpBad[0] | sWarpBad[1] | sWarpBad[2] | sWarpBad[3]) != 0u) {
+  if (__syncthreads_or(localBad != 0u) && tid == 0) {
     atomicOr(&badHead[h], 1u);
   }
 #else
