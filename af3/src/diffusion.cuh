@@ -8165,7 +8165,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
 #if LF_RF3_ADAMX2_SM12 && LF_ADA_MX2_SM12 && (LF_MXFP8_DIFF2_SM12 & 5) == 5 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
         if constexpr (std::is_same_v<T, half>) {
           const bool bforkNext = DT_FORK && !tok && krows && grows;
-          if (b > 0 && bforkNext && !qkv8 && !nr8 && !qkvHyb && !qkvOnly && !useAct16 && !blk16 && !shardedQ &&
+          if (b > 0 && bforkNext && n >= 195 && n <= 65535 && krows == 5 * n &&
+              adamx2_12::dualReadyCached() && !qkv8 && !nr8 && !qkvHyb && !qkvOnly && !useAct16 && !blk16 && !shardedQ &&
               !rope && !anyUp && !wQkvI8 && !wQkvVgI8 && !wNrUpI8 && C == 768 && !hopperKernels() && !ADA_RAW &&
               !(ADALN_E8 > 0.f) && !(ADALN_E8B > 0.f) && !ADALN_I8_OUT) {
             bool upNrMx = false;

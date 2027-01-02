@@ -10,7 +10,10 @@
 #define LF_ADA_MX2_SM12 1
 #endif
 #ifndef LF_RF3_ADAMX2_SM12
-#define LF_RF3_ADAMX2_SM12 0
+#define LF_RF3_ADAMX2_SM12 1
+#define LF_RF3_ADAMX2_SM12_AUTO 1
+#else
+#define LF_RF3_ADAMX2_SM12_AUTO 0
 #endif
 #if LF_RF3_ADAMX2_SM12 != 0 && LF_RF3_ADAMX2_SM12 != 1
 #error "LF_RF3_ADAMX2_SM12 must be 0 or 1"
@@ -482,11 +485,24 @@ template __global__ void gatedAddAdaLnTokDualMxK<5, false>(
 #endif
 
 inline bool dualReadyCached() {
-  static LF_TLS int st = 0;
-  static LF_TLS int lastDev = -1;
-  int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return false; }
-  if (st != 0 && dev == lastDev) return st > 0;
+  static std::atomic<int> cache[64]{};
+  int dev = -1;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void)cudaGetLastError(); return false; }
+  const int cached = cache[dev].load(std::memory_order_acquire);
+  if (cached != 0) return cached > 0;
+#if LF_RF3_ADAMX2_SM12_AUTO
+  int maj = 0, minr = 0, sms = 0;
+  if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&minr, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  if (!(maj == 12 && minr == 0 && sms == 188)) {
+    cache[dev].store(-1, std::memory_order_release);
+    return false;
+  }
+#endif
   cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
   const bool swapped = (cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess);
   if (!swapped) (void)cudaGetLastError();
@@ -497,8 +513,7 @@ inline bool dualReadyCached() {
   if (swapped) {
     if (cudaThreadExchangeStreamCaptureMode(&mode) != cudaSuccess) (void)cudaGetLastError();
   }
-  lastDev = dev;
-  st = ok ? 1 : -1;
+  cache[dev].store(ok ? 1 : -1, std::memory_order_release);
   return ok;
 }
 #endif
