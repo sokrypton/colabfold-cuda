@@ -50,7 +50,10 @@
 #endif
 
 #ifndef LF_TRIOUT80_F16_EXT
-#define LF_TRIOUT80_F16_EXT 0
+#define LF_TRIOUT80_F16_EXT 2
+#define LF_TRIOUT80_F16_EXT_AUTO 1
+#else
+#define LF_TRIOUT80_F16_EXT_AUTO 0
 #endif
 #if LF_TRIOUT80_F16_EXT < 0 || LF_TRIOUT80_F16_EXT > 3
 #error "LF_TRIOUT80_F16_EXT must be in 0..3"
@@ -1349,7 +1352,7 @@ inline bool eligibleF16Ext(int cc, int C, int K, int sms = -1) {
   const int extMask = runtimeExtMask();
   if (!(((extMask & 1) && cc == 89) ||
         ((extMask & 2) && (cc == 120 || cc == 121)))) return false;
-  if ((cc == 120 || cc == 121) && LF_TRIOUT80_F16_EXT_SM12_MIN_SMS > 0) {
+  if (cc == 120 || cc == 121) {
     int cardSms = sms;
     if (cardSms < 0) {
       bool cap = false;
@@ -1357,7 +1360,11 @@ inline bool eligibleF16Ext(int cc, int C, int K, int sms = -1) {
       if (!d) return false;
       cardSms = d->sms;
     }
-    if (cardSms < LF_TRIOUT80_F16_EXT_SM12_MIN_SMS) return false;
+#if LF_TRIOUT80_F16_EXT_AUTO
+    if (!(cc == 120 && cardSms == 188 && (C == 384 || C == 512))) return false;
+#else
+    if (LF_TRIOUT80_F16_EXT_SM12_MIN_SMS > 0 && cardSms < LF_TRIOUT80_F16_EXT_SM12_MIN_SMS) return false;
+#endif
   }
 #if defined(LF_AF3_MAIN_TU)
   // triangleOutRun tries F16 *before* its FP8 dispatchers. Defer whenever
@@ -1407,18 +1414,13 @@ inline bool runF16(const __nv_bfloat16* prod, const float* sc, const float* of, 
                    const half* t2, float* pair, int L, int Lp, RectMap rm, int K, int prodLim = -1) {
 #if LF_TRIOUT80_F16
 #if LF_TRIOUT80_F16_EXT
-  // Cheap-gate non-ext architectures (Ampere, Hopper, B200) on ccOf() first so
-  // control cards pay zero extra runtime/map overhead.
-  const int baseCc = ccOf();
   const int extMask = runtimeExtMask();
-  const bool wantExt = ((extMask & 1) && baseCc == 89) ||
-                       ((extMask & 2) && (baseCc == 120 || baseCc == 121));
   bool capturing = false;
-  F16Device* device = nullptr;
+  F16Device* device = extMask ? f16Device(capturing) : nullptr;
+  const bool wantExt = device && (((extMask & 1) && device->cc == 89) ||
+                                  ((extMask & 2) && (device->cc == 120 || device->cc == 121)));
   bool ext = false;
   if (wantExt) {
-    device = f16Device(capturing);
-    if (!device) return false;
     ext = true;
     if (!eligibleF16Ext(device->cc, C, K, device->sms) || !sc || !of || !Wout ||
         (((uintptr_t)sc | (uintptr_t)of) & 7) || ((uintptr_t)Wout & 1) ||

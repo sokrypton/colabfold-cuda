@@ -6921,7 +6921,7 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
       singleTrackJoin();
     }
 #endif
-#if LF_CHAI_PING_SM12 && LF_TRIOUT_VST12 && !LF_REG_STAGES && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && !(LF_TRIOUT80_F16_EXT & 2)
+#if LF_CHAI_PING_SM12 && LF_TRIOUT_VST12 && !LF_REG_STAGES && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && (!(LF_TRIOUT80_F16_EXT & 2) || LF_TRIOUT80_F16_EXT_AUTO)
     // Blackwell (sm_120a / sm_121a): 0-ULP ping-pong + side-stream singleTrack overlap for Chai-1 parallel pairformer.
     if (k == 0 && blocks_ >= 2 && (ccOf() == 120 || ccOf() == 121) && M.flag("trunk.dialect.parallelPairformer") &&
         t.C == 256 && PAIR16 && fp8Tensor() && !sharded(t) && !TIGHT_STACK && !shortPair(pairs, t.C) &&

@@ -2106,13 +2106,22 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
                 std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>) {
     if (tc && !rm.T && !wtIn && !ob && Wout && (K == C || useLive)) {
       bool allowF16 = true;
+      const bool deferChaiPing =
+#if LF_CHAI_PING_SM12 && LF_TRIOUT_VST12 && !LF_REG_STAGES && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16
+          (TRI_RESIDUAL_FROM_SM12 != nullptr);
+#else
+          false;
+#endif
+      if (deferChaiPing) allowF16 = false;
 #if (LF_TRI_LIVE_PROD_SM89 || LF_MX8TRI_LIVE_SM12) && LF_TRIOUT80_F16_EXT
-      const bool needShortFill =
-          (((LF_TRIOUT80_F16_EXT & 1) && LF_TRI_LIVE_PROD_SM89 && ccOf() == 89) ||
-           ((LF_TRIOUT80_F16_EXT & 2) && LF_MX8TRI_LIVE_SM12 && (ccOf() == 120 || ccOf() == 121))) &&
-          prodLim >= 0 && prodLim < K;
+      bool capExt = false;
+      triout80::F16Device* extDev = (allowF16 && prodLim >= 0 && prodLim < K) ? triout80::f16Device(capExt) : nullptr;
+      if (prodLim >= 0 && prodLim < K && !extDev) allowF16 = false;
+      const bool needShortFill = extDev &&
+          (((LF_TRIOUT80_F16_EXT & 1) && LF_TRI_LIVE_PROD_SM89 && extDev->cc == 89) ||
+           ((LF_TRIOUT80_F16_EXT & 2) && LF_MX8TRI_LIVE_SM12 && (extDev->cc == 120 || extDev->cc == 121)));
       if (needShortFill) {
-        if (triout80::eligibleF16Ext(ccOf(), C, K)) {
+        if (triout80::eligibleF16Ext(extDev->cc, C, K, extDev->sms)) {
           toutw90::zeroPlanes(const_cast<__nv_bfloat16*>(prod), rm.J ? (rm.stride ? rm.stride : rm.size) : (size_t)Lp * Lp, prodLim, K);
           zeroedShort = true;
         } else {
@@ -2557,7 +2566,7 @@ inline bool gridInSets(const float* pair, const float* lnS, const float* lnO, co
 #endif  // !LF_NO_GRID90
 }
 
-#if LF_CHAI_PING_SM12 && LF_TRIOUT_VST12 && !LF_REG_STAGES && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && !(LF_TRIOUT80_F16_EXT & 2)
+#if LF_CHAI_PING_SM12 && LF_TRIOUT_VST12 && !LF_REG_STAGES && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && (!(LF_TRIOUT80_F16_EXT & 2) || LF_TRIOUT80_F16_EXT_AUTO)
 inline bool chaiPingSm12Ready() {
   static LF_TLS int state = -1;
   static LF_TLS bool hooked = false;
