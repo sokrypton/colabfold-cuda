@@ -1051,11 +1051,22 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   };
   if (split) {                          // (several GPUs: the head sharded as the trunk is - mgtrunk.cuh - then the others leave)
     unparkShareEf2(T, C, shareKept);
+#if LF_EF2_SHARD_CONF_SHARED
+    SharedShardConf shardShared;
+    shardShared.prepare(T, (int)dimOf("f/confidence/sToZ", 1), NSAMP);
+#endif
     for (int k = 0; k < NSAMP; ++k) {
       if (k) restore(k);
-      Confidence sample = confidenceHeadSharded(T, A, sInputs, Si, xd, shareKept, opts.scores, keepPair);
+      Confidence sample = confidenceHeadSharded(T, A, sInputs, Si, xd, shareKept, opts.scores, keepPair
+#if LF_EF2_SHARD_CONF_SHARED
+                                                , shardShared.active ? &shardShared : nullptr
+#endif
+      );
       if (!LF_EF2_PAE_SLAB || mg::RANK == 0) scored(k, std::move(sample));
     }
+#if LF_EF2_SHARD_CONF_SHARED
+    shardShared.release();
+#endif
     finishSplit();
   } else {
     SharedConfPair shared;
