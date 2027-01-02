@@ -2989,7 +2989,18 @@ LF_ONCE_AF2E void outerProductMean(Trunk& t, const std::string& S, int blk, cons
       // with every MSA row live the norm is rowsN at every pair, so (Y + b) / (1e-3 + norm) folds into the
       // GEMM: L scaled by the constant, the bias tiled and scaled, accumulated straight into the pair (no
       // f32 Y written and read back, no opmAddK: 1.06 s of a 2,088-residue fold)
-      opmLeftToICS<<<blocks(rows * O), 256, 0, STREAM>>>(lt, Lt, rowsN, L, O, inv);
+      // The masked L >= 128 path stores the row sum in half before the
+      // per-pair division. Scale the left operand by a power of two and
+      // restore the sum in float before adding the unscaled output bias.
+      // The scale is exact while values stay normal in half.
+      float leftScale = inv, restore = 1.f;
+      if (!ones && L >= 128) {
+        int k = 0;
+        while ((1 << k) < rowsN) ++k;  // rowsN <= OPM_SHALLOW
+        leftScale = ldexpf(1.f, -k);
+        restore = ldexpf(1.f, k);
+      }
+      opmLeftToICS<<<blocks(rows * O), 256, 0, STREAM>>>(lt, Lt, rowsN, L, O, leftScale);
       if (ones) {
         int Bi = (int)std::max<size_t>(1, std::min<size_t>(L, ((size_t)64 << 20) / ((size_t)L * 128)));
         if (PAIR16) {   // (f16 staging for L >= 128, else f32; rowsN == 1 already returned via opmUpdate1K above,
@@ -3039,7 +3050,7 @@ LF_ONCE_AF2E void outerProductMean(Trunk& t, const std::string& S, int blk, cons
         for (int i0 = 0; i0 < L; i0 += Bi) {
           int bi = std::min(Bi, L - i0);
           ltGemm(Lt + (size_t)i0 * K, T, Y, true, bi, K, L * 128, nullptr, false, 0.f);
-          WITH_PAIR_T(opmAdd128K<PT, true, half><<<blocks((size_t)bi * L * 32), 256, 0, STREAM>>>(t.pair, Y, P(Op + "/output_b", blk), norm, i0, bi, L));
+          WITH_PAIR_T(opmAdd128K<PT, true, half><<<blocks((size_t)bi * L * 32), 256, 0, STREAM>>>(t.pair, Y, P(Op + "/output_b", blk), norm, i0, bi, L, restore));
         }
         return;
       }
