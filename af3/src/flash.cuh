@@ -5686,7 +5686,25 @@ LF_ONCE_T bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const ui
 #if LF_FLASH8_ADA_BFW && defined(LF_AF3_MAIN_TU)
   const int bfwSmsH = gemm16Sms();
 #if LF_FLASH8_ADA_BFW_H16_80
-  const bool bfwH16Sms80 = bfwSmsH == 80;
+  int bfwCurDev = -1;
+  bool bfwH16Sms80 = false;
+  const cudaError_t bfwDevErr = cudaGetDevice(&bfwCurDev);
+  if (bfwDevErr == cudaSuccess && bfwCurDev >= 0 && bfwCurDev < 64) {
+    static LF_TLS int8_t bfw80Ok[64] = {};
+    if (bfw80Ok[bfwCurDev] == 0 && !capturingNow()) {
+      int maj = 0, min = 0, sms = 0;
+      if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, bfwCurDev) == cudaSuccess &&
+          cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, bfwCurDev) == cudaSuccess &&
+          cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, bfwCurDev) == cudaSuccess) {
+        bfw80Ok[bfwCurDev] = (maj == 8 && min == 9 && sms == 80) ? 1 : -1;
+      } else {
+        (void)cudaGetLastError();
+      }
+    }
+    bfwH16Sms80 = (bfw80Ok[bfwCurDev] == 1);
+  } else if (bfwDevErr != cudaSuccess) {
+    (void)cudaGetLastError();
+  }
 #else
   constexpr bool bfwH16Sms80 = false;
 #endif
@@ -5697,21 +5715,22 @@ LF_ONCE_T bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const ui
                           bfwSmsH >= 58 && bfwSmsH < 128);
   if (ccOf() == 89 && bfwSmsHOk && q8 && !qBias && (NK & 63) == 0 && fitsSmem(flash8_ada::SMEM_H16)) {
     const int q64 = (n + 63) >> 6;
-    const int minN = bfwSmsH >= 140 ? 768
+    const int minN = bfwH16Sms80    ? LF_FLASH8_ADA_BFW_H16_MIN_80
+                   : bfwSmsH >= 140 ? 768
                    : bfwSmsH >= 128 ? LF_FLASH8_ADA_BFW_H16_MIN_128
-                   : bfwH16Sms80    ? LF_FLASH8_ADA_BFW_H16_MIN_80
                                     : LF_FLASH8_ADA_BFW_MIN_LT128;
-    const int oddMin = bfwSmsH >= 140 ? LF_FLASH8_ADA_BFW_H16_ODD_140
+    const int oddMin = bfwH16Sms80    ? LF_FLASH8_ADA_BFW_H16_ODD_80
+                     : bfwSmsH >= 140 ? LF_FLASH8_ADA_BFW_H16_ODD_140
                      : bfwSmsH >= 128 ? LF_FLASH8_ADA_BFW_H16_ODD_128
-                     : bfwH16Sms80    ? LF_FLASH8_ADA_BFW_H16_ODD_80
                                       : LF_FLASH8_ADA_BFW_MIN_LT128;
     if (n >= minN && ((q64 & 1) == 0 || n >= oddMin) &&
         (((rows + flash8_ada::RR_H16 - 1) / flash8_ada::RR_H16) * (size_t)heads <= 65535)) {
 #if LF_FLASH8_ADA_BFW_H16_80 && !LF_FLASH8H_ADA_OPT
       if (bfwH16Sms80) {
-        static LF_TLS int stateHOpt = -1;
-        if (stateHOpt < 0 && !capturingNow()) stateHOpt = flash8_ada::readyH16Opt() ? 1 : 0;
-        if (stateHOpt == 1) {
+        static LF_TLS int8_t stateHOpt[64] = {};
+        if (stateHOpt[bfwCurDev] == 0 && !capturingNow())
+          stateHOpt[bfwCurDev] = flash8_ada::readyH16Opt() ? 1 : -1;
+        if (stateHOpt[bfwCurDev] == 1) {
 #if LF_GATE_OUT_SM12
           const bool ng = go12::GATE_OUT12.in;
 #else
