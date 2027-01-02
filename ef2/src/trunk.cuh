@@ -1517,7 +1517,18 @@ LF_ONCE_EF2T void transition256(float* pair, size_t P, int C, const std::string&
       }
 #endif
       constexpr size_t smemM = transitionUpSmem<256, WU, 16, 4>();
+#ifndef LF_EF2_TF8_BUDGET_FIX
+#define LF_EF2_TF8_BUDGET_FIX 0
+#endif
+#if LF_EF2_TF8_BUDGET_FIX != 0 && LF_EF2_TF8_BUDGET_FIX != 1
+#error "LF_EF2_TF8_BUDGET_FIX must be 0 or 1"
+#endif
+#if LF_EF2_TF8_BUDGET_FIX
+      const size_t budgetF8 = roomFor((size_t)1 << 30, {"ftr.g", "ftr.gbf", "ftr.g8"}) ? (size_t)1 << 30 : (size_t)64 << 20;
+      size_t chunkM = transitionUpChunkRows<256, WU, 16, 4>(smemM, budgetF8 / (size_t)I);
+#else
       size_t chunkM = transitionUpChunkRows<256, WU, 16, 4>(smemM, budget / (2 * (size_t)I));
+#endif
       F8* gm = scratch<F8>("ftr.g8", std::min(P, chunkM) * I);
       static bool attrF = false;
       if (!attrF) { smemAttr((transitionUpK<256, WU, 16, 4, B16, F8, 2>), (int)smemM); attrF = true; }
