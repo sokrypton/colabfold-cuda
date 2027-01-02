@@ -27,7 +27,9 @@ for m in sys.argv[1:]:
         e2e_pdb.unlink(missing_ok=True)
         t0 = time.time(); q = subprocess.run([C, f"--model={m}", f"--sequence={seq}", f"--out={e2e_pdb}", *F], capture_output=True, text=True); e2e.append(time.time() - t0)
         if q.returncode or not (e2e_pdb.is_file() and e2e_pdb.stat().st_size): e2e[-1] = None
-    out[m] = {"warm_ms": round(float(folds[1])) if len(folds) > 1 and warm_saved else None, "warm_saved": warm_saved, "e2e_s": [round(x, 2) if x else None for x in e2e], "rc": p.returncode}
+    # A late failure can leave both structures and timing lines on disk.
+    warm_ok = p.returncode == 0 and len(folds) > 1 and warm_saved
+    out[m] = {"warm_ms": round(float(folds[1])) if warm_ok else None, "warm_saved": warm_saved, "e2e_s": [round(x, 2) if x else None for x in e2e], "rc": p.returncode}
     print("ours", m, out[m], flush=True)
 # A single-model rerun must not blank the node's other models: this file is read as one
 # row covering every model (RESULTS.md:81).
