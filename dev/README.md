@@ -465,3 +465,43 @@ In [C++ #750](https://github.com/sokrypton/colabfold-cpp/pull/750#issuecomment-8
 the largest cases still differed from the base with both vector paths
 disabled. When a rewrite also changes evaluation order, isolate each
 change before attributing the final difference to one of them.
+
+## Check the target still exists before reviewing an old PR
+
+```
+git cat-file -e origin/faster:<path> || echo "the file this PR changes is gone"
+```
+
+One command, and on an older PR it can be the whole review. #1015 changes
+`af3/src/triattn256_tma.cuh`, which `faster` no longer contains -- the triattn code was rewritten
+into `triattn128_sm12*` and `triattn_ada*`. The PR cannot merge as written, and nothing about it
+says so: the diff applies cleanly against its own base, the reasoning is sound, and two agents
+had already confirmed the defect on a CPU model.
+
+**When the file is gone, the useful question is whether the defect survived the rewrite.** A bug
+worth fixing once is worth finding in whatever replaced it:
+
+```
+mma_f16h_k16 (the FP16-accumulating helper)      gone entirely
+uint32_t o_acc[...]                              no declarations anywhere
+triattn_ada.h / triattn_ada_f32.h                different implementation
+remaining FP16 accumulators                      sm_90a files only
+```
+
+That turns a dead PR into a closed question, which is worth more to the author than "this no
+longer applies".
+
+### Grep the whole pattern, not a fragment of an identifier
+
+My first search for surviving FP16 accumulation reported `flash.cuh`. It was a false positive:
+the fragment `f16h` matched inside `#include "tc5f16host.cuh"`.
+
+```
+grep -E 'f16h'                     matches tc5f16host, f16half, any identifier containing it
+grep -E 'uint32_t +o_acc *\['      matches the declaration the question is about
+```
+
+A fragment search over a large tree finds includes, substrings of unrelated names, and comments,
+and every one of them reads as a hit. Write the pattern that only the thing you are looking for
+can satisfy -- and when a match appears in a file you did not expect, print the line before
+believing it rather than counting it.
