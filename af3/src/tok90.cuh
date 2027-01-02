@@ -1085,11 +1085,51 @@ inline int tokSpEnvVal() {
   if (explicitVal >= 0) return explicitVal;
   return 0;
 }
+inline int tokSpMaskOptEnv() {
+  static const int v = []() -> int {
+    const char* e = getenv("AF3_TOK_SPMASK_OPT");
+    if (!e || !*e) return 3;
+    const int x = atoi(e);
+    return (x == 0 || x == 1 || x == 3 || x == 4) ? x : 3;
+  }();
+  return v;
+}
+inline float tokSpTauDefault() {
+  return (tokSpMaskOptEnv() == 4) ? 0.75f : 0.92f;
+}
+inline uint32_t tokSpBlkDense() {
+  static const bool hasMask = getenv("AF3_TOK_SP_BLK_MASK") && *getenv("AF3_TOK_SP_BLK_MASK");
+  static const uint32_t envMask = []() -> uint32_t {
+    const char* e = getenv("AF3_TOK_SP_BLK_MASK");
+    if (!e || !*e) return 0u;
+    char* end = nullptr;
+    const unsigned long v = strtoul(e, &end, 16);
+    if (end == e || *end != '\0' || v > 0xFFFFFFul) {
+      fprintf(stderr, "AF3_TOK_SP_BLK_MASK=%s: want up to 24 bits in hex, bit b = block b\n", e);
+      lfExit(1);
+    }
+    return (uint32_t)v;
+  }();
+  return hasMask ? envMask : ((tokSpMaskOptEnv() == 4) ? 0x181u : 0u);
+}
+inline bool tokSpBlkOn() {
+  const int b = lfmath::DT_BLK;
+  if (b < 0 || b >= 24) return true;
+  return !((tokSpBlkDense() >> b) & 1u);
+}
+inline int tokSpOpt4Flags(int baseForceLast) {
+  static const int massMode = (getenv("AF3_TOK_SP_MASS_MODE") && atoi(getenv("AF3_TOK_SP_MASS_MODE")) != 0) ? 2 : 0;
+  static const int meanOnly = (getenv("AF3_TOK_SP_MEAN_ONLY") && atoi(getenv("AF3_TOK_SP_MEAN_ONLY")) != 0) ? 4 : 0;
+  return baseForceLast | massMode | meanOnly;
+}
 inline bool tokSpStepOn() {
   // Unconditional whole-job veto under --toma so merged/full steps never share stale masks (ChatGPT).
   if (lfmath::allowToma()) return false;
-  static const int late = getenv("AF3_TOK_SP_LATE") ? atoi(getenv("AF3_TOK_SP_LATE")) : 0;
-  if (late > 0) return true;
+  static const int late = getenv("AF3_TOK_SP_LATE")
+      ? atoi(getenv("AF3_TOK_SP_LATE"))
+      : ((tokSpMaskOptEnv() == 4) ? 1 : 0);
+  if (late == 1) return true;
+  if (late >= 2) return !lfmath::DIFF_LATE_1A;
   static const int winVeto = getenv("AF3_TOK_SP_WIN_VETO") ? atoi(getenv("AF3_TOK_SP_WIN_VETO")) : 0;
   if (winVeto > 0 && lfmath::DIFF_QKVG8_WIN) return false;
   return !(lfmath::DTRIM_LATE || lfmath::DIFF_FINE_8A || lfmath::DIFF_LATE_1A);
@@ -1198,12 +1238,12 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       };
       const int tokSpEnv7v = tokSpEnvVal();
       static const int tokSpMinN7v = getenv("AF3_TOK_SP_MINN") ? atoi(getenv("AF3_TOK_SP_MINN")) : 705;
-      static const float tokSpTau7v = getenv("AF3_TOK_SP_TAU") ? (float)atof(getenv("AF3_TOK_SP_TAU")) : 0.92f;
+      static const float tokSpTau7v = getenv("AF3_TOK_SP_TAU") ? (float)atof(getenv("AF3_TOK_SP_TAU")) : tokSpTauDefault();
       static const int tokSpDiag7v = getenv("AF3_TOK_SP_DIAG") ? atoi(getenv("AF3_TOK_SP_DIAG")) : 1;
       static const int tokSpMinK7v = std::max(3, getenv("AF3_TOK_SP_MINK") ? atoi(getenv("AF3_TOK_SP_MINK")) : 4);
       auto go7v = [&](auto e8Tag, auto lwTag, auto qk8Tag, auto e5Tag) {
         if constexpr (decltype(qk8Tag)::value && (decltype(lwTag)::value >= 100)) {
-          if (tokSpEnv7v > 0 && tokSpStepOn() && n >= tokSpMinN7v && QT <= 32) {
+          if (tokSpEnv7v > 0 && tokSpStepOn() && n >= tokSpMinN7v && QT <= 32 && tokSpBlkOn()) {
             cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
             cudaStreamIsCapturing(STREAM, &cap);
             uint32_t* mask = tokSpAllocMask(bias, n, heads, cap);
@@ -1221,7 +1261,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
                 mp.scale = tokSpTau7v;
                 mp.c6 = tokSpDiag7v;
                 mp.rem = tokSpMinK7v;
-                { static const int spmOpt = getenv("AF3_TOK_SPMASK_OPT") ? atoi(getenv("AF3_TOK_SPMASK_OPT")) : 3; if (spmOpt == 1) tok90_spMaskOptK<1><<<dim3((unsigned)(heads * QT)), dim3(256), 2048, STREAM>>>(mp, 0); else if (spmOpt == 3) tok90_spMaskOptK<3><<<dim3((unsigned)(heads * QT)), dim3(256), 2048, STREAM>>>(mp, 0); else tok90_spMaskK<<<dim3((unsigned)(heads * QT)), dim3(32), 2048, STREAM>>>(mp, 0); }
+                { static const int spmOpt = tokSpMaskOptEnv(); if (spmOpt == 4) tok90_spMaskOptK<4><<<dim3((unsigned)(heads * QT)), dim3(256), 2048, STREAM>>>(mp, tokSpOpt4Flags(0)); else if (spmOpt == 1) tok90_spMaskOptK<1><<<dim3((unsigned)(heads * QT)), dim3(256), 2048, STREAM>>>(mp, 0); else if (spmOpt == 3) tok90_spMaskOptK<3><<<dim3((unsigned)(heads * QT)), dim3(256), 2048, STREAM>>>(mp, 0); else tok90_spMaskK<<<dim3((unsigned)(heads * QT)), dim3(32), 2048, STREAM>>>(mp, 0); }
                 builtMask = true;
               }
               pv.qkvg = reinterpret_cast<const half*>(mask);
@@ -1282,12 +1322,12 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       };
       const int tokSpEnv62 = tokSpEnvVal();
       static const int tokSpMinN62 = getenv("AF3_TOK_SP_MINN") ? atoi(getenv("AF3_TOK_SP_MINN")) : 705;
-      static const float tokSpTau62 = getenv("AF3_TOK_SP_TAU") ? (float)atof(getenv("AF3_TOK_SP_TAU")) : 0.92f;
+      static const float tokSpTau62 = getenv("AF3_TOK_SP_TAU") ? (float)atof(getenv("AF3_TOK_SP_TAU")) : tokSpTauDefault();
       static const int tokSpDiag62 = getenv("AF3_TOK_SP_DIAG") ? atoi(getenv("AF3_TOK_SP_DIAG")) : 1;
       static const int tokSpMinK62 = std::max(3, getenv("AF3_TOK_SP_MINK") ? atoi(getenv("AF3_TOK_SP_MINK")) : 4);
       auto go62v = [&](auto lwTag, auto e5Tag) {
         if constexpr (decltype(lwTag)::value >= 100) {
-          if (tokSpEnv62 > 0 && tokSpStepOn() && n >= tokSpMinN62 && QT <= 32) {
+          if (tokSpEnv62 > 0 && tokSpStepOn() && n >= tokSpMinN62 && QT <= 32 && tokSpBlkOn()) {
             cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
             cudaStreamIsCapturing(STREAM, &cap);
             uint32_t* mask = tokSpAllocMask62(bias, n, heads, cap);
@@ -1305,7 +1345,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
                 mp.scale = tokSpTau62;
                 mp.c6 = tokSpDiag62;
                 mp.rem = tokSpMinK62;
-                { static const int spmOpt = getenv("AF3_TOK_SPMASK_OPT") ? atoi(getenv("AF3_TOK_SPMASK_OPT")) : 3; if (spmOpt == 1) tok90_spMaskOptK<1><<<dim3((unsigned)(heads * QT)), dim3(256), 2048, STREAM>>>(mp, 0); else if (spmOpt == 3) tok90_spMaskOptK<3><<<dim3((unsigned)(heads * QT)), dim3(256), 2048, STREAM>>>(mp, 0); else tok90_spMaskK<<<dim3((unsigned)(heads * QT)), dim3(32), 2048, STREAM>>>(mp, 0); }
+                { static const int spmOpt = tokSpMaskOptEnv(); if (spmOpt == 4) tok90_spMaskOptK<4><<<dim3((unsigned)(heads * QT)), dim3(256), 2048, STREAM>>>(mp, tokSpOpt4Flags(0)); else if (spmOpt == 1) tok90_spMaskOptK<1><<<dim3((unsigned)(heads * QT)), dim3(256), 2048, STREAM>>>(mp, 0); else if (spmOpt == 3) tok90_spMaskOptK<3><<<dim3((unsigned)(heads * QT)), dim3(256), 2048, STREAM>>>(mp, 0); else tok90_spMaskK<<<dim3((unsigned)(heads * QT)), dim3(32), 2048, STREAM>>>(mp, 0); }
                 builtMask = true;
               }
               pv.qkvg = reinterpret_cast<const half*>(mask);
@@ -1375,13 +1415,13 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       };
       const int tokSpEnv = tokSpEnvVal();
       static const int tokSpMinN = getenv("AF3_TOK_SP_MINN") ? atoi(getenv("AF3_TOK_SP_MINN")) : 705;
-      static const float tokSpTau = getenv("AF3_TOK_SP_TAU") ? (float)atof(getenv("AF3_TOK_SP_TAU")) : 0.92f;
+      static const float tokSpTau = getenv("AF3_TOK_SP_TAU") ? (float)atof(getenv("AF3_TOK_SP_TAU")) : tokSpTauDefault();
       static const int tokSpDiag = getenv("AF3_TOK_SP_DIAG") ? atoi(getenv("AF3_TOK_SP_DIAG")) : 1;
       static const int tokSpMinK = std::max(3, getenv("AF3_TOK_SP_MINK") ? atoi(getenv("AF3_TOK_SP_MINK")) : 4);
       auto go5s3 = [&](auto e8Tag, auto lwTag, auto w4Tag, auto qk8Tag, auto e5Tag) {
         constexpr bool Q8 = decltype(qk8Tag)::value;
         if constexpr (Q8 && (decltype(lwTag)::value >= 100)) {
-          if (tokSpEnv > 0 && tokSpStepOn() && n >= tokSpMinN && QT <= 32) {
+          if (tokSpEnv > 0 && tokSpStepOn() && n >= tokSpMinN && QT <= 32 && tokSpBlkOn()) {
             cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
             cudaStreamIsCapturing(STREAM, &cap);
             uint32_t* mask = tokSpAllocMask53(bias, n, heads, cap);
@@ -1399,7 +1439,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
                 pm.scale = tokSpTau;
                 pm.c6 = tokSpDiag;
                 pm.rem = tokSpMinK;
-                { static const int spmOpt = getenv("AF3_TOK_SPMASK_OPT") ? atoi(getenv("AF3_TOK_SPMASK_OPT")) : 3; if (spmOpt == 1) tok90_spMaskOptK<1><<<dim3((unsigned)(heads * QT)), dim3(256), 2048, STREAM>>>(pm, 1); else if (spmOpt == 3) tok90_spMaskOptK<3><<<dim3((unsigned)(heads * QT)), dim3(256), 2048, STREAM>>>(pm, 1); else tok90_spMaskK<<<dim3((unsigned)(heads * QT)), dim3(32), 2048, STREAM>>>(pm, 1); }
+                { static const int spmOpt = tokSpMaskOptEnv(); if (spmOpt == 4) tok90_spMaskOptK<4><<<dim3((unsigned)(heads * QT)), dim3(256), 2048, STREAM>>>(pm, tokSpOpt4Flags(1)); else if (spmOpt == 1) tok90_spMaskOptK<1><<<dim3((unsigned)(heads * QT)), dim3(256), 2048, STREAM>>>(pm, 1); else if (spmOpt == 3) tok90_spMaskOptK<3><<<dim3((unsigned)(heads * QT)), dim3(256), 2048, STREAM>>>(pm, 1); else tok90_spMaskK<<<dim3((unsigned)(heads * QT)), dim3(32), 2048, STREAM>>>(pm, 1); }
                 builtMask = true;
               }
               pv.qkvg = reinterpret_cast<const half*>(mask);

@@ -7424,7 +7424,171 @@ __global__ void __launch_bounds__(32) tok90_spMaskK(const __grid_constant__ VtPa
 template <int OPT>
 __global__ void __launch_bounds__(256) tok90_spMaskOptK(const __grid_constant__ VtParams p, int forceLast) {
 #if LF_FL90
-  static_assert(OPT == 1 || OPT == 3, "tok90_spMaskOptK OPT");
+  static_assert(OPT == 1 || OPT == 3 || OPT == 4, "tok90_spMaskOptK OPT");
+  if constexpr (OPT == 4) {
+    // Exact full-64x64 static pair-bias tile reduction + perplexity N_eff (or mass) selector.
+    // forceLast bits: bit 0 = force last tile, bit 1 = mass mode (else N_eff perplexity mode),
+    //                 bit 2 = use mean only (else max across 64 rows, which >= mean).
+    extern __shared__ float smemF[];
+    float* sMean = smemF;          // 8 * 32 floats = 1024 B
+    float* sMax  = smemF + 256;    // 8 * 32 floats = 1024 B (total = 2048 B)
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int n = p.n;
+    const int tiles = (n + BK - 1) / BK;
+    const int item = (int)blockIdx.x;
+    if (tiles > 32) {
+      if (tid == 0) reinterpret_cast<uint32_t*>(p.out)[item] = ~0u;
+      return;
+    }
+    const int h0 = item / tiles, qt = item - h0 * tiles;
+    const half* bH = p.qkvg + (size_t)h0 * (size_t)n * (size_t)p.perH;
+    const int rBeg = qt * BQ, rEnd = (rBeg + BQ < n) ? (rBeg + BQ) : n;
+    const int nTileRows = rEnd - rBeg;
+    const float bScale = p.biasPre ? 1.f : 1.4426950408889634f;
+    float accMean = 0.f;
+    float accMax = 0.f;
+    int anyBadWarp = 0;
+    for (int r = rBeg + warp; r < rEnd; r += 8) {
+      const half* rp = bH + (size_t)r * (size_t)p.perH;
+      float myLse = -1e30f;
+      int badLane = 0;
+      for (int t = 0; t < tiles; ++t) {
+        const int cBeg = t * BK;
+        const int cEnd = (cBeg + BK < n) ? (cBeg + BK) : n;
+        const int c0 = cBeg + lane;
+        const int c1 = cBeg + 32 + lane;
+        const bool ok0 = (c0 < cEnd);
+        const bool ok1 = (c1 < cEnd);
+        float b0 = ok0 ? (__half2float(rp[c0]) * bScale) : -1e30f;
+        float b1 = ok1 ? (__half2float(rp[c1]) * bScale) : -1e30f;
+        if ((ok0 && !isfinite(b0)) || (ok1 && !isfinite(b1))) {
+          badLane = 1;
+        }
+        float tmx = fmaxf(ok0 ? b0 : -1e30f, ok1 ? b1 : -1e30f);
+        for (int off = 16; off > 0; off >>= 1) {
+          tmx = fmaxf(tmx, __shfl_xor_sync(~0u, tmx, off));
+        }
+        float te = 0.f;
+        if (ok0 && isfinite(b0)) te += exp2f(fmaxf(b0 - tmx, -30.f));
+        if (ok1 && isfinite(b1)) te += exp2f(fmaxf(b1 - tmx, -30.f));
+        for (int off = 16; off > 0; off >>= 1) {
+          te += __shfl_xor_sync(~0u, te, off);
+        }
+        const float tLse = (te > 0.f) ? (tmx + log2f(te)) : -1e30f;
+        if (lane == t) myLse = tLse;
+      }
+      const int rowBad = (__any_sync(~0u, badLane) != 0);
+      if (rowBad) {
+        anyBadWarp = 1;
+        continue;
+      }
+      float rmx = (lane < tiles) ? myLse : -1e30f;
+      for (int off = 16; off > 0; off >>= 1) {
+        rmx = fmaxf(rmx, __shfl_xor_sync(~0u, rmx, off));
+      }
+      const int rmxBad = (__any_sync(~0u, !isfinite(rmx)) != 0);
+      if (rmxBad) {
+        anyBadWarp = 1;
+        continue;
+      }
+      const float myE = (lane < tiles) ? exp2f(fmaxf(myLse - rmx, -30.f)) : 0.f;
+      float sumE = myE;
+      for (int off = 16; off > 0; off >>= 1) {
+        sumE += __shfl_xor_sync(~0u, sumE, off);
+      }
+      const float pr = (lane < tiles && sumE > 0.f) ? (myE / sumE) : 0.f;
+      accMean += pr;
+      if (pr > accMax) accMax = pr;
+    }
+    sMean[warp * 32 + lane] = accMean;
+    sMax[warp * 32 + lane] = accMax;
+    if (anyBadWarp && lane == 0) sMean[warp * 32] = NAN;
+    __syncthreads();
+    if (warp == 0) {
+      bool anyBad = false;
+      for (int w = 0; w < 8; ++w) {
+        if (!isfinite(sMean[w * 32])) anyBad = true;
+      }
+      if (anyBad) {
+        if (lane == 0) {
+          reinterpret_cast<uint32_t*>(p.out)[item] = (tiles >= 32) ? ~0u : ((1u << tiles) - 1u);
+        }
+        return;
+      }
+      float pm = 0.f;
+      float px = 0.f;
+      if (lane < tiles && nTileRows > 0) {
+        for (int w = 0; w < 8; ++w) {
+          pm += sMean[w * 32 + lane];
+          const float vx = sMax[w * 32 + lane];
+          if (vx > px) px = vx;
+        }
+        pm /= (float)nTileRows;
+      }
+      float hTerm = (lane < tiles && pm > 1e-12f) ? (-pm * log2f(pm)) : 0.f;
+      for (int off = 16; off > 0; off >>= 1) {
+        hTerm += __shfl_xor_sync(~0u, hTerm, off);
+      }
+      const float neff = fminf((float)tiles, fmaxf(1.f, exp2f(hTerm)));
+      sMean[lane] = pm;
+      sMax[lane] = px;
+      __syncwarp();
+      if (lane == 0) {
+        const bool fLast = (forceLast & 1) != 0;
+        const bool massMode = (forceLast & 2) != 0;
+        const bool meanOnly = (forceLast & 4) != 0;
+        const float thr = p.scale;
+        const int diagR = p.c6;
+        const int minK = p.rem;
+        uint32_t mask = 0u;
+        if (fLast) {
+          mask |= (1u << (tiles - 1));
+          for (int t = 0; t < tiles - 1; ++t) {
+            const int d = (t >= qt) ? (t - qt) : (qt - t);
+            if (d <= diagR) mask |= (1u << t);
+          }
+        } else if (diagR >= 0) {
+          const int dLim = (diagR < tiles) ? diagR : (tiles - 1);
+          for (int dt = -dLim; dt <= dLim; ++dt) {
+            const int t = qt + dt;
+            if (t >= 0 && t < tiles) mask |= (1u << t);
+          }
+        }
+        float keptM = 0.f;
+        float totalM = 0.f;
+        int keptN = 0;
+        for (int t = 0; t < tiles; ++t) {
+          const float sc = meanOnly ? sMean[t] : sMax[t];
+          totalM += sc;
+          if (!massMode && (sc * neff >= thr)) {
+            mask |= (1u << t);
+          }
+          if (mask & (1u << t)) {
+            keptM += sc;
+            ++keptN;
+          }
+        }
+        const float targetM = massMode ? (thr * totalM) : 0.f;
+        while (((massMode && keptM < targetM) || keptN < minK) && keptN < tiles) {
+          int bestT = -1;
+          float bestV = -1.f;
+          for (int t = 0; t < tiles; ++t) {
+            const float sc = meanOnly ? sMean[t] : sMax[t];
+            if (!(mask & (1u << t)) && sc > bestV) { bestV = sc; bestT = t; }
+          }
+          if (bestT < 0) break;
+          mask |= (1u << bestT);
+          keptM += bestV;
+          ++keptN;
+        }
+        if (!mask) mask = 1u;
+        reinterpret_cast<uint32_t*>(p.out)[item] = mask;
+      }
+    }
+    return;
+  }
   extern __shared__ float smemF[];
   float* sNorm = smemF;                                // 8 * 32 floats = 1024 B
   float* tMass = smemF + 256;                          // 32 floats     =  128 B

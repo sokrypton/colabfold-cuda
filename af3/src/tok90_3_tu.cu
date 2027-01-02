@@ -151,6 +151,7 @@ template __global__ void tok90R3FullK<true, false>(const __grid_constant__ Param
 template __global__ void tok90R3FullK<true, true>(const __grid_constant__ Params p);
 template __global__ void tok90_spMaskOptK<1>(const __grid_constant__ tk90::VtParams, int p);
 template __global__ void tok90_spMaskOptK<3>(const __grid_constant__ tk90::VtParams, int p);
+template __global__ void tok90_spMaskOptK<4>(const __grid_constant__ tk90::VtParams, int p);
 // (not a template: tok90_spMaskK)
 }
 #endif  // AF3_ONE_UNIT
