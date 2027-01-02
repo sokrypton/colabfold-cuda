@@ -1,13 +1,13 @@
-// ef2trans12_bm128.h - Blackwell (sm_120a / sm_121a) opt-in 0-BYTE exact BM=128 single-pass
+// ef2trans12_bm128.h - Blackwell (sm_120a / sm_121a) BM=128 single-pass
 // zero-scratch C=256 SwiGLU pair transition for cf-ef2 (full ESMFold2 and ESMFold2-Fast).
 //
-// Default OFF (LF_EF2_TRANS12_BM128=0): compiles an empty TU with zero symbols, zero getenv(),
+// Default ON on 188-SM class (LF_EF2_TRANS12_BM128=1, MIN_SMS=180); opt-out -DLF_EF2_TRANS12_BM128=0: compiles an empty TU with zero symbols, zero getenv(),
 // and zero SASS diff. When compiled with -DLF_EF2_TRANS12_BM128=1 -DLF_EF2_TRANS12_BM128_TEST_ENV=1,
 // runtime env LF_EF2_TRANS12_BM128=0 restores the stock path.
 #pragma once
 
 #ifndef LF_EF2_TRANS12_BM128
-#define LF_EF2_TRANS12_BM128 0
+#define LF_EF2_TRANS12_BM128 1
 #endif
 #if LF_EF2_TRANS12_BM128 != 0 && LF_EF2_TRANS12_BM128 != 1
 #error "LF_EF2_TRANS12_BM128 must be 0 or 1"
@@ -21,9 +21,9 @@
 #error "LF_EF2_TRANS12_BM128_TEST_ENV must be 0 or 1"
 #endif
 
-// Conservative default SM floor for single-card RTX PRO 6000 / RTX 5090 testing; override to 0 to test smaller Blackwell SKUs.
+// Default SM floor targets the 188-SM RTX PRO 6000 class; override to test smaller Blackwell SKUs.
 #ifndef LF_EF2_TRANS12_BM128_MIN_SMS
-#define LF_EF2_TRANS12_BM128_MIN_SMS 150
+#define LF_EF2_TRANS12_BM128_MIN_SMS 180
 #endif
 #if LF_EF2_TRANS12_BM128_MIN_SMS < 0
 #error "LF_EF2_TRANS12_BM128_MIN_SMS must be >= 0"
@@ -69,7 +69,8 @@ bool ready(cudaStream_t stream = nullptr);
 bool encodeTmaPair(const __nv_fp8_e4m3* w1, const __nv_fp8_e4m3* w2, int I,
                    CUtensorMap& tmW1, CUtensorMap& tmW2);
 
-// 0-BYTE exact to full cf-ef2's tf8::transitionUpF8K<__nv_bfloat16, false> + fp8GemmTN (CUDA_R_16BF, beta=1).
+// Single-pass replacement for tf8::transitionUpF8K<__nv_bfloat16, false> + fp8GemmTN (CUDA_R_16BF, beta=1):
+// 0-BYTE exact where cuBLASLt uses the same K-reduction order (e.g. L=247), FP8/BF16 reduction rounding at larger P.
 bool launchExact(const CUtensorMap& tmW1, const CUtensorMap& tmW2,
                  float invS1, float invS2,
                  __nv_bfloat16* pair, const float* lnScale, const float* lnOffset,

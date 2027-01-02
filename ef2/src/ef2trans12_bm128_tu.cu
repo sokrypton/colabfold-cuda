@@ -1,4 +1,4 @@
-// ef2trans12_bm128_tu.cu - Separate TU for Blackwell (sm_120a / sm_121a) opt-in 0-BYTE exact
+// ef2trans12_bm128_tu.cu - Separate TU for Blackwell (sm_120a / sm_121a)
 // BM=128 single-pass zero-scratch C=256 SwiGLU pair transition for cf-ef2.
 //
 // Design:
@@ -6,7 +6,7 @@
 //   - 3-stage 16 KiB TMA weight ring (2x 128x64 SWIZZLE_64B per stage: 2 stages W1 + 1 stage W2 = 3 syncs/chunk).
 //   - 90,672 B SMEM (3*16384 W + 32768 sX + 8192 sH + 48 mbarriers + 512 align <= 99 KiB opt-in).
 //   - Unity-scale kind::mxf8f6f4 (0x7F7F7F7Fu): full 1.0x FP8->FP32 rate on all sm_120a/sm_121a cards.
-//   - FAST_MODE=false: 0-BYTE exact to full cf-ef2's tf8::transitionUpF8K + cuBLASLt fp8GemmTN (no ftr.g8 scratch).
+//   - FAST_MODE=false: replaces tf8::transitionUpF8K + cuBLASLt fp8GemmTN (no ftr.g8 scratch; 0-BYTE where cuBLASLt matches K-reduction order, FP8/BF16 rounding at larger P).
 //   - FAST_MODE=true : 0-BYTE exact to ESMFold2-Fast's ef2tr12::ef2Trans1PE8_64_8WK (with identical *ovf traps).
 #include "ef2trans12_bm128.h"
 #if !(defined(LF_BUILD_NO_SM120) && LF_BUILD_NO_SM120) && LF_EF2_TRANS12_BM128
