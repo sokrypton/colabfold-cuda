@@ -46,8 +46,9 @@ Count only the numbered `kshardN_tu.cu` files in the middle column.
 
 | Driver | Workers | Where `LF_OWN(0)` compiles |
 | --- | ---: | --- |
-| [AF3](../af3/src/af3.cu) | 9 | Worker 6 |
-| [AF2](../af2/src/af2.cu), [MSAP](../msap/src/msap.cu) | 6 | Worker 6 |
+| [AF3](../af3/src/af3.cu) | 12 | Worker 6 |
+| [AF2](../af2/src/af2.cu) | 8 | Worker 6 |
+| [MSAP](../msap/src/msap.cu) | 6 | Worker 6 |
 | [BioEmu-2](../bioemu2/src/bioemu2.cu), [RFD4-Proteina](../rfd4p/src/rfd4p.cu) | 6 | Worker 6 |
 | [ESMFold2](../ef2/src/ef2.cu) | 8 | Worker 6 |
 | [PLM](../plm/src/plm.cu) | 5 | Driver |
@@ -55,6 +56,14 @@ Count only the numbered `kshardN_tu.cu` files in the middle column.
 The six drivers that define `LF_ZERO_PART` as 6 leave an empty file for the device compiler.
 Their host passes still launch kernels. ESMFold2 also defines `LF_MORE_PARTS`, so
 `LF_OWN2(n, m)` selects worker `m` there and owner `n` elsewhere.
+
+`LF_OWN3(n, ef2, af3)` lets ESMFold2 and AF3 choose different workers while other
+drivers keep `LF_OWN(n)`. For example, [gridIn16Gemm80K](../af3/src/grid80.cuh)
+uses `LF_OWN3(2, 6, 5)`. ESMFold2 assigns it to worker 6 and AF3 assigns it to
+worker 5. Other drivers that include this kernel assign it to worker 2.
+`LF_OWN_AF2(n, m)` and `LF_OWN_AF3(n, m)` change the worker for one program.
+The [ownership header](../af3/src/kshard.h) defines these selectors.
+
 The driver still has `LF_KSHARD == 0` when its host code compiles. A raw test of that
 number misses the remapping. For example, RFD4-Proteina translates the numbers around
 the include of `cpp/rfd4p/src/generate.cuh`, which still uses the original numbering.
@@ -68,7 +77,7 @@ To see the current assignments from the repository root, read the signature abov
 
 ```sh
 git grep -n -E -B 6 '^#if LF_OWN\([1-5]\)' -- af3/src/fusedtransition.cuh
-git grep -n -E '^#if (LF_OWN(2?\(|_DIFF)|LF_OFOLD_OWN\()' -- af3/src af2/src ef2/src bioemu2/src rfd4p/src plm/src msap/src
+git grep -n -E '^#if (LF_OWN([23]?\(|_AF[23](\(|_GRID)|_DIFF)|LF_OFOLD_OWN\()' -- af3/src af2/src ef2/src bioemu2/src rfd4p/src plm/src msap/src
 ```
 
 **Give each new kernel in a shared header an owner.** Preserve the signature and template
@@ -117,7 +126,7 @@ definitions from the original headers.
 The regular build keeps the output heads in `af3.cu`. A wide build moves their
 host code to [heads_driver_tu.cu](../af3/src/heads_driver_tu.cu) and can divide
 the template lists of workers 1–6 into two jobs each. The owner numbers and
-list filenames stay the same. Workers 7–9 stay whole.
+list filenames stay the same. Workers 7–12 stay whole.
 
 The automatic choice requires at least 20 compiler jobs, a 28 GiB build
 memory budget and a target set that can omit Hopper attention. Set
