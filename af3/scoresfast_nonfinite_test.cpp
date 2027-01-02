@@ -36,7 +36,11 @@ struct StructureScores {
   double disordered;
 };
 inline bool protenixScores() { return false; }
-inline bool hasClashChainPairs(const std::vector<ScoreAtom>&, const std::vector<ScoreChain>&, const float*) {
+inline bool rf3Scores() { return false; }
+inline bool chaiScores() { return false; }
+inline bool hf3Scores() { return false; }
+inline bool hasClashChainPairs(const std::vector<ScoreAtom>&, const std::vector<ScoreChain>&, const float*,
+                               bool = false, int = 1) {
   return false;
 }
 inline std::vector<double> windowedRasa(const std::vector<int>& acc, const ScoreChain&) {
