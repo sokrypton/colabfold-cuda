@@ -921,6 +921,11 @@ inline void launchSelK(KFn kFn, int smemBytes, dim3 grid, dim3 block,
                        int qMode, int qHp, int kT, int H, int N, int R, int rowBase, int tiles,
                        bool isMsa, int itemKind, int spDiag, int minKeep,
                        int poolPct, int thrPct, float massFloor, float qkScale, int nr) {
+  // The final shared array is sW[2][tileCap][tileCap]. Each active group
+  // writes only the first tiles rows. With R <= 4 only group zero runs.
+  const int tileCap = tiles <= 32 ? 32 : 64;
+  const int unusedRows = tileCap - tiles + (R <= 4 ? tileCap : 0);
+  smemBytes -= unusedRows * tileCap * int(sizeof(float));
   if (usePdl) {
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = grid;
