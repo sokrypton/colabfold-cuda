@@ -4,6 +4,7 @@
 #include "confidence_output.cuh"
 #include "matrixjson.cuh"
 #include "frames.cuh"
+#include "sampler_io_host.cuh"
 #include "sampler_shared.cuh"
 #include <fcntl.h>
 #include <sys/resource.h>
@@ -247,6 +248,9 @@ inline std::vector<double> confidencesMaxContact(const std::vector<float>& conta
   const int* asym = M.i(M.has("batch.outputAsymId") ? "batch.outputAsymId" : "batch.asymId");
   const int* res = M.i("batch.residueIndex");
   const ptm::Layout L = ptm::layout(asym, M.f("batch.seqMask"), n);
+#if LF_AF3_SAMPLER_IO_FAST
+  return sampler_io_host::computeMaxContact(contact.data(), n, L, res);
+#else
   const int nc = L.nc();
   std::vector<double> mx((size_t)nc * nc, -1);
   for (int i = 0; i < n; ++i) for (int j = i + 1; j < n; ++j) {
@@ -256,6 +260,7 @@ inline std::vector<double> confidencesMaxContact(const std::vector<float>& conta
     if (v > mx[(size_t)a * nc + b]) mx[(size_t)a * nc + b] = mx[(size_t)b * nc + a] = v;
   }
   return mx;
+#endif
 }
 // the minimum PAE over ordered pairs, row in one chain and column in the other; only a token with a frame has a row
 inline std::vector<double> confidencesPaeMin(const float* pae, int n) {
@@ -263,6 +268,10 @@ inline std::vector<double> confidencesPaeMin(const float* pae, int n) {
   const ptm::Layout L = ptm::layout(asym, M.f("batch.seqMask"), n);
   const int nc = L.nc();
   const std::vector<char> frame = tokenFrameMask(n);
+#if LF_AF3_SAMPLER_IO_FAST
+  const std::vector<int> at = sampler_io_host::mapAsymToChain(asym, n, L.ids);
+  return sampler_io_host::computePaeMin(pae, n, nc, at.data(), frame.data());
+#else
   std::vector<int> at(n), cut;                  // (each token's chain by its id, and the ends of the runs of one chain)
   for (int i = 0; i < n; ++i) at[i] = (int)(std::find(L.ids.begin(), L.ids.end(), asym[i]) - L.ids.begin());
   for (int i = 1; i <= n; ++i) if (i == n || at[i] != at[i - 1]) cut.push_back(i);
@@ -285,6 +294,7 @@ inline std::vector<double> confidencesPaeMin(const float* pae, int n) {
   std::vector<double> mn((size_t)nc * nc, INFINITY);
   for (auto& p : part) for (size_t q = 0; q < mn.size(); ++q) mn[q] = std::min(mn[q], (double)p[q]);
   return mn;
+#endif
 }
 // <stem>_summary_confidences.json (maxContact: confidencesMaxContact's, or null: made here)
 inline void writeConfidencesSummary(const std::string& pdbPath, const std::vector<size_t>& order, int n, int dense,
@@ -305,6 +315,24 @@ inline void writeConfidencesSummary(const std::string& pdbPath, const std::vecto
   const std::vector<char> frame = tokenFrameMask(n);
   ptm::Chains cs;
   std::vector<double> mn;
+#if LF_AF3_SAMPLER_IO_FAST
+  const std::vector<int> at = sampler_io_host::mapAsymToChain(asym, n, chains);
+  auto paeMin = matrixjson::spawn([&] { mn = sampler_io_host::computePaeMin(pae.data(), n, nc, at.data(), frame.data()); });
+  if (!tmTerm.empty()) cs = ptm::reduceRows(sampler_io_host::computeTmRowSums(tmTerm.data(), n, L).data(), n, L, frame.data());
+  std::vector<double> mxOwn;
+  if (!contact.empty() && !maxContact) mxOwn = sampler_io_host::computeMaxContact(contact.data(), n, L, M.i("batch.residueIndex"));
+  const std::vector<double> chainPlddt = sampler_io_host::computeChainPlddt(order, n, dense, plddt.data(), asym, chains, at.data());
+  std::vector<std::string> labels;
+  for (int a = 0; a < nc; ++a) labels.push_back(chainId(chains[a]));
+  paeMin.get();
+  // (chain_ids: one entry per CHAIN, in the order of chain_pair_iptm and chain_ptm - AlphaFold 3's since
+  // google-deepmind/alphafold3 97de3b2; token_chain_ids is the per-token list)
+  const std::string text = sampler_io_host::buildSummaryJson(nc, labels, !tmTerm.empty(), cs, !contact.empty(),
+                                                             maxContact ? *maxContact : mxOwn, chainPlddt, mn, ptm, iptm, ranking,
+                                                             meanPlddt, hasClash, fractionDisordered, ptmRna);
+  FILE* f = openOut(stem + "_summary_confidences.json", "w");
+  fwrite(text.data(), 1, text.size(), f);
+#else
   auto paeMin = matrixjson::spawn([&] { mn = confidencesPaeMin(pae.data(), n); });
   if (!tmTerm.empty()) {
     // (ptm::chainScores: its row sums - each anchor's row summed per chain in j order, no row touching another's - by row
@@ -386,6 +414,7 @@ inline void writeConfidencesSummary(const std::string& pdbPath, const std::vecto
     fprintf(f, "  \"fraction_disordered\": %.2f,\n  \"has_clash\": %.1f,\n  \"mean_plddt\": %.2f\n}\n",
             fractionDisordered, hasClash ? 1.0 : 0.0, meanPlddt);
   }
+#endif
   closeOut(f, stem + "_summary_confidences.json");
 }
 // both files
