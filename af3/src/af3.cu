@@ -4384,7 +4384,7 @@ static int foldMain(int argc, char** argv) {
     if (confSlots.size() < nSlots) confSlots.resize(nSlots);
     const size_t betaNeed = cn * (size_t)nD * 3;
     if (pinBetaCap < betaNeed) {
-      if (pinBeta) CK(cudaFreeHost(pinBeta));
+      if (pinBeta) { float* old = pinBeta; pinBeta = nullptr; pinBetaCap = 0; CK(cudaFreeHost(old)); }
       CK(cudaMallocHost(&pinBeta, betaNeed * sizeof(float)));
       pinBetaCap = betaNeed;
     }

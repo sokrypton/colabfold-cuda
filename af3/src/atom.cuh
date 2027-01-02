@@ -1806,12 +1806,12 @@ __global__ void fillOnesK(float* x, size_t n)
 #endif
 inline const float* ones(size_t n) {           // a device vector of ones, at least n long
   static LF_TLS float* o = nullptr; static LF_TLS size_t have = 0;
-  if (n > have) { if (o) CK(cudaFree(o)); o = dalloc(n); fillOnesK<<<blocks(n), 256, 0, STREAM>>>(o, n); CK(cudaStreamSynchronize(STREAM)); have = n; }
+  if (n > have) { if (o) { float* old = o; o = nullptr; have = 0; CK(lfFree(old)); } o = dalloc(n); fillOnesK<<<blocks(n), 256, 0, STREAM>>>(o, n); CK(cudaStreamSynchronize(STREAM)); have = n; }
   return o;
 }
 inline const float* zeros(size_t n) {          // a device vector of zeros, at least n long
   static LF_TLS float* z = nullptr; static LF_TLS size_t have = 0;
-  if (n > have) { if (z) CK(cudaFree(z)); z = dalloc(n); CK(cudaMemset(z, 0, n * 4)); have = n; }
+  if (n > have) { if (z) { float* old = z; z = nullptr; have = 0; CK(lfFree(old)); } z = dalloc(n); CK(cudaMemsetAsync(z, 0, n * 4, STREAM)); CK(cudaStreamSynchronize(STREAM)); have = n; }
   return z;
 }
 // One block of the cross-attention transformer, in place on act [queryRows][C], from the block's cache.
@@ -3836,7 +3836,15 @@ LF_ONCE_H float* buildTargetFeat(const std::string& plmOut = {})
     {   // kept past the phases' scratch releases: the diffusion reads it after the trunk
       static LF_TLS size_t have = 0;
       size_t need = (size_t)tokens * out;
-      if (need > have) { if (TARGET_FEAT_STRUCTURE) CK(cudaFree(TARGET_FEAT_STRUCTURE)); TARGET_FEAT_STRUCTURE = dalloc(need); have = need;
+      if (need > have) {
+        if (TARGET_FEAT_STRUCTURE) {
+          float* old = TARGET_FEAT_STRUCTURE; TARGET_FEAT_STRUCTURE = nullptr; have = 0;
+#if LF_PARK_ESM2 == 2
+          TARGET_FEAT_STRUCTURE_HAVE = 0;
+#endif
+          CK(lfFree(old));
+        }
+        TARGET_FEAT_STRUCTURE = dalloc(need); have = need;
 #if LF_PARK_ESM2 == 2
         TARGET_FEAT_STRUCTURE_HAVE = have;
 #endif

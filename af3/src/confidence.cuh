@@ -905,8 +905,14 @@ inline ChainTm chainTmTables(const int* chainOfToken, const float* seq, int n, c
       ps.other == otherChains && ps.devOf == c.chainOf && ps.devTab == c.tables && ps.nc == c.nc) {
     return c;
   }
-  if (ps.ofCap < (size_t)n) { if (ps.of) CK(cudaFreeHost(ps.of)); CK(cudaMallocHost(&ps.of, (size_t)n * sizeof(int))); ps.ofCap = (size_t)n; }
-  if (ps.tabCap < tab.size()) { if (ps.tab) CK(cudaFreeHost(ps.tab)); CK(cudaMallocHost(&ps.tab, tab.size() * sizeof(float))); ps.tabCap = tab.size(); }
+  if (ps.ofCap < (size_t)n) {
+    if (ps.of) { int* old = ps.of; ps.of = nullptr; ps.ofCap = 0; CK(cudaFreeHost(old)); }
+    CK(cudaMallocHost(&ps.of, (size_t)n * sizeof(int))); ps.ofCap = (size_t)n;
+  }
+  if (ps.tabCap < tab.size()) {
+    if (ps.tab) { float* old = ps.tab; ps.tab = nullptr; ps.tabCap = 0; CK(cudaFreeHost(old)); }
+    CK(cudaMallocHost(&ps.tab, tab.size() * sizeof(float))); ps.tabCap = tab.size();
+  }
   memcpy(ps.of, of.data(), (size_t)n * sizeof(int));
   memcpy(ps.tab, tab.data(), tab.size() * sizeof(float));
   CK(cudaMemcpyAsync(c.chainOf, ps.of, (size_t)n * sizeof(int), cudaMemcpyHostToDevice, STREAM));
@@ -1158,7 +1164,7 @@ inline const char* frameMaskDevice(int n) {
   }
   const std::vector<char> frame = tmAnchors(n);
   if (fmc.cap < (size_t)n) {
-    if (fmc.pin) CK(cudaFreeHost(fmc.pin));
+    if (fmc.pin) { char* old = fmc.pin; fmc.pin = nullptr; fmc.cap = 0; CK(cudaFreeHost(old)); }
     CK(cudaMallocHost(&fmc.pin, (size_t)n));
     fmc.cap = (size_t)n;
   }

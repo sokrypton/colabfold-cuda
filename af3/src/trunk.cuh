@@ -607,7 +607,7 @@ inline LF_TLS size_t SHARE_PARKED = 0;          // (the shared buffer's bytes, w
 inline void parkShare(Trunk& t) {
   const size_t used = (size_t)t.shardRows * t.n * t.C * 2;
   if (PARK_HAVE < used) {
-    if (PARK_HOST) CK(cudaFreeHost(PARK_HOST));
+    if (PARK_HOST) { void* old = PARK_HOST; PARK_HOST = nullptr; PARK_HAVE = 0; CK(cudaFreeHost(old)); }
     if (cudaMallocHost(&PARK_HOST, used) != cudaSuccess) {
       fprintf(stderr, "cannot pin %.2f GB of host memory to park this GPU's share of the pair: this input needs more host RAM\n", used / 1e9);
       lfExit(1);
@@ -6419,7 +6419,7 @@ inline bool contactProbabilitiesAsync(Trunk& t, ContactAsyncBuf& buf, size_t& ou
   float* out = pinFirst ? nullptr : contactProbabilitiesDevice(t, pairs);
   if (buf.recorded && buf.ev) CK(cudaEventSynchronize(buf.ev));
   if (buf.cap < pairs) {
-    if (buf.pin) CK(cudaFreeHost(buf.pin));
+    if (buf.pin) { float* old = buf.pin; buf.pin = nullptr; buf.cap = 0; CK(cudaFreeHost(old)); }
     CK(cudaMallocHost(&buf.pin, pairs * sizeof(float)));
     buf.cap = pairs;
   }
@@ -6650,7 +6650,7 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
     if (zHost) {
       static LF_TLS void* host = nullptr; static LF_TLS size_t have = 0;
       if (have < zBytes) {
-        if (host) CK(cudaFreeHost(host));
+        if (host) { void* old = host; host = nullptr; have = 0; CK(cudaFreeHost(old)); }
         if (cudaMallocHost(&host, zBytes) != cudaSuccess) {
           fprintf(stderr, "cannot pin %.2f GB of host memory for boltz2's pre-MSA pair\n", zBytes / 1e9); lfExit(1);
         }
