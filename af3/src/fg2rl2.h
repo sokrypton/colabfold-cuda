@@ -10,13 +10,43 @@
 //   -DLF_FG2R_L2_SM12=2 : 192x2 BK=48, 1 CTA/SM (66 KB SMEM, 12w, 0 spills, -13.1% @ L=1400 / -2.9% @ L=400, 0-ulp SHA-256 bit-exact!)
 #pragma once
 #include "wide_f8_sm12.h"
-// Ada, eight heads, 256 to 1,024 tokens: a block walks the heads of a row before the next row (#2507). Same files.
+// #2507, eight dense BF16 heads at 256-1024 tokens. 0 keeps the old order,
+// 1 tries heads first on all Ada cards, 2 selects only 128-SM Ada (RTX 4090).
 #ifndef LF_GRID_HEADS_ADA
-#define LF_GRID_HEADS_ADA 0
+#define LF_GRID_HEADS_ADA 2
 #endif
-#if LF_GRID_HEADS_ADA != 0 && LF_GRID_HEADS_ADA != 1
-#error "LF_GRID_HEADS_ADA must be 0 or 1"
+#if LF_GRID_HEADS_ADA < 0 || LF_GRID_HEADS_ADA > 2
+#error "LF_GRID_HEADS_ADA must be 0, 1 or 2"
 #endif
+#if LF_GRID_HEADS_ADA == 2
+#include <cuda_runtime.h>
+#include <cstddef>
+#endif
+namespace fg2rl2 {
+// A negative sw already means heads first. Reserve -2 for the eight-head
+// specialization in auto mode. Preserve explicit swizzles, including -1.
+constexpr int ADA_HEADS_SW = LF_GRID_HEADS_ADA == 2 ? -2 : 0;
+#if LF_GRID_HEADS_ADA == 2
+inline int adaHeadOrder(int sw, int heads, size_t posStride) {
+  if (sw != 0 || heads != 8 || posStride != 1024) return sw;
+  // A process may use both a 4090 and an L40S. Cache only the current ordinal.
+  static thread_local int last = -1;
+  static thread_local bool use = false;
+  int dev = -1;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return sw;
+  if (dev != last) {
+    int sms = 0, major = 0, minor = 0;
+    if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) return sw;
+    if (sms == 128 &&
+        (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess)) return sw;
+    use = sms == 128 && major == 8 && minor == 9;
+    last = dev;
+  }
+  return use ? ADA_HEADS_SW : sw;
+}
+#endif
+}  // namespace fg2rl2
 #ifndef LF_FG2R_L2_SM12
 #define LF_FG2R_L2_SM12 1
 #endif

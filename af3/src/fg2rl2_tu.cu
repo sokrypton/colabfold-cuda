@@ -161,7 +161,7 @@ flashGrid2RL2Sm12K(const half* __restrict__ qkvg, const half* __restrict__ bias,
     const size_t perHead = (rowsTotal + RR - 1) / RR;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && LF_GRID_HEADS_ADA
     // Eight-head form of sw < 0, avoiding a runtime divide and remainder.
-    if (!NOGATE && std::is_same_v<OT, __nv_bfloat16> && heads == 8 && sw == 0 && n >= 512 && n <= 1024 &&
+    if (!NOGATE && std::is_same_v<OT, __nv_bfloat16> && heads == 8 && sw == ADA_HEADS_SW && n >= 512 && n <= 1024 &&
         posStride == 1024 && gridDim.y == perHead * 8) {
       hOut = blockIdx.y & 7u;
       rlOut = (blockIdx.y >> 3) * RR + rg;
@@ -552,7 +552,7 @@ flashGrid2RL2Sm12K(const half* __restrict__ qkvg, const half* __restrict__ bias,
                    size_t rowsTotal, size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
                    int sw, unsigned* __restrict__ pvOvf) {
   if constexpr (!NOGATE && std::is_same_v<OT, __nv_bfloat16>) {
-    if (heads == 8 && sw == 0 && n >= 512 && n <= 1024 && posStride == 1024 &&
+    if (heads == 8 && sw == ADA_HEADS_SW && n >= 512 && n <= 1024 && posStride == 1024 &&
         n % BQ != 0 && n % BQ <= 32 && blockIdx.x + 1 == gridDim.x &&
         gridDim.y == ((rowsTotal + RR - 1) / RR) * 8) {
       // Even head blocks own two adjacent heads. Full query tiles stay unchanged.
@@ -928,6 +928,9 @@ void launchBf16(const half* qkvg, const half* bias, int biasStride, __nv_bfloat1
                 int n, int heads, float scale, const float* qBias, size_t rows,
                 size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
                 int sw, unsigned* pvOvf, cudaStream_t stream) {
+#if LF_GRID_HEADS_ADA == 2
+  if (ST3_SM89 && n >= 512 && n <= 1024) sw = adaHeadOrder(sw, heads, posStride);
+#endif
   launchImpl<__nv_bfloat16, false>(qkvg, bias, biasStride, out, n, heads, scale, qBias, rows, rowStride, posStride, outRowStride, outPosStride, sw, pvOvf, stream);
 }
 

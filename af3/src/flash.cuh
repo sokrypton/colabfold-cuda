@@ -1779,7 +1779,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, fa2LaunchMinBlocks<D, WARPS, 
   // Adjacent 32-wide heads share a cache line. Keep the original order
   // for partial head grids, other input strides and explicit swizzles.
   if (D == 32 && WARPS == 2 && BK == 48 && MT == 2 && RR == 2 && !NB && !ONE && SPEC && A16 &&
-      std::is_same_v<OT, __nv_bfloat16> && sw == 0 && heads == 8 && n >= 256 && n < 512 &&
+      std::is_same_v<OT, __nv_bfloat16> && sw == fg2rl2::ADA_HEADS_SW && heads == 8 && n >= 256 && n < 512 &&
       gridDim.y == perHead * 8 && posStride == 1024) {
     b = (blockIdx.y & 7u) * perHead + (blockIdx.y >> 3);
     qt = blockIdx.x;
@@ -3428,7 +3428,13 @@ void flashGrid2RRun(const half* qkvg, const half* bias, int stride, OT* out, int
 #endif
   static LF_TLS bool attr = false;
   if (!attr) { smemAttr((flashGrid2R<D, WARPS, BK, MT, RR, NB, ONE, OT, SPEC, A16>), bytes); attr = true; }
-  const int swRun = n >= 3500 ? 4 : (runHeads < heads && FA2_SW_SMALL < 0 ? 0 : FA2_SW_SMALL);
+  int swRun = n >= 3500 ? 4 : (runHeads < heads && FA2_SW_SMALL < 0 ? 0 : FA2_SW_SMALL);
+#if LF_GRID_HEADS_ADA == 2
+  if constexpr (D == 32 && WARPS == 2 && BK == 48 && MT == 2 && RR == 2 && !NB && !ONE && SPEC && A16 &&
+                std::is_same_v<OT, __nv_bfloat16>) {
+    if (runHeads == heads && n >= 256 && n < 512) swRun = fg2rl2::adaHeadOrder(swRun, heads, posStride);
+  }
+#endif
   const size_t per = 65535 / runHeads * RR;     // (rows a launch: grid.y stops at 65,535, which a deep AF2 alignment reaches)
   for (size_t at = 0; at < rows; at += per) {
     const size_t r = std::min(per, rows - at);
