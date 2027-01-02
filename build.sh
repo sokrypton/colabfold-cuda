@@ -618,6 +618,8 @@ fi
 preproc_helper="" preproc_helper_id=""
 dep_cache_helper="" dep_cache_helper_id=""
 if [ -n "$incremental" ] && [ -n "$nvcc_bin" ]; then
+  stamp_only=""                                # (shortfail_kept sets it for one test; never taken from the environment)
+  shortfail_strikes=2                          # (failed short compiles of the same inputs, one an invocation, before a full-way object is kept; 1: the first is enough)
   # Hash the script contents without including the spelling of its invocation path.
   self_id="$(sha256sum < "$0")" || { wait; exit 1; }
   if [ -f "$here/dev/fastcc/preproc_key.py" ] && command -v python3 >/dev/null 2>&1; then
@@ -801,6 +803,9 @@ compile_obj() {
   else
     rm -f "$before" || return 1
   fi
+  # (shortfail_kept asks for the test above alone: nothing is compiled, no object or stamp is removed; a stamp can be
+  #  refreshed above, as for any unit found up to date by its preprocessed text. Not up to date: 1 here, never 0.)
+  if [ -n "${stamp_only-}" ]; then rm -f "$dep"; return 1; fi
   rm -f "$obj.stamp" "$obj.depcache" "$dep" || return 1
   if ! compile_source "$@" -MD -MT qb-unit -MF "$dep" -c "$src" -o "$obj.building" || ! check_nvcc_options; then
     rm -f "$obj.building" "$dep"
@@ -867,15 +872,80 @@ cut_driver() {
   fi
 }
 
+# --incremental only, down to listed_shard_half: a short compile that fails again is remembered, so that a list with a
+# bad entry stops costing a full compile on every invocation. Beside the short form's object:
+#   <object>.shortfail.once   the first failure (one failure can be the machine: memory, a full disk)
+#   <object>.shortfail        the record: the same inputs failed again in a later invocation ($shortfail_strikes above)
+# Each holds objstamp of the SHORT form, over its source in place of the object it did not give: this script, the compiler
+# and its environment key, the source, every argument, every file of the dependency list (the generated list among them).
+# It is written by rename, only after the full way succeeded with its object and stamp in place, from a fresh nvcc -M.
+# With a record equal to the short form's stamp now (a fresh nvcc -M again) and the full form's own test saying up to date,
+# the short compile is not tried: the full-way object is kept, with the line of a full compile and one more. Anything else:
+# note and record leave the disk and the short compile is tried; only a failure and a full way that succeeds write one back.
+# The callers name the short form: sf_rec (the record), sf_full (the full-way object), sf_src, sf_args (its command), and
+# sf_old (what note and record held).
+#
+# The short form's stamp now, on stdout, and the list of hashes it is taken from in $1.
+shortfail_sig() {
+  local sig
+  sig="$("${sf_args[@]}" -M "$sf_src" -MT qb-unit -MF "$1.d" >&2 && dep_hashes "$sf_src" "$1.d" > "$1" &&
+         objstamp "$sf_src" "$sf_src" "$1" "${sf_args[@]}")" || sig=""
+  rm -f "$1.d"
+  [[ "$sig" =~ ^[0-9a-f]{64}$ ]] && printf '%s\n' "$sig" || { rm -f "$1"; return 1; }
+}
+shortfail_reuse() {
+  local old
+  [ -s "$sf_rec" ] && [ -s "$sf_full" ] && [ -s "$sf_full.stamp" ] || return 1
+  old="$(cat -- "$sf_rec" 2>/dev/null)"
+  [[ "$old" =~ ^[0-9a-f]{64}$ ]] && [ "$(shortfail_sig "$snapshots/${sf_rec##*/}.sha")" = "$old" ]
+}
+# The full form's own test and nothing else: full_shard with compile_obj told to compile nothing. So the full form's
+# arguments and the line of a full compile are full_shard's own; a second line says that the object is the earlier one.
+shortfail_kept() {
+  local name="${2##*/}" stamp_only=1
+  full_shard "short compile failed" "$@" || return 1
+  echo "$port ${name%_tu.cu}: the earlier full-way object is kept, the short inputs are unchanged" | tee -a "$log" >&8
+}
+shortfail_forget() {
+  [ -e "$sf_rec" ] || [ -e "$sf_rec.once" ] || return 0
+  sf_old="$(cat -- "$sf_rec" "$sf_rec.once" 2>/dev/null)"
+  rm -f "$sf_rec" "$sf_rec.once"
+}
+# The list the failed short compile started from (compile_obj leaves it), out of the full form's way.
+shortfail_before() {
+  local sha="$snapshots/${sf_rec##*/}.sha"
+  mv -f -- "$snapshots/${1##*/}.sha" "$sha" 2>/dev/null || rm -f "$sha"
+}
+# The full way succeeded: the note, or the record when sf_old holds this stamp already. Nothing unless the short form's
+# list is still the one the failed compile started from. (An nvcc options file in the environment key: nothing.)
+shortfail_note() {
+  local sha="$snapshots/${sf_rec##*/}.sha" sig to="$sf_rec.once"
+  if [ -s "$sha" ] && [ -s "$sf_full.stamp" ] && [ "$nvcc_env_key" = "$nvcc_env_base" ] &&
+     sig="$(shortfail_sig "$sha.now")" && cmp -s "$sha" "$sha.now"; then
+    if [ "$shortfail_strikes" -le 1 ] || [[ $'\n'"$sf_old"$'\n' == *$'\n'"$sig"$'\n'* ]]; then to="$sf_rec"; fi
+    printf '%s\n' "$sig" > "$to.building" && mv -f -- "$to.building" "$to" || rm -f "$to.building" "$to"
+  fi
+  rm -f "$sha.now"
+  return 0
+}
+
 # (the short form is compiled from the copy without host bodies, dev/host_cut.py; the full form from the sources themselves)
 listed_shard() {
   local compiler_failed="" part="${2##*/kshard}"
+  if [ -n "$incremental" ]; then
+    local sf_rec="$1.shortfail" sf_full="$1" sf_src="$port_kcut/${2#"$here"/}" sf_old=""
+    local -a sf_args=("${@:3}" -DLF_KSHARD_EXPLICIT=1)
+    if shortfail_reuse && shortfail_kept "$@"; then return 0; fi
+    shortfail_forget
+  fi
   if compile_obj "$1" "$port_kcut/${2#"$here"/}" "${@:3}" -DLF_KSHARD_EXPLICIT=1; then
     printf '%s\0' "$full_mib" "$@" > "$retry_dir/${part%_tu.cu}"
   elif [ -n "$compiler_failed" ]; then
     # (the full form needs more memory: tell the queue)
     mv -f -- "$worker_ticket" "$job_dir/$BASHPID.$full_mib" 2>/dev/null && worker_ticket="$job_dir/$BASHPID.$full_mib"
-    full_shard "short compile failed" "$@"
+    [ -z "$incremental" ] || shortfail_before "$1"
+    full_shard "short compile failed" "$@" || return 1
+    [ -z "$incremental" ] || shortfail_note
   else
     return 1
   fi
@@ -888,15 +958,27 @@ listed_shard_half() {
   for arg in "$@"; do
     case "$arg" in -DLF_KSHARD_HALF|-DLF_KSHARD_HALF=*) ;; *) full_args+=("$arg") ;; esac
   done
+  if [ -n "$incremental" ]; then
+    local sf_rec="$obj.shortfail" sf_full="$full_obj" sf_src="$port_kcut/${src#"$here"/}" sf_old=""
+    local -a sf_args=("$@" -DLF_KSHARD_EXPLICIT=1)
+    # (one test of the full-way object a part: the other half may hold a record too. No lock: no reuse.)
+    if shortfail_reuse && { flock -x 7 && { [ -f "$retry_dir/full/$part" ] || shortfail_kept "$full_obj" "$src" "${full_args[@]}"; }; } 7>"$retry_dir/lock/$part"; then
+      return 0
+    fi
+    shortfail_forget
+  fi
   if compile_obj "$obj" "$port_kcut/${src#"$here"/}" "$@" -DLF_KSHARD_EXPLICIT=1; then
     printf '%s\0' "$full_mib" "$full_obj" "$src" "${full_args[@]}" > "$retry_dir/lock/$part.tmp.$BASHPID" &&
       mv -f -- "$retry_dir/lock/$part.tmp.$BASHPID" "$retry_dir/$part"
   elif [ -n "$compiler_failed" ]; then
+    [ -z "$incremental" ] || shortfail_before "$obj"
     {
       flock -x 7 || return 1
-      [ ! -f "$retry_dir/full/$part" ] || return 0
+      # (the other half compiled the part: this half still takes its note)
+      [ ! -f "$retry_dir/full/$part" ] || { [ -z "$incremental" ] || shortfail_note; return 0; }
       mv -f -- "$worker_ticket" "$job_dir/$BASHPID.$full_mib" 2>/dev/null && worker_ticket="$job_dir/$BASHPID.$full_mib"
       full_shard "short compile failed" "$full_obj" "$src" "${full_args[@]}" || return 1
+      [ -z "$incremental" ] || shortfail_note
     } 7>"$retry_dir/lock/$part"
   else
     return 1
