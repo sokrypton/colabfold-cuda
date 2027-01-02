@@ -465,3 +465,47 @@ In [C++ #750](https://github.com/sokrypton/colabfold-cpp/pull/750#issuecomment-8
 the largest cases still differed from the base with both vector paths
 disabled. When a rewrite also changes evaluation order, isolate each
 change before attributing the final difference to one of them.
+
+## Ask what your hardware can reach before you build, and review the code when it cannot
+
+Three PRs in a row, two of which no 4090 can exercise. Finding that out cost three commands each
+and changed what was worth doing; finding it out after a build would have cost an hour and
+produced a measurement of nothing.
+
+```
+#2346  mpfa.*  -> mpfa12.h is "GeForce RTX 50-series (sm_120a)"     never allocates on sm_89
+#2348  pw.*    -> call site behind M.meta("trunk.trunkPairChannels")
+                  no local model declares it                        never allocates here
+#2323  CPU formatter                                                fully testable, no GPU at all
+```
+
+The check is: find the allocation, then walk outward to the first gate -- an `#if` on an arch
+macro, a `ccOf()` test, a model metadata key. If that gate is false on your card, no amount of
+careful timing will say anything about the change.
+
+**This does not mean skip the PR.** Twice the useful contribution came from reading code rather
+than running it:
+
+- **What a flag-off arm still covers.** #2346's release lists are *not* inside the `SM12` guards,
+  so they compile on every arch and one sits behind `adaGridPackOn()`. Ada could not show the
+  saving but could show the change is inert: SASS identical, output byte-identical, peak VRAM
+  unchanged. "No regression on the arch you cannot test" is a real result for a Blackwell PR.
+
+- **Whether a one-line diff is safe.** A `+1/-1` addition to a shared-slot list is as risky as
+  the kernel it shares with. The question is whether anything allocates a shared family while the
+  new family's buffers are live:
+
+```c
+T* x = scratch<T>("pw.x", per * in);
+...
+  linear<T, float>(x, y, r, in, out, w);   // <- called with pw.x and pw.y LIVE
+```
+
+  `linear()` and every `gemm16` helper contain zero `scratch<>` calls and go straight to cuBLAS
+  with the caller's pointers, so the leaf claim holds. That is checkable from a terminal with no
+  GPU, and it is the claim the diff's size most invites a reviewer to skip.
+
+And read the list's own contract. `SHARED_FAMILIES` carries a comment saying every family there
+was "proved by a scribbled fold bit-identical to the unshared one", next to a case where sharing
+did write over a live buffer. A PR that adds to such a list without that evidence is not
+necessarily wrong, but the gap is worth naming rather than assuming someone else checked.
