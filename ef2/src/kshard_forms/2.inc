@@ -82,8 +82,10 @@ template __global__ void tk90::tok90R3OneWaveK<false, tk90::R2TailParams, true, 
 template __global__ void tk90::tok90R3OneWaveK<false, tk90::R2TailParams, true, 9, true>(const __grid_constant__ tk90::R2TailParams);
 template __global__ void tk90::tok90R3OneWaveK<true, tk90::R2TailParams, true, 9, false>(const __grid_constant__ tk90::R2TailParams);
 template __global__ void tk90::tok90R3OneWaveK<true, tk90::R2TailParams, true, 9, true>(const __grid_constant__ tk90::R2TailParams);
-template __global__ void tri90::triOutTrans90F16K<tri90::FEdgeParams, 1024>(const __grid_constant__ tri90::FEdgeParams);
-template __global__ void tri90::triOutTrans90F16K<tri90::FParams, 1024>(const __grid_constant__ tri90::FParams);
+template __global__ void tri90::triOutTrans90F16K<tri90::FEdgeParams, 1024, false>(const __grid_constant__ tri90::FEdgeParams);
+template __global__ void tri90::triOutTrans90F16K<tri90::FEdgeParams, 1024, true>(const __grid_constant__ tri90::FEdgeParams);
+template __global__ void tri90::triOutTrans90F16K<tri90::FParams, 1024, false>(const __grid_constant__ tri90::FParams);
+template __global__ void tri90::triOutTrans90F16K<tri90::FParams, 1024, true>(const __grid_constant__ tri90::FParams);
 template __global__ void tri90::triOutTrans90K<0, tri90::FParams, false, false, false, false>(const __grid_constant__ tri90::FParams);
 template __global__ void tri90::triOutTrans90K<0, tri90::FParams, true, false, false, false>(const __grid_constant__ tri90::FParams);
 template __global__ void tri90::triOutTrans90K<0, tri90::FParams, true, true, false, true>(const __grid_constant__ tri90::FParams);
