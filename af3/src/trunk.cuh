@@ -679,6 +679,12 @@ constexpr double CONF_FIT_TIMES = 1.19;
 // from the host (af3.cu), so they hold no second pair: 13,143 tokens x 5 samples with an alignment's 1,024 rows folded
 // at 6e9ecc08, 25 under its line. Without LF_CONF_VIA_HOST several samples keep the old line
 constexpr double TRIB8_HOPPER_FIT_TIMES = 0.80, TRIB8_HOPPER_RUNS_FIT_TIMES = 0.85;
+#ifndef LF_TMPL64_LONG
+#define LF_TMPL64_LONG 0
+#endif
+#if LF_TMPL64_LONG
+inline LF_TLS bool TMPL64_LONG_JOB = false;
+#endif
 inline LF_TLS bool FIT_ONE_RUN = false;      // (af3.cu, before the check: the fold is one seed x one sample)
 // 🔴 ...AND FOUR FAMILIES HOLD MORE THAN THAT RULE, EACH IN A MODULE OF ITS OWN: measured by folding each at fractions of
 // the line the rule above draws (whole 40 GB A100, OpenFold3's settings: 1,024 rows, 4 passes, 5 x 200), the line
@@ -2276,12 +2282,32 @@ void templateEmbedding(Trunk& t, float* out)
       if (ensureTemplateC128Weights(P, nb)) canUseC128 = true;
     }
     static const int tmpl64Env = 1;
-    static const int tmpl64MaxN = 1408;
+    static constexpr int tmpl64Limit = 1408;
+#if LF_TMPL64_LONG
+    const int tmpl64MaxN = TMPL64_LONG_JOB ? 2048 : tmpl64Limit;
+#else
+    constexpr int tmpl64MaxN = tmpl64Limit;
+#endif
     if (tmpl64Env > 0 && !canUseC128 && lfmath::allowApprox() && shapes64Ok &&
         Cq == 128 && t.p16 && !PAIR16 && !tight && !outer && !sharded(t) &&
         n >= 128 && n <= tmpl64MaxN && MASK_ALL_ONES && !M.flag("trunk.dialect.parallelPairformer") &&
         !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !flashRegStaged() && !FLASH_QHI && fl90::use(n, (size_t)n)) {
       canUseTmpl64 = true;
+#if LF_TMPL64_LONG
+      if (n > tmpl64Limit) {
+        // C447, dense OpenBind-0 only. Preserve C128 priority and
+        // fall back to the original padded path if space is tight.
+        const int lp64 = trianglePlaneSize(n, 64);
+        const size_t plane = (size_t)lp64 * lp64;
+        const size_t pairBytes = pairs * 64 * sizeof(__nv_bfloat16);
+        const size_t biasBytes = (size_t)4 * n * gridBiasStride(n) * sizeof(half);
+        const size_t abBytes = std::max<size_t>(128 * plane, 256 * pairs) * sizeof(uint16_t);
+        const size_t pgBytes = std::max<size_t>(plane, pairs) * 64 * sizeof(uint16_t);
+        canUseTmpl64 = leverForScratch("tmpl.t64.long", {
+            {"tmpl.t64.pair", pairBytes}, {"tmpl.t64.bias", biasBytes},
+            {"tmpl.t64.ab", abBytes}, {"tmpl.t64.pg", pgBytes}});
+      }
+#endif
     }
   }
   bool fusedExit = false, fusedExitProj = false;

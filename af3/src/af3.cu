@@ -1066,6 +1066,10 @@ static int foldMain(int argc, char** argv) {
                       m == "chai1" || m == "mol1") &&
                      !proc().f32 && approxAllowed(2);
 #endif
+#if LF_TMPL64_LONG
+    TMPL64_LONG_JOB = m == "openbind0" && !proc().f32 && proc().approx == 2 &&
+                      !sparseAllowed() && mg::WORLD == 1;
+#endif
 #if LF_ORBIT_DEC90 == 2
     // Per job, including model or mode changes in a resident process. The
     // Hopper image, sample count, block and retry checks stay at dispatch.
