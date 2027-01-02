@@ -801,6 +801,111 @@ LF_ONCE_EF2H void msaEncode(float* zi, const float* sInputs, int T, int C, int S
 // first outer product reads `base` and writes `pair`. A pass's rows go up from page-locked memory on a stream of their own while
 // the pass before is still running, and no buffer is given back with a device-wide wait: the host stays ahead of the card.
 namespace msa16 {
+#if LF_EF2_MSA_RESIDENT && defined(LF_EF2_MAIN_TU)
+struct MsaSelection {
+  int S = 0, nChains = 1;
+  std::vector<int> chain;
+  std::vector<int> source;
+  std::vector<float> mask;
+};
+inline size_t pad64(size_t n) { return (n + 63) & ~size_t(63); }
+LF_ONCE_EF2H MsaSelection msaDrawPlan(int T, uint64_t seed, int passes, int depthLimit, float maskRate, bool wantMask = true, int passStart = 0)
+#if LF_BODY_EF2H
+{
+  const int depth = (int)M.meta("meta/msa_depth");
+  const int maxDepth = depthLimit ? depthLimit : (int)M.meta("meta/msaMaxDepth");
+  const float rate = maskRate >= 0 ? maskRate : (float)M.meta("meta/msaColumnMaskRate");
+  const int S = std::min(depth, maxDepth);
+  const int* rowsH = M.i("msa/rows");
+  MsaSelection sel;
+  sel.S = S;
+  const bool doSlot = (EF2_MSA_DRAW == "slot" && S < depth);
+  std::vector<std::vector<int>> chainCols;
+  sel.chain.assign(T, 0);
+  if (doSlot) {
+    const int* asym = M.i("asym_id");
+    std::map<int, std::vector<int>> cols;
+    for (int t = 0; t < T; ++t) cols[asym[t]].push_back(t);
+    sel.nChains = (int)cols.size();
+    chainCols.reserve(sel.nChains);
+    int ci = 0;
+    for (auto& [cid, cs] : cols) {
+      for (int t : cs) sel.chain[t] = ci;
+      chainCols.push_back(std::move(cs));
+      ++ci;
+    }
+  } else {
+    sel.nChains = 1;
+  }
+  // Precompute per-(chain, row) non-gap flags once across all passes.
+  std::vector<std::vector<uint8_t>> hasRes;
+  if (doSlot) {
+    hasRes.resize(sel.nChains);
+    for (int c = 0; c < sel.nChains; ++c) {
+      auto& hr = hasRes[c];
+      hr.assign(depth, 0);
+      const auto& cs = chainCols[c];
+      for (int s = 0; s < depth; ++s) {
+        const int* r = rowsH + (size_t)s * T;
+        for (int t : cs) {
+          if (r[t] >= 2) { hr[s] = 1; break; }
+        }
+      }
+    }
+  }
+  const size_t stride = (size_t)sel.nChains * S;
+  sel.source.resize((size_t)passes * stride);
+  std::vector<int> keep(depth);
+  std::vector<char> drawn(depth);
+  std::vector<int> donors;
+  for (int pi = 0; pi < passes; ++pi) {
+    const int pass = passStart + pi;
+    std::mt19937_64 rng(msaPassSeed(seed, pass));
+    keep.resize(depth);
+    for (int s = 0; s < depth; ++s) keep[s] = s;
+    if (depth > maxDepth) {
+      std::shuffle(keep.begin() + 1, keep.end(), rng);
+      keep.resize(maxDepth);
+      std::sort(keep.begin(), keep.end());
+    }
+    int* dstBase = sel.source.data() + (size_t)pi * stride;
+    for (int c = 0; c < sel.nChains; ++c) {
+      int* dst = dstBase + (size_t)c * S;
+      for (int k = 0; k < S; ++k) dst[k] = keep[k];
+    }
+    if (doSlot) {
+      std::fill(drawn.begin(), drawn.end(), 0);
+      for (int k : keep) drawn[k] = 1;
+      std::mt19937_64 slotRng(msaPassSeed(seed, pass) ^ 0x534c4f54ull);
+      for (int c = 0; c < sel.nChains; ++c) {
+        donors.clear();
+        const auto& hr = hasRes[c];
+        for (int s = 1; s < depth; ++s) if (!drawn[s] && hr[s]) donors.push_back(s);
+        std::shuffle(donors.begin(), donors.end(), slotRng);
+        size_t next = 0;
+        int* dst = dstBase + (size_t)c * S;
+        for (int k = 0; k < S && next < donors.size(); ++k) {
+          if (keep[k] == 0 || hr[keep[k]]) continue;
+          dst[k] = donors[next++];
+        }
+      }
+    }
+  }
+  if (wantMask) {
+    sel.mask.assign((size_t)S * T, 1.f);
+    if (S > 1 && rate > 0.f) {
+      std::mt19937_64 colRng(seed ^ 0x434f4cull);
+      std::uniform_real_distribution<float> u(0.f, 1.f);
+      for (int t = 0; t < T; ++t)
+        if (u(colRng) < rate) for (int s = 1; s < S; ++s) sel.mask[(size_t)s * T + t] = 0.f;
+    }
+  }
+  return sel;
+}
+#else
+;
+#endif
+#endif
 struct Passes {
   static constexpr int SLOTS = 2;
   float *mask = nullptr, *count = nullptr, *pmask = nullptr, *fromInputs = nullptr, *del[SLOTS] = {};
@@ -809,6 +914,17 @@ struct Passes {
   cudaEvent_t up[SLOTS] = {}, read[SLOTS] = {};
   cudaStream_t copy = nullptr;
   int S = 0; bool ready = false;
+#if LF_EF2_MSA_RESIDENT && defined(LF_EF2_MAIN_TU)
+  int *allRows = nullptr, *chainSrc = nullptr, *extraSrc = nullptr;
+  float* allDel = nullptr;
+  cudaEvent_t resUp = nullptr;
+  size_t srcOff = 0, stride = 0;
+  int nChains = 0, nPasses = 0;
+  bool resident = false, resWaited = false;
+  std::vector<int> hostChainSrc;
+  std::vector<int> hostExtraSrc;
+  std::vector<float> hostMask;
+#endif
   Passes() = default; Passes(const Passes&) = delete; Passes& operator=(const Passes&) = delete;
   ~Passes() {
     if (copy) { cudaStreamSynchronize(copy); cudaStreamSynchronize(STREAM); cudaStreamDestroy(copy); }
@@ -820,12 +936,101 @@ struct Passes {
       if (up[k]) cudaEventDestroy(up[k]);
       if (read[k]) cudaEventDestroy(read[k]);
     }
+#if LF_EF2_MSA_RESIDENT && defined(LF_EF2_MAIN_TU)
+    if (allRows) cudaFree(allRows);
+    if (allDel) cudaFree(allDel);
+    if (chainSrc) cudaFree(chainSrc);
+    if (extraSrc) cudaFree(extraSrc);
+    if (resUp) cudaEventDestroy(resUp);
+#endif
   }
 };
+#if LF_EF2_MSA_RESIDENT && defined(LF_EF2_MAIN_TU)
+LF_ONCE_EF2H void preDrawResident(Passes& st, int T, int passes, uint64_t seed, int depthLimit, float maskRate)
+#if LF_BODY_EF2H
+{
+  if (st.resident || passes <= 0 || !M.has("msa/rows") || !M.has("msa/deletion")) return;
+  const int depth = (int)M.meta("meta/msa_depth");
+  const int maxDepth = depthLimit ? depthLimit : (int)M.meta("meta/msaMaxDepth");
+  if (depth <= maxDepth) return;
+  const int S = maxDepth;
+  const size_t fullN = (size_t)depth * T;
+  const size_t maskBytes = (size_t)S * T * sizeof(float);
+  // Conservative room guard: never perturb tight-VRAM or tower/lmZ parking thresholds.
+  if (!roomFor(fullN * 8 + maskBytes + 3 * (size_t)T * T * 256 * 4 + ((size_t)512 << 20))) return;
+
+  MsaSelection sel = msaDrawPlan(T, seed, passes, depthLimit, maskRate, true, 0);
+  const size_t cPad = pad64((size_t)T);
+  const size_t sPad = pad64(sel.source.size());
+  const size_t need = fullN * 8 + maskBytes + (cPad + sPad) * sizeof(int);
+  if (!roomFor(need + 3 * (size_t)T * T * 256 * 4 + ((size_t)512 << 20))) return;
+  st.hostChainSrc.assign(cPad + sPad, 0);
+  memcpy(st.hostChainSrc.data(), sel.chain.data(), (size_t)T * sizeof(int));
+  memcpy(st.hostChainSrc.data() + cPad, sel.source.data(), sel.source.size() * sizeof(int));
+  st.hostMask = std::move(sel.mask);
+
+  CK(cudaStreamCreateWithFlags(&st.copy, cudaStreamNonBlocking));
+  CK(cudaEventCreateWithFlags(&st.resUp, cudaEventDisableTiming));
+  st.allRows = dallocT<int>(fullN);
+  st.allDel = dalloc(fullN);
+  st.chainSrc = dallocT<int>(cPad + sPad);
+  st.mask = dalloc((size_t)S * T);
+  CK(cudaMemcpyAsync(st.allRows, M.i("msa/rows"), fullN * sizeof(int), cudaMemcpyHostToDevice, st.copy));
+  CK(cudaMemcpyAsync(st.allDel, M.f("msa/deletion"), fullN * sizeof(float), cudaMemcpyHostToDevice, st.copy));
+  CK(cudaMemcpyAsync(st.chainSrc, st.hostChainSrc.data(), (cPad + sPad) * sizeof(int), cudaMemcpyHostToDevice, st.copy));
+  CK(cudaMemcpyAsync(st.mask, st.hostMask.data(), (size_t)S * T * sizeof(float), cudaMemcpyHostToDevice, st.copy));
+  CK(cudaEventRecord(st.resUp, st.copy));
+
+  st.S = S;
+  st.nChains = sel.nChains;
+  st.nPasses = passes;
+  st.srcOff = cPad;
+  st.stride = (size_t)sel.nChains * S;
+  st.resident = true;
+}
+#else
+;
+#endif
+#endif
 LF_ONCE_EF2H void encodePass(Passes& st, const B16* base, B16* pair, const float* sInputs, int T, int C, int Si, uint64_t seed, int pass, int depthLimit, float maskRate)
 #if LF_BODY_EF2H
 {
   const int Cm = (int)M.meta("meta/msaChannels");
+#if LF_EF2_MSA_RESIDENT && defined(LF_EF2_MAIN_TU)
+  if (st.resident) {
+    const size_t R = (size_t)st.S * T, P = (size_t)T * T;
+    if (!st.resWaited) {
+      CK(cudaStreamWaitEvent(STREAM, st.resUp, 0));
+      st.resWaited = true;
+    }
+    if (!st.ready) {
+      st.count = dalloc(P); st.pmask = dalloc(P); st.fromInputs = dalloc((size_t)T * Cm);
+      const float one = 1.f, zero = 0.f;
+      CB(cublasSgemm(H, CUBLAS_OP_N, CUBLAS_OP_T, T, T, st.S, &one, st.mask, T, st.mask, T, &zero, st.count, T));
+      fillK<<<blocks(P), 256, 0, STREAM>>>(st.pmask, 1.f, P);
+      gemm(sInputs, F("msaEncoder/projectInputs"), st.fromInputs, T, Si, Cm);
+      st.ready = true;
+    }
+    const int* srcPtr = nullptr;
+    if (pass >= 0 && pass < st.nPasses) {
+      srcPtr = st.chainSrc + st.srcOff + (size_t)pass * st.stride;
+    } else {
+      MsaSelection extra = msaDrawPlan(T, seed, 1, depthLimit, maskRate, false, pass);
+      if (st.extraSrc) CK(cudaStreamSynchronize(STREAM));
+      else st.extraSrc = dallocT<int>(pad64(st.stride));
+      st.hostExtraSrc = std::move(extra.source);
+      CK(cudaMemcpyAsync(st.extraSrc, st.hostExtraSrc.data(), st.stride * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+      srcPtr = st.extraSrc;
+    }
+    B16* m = scratch<B16>("msak.m16", R * Cm);
+    msaEmbedEf2Bf16IndirectV<<<blocks(R * (Cm >> 2)), 256, 0, STREAM>>>(
+        st.allRows, st.allDel, st.mask, F("msaEncoder/embed"), st.fromInputs, m, R, T, Cm,
+        st.chainSrc, srcPtr, st.S);
+    encodeBlocks(base, pair, m, st.mask, st.count, st.pmask, st.S, T, Cm, C);
+    if (shortPair(P, C)) releaseScratch({ "msa.", "msak.", "msah." }); else releaseScratchStream({ "msa.", "msak.", "msah." });
+    return;
+  }
+#endif
   const MsaDraw dr = msaDraw(T, seed, false, pass, depthLimit, maskRate, !st.ready);
   const size_t R = (size_t)dr.S * T, P = (size_t)T * T;
   if (!st.ready) {
