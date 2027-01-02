@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <string>
 #include <vector>
@@ -38,9 +39,20 @@ int main() {
     DiffusionOptions sp;
     assert(diffusionFlag("--schedule-split=5.0:10", sp) == 1);
     assert(!validateDiffusionOptions(sp, 25));
+
+    // Non-finite or negative splitAt must be rejected on chai-1 too (NaN bypasses splitAt > 0).
+    for (double badAt : {std::numeric_limits<double>::quiet_NaN(),
+                         std::numeric_limits<double>::infinity(),
+                         -std::numeric_limits<double>::infinity(),
+                         -1.0}) {
+      DiffusionOptions bad;
+      bad.splitAt = badAt;
+      bad.splitAbove = 5;
+      assert(!validateDiffusionOptions(bad, 25));
+    }
   }
 
-  // 2. AF3 dialect (scheduleTail == 0) checks splitAbove < steps.
+  // 2. AF3 dialect (scheduleTail == 0) checks 1 <= splitAbove < steps and finite splitAt >= 0.
   M.values.clear();
   {
     DiffusionOptions sp;
@@ -48,6 +60,30 @@ int main() {
     assert(!validateDiffusionOptions(sp, 10));  // splitAbove == steps -> invalid
     assert(!validateDiffusionOptions(sp, 5));   // splitAbove > steps  -> invalid
     assert(validateDiffusionOptions(sp, 11));   // splitAbove < steps  -> valid
+
+    // Programmatic/server DiffusionOptions with splitAbove < 1 must be rejected (avoids 0/0 NaN schedule).
+    for (int badAbove : {0, -1, -2}) {
+      DiffusionOptions bad;
+      bad.splitAt = 3.0;
+      bad.splitAbove = badAbove;
+      assert(!validateDiffusionOptions(bad, 20));
+    }
+    {
+      DiffusionOptions edge;
+      edge.splitAt = 3.0;
+      edge.splitAbove = 1;
+      assert(!validateDiffusionOptions(edge, 1));
+      assert(validateDiffusionOptions(edge, 2));
+    }
+    for (double badAt : {std::numeric_limits<double>::quiet_NaN(),
+                         std::numeric_limits<double>::infinity(),
+                         -std::numeric_limits<double>::infinity(),
+                         -0.5}) {
+      DiffusionOptions bad;
+      bad.splitAt = badAt;
+      bad.splitAbove = 5;
+      assert(!validateDiffusionOptions(bad, 20));
+    }
   }
 
   // 3. Non-AF3 scheduleTail (e.g. Boltz=1, Protenix=2, IntelliFold=3) rejects --schedule-split, allows default.

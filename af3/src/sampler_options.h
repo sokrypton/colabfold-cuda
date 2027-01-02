@@ -159,6 +159,10 @@ inline int diffusionFlag(const char* f, DiffusionOptions& o) {
 // Check per-job sampler options against the loaded model's dialect; prints to stderr and returns false on error
 // so a resident server (--serve) fails the job instead of terminating the process.
 inline bool validateDiffusionOptions(const DiffusionOptions& opt, int steps) {
+  if (!std::isfinite(opt.splitAt) || opt.splitAt < 0.0) {
+    fprintf(stderr, "--schedule-split: invalid level %g (must be finite and >= 0)\n", opt.splitAt);
+    return false;
+  }
   if (M.flag("trunk.dialect.chaiSampler")) {
     if (opt.multistep || opt.splitAt > 0) {
       fprintf(stderr, "chai-1's sampler takes --schedule, --update, --no-churn and --step-scale, not --update=multistep or --schedule-split\n");
@@ -191,7 +195,7 @@ inline bool validateDiffusionOptions(const DiffusionOptions& opt, int steps) {
       return false;
     }
 #else
-    if (opt.splitAbove >= steps) {
+    if (opt.splitAbove < 1 || opt.splitAbove >= steps) {
       fprintf(stderr, "--schedule-split: %d steps above, of %d\n", opt.splitAbove, steps);
       return false;
     }
