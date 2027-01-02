@@ -1447,6 +1447,14 @@ inline void zeroPlaneOnce(void* ab, int n, int np, int ld = 0) {
     CK(cudaMemsetAsync(ab, 0, (size_t)2 * CZ * (size_t)np * (size_t)pld, STREAM));
 #endif
 }
+#if LF_EF2_MSA_KEEP_ZPLANE && defined(LF_EF2_MAIN_TU)
+inline void evictZeroPlane(const void* ab) {
+  auto& z = zeroedPlanes();
+  for (auto zi = z.begin(); zi != z.end(); )
+    if (std::get<0>(*zi) == ab) zi = z.erase(zi);
+    else ++zi;
+}
+#endif
 LF_ONCE_H void triIn(const float* pair, const float* mask, const std::string& Tn, void* ab, half* t2, int n, int np, bool transpose = false, bool f8 = false, int ld = 0, float lnScale = 16.f, int rows = 0, int live = 0)
 #if LF_BODY_H
 {
@@ -1488,6 +1496,11 @@ LF_ONCE_H void triIn(const float* pair, const float* mask, const std::string& Tn
     zeroPlaneOnce(ab, n, np, (int)pld);
     p.num_tiles = (int)((gd.nr + BI - 1) / BI) * p.tiles_j;
   }
+#if LF_EF2_MSA_KEEP_ZPLANE && defined(LF_EF2_MAIN_TU)
+  else if (f8) {
+    evictZeroPlane(ab);
+  }
+#endif
   int dev = -1;
   CK(cudaGetDevice(&dev));
   static thread_local int lastDev = -1;
