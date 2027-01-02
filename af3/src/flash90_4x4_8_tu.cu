@@ -2778,16 +2778,10 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       for (int i = 0; i < nq && qt0 + i < qt1; ++i) m |= (SpMaskT)base[qt0 + i];
     }
     if (spDiag & 2u) {
+      // A paired item starts at 8 * sg, so row0 + 4 has the same 64-row diagonal.
       const int rt = row0 >> 6;
       if (rt < tiles) m |= ((SpMaskT)1 << rt);
       if (spDiag & 8u) { if (rt > 0) m |= ((SpMaskT)1 << (rt - 1)); if (rt + 1 < tiles) m |= ((SpMaskT)1 << (rt + 1)); }
-      if constexpr (PAIR8 != 0) {
-        if (isPair) {
-          const int rt2 = (row0 + 4) >> 6;
-          if (rt2 < tiles) m |= ((SpMaskT)1 << rt2);
-          if (spDiag & 8u) { if (rt2 > 0) m |= ((SpMaskT)1 << (rt2 - 1)); if (rt2 + 1 < tiles) m |= ((SpMaskT)1 << (rt2 + 1)); }
-        }
-      }
     }
 #if (LF_AF2_SP != 0 && LF_FL_SP_SEER != 0) || (LF_FL_SP_SEER != 0 && LF_FL8_SP_SEER_4K != 0)
     const uint64_t fullM = (tiles >= 64) ? ~0ull : ((1ull << tiles) - 1ull);
