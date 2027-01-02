@@ -49,6 +49,9 @@ inline void tokBiasE8Exact(int n) {
 #ifndef LF_TOK_R400
 #define LF_TOK_R400 1                    // (with --approx at 385 to 400 tokens: tok90r400.cuh, one block an SM)
 #endif
+#ifndef LF_TOK_6WG19
+#define LF_TOK_6WG19 0
+#endif
 #ifndef LF_TOK_LONG_HACC
 #define LF_TOK_LONG_HACC 1
 #endif
@@ -10148,7 +10151,9 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
   // 7-WG producerless contiguous covers (QT=19 M7+M7+M5 -> 224 CTAs = 2 waves on 114 SMs; QT=22 M7+M7+M8 -> 256 CTAs).
   static const int tok7wgCov = 1;
   if (!TOK90_BIAS_E8 && tok7wgCov > 0 && rows == 5 && heads == 16 && (QT == 19 || QT == 22 || QT == 16 || QT == 13)) {
-    const bool wantCov = (tok7wgCov >= 2) || (QT == 19 && sms >= 114) || (QT == 22 && sms >= 128);
+    // (LF_TOK_6WG19: at QT=19 on 128 SMs or more the 7-WG cover's 224 CTAs still take 2 rounds, as the 6-WG form's 256 smaller
+    // items do; 1,160 tokens x 5 on 132 SMs: 95 -> 6-WG. The cover stays on 114 SMs, where it drops a round)
+    const bool wantCov = (tok7wgCov >= 2) || (QT == 19 && sms >= 114 && !(LF_TOK_6WG19 && sms >= 128)) || (QT == 22 && sms >= 128);
     if (wantCov) {
       const int perH7 = (QT == 19) ? 14 : (QT == 22) ? 16 : (QT == 16) ? 12 : 10;
       SixWgParams p7{};
