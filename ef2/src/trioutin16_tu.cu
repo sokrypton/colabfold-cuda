@@ -446,7 +446,7 @@ struct OI16Params {
 };
 struct OI16EParams : OI16Params {
   CUtensorMap tm_xe, tm_ze, tm_zoe, tm_abe;
-  int body_tiles;
+  int body_tiles, eh;
 };
 #if LF_EF2_HACC
 struct OI16ParamsH : OI16Params { alignas(64) unsigned* ovf; };
@@ -539,7 +539,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
     }
     if constexpr (EDGE) {
       if (tile >= p.body_tiles) {
-        j0 = (tile - p.body_tiles) * 8 + side * 4;
+        j0 = (tile - p.body_tiles) * p.eh + side * (p.eh >> 1);
         i0 = p.tiles_i * BJ;
         return true;
       }
@@ -550,7 +550,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
 #else
     if constexpr (EDGE) {
       if (tile >= p.body_tiles) {
-        j0 = (tile - p.body_tiles) * 8;
+        j0 = (tile - p.body_tiles) * p.eh;
         i0 = p.tiles_i * BJ;
         return true;
       }
@@ -595,7 +595,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
         if (it > 0) mbar_wait(xFree, (it - 1) & 1);
         const CUtensorMap* xm = &p.tm_x;
         int jStep = 1;
-        if constexpr (EDGE) { if (isEdge) { xm = &p.tm_xe; jStep = 4; } }
+        if constexpr (EDGE) { if (isEdge) { xm = &p.tm_xe; jStep = p.eh >> 1; } }
         mbar_expect(xFull, split ? 32768 : 65536);
 #pragma unroll
         for (int cw = 0; cw < 2; ++cw) {
@@ -715,7 +715,8 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
   for (int t = 0; t < nIter; ++t) {
     int j0, i0;
     const bool isEdge = decodeTile((int)blockIdx.x + t * (int)gridDim.x, j0, i0);
-    const int jw = isEdge ? (j0 + 4 * cw) : (j0 + cw);
+    int jw = j0 + cw;
+    if constexpr (EDGE) { if (isEdge) jw = j0 + (p.eh >> 1) * cw; }
 #endif
 
     // ---- Phase 1: 16-bit RS-WGMMA outgoing triOutG<0> (8 x m64n32k16 or 4 x m64n64k16)
@@ -992,7 +993,8 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
 #if LF_EF2_HOPPER_WAVE_GEN
       int j0_p1, i0_p1;
       decodeTile((int)blockIdx.x + t * (int)gridDim.x, j0_p1, i0_p1);
-      const int jw_p1 = isEdge ? (j0_p1 + 4 * cw) : (j0_p1 + cw);
+      int jw_p1 = j0_p1 + cw;
+      if constexpr (EDGE) { if (isEdge) jw_p1 = j0_p1 + (p.eh >> 1) * cw; }
 #else
       const int i0_p1 = i0, jw_p1 = jw;
 #endif
@@ -1017,7 +1019,8 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
 #if LF_EF2_HOPPER_WAVE_GEN
       int j0, i0;
       decodeTile((int)blockIdx.x + t * (int)gridDim.x, j0, i0);
-      const int jw = isEdge ? (j0 + 4 * cw) : (j0 + cw);
+      int jw = j0 + cw;
+      if constexpr (EDGE) { if (isEdge) jw = j0 + (p.eh >> 1) * cw; }
 #endif
       uint32_t fa[KS][4];
 #if LF_OI16_BF16
@@ -1041,8 +1044,15 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
                                                : swz128((uint32_t)chRow, (uint32_t)tokGran * 16);
       const uint32_t store1 = (EDGE && isEdge) ? (store0 + 2048u)
                                                : swz128((uint32_t)(chRow + 16), (uint32_t)tokGran * 16);
-      const int jA = isEdge ? (jw + wiw) : jw;
-      const int iA = i0 + (isEdge ? g : (rowA & 63)), iB = iA + 8;
+      int jA = jw, iA = i0 + (rowA & 63);
+      if constexpr (EDGE) {
+        if (isEdge) {
+          const int sh = (p.eh == 8) ? 4 : 5, r64 = rowA & 63;
+          jA = jw + (r64 >> sh);
+          iA = i0 + (r64 & ((1 << sh) - 1));
+        }
+      }
+      const int iB = iA + 8;
       const bool vA = (jA < p.n && iA < p.n), vB = (jA < p.n && iB < p.n);
       const float mA = vA ? 1.f : 0.f;
       const float mB = vB ? 1.f : 0.f;
@@ -1408,28 +1418,31 @@ static void tu_triOutIn16LaunchImpl(const __nv_bfloat16* prod, float* pair, __nv
     p.eps = 1e-5f;
   };
   const int rem = L & 63;
+  const int eh = (rem > 0 && rem <= 16) ? 8 : (rem > 16 && rem <= 32) ? 4 : 0;
+  const uint32_t ew = eh ? (uint32_t)(128 / eh) : 0u;
   const int full_tiles = (int)((n + BI - 1) / BI) * (int)((n + BJ - 1) / BJ);
   const int edge_body  = (int)((n + BI - 1) / BI) * (L / BJ);
-  const int edge_tiles = edge_body + (L + 7) / 8;
-  if (L > 192 && rem > 0 && rem <= 16 && Lp >= (L / BJ) * BJ + 16 &&
+  const int edge_tiles = eh ? (edge_body + (L + eh - 1) / eh) : full_tiles;
+  if (L > 192 && eh && Lp >= (L / BJ) * BJ + (int)ew &&
       (edge_tiles + sms - 1) / sms < (full_tiles + sms - 1) / sms) {
     OI16EParams p{};
     fillBase(p);
     p.tiles_i = L / BJ;
     p.body_tiles = edge_body;
+    p.eh = eh;
 #if LF_EF2_HOPPER_WAVE_GEN
     p.num_tiles = halveLast(edge_tiles, sms, p.half0);
 #else
     p.num_tiles = edge_tiles;
 #endif
     p.tm_xe  = oi16Map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod, {np, np, planesX}, {np * 2, np * np * 2},
-                        {16, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
+                        {ew, (uint32_t)(eh >> 1), 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
     p.tm_ze  = oi16Map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, n, n}, {sFast, sSlow},
-                        {64, 16, 8}, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
+                        {64, ew, (uint32_t)eh}, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
     p.tm_zoe = oi16Map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, n, n}, {sFast, sSlow},
-                        {64, 16, 4}, CU_TENSOR_MAP_SWIZZLE_128B);
+                        {64, ew, (uint32_t)(eh >> 1)}, CU_TENSOR_MAP_SWIZZLE_128B);
     p.tm_abe = oi16Map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, ab, {np, np, (uint64_t)2 * CZ}, {np * 2, np * np * 2},
-                        {16, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
+                        {ew, (uint32_t)(eh >> 1), 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
 #if LF_EF2_HACC
     if (hacc) { OI16EParamsH ph{}; static_cast<OI16EParams&>(ph) = p; ph.ovf = ovf; static thread_local bool rEH = false; launchOI16(triOutIn90F16K<OI16EParamsH, true, false>, ph, (unsigned)std::min(ph.num_tiles, sms), s, rEH); return; }
     if (useBf16) { static thread_local bool rEB = false; launchOI16(triOutIn90F16K<OI16EParams, false, true>, p, (unsigned)std::min(p.num_tiles, sms), s, rEB); return; }
