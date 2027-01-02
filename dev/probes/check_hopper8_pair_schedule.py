@@ -24,6 +24,7 @@ def main():
         common = (src / "flash90_4x4_common.cuh").read_text()
         declarations = excerpt(common, "struct BalSched {", "\nstatic inline BalSched computeBalSched(int").rsplit("\n", 1)[0]
         divisors = excerpt(common, "static inline void fillFastDivs(", "b.sT = fT.s;\n}")
+        balance_guard = excerpt(kernel, "  constexpr bool canBalance =", ";")
         host = excerpt(kernel, "  const int perRowP8 = p8Rem1 ?", "    bal.kvFirst = kvfSaved;\n  }\n#endif")
         geometry = excerpt(kernel, "  const bool p8Rem1 = (PAIR8 == 2)", "totalItemsP8 = rg8 * heads * perSgP8;\n#endif")
         fast_div = excerpt(kernel, "  auto bDiv =", "\n  };")
@@ -43,7 +44,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="hopper8-static-schedule-") as directory:
         tmp = Path(directory)
         (tmp / "schedule_common.inc").write_text(declarations + "\n" + divisors + "\n")
-        (tmp / "schedule_host.inc").write_text(host + "\n")
+        (tmp / "schedule_host.inc").write_text(balance_guard + "\n" + host + "\n")
         (tmp / "schedule_device.inc").write_text("\n".join((geometry, fast_div, decoder, scalar)) + "\n")
         binary = tmp / "pair_schedule"
         subprocess.run([*cc, *flags, "-std=c++17", "-O2", f"-I{tmp}",

@@ -16,6 +16,7 @@ struct Params { int n, rows, heads; bool rowHeads = false; };
 #include "schedule_common.inc"
 
 struct Launch { BalSched bal; SplitTail st; int grid, items; };
+template<int SP_MODE>
 Launch setup(Params p, int sms) {
   const int qt1 = (p.n + 63) / 64, rg4 = (p.rows + 3) / 4, grid = sms;
   constexpr bool p8Rem1 = true, usePair8 = true, usePair8_8d = false;
@@ -32,7 +33,8 @@ long long cells = 0;
 template<bool ROW_HEADS>
 void check(Params p, int sms) {
   p.rowHeads = ROW_HEADS;
-  const Launch launch = setup(p, sms);
+  const Launch launch = setup<0>(p, sms);
+  const Launch sparseOnly = setup<2>(p, sms);
   const auto& bal = launch.bal;
   const auto& st = launch.st;
   const int G = launch.grid, heads = p.heads, rg4 = (p.rows + 3) / 4, qt1 = (p.n + 63) / 64;
@@ -46,6 +48,8 @@ void check(Params p, int sms) {
                  why, p.n, p.rows, int(ROW_HEADS), G, block, k, bal.on);
     std::exit(1);
   };
+  if (sparseOnly.bal.on || sparseOnly.grid != G || sparseOnly.items != launch.items)
+    fail("sparse-only balance or launch shape", -1, -1);
   int assigned = 0;
   for (int b = 0; b < G; ++b) {
     struct { unsigned x; } blockIdx{unsigned(b)};
