@@ -109,6 +109,8 @@ struct SpReq {
   int L = 0;
   int rows = 0;
   int rowBase = 0;
+  // Set only while visiting chunks of one immutable pair bias. -1 means unprepared.
+  int* preparedBiasT = nullptr;
 };
 
 struct FoldEligibilityInput {
