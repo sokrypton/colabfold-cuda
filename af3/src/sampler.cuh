@@ -1517,7 +1517,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
           TOMA_ACTIVE = 0; lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = qkWinA >= trimCut; lfmath::DIFF_FINE_8A = qkWinA >= fine8ACut; lfmath::DIFF_QKVG8_WIN = true;
           static const bool warmBlkOn = !(getenv("AF3_QKVG8_WIN_WARM_BLK") && !atoi(getenv("AF3_QKVG8_WIN_WARM_BLK")));
           DT_QKWIN_WARM = warmBlkOn && !tomaReady && !toma2Ready && !atomTomaReady;   // (with merging the pass also makes the full-row forms)
-          denoiseCore(*dfOpt, dNoisy, tHats[1]);
+          { const bool svSpWarm = tk90::TOK90_SP_WARM_PASS; tk90::TOK90_SP_WARM_PASS = true; denoiseCore(*dfOpt, dNoisy, tHats[1]); tk90::TOK90_SP_WARM_PASS = svSpWarm; }
           DT_QKWIN_WARM = false;
           lfmath::DIFF_QKVG8_WIN = false; lfmath::DTRIM_LATE = svTrim; lfmath::DIFF_FINE_8A = svFine8A;
           DT_LN_PLAN = svPlan; DT_LN_USED = svUsed; DT_LN_BY_AGG = svByAgg; DT_LN_CAPTURE = svCap;
@@ -1553,7 +1553,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
           dtCondOffZero();
           TOMA_ACTIVE = tier; TOMA_PHASE = ph; ATOM_TOMA_ACTIVE = warmAtoma;
           lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = false; lfmath::DIFF_FINE_8A = warmFine8A; lfmath::DIFF_QKVG8_WIN = warmWin;
-          denoiseCore(*dfOpt, dNoisy, tHats[sampleStep - 1]);
+          { const bool svSpWarm = tk90::TOK90_SP_WARM_PASS; tk90::TOK90_SP_WARM_PASS = true; denoiseCore(*dfOpt, dNoisy, tHats[sampleStep - 1]); tk90::TOK90_SP_WARM_PASS = svSpWarm; }
           TOMA_ACTIVE = 0; TOMA_PHASE = 0; ATOM_TOMA_ACTIVE = false;
           lfmath::DIFF_QKVG8_WIN = false; lfmath::DTRIM_LATE = svTrim; lfmath::DIFF_FINE_8A = svFine8A;
           DT_LN_PLAN = svPlan; DT_LN_USED = svUsed; DT_LN_BY_AGG = svByAgg; DT_LN_CAPTURE = svCap;

@@ -1085,6 +1085,7 @@ inline int tokSpEnvVal() {
   if (explicitVal >= 0) return explicitVal;
   return 0;
 }
+inline LF_TLS bool TOK90_SP_WARM_PASS = false;  // set around warm-pass denoiseCore calls so cached step-1 masks are not overwritten
 inline bool tokSpStepOn() {
   // Unconditional whole-job veto under --toma so merged/full steps never share stale masks (ChatGPT).
   if (lfmath::allowToma()) return false;
@@ -1178,7 +1179,8 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
     static const int tokQt11_7wg = getenv("AF3_TOK_QT11_7WG") ? atoi(getenv("AF3_TOK_QT11_7WG")) : 1;
     if ((QT == 10 || tok7wgExtTakes(n, (int)rows, heads) || (QT == 11 && tokQt11_7wg > 0 && rows == 5 && heads == 16 && useQk8 && canB8 && pv.e8 > 0.f)) && sms >= 128 && tok7wg600Env() && vt8_7wgOn() && (!useQk8 || pv.e8 > 0.f)) {
       if (canB8) { setB8Map(); if (canG8) setG8Map(); }
-      auto tokSpAllocMask = [&](const half* bKey, int nLen, int nHeads, cudaStreamCaptureStatus cap) -> uint32_t* {
+      auto tokSpAllocMask = [&](const half* bKey, int nLen, int nHeads, cudaStreamCaptureStatus cap, bool& isNew) -> uint32_t* {
+        isNew = false;
         struct SpEnt { const half* k; int n; uint32_t* v; };
         static LF_TLS std::vector<SpEnt> ents;
         static LF_TLS bool hooked = false;
@@ -1194,6 +1196,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
         uint32_t* m = nullptr;
         if (cudaMalloc(&m, (size_t)nHeads * 32u * sizeof(uint32_t)) != cudaSuccess) return nullptr;
         ents.push_back({ bKey, nLen, m });
+        isNew = true;
         return m;
       };
       const int tokSpEnv7v = tokSpEnvVal();
@@ -1206,13 +1209,14 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
           if (tokSpEnv7v > 0 && tokSpStepOn() && n >= tokSpMinN7v && QT <= 32) {
             cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
             cudaStreamIsCapturing(STREAM, &cap);
-            uint32_t* mask = tokSpAllocMask(bias, n, heads, cap);
+            bool isNewMask = false;
+            uint32_t* mask = tokSpAllocMask(bias, n, heads, cap, isNewMask);
             if (mask) {
               auto kernelSp = tok90_7wg600_pv8tK<decltype(e8Tag)::value, decltype(lwTag)::value, decltype(qk8Tag)::value, decltype(e5Tag)::value, true>;
               static LF_TLS bool readySp = false;
               if (!readySp) { CK(cudaFuncSetAttribute(kernelSp, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay7WgVT::BYTES)); readySp = true; }
               bool builtMask = false;
-              if (cap == cudaStreamCaptureStatusNone) {
+              if (cap == cudaStreamCaptureStatusNone && (!TOK90_SP_WARM_PASS || isNewMask)) {
                 VtParams mp = pv;
                 mp.qkvg = bias;
                 mp.qBias = reinterpret_cast<const float*>(TOK90_QK8);
@@ -1262,7 +1266,8 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
     if (t469 > 0 && t5s3q > 0 && rows == 5 && heads == 16 && ((QT == 19 && sms >= 132) || use6wgQt1718) && useQk8 && pv.e8 > 0.f) {
       pv.items = (QT == 19) ? 132 : 128;
       if (canB8) { setB8Map(); if (canG8) setG8Map(); }
-      auto tokSpAllocMask62 = [&](const half* bKey, int nLen, int nHeads, cudaStreamCaptureStatus cap) -> uint32_t* {
+      auto tokSpAllocMask62 = [&](const half* bKey, int nLen, int nHeads, cudaStreamCaptureStatus cap, bool& isNew) -> uint32_t* {
+        isNew = false;
         struct SpEnt { const half* k; int n; uint32_t* v; };
         static LF_TLS std::vector<SpEnt> ents;
         static LF_TLS bool hooked = false;
@@ -1278,6 +1283,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
         uint32_t* m = nullptr;
         if (cudaMalloc(&m, (size_t)nHeads * 32u * sizeof(uint32_t)) != cudaSuccess) return nullptr;
         ents.push_back({ bKey, nLen, m });
+        isNew = true;
         return m;
       };
       const int tokSpEnv62 = tokSpEnvVal();
@@ -1290,13 +1296,14 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
           if (tokSpEnv62 > 0 && tokSpStepOn() && n >= tokSpMinN62 && QT <= 32) {
             cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
             cudaStreamIsCapturing(STREAM, &cap);
-            uint32_t* mask = tokSpAllocMask62(bias, n, heads, cap);
+            bool isNewMask = false;
+            uint32_t* mask = tokSpAllocMask62(bias, n, heads, cap, isNewMask);
             if (mask) {
               auto kernelSp = tok90_6wg2q_pv8tK<decltype(lwTag)::value, decltype(e5Tag)::value, true>;
               static LF_TLS bool readySp = false;
               if (!readySp) { CK(cudaFuncSetAttribute(kernelSp, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay6Wg2qVT::BYTES)); readySp = true; }
               bool builtMask = false;
-              if (cap == cudaStreamCaptureStatusNone) {
+              if (cap == cudaStreamCaptureStatusNone && (!TOK90_SP_WARM_PASS || isNewMask)) {
                 VtParams mp = pv;
                 mp.qkvg = bias;
                 mp.qBias = reinterpret_cast<const float*>(TOK90_QK8);
@@ -1355,7 +1362,8 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       const int perH = pairPlan ? nPair : ((QT - 2 * nPair) / 3 + nPair);
       pv.items = heads * perH;
       if (canB8) { setB8Map(); if (canG8) setG8Map(); }
-      auto tokSpAllocMask53 = [&](const half* bKey, int nLen, int nHeads, cudaStreamCaptureStatus cap) -> uint32_t* {
+      auto tokSpAllocMask53 = [&](const half* bKey, int nLen, int nHeads, cudaStreamCaptureStatus cap, bool& isNew) -> uint32_t* {
+        isNew = false;
         struct SpEnt { const half* k; int n; uint32_t* v; };
         static LF_TLS std::vector<SpEnt> ents;
         static LF_TLS bool hooked = false;
@@ -1371,6 +1379,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
         uint32_t* m = nullptr;
         if (cudaMalloc(&m, (size_t)nHeads * 32u * sizeof(uint32_t)) != cudaSuccess) return nullptr;
         ents.push_back({ bKey, nLen, m });
+        isNew = true;
         return m;
       };
       const int tokSpEnv = tokSpEnvVal();
@@ -1384,13 +1393,14 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
           if (tokSpEnv > 0 && tokSpStepOn() && n >= tokSpMinN && QT <= 32) {
             cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
             cudaStreamIsCapturing(STREAM, &cap);
-            uint32_t* mask = tokSpAllocMask53(bias, n, heads, cap);
+            bool isNewMask = false;
+            uint32_t* mask = tokSpAllocMask53(bias, n, heads, cap, isNewMask);
             if (mask) {
               auto kernelSp = tok90_5s3q_pv8tK<decltype(e8Tag)::value, decltype(lwTag)::value, decltype(w4Tag)::value, Q8, decltype(e5Tag)::value, true>;
               static LF_TLS bool readySp = false;
               if (!readySp) { CK(cudaFuncSetAttribute(kernelSp, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay5s3qVT<Q8>::BYTES)); readySp = true; }
               bool builtMask = false;
-              if (cap == cudaStreamCaptureStatusNone) {
+              if (cap == cudaStreamCaptureStatusNone && (!TOK90_SP_WARM_PASS || isNewMask)) {
                 VtParams pm = pv;
                 pm.qkvg = bias;
                 pm.qBias = reinterpret_cast<const float*>(TOK90_QK8);
