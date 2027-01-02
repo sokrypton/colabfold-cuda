@@ -143,12 +143,23 @@
 #ifndef LF_SPARSE_GRID80_WIDE_SM89
 #define LF_SPARSE_GRID80_WIDE_SM89 1
 #endif
+#ifndef LF_SPARSE_GRID80_WIDE_SM12
+#define LF_SPARSE_GRID80_WIDE_SM12 1
+#endif
+#ifndef LF_SPARSE_GRID80_WIDE_SM121
+#define LF_SPARSE_GRID80_WIDE_SM121 0
+#endif
 #ifndef LF_SPARSE_GRID80_WIDE_MIN_SM89
 #define LF_SPARSE_GRID80_WIDE_MIN_SM89 961
 #endif
+#ifndef LF_SPARSE_GRID80_WIDE_MIN_SM12
+#define LF_SPARSE_GRID80_WIDE_MIN_SM12 600
+#endif
 // Every device helper and both translation units must agree on which images carry real kernels.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && \
-    (__CUDA_ARCH__ < 890 || (LF_SPARSE_GRID80_WIDE_SM89 && __CUDA_ARCH__ == 890))
+    (__CUDA_ARCH__ < 890 || (LF_SPARSE_GRID80_WIDE_SM89 && __CUDA_ARCH__ == 890) || \
+     (LF_SPARSE_GRID80_WIDE_SM12 && __CUDA_ARCH__ == 1200) || \
+     (LF_SPARSE_GRID80_WIDE_SM121 && __CUDA_ARCH__ == 1210))
 #define LF_SPARSE_GRID80_WIDE_DEV 1
 #else
 #define LF_SPARSE_GRID80_WIDE_DEV 0
@@ -281,10 +292,14 @@ inline constexpr int wideKKeep(int n) { return (n >= WIDE_LONG_MIN_N) ? WIDE_K_L
 inline constexpr int wideNkKeep(int n) { return wideKKeep(n) / BK; }
 inline constexpr bool wideFixedDevice(int cc) {
   return cc == 80 || (cc == 86 && (LF_SPARSE_GRID80_WIDE_SM86 || LF_SPARSE_GRID80_WIDE_S32 == 1)) ||
-         (cc == 89 && LF_SPARSE_GRID80_WIDE_SM89);
+         (cc == 89 && LF_SPARSE_GRID80_WIDE_SM89) ||
+         (cc == 120 && LF_SPARSE_GRID80_WIDE_SM12) ||
+         (cc == 121 && LF_SPARSE_GRID80_WIDE_SM121);
 }
 inline constexpr bool wideImage(int sm) {
-  return sm >= 80 && (sm < 89 || (sm == 89 && LF_SPARSE_GRID80_WIDE_SM89));
+  return sm >= 80 && (sm < 89 || (sm == 89 && LF_SPARSE_GRID80_WIDE_SM89) ||
+                      (sm == 120 && LF_SPARSE_GRID80_WIDE_SM12) ||
+                      (sm == 121 && LF_SPARSE_GRID80_WIDE_SM121));
 }
 inline bool wideSelectorImage(const cudaFuncAttributes& a) {
   return a.ptxVersion >= 80 && a.numRegs > 4 && wideImage(a.binaryVersion > 0 ? a.binaryVersion : a.ptxVersion);
@@ -380,7 +395,7 @@ inline bool eligibleWide(int cc, int n, int heads, int d, size_t rows, const cha
 #endif
   const int kKeep = wideAdaptActive() ? WIDE_ADAPT_K_MIN : wideKKeep(n);
   const int nkKeep = kKeep / BK;
-  if (n < (cc == 89 ? LF_SPARSE_GRID80_WIDE_MIN_SM89 : LF_SPARSE_GRID80_WIDE_MIN_N) || n <= kKeep + 64) return false;
+  if (n < (cc == 89 ? LF_SPARSE_GRID80_WIDE_MIN_SM89 : ((cc == 120 || cc == 121) ? LF_SPARSE_GRID80_WIDE_MIN_SM12 : LF_SPARSE_GRID80_WIDE_MIN_N)) || n <= kKeep + 64) return false;
   const int nkBlk = (n + BK - 1) / BK;
   if (nkBlk > MAX_NK_BLK || nkKeep >= nkBlk) return false;
   if (isEarlyBlock(pre)) return false;

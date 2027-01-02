@@ -211,14 +211,14 @@ omit_sm8x=""
 if [[ -z "${NVCC_PREPEND_FLAGS-}${NVCC_APPEND_FLAGS-}" && "$archflags" != *sm_8[0-9]* && "$archflags" != *compute_8[0-9]* ]]; then
   omit_sm8x=1
 fi
-omit_sparsegrid80="$omit_sm8x"
-for d in ${defines[@]+"${defines[@]}"}; do
-  case "$d" in -DLF_SPARSE_GRID80_ALL_SM80=0) omit_sparsegrid80="$omit_sm8x" ;; -DLF_SPARSE_GRID80_ALL_SM80|-DLF_SPARSE_GRID80_ALL_SM80=*) omit_sparsegrid80="" ;; esac
-done
 omit_sm8x_120=""
 if [ -n "$omit_sm8x" ] && [ -n "$omit_sm120" ]; then
   omit_sm8x_120=1
 fi
+omit_sparsegrid80="$omit_sm8x_120"
+for d in ${defines[@]+"${defines[@]}"}; do
+  case "$d" in -DLF_SPARSE_GRID80_ALL_SM80=0) omit_sparsegrid80="$omit_sm8x_120" ;; -DLF_SPARSE_GRID80_ALL_SM80|-DLF_SPARSE_GRID80_ALL_SM80=*) omit_sparsegrid80="" ;; esac
+done
 # Closed-list omission for flash_d16_sp_tu.cu (archSupported: cc >= 80 && cc != 90 && cc != 100):
 # omit only when no extra nvcc flags, no forward PTX (compute_* / -arch=), and every cubin is in {70, 75, 90a, 100a}.
 omit_flash_d16_sp=""
@@ -1355,10 +1355,10 @@ for port in "${ports[@]}"; do
         af3:v100_triin_tu.cu|af3:v100_ftrans_tu.cu|bioemu2:s2q70_tu.cu)
           [ -z "$omit_sm70" ] || continue ;;
         af3:diff_qkv_mc_i8_tu.cu|af3:diffattn80_pvi8_tu.cu|af3:th16_sm86_tu.cu|af3:trimul_chroute_q4_tu.cu|\
-        af3:triattn_ada_tu.cu|af3:sparsegrid80_long_tu.cu|af3:sparsegrid80_s32_tu.cu|\
+        af3:triattn_ada_tu.cu|af3:sparsegrid80_long_tu.cu|\
         af2:af2_sp80_tu.cu)
           [ -z "$omit_sm8x" ] || continue ;;
-        af3:sparsegrid80_tu.cu)
+        af3:sparsegrid80_tu.cu|af3:sparsegrid80_s32_tu.cu)
           [ -z "$omit_sparsegrid80" ] || continue ;;
         af3:chernoff32_seer_tu.cu|af3:fg2r48l2_tu.cu|af3:fg2rl2_tu.cu|af3:pairh16_sm86_tu.cu|af3:pair_mla_tu.cu|\
         af3:glu256_80_tu.cu|ef2:glu256_80_tu.cu|\

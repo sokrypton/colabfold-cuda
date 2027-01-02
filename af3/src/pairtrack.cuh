@@ -6460,6 +6460,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         // gridOutGK adds into: no RESIDUAL_INTO)
         go12::GATE_OUT12 = go12::GateOut12{};
         if (go12::on() && PAIR16 && D == 32 && (MASK_ALL_ONES || !mask) && !RESIDUAL_INTO && !mg::splitting(pair) && (!fusedGin || fusedColGin12 || fusedColGin8h12 || fusedRowGin8h12) &&
+#if LF_SPARSE_GRID80 && defined(LF_AF3_MAIN_TU)
+            !spWide128 &&
+#endif
             fitsSmem(go12::gridOutGSmem())) {
           go12::GATE_OUT12.want = true;
           go12::GATE_OUT12.Wq = Wh(qkvg);
