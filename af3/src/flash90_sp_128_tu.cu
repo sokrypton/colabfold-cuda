@@ -328,6 +328,12 @@ __global__ void __launch_bounds__(256, 2) sp128WgmmaMaskK(
           m.lo = fullLo;
           m.hi = fullHi;
         } else {
+          // All scores are finite here. Match the float comparison's treatment
+          // of signed zeros and subnormals under the selected flush-to-zero mode.
+          auto rankKey = [](float score) {
+            const int bits = __float_as_int(score);
+            return score == 0.f ? 0 : (bits < 0 ? -(bits & 0x7fffffff) : bits);
+          };
           const float targetMass = totalMass * thrFrac;
           float cumMass = 0.f;
           for (int sel = 0; sel < tiles; ++sel) {
@@ -337,21 +343,10 @@ __global__ void __launch_bounds__(256, 2) sp128WgmmaMaskK(
             if (rem1 > bestV) { bestV = rem1; bestI = lane + 32; }
             if (rem2 > bestV) { bestV = rem2; bestI = lane + 64; }
             if (rem3 > bestV) { bestV = rem3; bestI = lane + 96; }
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) {
-              const float ov = __shfl_xor_sync(0xffffffffu, bestV, o);
-              const int oi = __shfl_xor_sync(0xffffffffu, bestI, o);
-              if (ov > bestV || (ov == bestV && oi < bestI)) {
-                bestV = ov;
-                bestI = oi;
-              }
-            }
-            if (bestV >= 1e29f) {
-              m.lo = fullLo;
-              m.hi = fullHi;
-              break;
-            }
-            if (bestV <= -1e29f) break;
+            const int laneKey = rankKey(bestV);
+            const int best = __reduce_max_sync(0xffffffffu, laneKey);
+            if (best <= rankKey(-1e29f)) break;
+            bestI = __reduce_min_sync(0xffffffffu, laneKey == best ? bestI : MAX_TILES);
             setTileBit(m, bestI);
             float wPick = 0.f;
             if (lane == bestI) { wPick = w0; rem0 = -1e30f; }
