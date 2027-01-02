@@ -14,19 +14,22 @@
 // Zero runtime env vars, 0 B stack/spills across sm_75/80/86, CUDA-Graph safe, LDD_LIBCUDA=0.
 // Formal Bean spec: af3/src/bean/trimul_mx_rhad64_i8.bean.
 #pragma once
+#if defined(__CUDACC__)
 #include "kshard.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#endif
 #include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 #ifndef LF_TRI_MX_RHAD64_I8
 #define LF_TRI_MX_RHAD64_I8 0
 #endif
-#if LF_TRI_MX_RHAD64_I8 && defined(LF_AF3_MAIN_TU)
+#if (LF_TRI_MX_RHAD64_I8 && defined(LF_AF3_MAIN_TU)) || defined(LF_TRI_MX_RHAD64_HOST_TEST)
 // Padded plane size, not the input length. Keep SM86/87 independent.
 #ifndef LF_TRI_MX_RHAD64_MIN_NP_SM80
 #define LF_TRI_MX_RHAD64_MIN_NP_SM80 256
@@ -108,6 +111,7 @@ __device__ __forceinline__ void wht8_r(float (&v)[8]) {
 
 // Coalesced zero-__syncthreads() Outgoing RHad64 + BK=128 FP32-scale INT8 Quantizer.
 // Grid: x = Npad / 32 (32 contiguous rows/CTA), y = nk = ceil(Kpad / 128), z = cc.
+#if defined(__CUDACC__)
 __global__ void __launch_bounds__(256)
 quantOutRHad64_128K(const __nv_bfloat16* __restrict__ X,
                     int8_t* __restrict__ Q,
@@ -753,11 +757,14 @@ triMx128x128_3st_128K(const int8_t* __restrict__ A,
 ;
 #endif
 
+#endif  // defined(__CUDACC__)
+
 inline bool eligible(int cc, int np, size_t cs, int C) {
   if (cc == 80 && np < LF_TRI_MX_RHAD64_MIN_NP_SM80) return false;
   return cc >= 80 && cc < 89 && np >= 256 && np <= 6144 && cs == (size_t)np * np && C > 0;
 }
 
+#if defined(__CUDACC__)
 // An unsupported optional kernel must not leave its probe error for the
 // next launch check. Surface unrelated errors here, including earlier ones.
 inline bool probeOk(cudaError_t status) {
@@ -805,8 +812,10 @@ inline bool ready() {
   cached[dev].store(1, std::memory_order_release);
   return true;
 }
+#endif  // defined(__CUDACC__)
 
 inline int chunkOf(int C, int np = 0) {
+  if (C <= 0) return 0;
 #if LF_TRI_MX_M0
   if (C <= 128 && np > 0 && np <= 1536) return C;
 #else
@@ -815,25 +824,62 @@ inline int chunkOf(int C, int np = 0) {
   return C < 32 ? C : 32;
 }
 
+inline bool mulOverflow(size_t a, size_t b, size_t& out) {
+  if (a != 0u && b > std::numeric_limits<size_t>::max() / a) return true;
+  out = a * b;
+  return false;
+}
+
+inline bool addOverflow(size_t a, size_t b, size_t& out) {
+  if (b > std::numeric_limits<size_t>::max() - a) return true;
+  out = a + b;
+  return false;
+}
+
 inline size_t align256(size_t n) {
   return (n + 255u) & ~size_t(255u);
 }
 
-inline size_t scratchBytes(int np, int C) {
-  const size_t cc = (size_t)chunkOf(C, np);
-  const size_t nPad = (size_t)((np + 127) & ~127);
-  const size_t kPad = (size_t)((np + 63) & ~63);
-  const size_t nk = (kPad + 127u) >> 7;
-  return align256(cc * nPad * kPad) + align256(cc * nPad * kPad) +
-         align256(cc * nk * nPad * sizeof(float)) + align256(cc * nk * nPad * sizeof(float))
-#if LF_TRI_MX_M0
-         + 256u + 256u * sizeof(float) + 256u
-#endif
-         ;
+inline bool align256Checked(size_t n, size_t& out) {
+  if (n > std::numeric_limits<size_t>::max() - 255u) return false;
+  out = (n + 255u) & ~size_t(255u);
+  return true;
 }
 
-inline void run(cudaStream_t stream, bool outgoing, int np, int C, float alpha,
-                const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* p, unsigned char* ws
+inline size_t scratchBytes(int np, int C) {
+  if (np <= 0 || C <= 0) return 0u;
+  const int ccInt = chunkOf(C, np);
+  if (ccInt <= 0) return 0u;  // defence-in-depth if chunkOf() returns <= 0 for another reason
+  const size_t cc = (size_t)ccInt;
+  const size_t npu = (size_t)np;
+  if (npu > std::numeric_limits<size_t>::max() - 127u) return 0u;  // forward guard if np is widened beyond int
+  const size_t nPad = (npu + 127u) & ~size_t(127u);
+  const size_t kPad = (npu + 63u) & ~size_t(63u);
+  const size_t nk = (kPad + 127u) >> 7;
+  size_t ccN = 0u, qRaw = 0u, qAligned = 0u, sElems = 0u, sRaw = 0u, sAligned = 0u;
+  if (mulOverflow(cc, nPad, ccN) || mulOverflow(ccN, kPad, qRaw) ||
+      !align256Checked(qRaw, qAligned) ||
+      mulOverflow(ccN, nk, sElems) || mulOverflow(sElems, sizeof(float), sRaw) ||
+      !align256Checked(sRaw, sAligned)) {
+    return 0u;
+  }
+  size_t total = 0u;
+  if (addOverflow(qAligned, qAligned, total) ||
+      addOverflow(total, sAligned, total) ||
+      addOverflow(total, sAligned, total)) {
+    return 0u;
+  }
+#if LF_TRI_MX_M0
+  const size_t m0Tail = 256u + 256u * sizeof(float) + 256u;
+  if (addOverflow(total, m0Tail, total)) return 0u;
+#endif
+  return total;
+}
+
+// Returns true when all chunk launches succeeded, false if declined without writing p.
+inline bool run(cudaStream_t stream, bool outgoing, int np, int C, float alpha,
+                const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* p,
+                unsigned char* ws
 #if defined(LF_TRI_MX_I4) && LF_TRI_MX_I4
                 , const uint8_t* onlyIf = nullptr
 #endif
@@ -841,32 +887,39 @@ inline void run(cudaStream_t stream, bool outgoing, int np, int C, float alpha,
                 , const uint8_t* extDead = nullptr
 #endif
                 ) {
+  if (np <= 0 || C <= 0 || !a || !b || !p || !ws) return false;
+  if (np > std::numeric_limits<int>::max() - 127) return false;
+  if (scratchBytes(np, C) == 0u) return false;
   const int cChunk = chunkOf(C, np);
+  if (cChunk <= 0) return false;
   const int nPad = (np + 127) & ~127;
   const int kPad = (np + 63) & ~63;
-  const int nk   = (kPad + 127) >> 7;
+  const int nk   = (int)(((size_t)kPad + 127u) >> 7);
+  const unsigned nTile = (unsigned)(nPad / 128);
+  if (nTile > 0xffffu) return false;
   const size_t cs = (size_t)np * (size_t)np;
 
   size_t off = 0;
-  int8_t* dAq = reinterpret_cast<int8_t*>(ws + off); off += align256((size_t)cChunk * (size_t)nPad * (size_t)kPad);
-  int8_t* dBq = reinterpret_cast<int8_t*>(ws + off); off += align256((size_t)cChunk * (size_t)nPad * (size_t)kPad);
-  float*  dSA = reinterpret_cast<float*>(ws + off);  off += align256((size_t)cChunk * (size_t)nk * (size_t)nPad * sizeof(float));
-  float*  dSB = reinterpret_cast<float*>(ws + off);  off += align256((size_t)cChunk * (size_t)nk * (size_t)nPad * sizeof(float));
+  int8_t* dAq = reinterpret_cast<int8_t*>(ws + off); off += align256((size_t)cChunk * nPad * kPad);
+  int8_t* dBq = reinterpret_cast<int8_t*>(ws + off); off += align256((size_t)cChunk * nPad * kPad);
+  float*  dSA = reinterpret_cast<float*>(ws + off);  off += align256((size_t)cChunk * nk * nPad * sizeof(float));
+  float*  dSB = reinterpret_cast<float*>(ws + off);  off += align256((size_t)cChunk * nk * nPad * sizeof(float));
 #if LF_TRI_MX_M0
-  float*   dNorm = reinterpret_cast<float*>(ws + off); off += 256u * sizeof(float);
+  float*   dNorm = reinterpret_cast<float*>(ws + off);   off += 256u * sizeof(float);
   uint8_t* dNF   = reinterpret_cast<uint8_t*>(ws + off); off += 256u;
   uint8_t* dDead = reinterpret_cast<uint8_t*>(ws + off);
   const bool useM0 = (cChunk == C && C <= 256);
+  if (useM0 && (size_t)nk > (size_t)std::numeric_limits<int>::max() / (size_t)nPad) return false;
   const float m0Thr = (float)LF_TRI_MX_M0_THR * 0.001f;
 #endif
 
-  // Outgoing: P = alpha * (A @ B^T). Incoming: P = alpha * (B^T @ A).
+  // Outgoing: p[c] = alpha * A[c] @ B[c]^T; Incoming: p[c] = alpha * B[c] @ A[c]^T (transposed args).
   const __nv_bfloat16* srcA = outgoing ? a : b;
   const __nv_bfloat16* srcB = outgoing ? b : a;
 
-  const unsigned nTile = (unsigned)(nPad / 128);
-  for (int c0 = 0; c0 < C; c0 += cChunk) {
-    const int cc = (c0 + cChunk <= C) ? cChunk : (C - c0);
+  for (int c0 = 0; c0 < C; ) {
+    const int cc = (C - c0 < cChunk) ? (C - c0) : cChunk;
+#if defined(__CUDACC__)
     const dim3 qGrid((unsigned)(nPad / 32), (unsigned)nk, (unsigned)cc);
 #if defined(LF_TRI_JLM0) && LF_TRI_JLM0
     const uint8_t* dc = extDead ? (extDead + c0) : nullptr;
@@ -974,7 +1027,33 @@ inline void run(cudaStream_t stream, bool outgoing, int np, int C, float alpha,
         dAq, dBq, dSA, dSB, p + (size_t)c0 * cs, cc, np, np, nPad, kPad, alpha);
 #endif
 #endif
+#elif defined(LF_TRI_MX_RHAD64_HOST_TEST)
+    (void)stream; (void)alpha; (void)srcA; (void)srcB; (void)cs;
+#if defined(LF_TRI_MX_I4) && LF_TRI_MX_I4
+    (void)onlyIf;
+#endif
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0
+    (void)extDead;
+#endif
+#if LF_TRI_MX_M0
+    (void)dNorm; (void)dNF; (void)dDead; (void)useM0; (void)m0Thr;
+#endif
+    trimul_mx_rhad64_host_test_record(outgoing, np, C, c0, cc, nPad, kPad, nk, nTile, dAq, dBq, dSA, dSB);
+#else
+    (void)stream; (void)alpha; (void)srcA; (void)srcB; (void)cs; (void)dAq; (void)dBq; (void)dSA; (void)dSB;
+#if defined(LF_TRI_MX_I4) && LF_TRI_MX_I4
+    (void)onlyIf;
+#endif
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0
+    (void)extDead;
+#endif
+#if LF_TRI_MX_M0
+    (void)dNorm; (void)dNF; (void)dDead; (void)useM0; (void)m0Thr;
+#endif
+#endif
+    c0 += cc;
   }
+  return true;
 }
 
 }  // namespace trimul_mx_rhad64

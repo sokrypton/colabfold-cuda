@@ -1,5 +1,6 @@
 // The triangle multiplication's bf16 contraction (af3's pair track and ESMFold2's 256-channel one)
 #pragma once
+#include <limits>
 #include "common.cuh"
 #include "liveplanes.cuh"
 #include "tc8_90.cuh"
@@ -1384,46 +1385,65 @@ LF_ONCE_H void triContractBf16(bool outgoing, int np, size_t cs, int C, float al
       if (unsigned* ovf = fl90::pvOvfSlot()) {
         size_t bytes = trimul_mx_rhad64_i4::scratchBytes(np, C);
 #if LF_TRI_MX_I4_RHO_MILLI > 0
-        bytes = 256u + std::max(bytes, trimul_mx_rhad64::scratchBytes(np, C));
+        const size_t i8Bytes = trimul_mx_rhad64::scratchBytes(np, C);
+        if (bytes == 0u || i8Bytes == 0u) {
+          bytes = 0u;
+        } else {
+          const size_t maxBytes = std::max(bytes, i8Bytes);
+          bytes = (maxBytes > std::numeric_limits<size_t>::max() - 256u) ? 0u : (256u + maxBytes);
+        }
 #endif
 #if LF_TRI_JLM0
-        const size_t jlBytes = tri_jlm0::scratchBytes(np, C);
-        bytes += jlBytes;
+        size_t jlBytes = tri_jlm0::scratchBytes(np, C);
+        if (bytes > 0u && jlBytes > 0u) {
+          if (jlBytes > std::numeric_limits<size_t>::max() - bytes) jlBytes = 0u;
+          else bytes += jlBytes;
+        } else {
+          jlBytes = 0u;
+        }
 #endif
-        if (leverForScratch("tri.mxi4", { {"tri.mxi4", bytes} })) {
+        if (bytes > 0u && leverForScratch("tri.mxi4", { {"tri.mxi4", bytes} })) {
           if (auto* ws = scratch<unsigned char>("tri.mxi4", bytes, false)) {
-            fl90::PV_HACC_USED = true;
 #if LF_TRI_JLM0
-            unsigned char* jlWs = ws;
-            ws += jlBytes;
-            const uint8_t* dDead = tri_jlm0::run(STREAM, outgoing, np, C, a16, b16, jlWs);
-            CK(cudaGetLastError());
+            const uint8_t* dDead = nullptr;
+            if (jlBytes > 0u) {
+              unsigned char* jlWs = ws;
+              ws += jlBytes;
+              dDead = tri_jlm0::run(STREAM, outgoing, np, C, a16, b16, jlWs);
+              if (dDead) CK(cudaGetLastError());
+            }
 #endif
+            bool ran = false;
 #if LF_TRI_MX_I4_RHO_MILLI > 0
             uint8_t* useI8 = ws;
             ws += 256u;
-            trimul_mx_rhad64_i4::probeRho(STREAM, outgoing, np, C, a16, b16, useI8);
-            CK(cudaGetLastError());
-            trimul_mx_rhad64_i4::run(STREAM, outgoing, np, C, alpha, a16, b16, p16, ws, ovf, useI8
+            if (trimul_mx_rhad64_i4::probeRho(STREAM, outgoing, np, C, a16, b16, useI8)) {
+              CK(cudaGetLastError());
+              if (trimul_mx_rhad64_i4::run(STREAM, outgoing, np, C, alpha, a16, b16, p16, ws, ovf, useI8
 #if LF_TRI_JLM0
-                , dDead
+                  , dDead
 #endif
-            );
-            CK(cudaGetLastError());
-            trimul_mx_rhad64::run(STREAM, outgoing, np, C, alpha, a16, b16, p16, ws, useI8
+              )) {
+                CK(cudaGetLastError());
+                ran = trimul_mx_rhad64::run(STREAM, outgoing, np, C, alpha, a16, b16, p16, ws, useI8
 #if LF_TRI_JLM0
-                , dDead
+                    , dDead
 #endif
-            );
+                );
+              }
+            }
 #else
-            trimul_mx_rhad64_i4::run(STREAM, outgoing, np, C, alpha, a16, b16, p16, ws, ovf
+            ran = trimul_mx_rhad64_i4::run(STREAM, outgoing, np, C, alpha, a16, b16, p16, ws, ovf
 #if LF_TRI_JLM0
                 , nullptr, dDead
 #endif
             );
 #endif
-            CK(cudaGetLastError());
-            return;
+            if (ran) {
+              fl90::PV_HACC_USED = true;
+              CK(cudaGetLastError());
+              return;
+            }
           }
         }
       }
@@ -1440,10 +1460,12 @@ LF_ONCE_H void triContractBf16(bool outgoing, int np, size_t cs, int C, float al
     }
     if (mxReady > 0) {
       const size_t mxBytes = trimul_mx_rhad64::scratchBytes(np, C);
-      if (leverForScratch("tri.mxrhad64", { {"tri.mxrhad64", mxBytes} })) {
+      if (mxBytes > 0u && leverForScratch("tri.mxrhad64", { {"tri.mxrhad64", mxBytes} })) {
         unsigned char* mxBuf = scratch<unsigned char>("tri.mxrhad64", mxBytes);
-        trimul_mx_rhad64::run(STREAM, outgoing, np, C, alpha, a16, b16, p16, mxBuf);
-        return;
+        if (trimul_mx_rhad64::run(STREAM, outgoing, np, C, alpha, a16, b16, p16, mxBuf)) {
+          CK(cudaGetLastError());
+          return;
+        }
       }
     }
   }
