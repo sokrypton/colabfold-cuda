@@ -3509,15 +3509,17 @@ struct DtLnEnv {
   const float* modelKey = nullptr;
   int n = 0, ns = 0;
   bool dec16 = false, approx1 = false, approx2 = false, pvOff = false, pvHold = false, pvRedone = false, trimLate = false;
+  int ligDiff16 = 0;
   bool operator==(const DtLnEnv& o) const {
     return modelKey == o.modelKey && n == o.n && ns == o.ns && dec16 == o.dec16 &&
            approx1 == o.approx1 && approx2 == o.approx2 && pvOff == o.pvOff &&
-           pvHold == o.pvHold && pvRedone == o.pvRedone && trimLate == o.trimLate;
+           pvHold == o.pvHold && pvRedone == o.pvRedone && trimLate == o.trimLate &&
+           ligDiff16 == o.ligDiff16;
   }
 };
 inline DtLnEnv currentDtLnEnv(int n, bool dec16) {
   return { Wopt("diffusion.outputNormScale"), n, NS, dec16, lfmath::allowApprox(), lfmath::allowApprox2(),
-           fl90::PV_HACC_OFF, fl90::PV_HACC_HOLD, fl90::PV_TRUNK_REDONE, lfmath::DTRIM_LATE };
+           fl90::PV_HACC_OFF, fl90::PV_HACC_HOLD, fl90::PV_TRUNK_REDONE, lfmath::DTRIM_LATE, fl90::ligDiff16Mode() };
 }
 struct DtLnPlan {
   const half* scale = nullptr; const half* shift = nullptr; int lds = 0; void* out = nullptr; float e8 = 0.f; size_t n = 0; bool valid = false;
@@ -5411,7 +5413,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   static const int diffY8Short16 = getenv("AF3_DIFF_Y8_SHORT") ? atoi(getenv("AF3_DIFF_Y8_SHORT")) : 2;
   const int diffY8MinN8  = diffY8Short8  ? 192 : 500;
   const int diffY8MinN16 = diffY8Short16 ? 192 : 500;
-  const int diffY8Cfg8 = (diffY8Env >= 0) ? diffY8Env : 1;
+  const int diffY8Cfg8 = (diffY8Env >= 0) ? diffY8Env : (fl90::ligDiff16On() ? 0 : 1);
   const int diffY8Base8 = (diffY8Cfg8 == 1 || diffY8Cfg8 == 2) && lfmath::allowApprox2() && n >= diffY8MinN8 ? diffY8Cfg8 : 0;
   const int diffY8Base16 = (diffY8Env == 1 || diffY8Env == 2)
                             ? (lfmath::allowApprox2() && n >= diffY8MinN16 ? diffY8Env : 0)
@@ -5462,7 +5464,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     if constexpr (std::is_same_v<T, half>) {
       static const bool on = fp8TriHopper() && !(getenv("AF3_NR8") && !atoi(getenv("AF3_NR8"))) && !(getenv("AF3_UP8") && !atoi(getenv("AF3_UP8")))
                              && !(getenv("AF3_DOWN8") && !atoi(getenv("AF3_DOWN8"))) && !(getenv("AF3_UPSW90") && !atoi(getenv("AF3_UPSW90")));
-      nr8 = on && noResidual && !tok && C == 768 && I == 1536 && krows >= 64 && (ldr % 4) == 0 && (ldn % 4) == 0
+      nr8 = on && !fl90::ligDiff16Full() && noResidual && !tok && C == 768 && I == 1536 && krows >= 64 && (ldr % 4) == 0 && (ldn % 4) == 0
             && !hasW(B + ".ffwAToB") && upsw90::use((int)krows, C, I);
       if (nr8) { nrTn8 = scratch<uint8_t>("dt.tn8", sProws * C); zeroOnce(nrTn8, sProws * C); }
     }
@@ -5508,7 +5510,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         }
       }
       static const char* qkvg8Str = getenv("AF3_QKVG8");
-      qkvg8Mode = qkvg8Str ? atoi(qkvg8Str) : (af3OwnQ8 == 1 ? (lfmath::allowApprox2() && !fl90::PV_TRUNK_REDONE ? 6 : 3) : 0);
+      qkvg8Mode = qkvg8Str ? atoi(qkvg8Str) : (af3OwnQ8 == 1 ? (fl90::ligDiff16On() ? 0 : (lfmath::allowApprox2() && !fl90::PV_TRUNK_REDONE ? 6 : 3)) : 0);
       if (qkvg8Mode == 6 && lfmath::DIFF_QKVG8_WIN && qkWinBlkIn(b)) {
         static const int winMode = getenv("AF3_QKVG8_WIN_MODE") ? atoi(getenv("AF3_QKVG8_WIN_MODE")) : 3;
         qkvg8Mode = winMode;
@@ -5612,7 +5614,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     if constexpr (std::is_same_v<T, half>) {
       static const bool o8on = fp8TriHopper() && !(getenv("AF3_OUT8") && !atoi(getenv("AF3_OUT8")));
       const bool tokenAttention = !tok && !shardedQ && MASK_ALL_ONES && D == 48 && tc.stride % 8 == 0 && !FLASH_QHI && tk90::use(n, NS) && krows >= 64;
-      useO8 = o8on && tokenAttention;
+      useO8 = o8on && !fl90::ligDiff16Full() && tokenAttention;
       // Chai-1's loader synthesizes a zero gatingQuery. Keep sigmoid(0) in tok90
       // and project just the three live matrices into contiguous rows.
       qkvOnly = tokenAttention && ADA_RAW && !kqNorm && grows > 1024 && tri90::smCount() >= 114;
@@ -6263,7 +6265,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       static const bool on = fp8TriHopper() && !(getenv("AF3_UP8") && !atoi(getenv("AF3_UP8")));
       static const bool dOn = fp8TriHopper() && !(getenv("AF3_DOWN8") && !atoi(getenv("AF3_DOWN8")));
       static const bool fuseOn = !(getenv("AF3_UPSW90") && !atoi(getenv("AF3_UPSW90")));
-      if (on && !tok && !noResidual && C == 768 && krows >= 64 && (ldr % 4) == 0 && (ldn % 4) == 0) {
+      if (on && !fl90::ligDiff16Full() && !tok && !noResidual && C == 768 && krows >= 64 && (ldr % 4) == 0 && (ldn % 4) == 0) {
         uint8_t* tn8 = scratch<uint8_t>("dt.tn8", sProws * C);
         zeroOnce(tn8, sProws * C);
         const float x8ScU = !ADA_RAW ? exp2f(4.f - (float)diffX8Sh()) : 16.f;
@@ -6348,7 +6350,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           upsw90::run(nrTn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (16.f * wUp.second), downScale, !bfork, pm);
           up8 = upSw90Done = true;
         } else if (!up8 && !tok && C == 768 && I == 1536 &&
-                   !(fp8TriHopper() && !(getenv("AF3_DOWN8") && !atoi(getenv("AF3_DOWN8")))) &&
+                   !(fp8TriHopper() && !fl90::ligDiff16Full() && !(getenv("AF3_DOWN8") && !atoi(getenv("AF3_DOWN8")))) &&
                    upsw90::useF16((int)grows, C, I)) {
           const bool p32 = !up && upsw90::use256F16((int)grows, I, at(gated, I));
           const half* wUp = upsw90::packUpW16(Wh(w1), C, I, up ? 3 : 2, p32, wRnd(8));
@@ -6364,7 +6366,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       bool down8 = false;
       if constexpr (std::is_same_v<T, half>) {
         static const bool on = fp8TriHopper() && !(getenv("AF3_DOWN8") && !atoi(getenv("AF3_DOWN8")));
-        if (on && !tok && I == 1536 && krows >= 64) {      // (the padded rows past krows: bytes nobody reads the products of)
+        if (on && !fl90::ligDiff16Full() && !tok && I == 1536 && krows >= 64) {      // (the padded rows past krows: bytes nobody reads the products of)
           if (!upSw90Done) {
             SWIGLU_E8 = downScale;
             swiglu<T>(wide, gated, krows, I, up);

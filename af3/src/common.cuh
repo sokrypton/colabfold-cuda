@@ -260,6 +260,7 @@ inline size_t stPlHeadStride(int n, size_t pairs, bool plh) {
   if (plh && (n & 7) != 0 && n >= 64 && pairs == (size_t)n * n && stPitch8On()) return (size_t)n * (size_t)((n + 7) & ~7);
   return plh ? (pairs + 7) & ~size_t(7) : (pairs + 3) & ~size_t(3);
 }
+inline bool fp8TriHopper();
 namespace fl90 {
 inline LF_TLS bool PV_HACC_OFF = false;
 // (claude, 2026-12-20) THE CONFIDENCE HEAD'S LAST PAIRFORMER BLOCK TAKES MORE HEADROOM (confidence.cuh sets this around it;
@@ -275,6 +276,16 @@ inline LF_TLS bool PV_HACC_HOLD = false;   // ...and for the fold being run only
 // (claude) this seed's trunk overflowed and was run again alone: its diffusion takes AF3_QKVG8 3 (f16 [q | k], e4m3 V + gate)
 // for 6; the whole-seed second run had all of it f16 - ligand-CA lDDT of 7 NAD / FAD / NAP / heme jobs -.026 +- .006 with 6, +.007 +- .010 with 3 (q680)
 inline LF_TLS bool PV_TRUNK_REDONE = false;
+// Ligand-job diffusion precision guard, scoped to 8-bit Hopper level-2 (AF3_LIG_DIFF16: 0=off,
+// 1=FP16 token Q/K/V/gate + AdaLN + late FP16 atom attention/FFN from sigma < 1000 A,
+// 2=default full FP16 diffusion with fast FP8 trunk; zero overhead on protein jobs where LIG_JOB is false).
+inline LF_TLS bool LIG_JOB = false;
+inline int ligDiff16Mode() {
+  static const int m = getenv("AF3_LIG_DIFF16") ? std::clamp(atoi(getenv("AF3_LIG_DIFF16")), 0, 2) : 2;
+  return (LIG_JOB && ::fp8TriHopper() && lfmath::allowApprox2()) ? m : 0;
+}
+inline bool ligDiff16On() { return ligDiff16Mode() >= 1; }
+inline bool ligDiff16Full() { return ligDiff16Mode() >= 2; }
 // (claude #836) this fold's 16-bit K shift stays at 4 (gout90::qkvKShift): set by the driver for every fold, true where the job holds
 // tokens that are not standard protein, and from a trunk's first overflow on whatever the job is (Fable's rule: by the measured overflow)
 inline LF_TLS bool KSHIFT_SMALL = false;

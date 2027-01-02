@@ -876,8 +876,11 @@ static int foldMain(int argc, char** argv) {
   int trunkFull = 0;                   // (#836: seeds of this fold that needed the whole FP32 trunk)
   // (a ligand's rows are what overflows a trunk: 6 of 6 NAD / FAD / NAP jobs from the first pass on, 0 of 60 protein chains, q674..q676)
   static const bool pass0Check = !(getenv("AF3_PV_PASS0") && !atoi(getenv("AF3_PV_PASS0")));
-  bool hasLigand = false;
-  if (pass0Check && M.has("batch.isLigand")) { const int* lg = M.i("batch.isLigand"); for (int i = 0; i < t.n && !hasLigand; ++i) hasLigand = lg[i] != 0; }
+  bool jobHasLigand = false;
+  if (M.has("batch.isLigand")) { const int* lg = M.i("batch.isLigand"); for (int i = 0; i < t.n && !jobHasLigand; ++i) jobHasLigand = lg[i] != 0; }
+  fl90::LIG_JOB = jobHasLigand;
+  struct LigJobReset { ~LigJobReset() { fl90::LIG_JOB = false; } } ligJobReset;
+  const bool hasLigand = pass0Check && jobHasLigand;
   // (claude #836: the 16-bit K shift's small value for this fold. AF3_KSHIFT16_LIG=1: the token classes are not looked at)
   static const bool kshiftByToken = !(getenv("AF3_KSHIFT16_LIG") && atoi(getenv("AF3_KSHIFT16_LIG")));
   static const bool kshiftDrop = !(getenv("AF3_KSHIFT16_DROP") && !atoi(getenv("AF3_KSHIFT16_DROP")));

@@ -1143,7 +1143,8 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   //  geometric T=200: levels[160]=0.0844 A, levels[161]=0.0792 A, 3 captures; Fable 12/12 bond SDs <=0.81%; non-default
   //  --schedule=karras is untested for bonds at 0.08 A). Always reset on exit.)
   struct Late1AReset { ~Late1AReset() { lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = false; lfmath::DIFF_QKVG8_WIN = false; lfmath::DIFF_FINE_8A = false; TOMA_ACTIVE = 0; TOMA_PHASE = 0; ATOM_TOMA_ACTIVE = false; } } late1AReset;
-  static const double lateSigma = getenv("AF3_ATOM_LATE_SIGMA") ? atof(getenv("AF3_ATOM_LATE_SIGMA")) : 0.08;
+  static const char* lateSigmaEnv = getenv("AF3_ATOM_LATE_SIGMA");
+  const double lateSigma = lateSigmaEnv ? atof(lateSigmaEnv) : (fl90::ligDiff16On() ? 1000.0 : 0.08);
   const bool lateEligible = lateSigma > 0.0 && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
                             ((fp8TriHopper() && (atomAttE8Env() || affn90::atomFfnLate1AOn())) ||
                              (!fp8TriHopper() && atomAttE8_16a2Env() && atomAttE8_16a2LateEnv()));
@@ -1448,7 +1449,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   if (qkvgWinEnv.first < 0) qkvgWinParsed = {2, winBAuto};
   const int qkWinA = std::max(2, qkvgWinParsed.first), qkWinB = std::min(steps + 1, qkvgWinParsed.second);
   const bool qkWinOn = dfOpt && qkWinB > qkWinA && fp8TriHopper() && lfmath::allowApprox2() &&
-                       !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV_TRUNK_REDONE;
+                       !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV_TRUNK_REDONE && !fl90::ligDiff16On();
   auto isQkWin = [&](int step) -> bool { return qkWinOn && step >= qkWinA && step < qkWinB; };
   if (onLevels) onLevels(tHats);       // every step's noise level, before the first step
   float* dLevels = scratch<float>("sample.levels", steps);
