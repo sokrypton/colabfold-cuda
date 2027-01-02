@@ -1678,7 +1678,21 @@ __global__ void transW2e4K(const half* __restrict__ w, uint8_t* __restrict__ out
 #else
 ;
 #endif
-struct TransW { half *w1 = nullptr, *w2 = nullptr; uint8_t *w1e = nullptr, *w2e = nullptr; float s1 = 1.f, s2 = 1.f; };
+struct TransW { half *w1 = nullptr, *w2 = nullptr; uint8_t *w1e = nullptr, *w2e = nullptr; float s1 = 1.f, s2 = 1.f; uint8_t* w1r = nullptr; };
+#ifdef LF_EF2_BUILD
+// w1e's rows with each 16 channels in the order stmatrix leaves ln_regs8_fast's registers in: 0 1 8 9 2 3 10 11 ... (triOutTrans90K, LN_KEPT)
+__global__ void transW1RegOrderK(const uint8_t* __restrict__ w, uint8_t* __restrict__ out, size_t n)
+#if LF_OWN(0)
+{
+  const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (e >= n) return;
+  const int p = (int)(e & 15);
+  out[e] = w[(e & ~(size_t)15) + 8 * ((p >> 1) & 1) + 2 * (p >> 2) + (p & 1)];
+}
+#else
+;
+#endif
+#endif
 LF_ONCE_H TransW& getTransW(const std::string& Tn, int TI, bool need8)
 #if LF_BODY_H
 {
@@ -1728,6 +1742,16 @@ inline bool isFullEf2() {
 }
 inline bool fullProdCal() { return LF_EF2_PROD_CAL && isFullEf2(); }
 inline bool fullKeeps16() { return LF_EF2_FULL_KEEP16 && !LF_EF2_PROD_CAL && isFullEf2(); }
+#ifdef LF_EF2_BUILD
+inline const uint8_t* transW1Kept(TransW& w, int TI) {
+  if (!w.w1r) {
+    const size_t n = (size_t)2 * TI * CZ;
+    w.w1r = wpool<uint8_t>(n);
+    transW1RegOrderK<<<(unsigned)((n + 255) / 256), 256, 0, STREAM>>>(w.w1e, w.w1r, n);
+  }
+  return w.w1r;
+}
+#endif
 LF_ONCE_EF2T void transition(float* pair, size_t P, const std::string& Tn, bool allowF8 = true, float* dst = nullptr, int TI = tri90::TI, float swScale = 4.f)
 #if LF_BODY_EF2T
 {
@@ -3600,6 +3624,9 @@ __global__ void __launch_bounds__(256) unpackPairTailK(__nv_bfloat16* __restrict
 #ifndef LF_EF2_EARLYX
 #define LF_EF2_EARLYX 2
 #endif
+#ifndef LF_EF2_LN_KEPT
+#define LF_EF2_LN_KEPT 1  // with LF_EF2_LN_PACKED: triOutTrans90K's third LayerNorm on the registers the gated update leaves
+#endif
 template <int MODE, typename P, bool E8P = false, bool P8 = false, bool EARLY_X = false, int FAST_LN = 0>
 __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant__ P p)
 #if LF_OWN(2)
@@ -3607,6 +3634,8 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
 #if LF_TRI90
   constexpr bool TAIL = MODE == 1, EDGE = MODE == 2, WIDE64 = E8P || EDGE, BORROW_X = !E8P && EDGE;
   static_assert(!P8 || E8P);
+  // the transition's LayerNorm on the updated rows still in registers: no second read, no regrouping of rows (W1's K in the registers' order)
+  constexpr bool LN_KEPT = LF_EF2_LN_KEPT && FAST_LN == 2 && P8 && !TAIL;
   static_assert(!EARLY_X || (!TAIL && P8), "EARLY_X requires a non-tail FP8 layout");
   constexpr int FX_WG = P8 ? 16384 : 32768, FX_BOX = P8 ? 4096 : 8192;
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -3628,12 +3657,13 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
     if (tid < CZ / 2) {
       reinterpret_cast<float4*>(sGi)[tid] = ln_gb<FAST_LN>(p.gi[2 * tid], p.gi[2 * tid + 1], 16.f * p.bi[2 * tid], 16.f * p.bi[2 * tid + 1]);
       if constexpr (P8) {
+        if constexpr (LN_KEPT) reinterpret_cast<float4*>(sGt)[tid] = ln_gb<FAST_LN>(p.gt[2 * tid], p.gt[2 * tid + 1], 16.f * p.bt[2 * tid], 16.f * p.bt[2 * tid + 1]);
         reinterpret_cast<float4*>(sGo)[tid] = ln_gb<FAST_LN>(p.go[2 * tid], p.go[2 * tid + 1], p.cnScale * p.bo[2 * tid], p.cnScale * p.bo[2 * tid + 1], true);
       }
     }
     for (int i = tid; i < CZ; i += NTHR) {
       if constexpr (!P8) { sGo[i] = p.go[i]; sBo[i] = p.bo[i]; }
-      sGt[i] = p.gt[i]; sBt[i] = 16.f * p.bt[i];
+      if constexpr (!LN_KEPT) { sGt[i] = p.gt[i]; sBt[i] = 16.f * p.bt[i]; }
     }
   } else {
     for (int i = tid; i < CZ; i += NTHR) {
@@ -3852,6 +3882,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
       const TileAt at = tileAt(tile, p.half0, p.tiles_j);
       i0 = at.i0; j0 = at.j0;
     }
+    uint32_t zk[LN_KEPT ? KS : 1][4];
     {
       // Consume sX (each half as soon as it arrives when EARLY_X) FIRST while prev TMA store & next sZ load run in parallel
       mbar_wait((EARLY_X && cw) ? xRead : xFull, t & 1);
@@ -3908,8 +3939,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
         else { ln_regs8(ez, fz, sGi, sBi, lane, p.eps); }
       }
       if constexpr (WIDE64) {
-#pragma unroll 1
-        for (int b = 0; b < 4; ++b) {
+        auto gateStep = [&](const int b) {
           const int sw = b & 1;
           float ag[32], ap[32];
           if constexpr (!E8P) {
@@ -3955,7 +3985,13 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
               r[h][j] = pack_bf16(bflo(r[h][j]) + ap[u] * ag[u], bfhi(r[h][j]) + ap[u + 1] * ag[u + 1]);
             }
             stsm_x4(base + swz128(row, (uint32_t)(32 * h + 16 * (m >> 1))), r[h][0], r[h][1], r[h][2], r[h][3]);
+            if constexpr (LN_KEPT) for (int j = 0; j < 4; ++j) zk[4 * b + h][j] = r[h][j];
           }
+        };
+        if constexpr (LN_KEPT) { gateStep(0); gateStep(1); gateStep(2); gateStep(3); }
+        else {
+#pragma unroll 1
+          for (int b = 0; b < 4; ++b) gateStep(b);
         }
       } else {
 #pragma unroll 1
@@ -4003,8 +4039,15 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
     if constexpr (EARLY_X || (!P8 && !BORROW_X)) if (cw == 1) fence_proxy_async();
     __syncwarp();
     if (lane == 0) mbar_arrive(m1Done);
+    if constexpr (LN_KEPT) {
+      uint32_t et[KS / 2][4];
+      ln_regs8_fast<2>(et, zk, sGt, sBt, lane, p.eps);
+      named_bar_sync(3, 256);
+#pragma unroll
+      for (int c = 0; c < KS / 2; ++c)
+        stsm_x4(sX_u + (uint32_t)(c >> 2) * 16384u + swz128((uint32_t)(rho0 + r8 + 8 * (m & 1)), (uint32_t)(32 * (c & 3) + 16 * (m >> 1))), et[c][0], et[c][1], et[c][2], et[c][3]);
+    } else {
     named_bar_sync(3, 256);
-    {
       // On WIDE64 (E8P || EDGE) each half-warp owns two rows (c and c+128 in the same lane),
       // turning the XOR-16 step local and removing 96 shuffles per warp (H100A 8d1d721).
       constexpr int LANES = WIDE64 ? 16 : 32, ROWS = LANES / 8, CHANNELS = CZ / LANES;
@@ -4359,8 +4402,13 @@ LF_ONCE_EF2T bool triOutTrans8(const uint8_t* prod8, float* pair, int L, int Lp,
   const bool useTail = (!useEdge && L >= 256 && rem > 0 && rem <= 24 && f_waves > t_waves);
   if (!useEdge && !useTail && (long long)f_tiles * 100 > (long long)t_tiles * 109 && f_waves > t_waves) return false;
   const TriOutW& ow = getTriOutW(TriN, true);
-  const TransW& tw = getTransW(TransN, TI, true);
+  TransW& tw = getTransW(TransN, TI, true);
   using tc5a::map3;
+#ifdef LF_EF2_BUILD
+  auto keepOrder = [&](FParams& p) {
+    p.tm_w1 = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, transW1Kept(tw, TI), {(uint64_t)CZ, (uint64_t)2 * TI, 1}, {(uint64_t)CZ, (uint64_t)2 * TI * CZ}, {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  };
+#endif
   auto fillBase = [&](FParams& p) {
     p.tm_x = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, prod8, {pld, gd.pr, (uint64_t)CZ}, {pld, pld * gd.pr}, {64, 1, 64}, CU_TENSOR_MAP_SWIZZLE_64B);
     p.tm_z = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, gd.nc, gd.nr}, {(uint64_t)CZ * 2, gd.nc * CZ * 2}, {64, BJ, BI}, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -4393,6 +4441,7 @@ LF_ONCE_EF2T bool triOutTrans8(const uint8_t* prod8, float* pair, int L, int Lp,
     };
 #ifdef LF_EF2_BUILD
     if (lnPacked()) {
+      if (LF_EF2_LN_KEPT) keepOrder(p);
       if (earlyX && eh == 8) launchE(triOutTrans90K<2, FEdgeParams, true, true, true, 2>); else launchE(triOutTrans90K<2, FEdgeParams, true, true, false, 2>);
       return true;
     }
@@ -4417,6 +4466,7 @@ LF_ONCE_EF2T bool triOutTrans8(const uint8_t* prod8, float* pair, int L, int Lp,
     };
 #ifdef LF_EF2_BUILD
     if (lnPacked()) {
+      if (LF_EF2_LN_KEPT) keepOrder(p);
       if (LF_EF2_EARLYX && (LF_EF2_HOPPER_WAVE_GEN ? sms >= 114 : sms == 132) && (p.half0 || LF_EF2_EARLYX == 2)) launchP(triOutTrans90K<0, FParams, true, true, true, 2>);
       else launchP(triOutTrans90K<0, FParams, true, true, false, 2>);
       return true;
