@@ -794,7 +794,9 @@ def wire(s, tag):
         ("TOK_S192_OVF_MASK", "mask"),
     ]:
         s = re.sub(r"(?m)^extern __device__ (?:unsigned|int) " + sym + r";", "", s)
-        s = re.sub(r"&(?:fl90::|tk90::)?" + sym + r"\b", "qb_ptr." + member, s)
+        # The split GOUT parameter documents the old address in a line comment.
+        s = re.sub(r"//.*|&(?:fl90::|tk90::)?" + sym + r"\b",
+                   lambda m: m[0] if m[0].startswith("//") else "qb_ptr." + member, s)
         if re.search(r"\b" + sym + r"\b", re.sub(r"//.*", "", s)):
             raise ValueError("unsupported access " + sym)
     if "qb_ptr." not in s:
@@ -1373,6 +1375,11 @@ def ln_trim_device(files, code):
 
 def projection_device(files, code):
     code = ln_trim_device(files, code)
+    if "stPlPitch(" in code:
+        mark = "#include <cstdint>\n"
+        require(mark in code, "Missing type header for stPlPitch")
+        pitch = block(dev_text(files, "common"), "__host__ __device__ __forceinline__ int stPlPitch(", "\n}")
+        code = code.replace(mark, mark + pitch, 1)
     if "pTrim16FxC(" in code:
         mark = "#include <cstdint>\n"
         require(mark in code, "Missing type header for pTrim16FxC")
@@ -2090,6 +2097,20 @@ def inspect_sass(obj, symbol, label, regs, summary, *, probe=False):
 
 def probe_jobs(inp, labels):
     _, active = split(inp)
+    # C459 moved the GOUT bodies into two native TUs. Give signature lookup
+    # and body extraction the same private view, leaving split/relink inputs alone.
+    path = "af3/src/gout90.cuh"
+    if path in inp and any(v.split("<", 1)[0].strip() in GT_KERNELS for v in labels):
+        src = inp[path]
+        for bits in (8, 16):
+            header = f"gout90_{bits}_kernels.cuh"
+            key = "af3/src/" + header
+            include = f'#include "{header}"'.encode()
+            if key in inp or include in src:
+                require(key in inp and src.count(include) == 1 and include in src.splitlines(),
+                        "Missing or ambiguous projection header " + header)
+                src = src.replace(include, inp[key])
+        inp = {**inp, path: src}
     for h, extra in {
         "atom": [ATOM_E8],
         "tok90": [
