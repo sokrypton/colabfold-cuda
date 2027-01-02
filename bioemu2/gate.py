@@ -224,14 +224,17 @@ def fold_cases(weights):
     return cases
 
 
-def propagation(weights):
-    """Two 1 ns steps from the 6MRR fold's first sample: each frame stays a chain and near where it started."""
+def propagation(weights, sampler=None):
+    """Two 1 ns steps from the 6MRR fold's first sample: each frame stays a chain and near where it started. With
+    sampler (edm_gd), the same chain steered: the previous frame is carried through the steered sampler as its
+    companion (colabfold-jax's steered propagation), and a frame lands where the unsteered chain's does."""
     start = os.path.join(TMP, "6mrr.pdb")
     if not os.path.exists(start):
         return {"error": "no 6mrr fold to propagate from (run the folds arm)"}
     w = [f"--weights-dir={weights}"] if weights else []
-    samples, text, timing = fold("6mrr-propagate", ["--job=" + os.path.join(JOBS, "6mrr.json"), "--propagate-from=" + start,
-                                                    "--lag-ns=1", "--propagation-steps=2"], w)
+    samples, text, timing = fold("6mrr-propagate" + (f"-{sampler}" if sampler else ""),
+                                 ["--job=" + os.path.join(JOBS, "6mrr.json"), "--propagate-from=" + start,
+                                  "--lag-ns=1", "--propagation-steps=2"], w + ([f"--sampler={sampler}"] if sampler else []))
     if not samples:
         return {"error": text.strip().splitlines()[-1] if text.strip() else "failed"}
     ref = ca(start)
@@ -288,6 +291,7 @@ def main():
             failed += report(name, got, base, write)
         if not only or "folds" in only or "propagation" in only:
             failed += report("6mrr-propagation", propagation(weights), base, write)
+            failed += report("6mrr-propagation-gd", propagation(weights, "edm_gd"), base, write)
     if not only or "served" in only:
         failed += served_arm(weights)
     if not only or "batch" in only:

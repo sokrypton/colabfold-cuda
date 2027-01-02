@@ -49,7 +49,7 @@ There are no templates and no alignment search: bring an alignment with `--a3m` 
 | `--mode=structure\|equilibrium` | structure (equilibrium with `--propagate-from`) | `equilibrium` samples the equilibrium ensemble (method token 4, step scale 1.0) instead of a structure (7, 1.5) |
 | `--contacts=<json>` | none | contact conditioning, BioEmu2's `Contact` form (`[{"token1": {"asym_id", "res_id"[, "atom_name"]}, "token2": ..., "max_distance"}]`; a named atom must be a token's centre). Example: `fixtures/bioemu2/contacts.json` |
 | `--propagate-from=<pdb\|cif> [--lag-ns=1] [--propagation-steps=1]` | none (lag 1 ns, 1 step) | propagation: each sample a trajectory of N lag-time steps from that structure (equilibrium sampling, the frame as `coords_cond`, the endpoint superposed on the previous frame); sample `i * N + k` is trajectory i, step k + 1 |
-| `--sampler=edm\|edm_gd\|edm_fk\|edm_fkc` | edm | the vendor's samplers. `edm_gd` steers each denoised estimate with physicality potentials (bond lengths and angles, clashes, chirality, planarity); `edm_fk` adds Feynman-Kac resampling across the samples; `edm_fkc` is the Feynman-Kac corrector (slower). Not with a propagation |
+| `--sampler=edm\|edm_gd\|edm_fk\|edm_fkc` | edm | the vendor's samplers. `edm_gd` steers each denoised estimate with physicality potentials (bond lengths and angles, clashes, chirality, planarity); `edm_fk` adds Feynman-Kac resampling across the samples; `edm_fkc` is the Feynman-Kac corrector (slower). A propagation takes `edm_gd` and `edm_fk` (each step's previous frame carried through the steered sampler as its companion), not `edm_fkc` |
 | `--potentials=<yaml>` | the vendor's | steering potentials, in the vendor's `--potentials` format. Examples in `fixtures/bioemu2/potentials/` |
 | `--weights-dir=<dir>` | `~/.cache/localfold` | where the weights are kept, and downloaded to when absent |
 
@@ -105,7 +105,7 @@ sides. Seconds, `cf-bioemu2` / the reference:
 
 - No confidence head: no pLDDT, PAE or pTM.
 - At least 2 sampler steps.
-- A propagation runs only with the plain `edm` sampler.
+- A propagation runs with `edm`, `edm_gd` or `edm_fk`; `edm_fkc` refuses it (its denoiser backward takes no companion here).
 - A refusal is one line, `Error: ...`, and a nonzero exit.
 
 ## Checking it

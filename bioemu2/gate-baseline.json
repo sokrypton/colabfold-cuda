@@ -27,6 +27,12 @@
   "ms": 2158.5,
   "step1": 0.683
  },
+ "6mrr-propagation-gd": {
+  "caca": 3.865,
+  "frames": 10,
+  "ms": 4944.5,
+  "step1": 0.679
+ },
  "rna-dna": {
   "ms": 862.7,
   "nucleic": 0.036

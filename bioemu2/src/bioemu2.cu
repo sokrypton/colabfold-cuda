@@ -103,9 +103,15 @@ static be2steer::Tables steerTables() {
 }
 
 // the steered samplers with this port's denoiser: every particle through one call (BATCH_SAMPLES at a time), the
-// draws this port's own (a seeded mt19937 per particle, as the plain sampler's; one more for the resampling)
+// draws this port's own (a seeded mt19937 per particle, as the plain sampler's; one more for the resampling).
+// companion: each particle's conditioning frame (propagation's previous frame, centred), carried through the steered
+// sampler - re-posed with its particle's augmentation and resampled with it (steer.h) - and handed to the denoiser as
+// its coords_cond, as colabfold-jax's steered propagation does; seed the draws' seed (propagation folds its step in)
 static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const SamplerSettings& ss, const Opts& o, int n,
-                                                   const std::function<Denoiser()>& exact = nullptr) {
+                                                   const std::function<Denoiser()>& exact = nullptr,
+                                                   const std::vector<std::vector<float>>* companion = nullptr,
+                                                   uint64_t seed = UINT64_MAX) {
+  if (seed == UINT64_MAX) seed = o.seed;
   using namespace be2steer;
   const int N = d.N;
   const std::vector<Spec> specs = o.potentials.empty() ? defaultSpecs() : potentialSpecs(parseSimpleYaml(readText(o.potentials)));
@@ -114,8 +120,8 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
   hostTables(t, specs);
   std::vector<double> mask(t.pad.begin(), t.pad.end());
   std::vector<std::mt19937_64> rng;
-  for (int p = 0; p < n; ++p) rng.emplace_back(o.seed * 1000003ull + (uint64_t)p);
-  std::mt19937_64 resampling(o.seed * 1000003ull + 7919ull);
+  for (int p = 0; p < n; ++p) rng.emplace_back(seed * 1000003ull + (uint64_t)p);
+  std::mt19937_64 resampling(seed * 1000003ull + 7919ull);
   std::normal_distribution<double> Nd(0, 1);
   Draws draws;
   draws.x0 = [&] {
@@ -141,11 +147,12 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
   const size_t per = (size_t)N * 3;
   const int batch = std::max(1, std::min(n, BATCH_SAMPLES));
   float* dx = dalloc(per * batch); float* dd = dalloc(per * batch);
+  float* dc = companion ? dalloc(per * batch) : nullptr;
   auto freeBatch = onExit([&] {
     const bool unwinding = std::uncaught_exceptions() > 0;
     const cudaError_t se = cudaStreamSynchronize(STREAM);
     if (!unwinding) CK(se);
-    for (float** p : {&dx, &dd}) {
+    for (float** p : {&dx, &dd, &dc}) {
       if (*p) {
         const cudaError_t fe = cudaFree(*p);
         *p = nullptr;
@@ -153,16 +160,21 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
       }
     }
   });
-  std::vector<float> hx(per * batch), hd(per * batch);
+  std::vector<float> hx(per * batch), hd(per * batch), hc(companion ? per * batch : 0);
   double denoiseMs = 0;
-  Denoise denoiser = [&](const Particles& xs, double sigma, const Particles*) {
+  Denoise denoiser = [&](const Particles& xs, double sigma, const Particles* comp) {
     auto t0 = std::chrono::steady_clock::now();
     Particles out(xs.size(), std::vector<double>(per));
     for (size_t p0 = 0; p0 < xs.size(); p0 += batch) {
       const int b = (int)std::min<size_t>(batch, xs.size() - p0);
       for (int k = 0; k < b; ++k) for (size_t i = 0; i < per; ++i) hx[per * k + i] = (float)xs[p0 + k][i];
       CK(cudaMemcpyAsync(dx, hx.data(), per * b * 4, cudaMemcpyHostToDevice, STREAM));
-      denoise(d, dx, (float)sigma, dd, nullptr, b);
+      if (comp) {
+        if (!dc) throw std::runtime_error("a companion frame reached a steered fold that was not given one");
+        for (int k = 0; k < b; ++k) for (size_t i = 0; i < per; ++i) hc[per * k + i] = (float)(*comp)[p0 + k][i];
+        CK(cudaMemcpyAsync(dc, hc.data(), per * b * 4, cudaMemcpyHostToDevice, STREAM));
+      }
+      denoise(d, dx, (float)sigma, dd, comp ? dc : nullptr, b);
       CK(cudaMemcpyAsync(hd.data(), dd, per * b * 4, cudaMemcpyDeviceToHost, STREAM));
       CK(cudaStreamSynchronize(STREAM));
       for (int k = 0; k < b; ++k) for (size_t i = 0; i < per; ++i) out[p0 + k][i] = hd[per * k + i];
@@ -171,6 +183,7 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
     return out;
   };
   if (o.sampler == "edm_fkc") {
+    if (companion) throw std::runtime_error("steered propagation takes --sampler=edm_gd or edm_fk here, not edm_fkc");
     // edm_fkc: every particle's D and the potentials' gradient back through the denoiser (src/vjp.cuh), one particle a
     // tape; U_hat at the step's t_hat parameters, every spec weighted 1, as sampler.js's fkcSample asks
     double vjpMs = 0;
@@ -234,7 +247,9 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
   so.resamplingInterval = o.sampler == "edm_fk" ? 3 : 0;
   auto resetSteerTimes = onExit([&] { STEER_TIMES = {}; });
   auto t0 = std::chrono::steady_clock::now();
-  Particles x = steeredSample(denoiser, t, mask, n, draws, so, specs);
+  Particles comps;
+  if (companion) for (auto& c : *companion) comps.emplace_back(c.begin(), c.end());
+  Particles x = steeredSample(denoiser, t, mask, n, draws, so, specs, companion ? &comps : nullptr);
   const double total = ms(t0);
   printf("steered (%s, %zu potentials): the denoiser %.1f ms, the host %.1f ms (FK energies %.1f, guidance %.1f,"
          " realignment %.1f)\n", o.sampler.c_str(), specs.size(), denoiseMs, total - denoiseMs, STEER_TIMES.energies,
@@ -558,10 +573,32 @@ static int foldInput(const Opts& given) {
     ss.stepScale = o.stepScale > 0 ? o.stepScale : equilibrium || chain ? 1.0 : 1.5;
     std::vector<std::vector<float>> out;
     if (o.sampler != "edm") {
-      if (chain) { fprintf(stderr, "Error: BioEmu2 propagation runs unsteered here; use the edm sampler to propagate\n"); return 1; }
       try {
-        out = steeredFold(d, ss, o, o.samples, FAST_PATH ? std::function<Denoiser()>([&] {
-          return be2vjp::exactContext(s, z, sInputs, Si); }) : nullptr);
+        const auto exact = FAST_PATH ? std::function<Denoiser()>([&] { return be2vjp::exactContext(s, z, sInputs, Si); }) : nullptr;
+        if (!chain) out = steeredFold(d, ss, o, o.samples, exact);
+        else {
+          // STEERED PROPAGATION (colabfold-jax model.py, bioemu2): each particle a trajectory of `chain` lag-time steps
+          // from x0, as propagate() does unsteered - a step a steered sample conditioned on the previous frame
+          // (centred over the real atoms, the companion), its endpoint superposed on that frame; the step folded into
+          // the draws' seed. Sample i of the output is trajectory i / chain, step i % chain + 1
+          if (o.sampler == "edm_fkc") throw std::runtime_error("steered propagation takes --sampler=edm_gd or edm_fk here, not edm_fkc");
+          std::vector<float> mask(N);
+          { const int* m = M.i("atom_mask"); for (int a = 0; a < N; ++a) mask[a] = m[a] ? 1.f : 0.f; }
+          std::vector<std::vector<float>> prev(o.samples, std::vector<float>(M.f("x0"), M.f("x0") + (size_t)N * 3));
+          std::vector<std::vector<std::vector<float>>> frames(o.samples);
+          for (int k = 0; k < chain; ++k) {
+            std::vector<std::vector<float>> comps = prev;
+            for (auto& c : comps) centreMasked(c, mask);
+            std::vector<std::vector<float>> end = steeredFold(d, ss, o, o.samples, exact, &comps, o.seed * 7919ull + (uint64_t)k);
+            for (int p = 0; p < o.samples; ++p) {
+              rigidAlign(end[p], prev[p], mask, N);
+              for (int a = 0; a < N; ++a) if (!mask[a]) end[p][a * 3] = end[p][a * 3 + 1] = end[p][a * 3 + 2] = 0.f;
+              frames[p].push_back(end[p]);
+              prev[p] = end[p];
+            }
+          }
+          for (auto& tr : frames) for (auto& f : tr) out.push_back(f);
+        }
       } catch (const std::exception& e) {
         fprintf(stderr, "Error: %s\n", e.what());
         return 1;
