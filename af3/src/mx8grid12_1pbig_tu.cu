@@ -1182,13 +1182,16 @@ void init1PBigReady() {
         cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
         cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
         cudaDeviceGetAttribute(&maxSmem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&
-        maj == 12 && (min == 0 || (!LF_WIDE_F8_MODELS_SM12 && min == 1)) && maxSmem > 0) {
+        maj == 12 && (min == 0 || min == 1) && maxSmem > 0) {
       const int targetBin = maj * 10 + min;
       const size_t maxSm = (size_t)maxSmem;
 #if LF_WIDE_F8_MODELS_SM12
-      // Retain the ordinary half-output readiness check, even with a JIT-selected image.
-      // The additional high-head and FP8 variants below still require native code.
-      ready1PBigMask = (prep1PBig<320>() ? 1 : 0) | (prep1PBig<384>() ? 2 : 0) | (prep1PBig<512>() ? 4 : 0);
+      // Retain the ordinary half-output readiness check on sm_120, even with a JIT-selected image.
+      // On sm_121, admit only native 320/512 half-output kernels (keep 384 opt-in and 448/FP8 off).
+      ready1PBigMask = (min == 1)
+        ? ((prep1PBigExtBase<320, SMEM_1PBIG_320>(targetBin, maxSm) ? 1 : 0) |
+           (prep1PBigExtBase<512, SMEM_1PBIG_512>(targetBin, maxSm) ? 4 : 0))
+        : ((prep1PBig<320>() ? 1 : 0) | (prep1PBig<384>() ? 2 : 0) | (prep1PBig<512>() ? 4 : 0));
 #else
       ready1PBigMask = (prep1PBigExtBase<320, SMEM_1PBIG_320>(targetBin, maxSm) ? 1 : 0) |
                        (prep1PBigExtBase<384, SMEM_1PBIG_384>(targetBin, maxSm) ? 2 : 0) |
@@ -1198,18 +1201,22 @@ void init1PBigReady() {
       if (prep1PBigExtPair<320, 12, 0, SMEM_1PBIG_320>(targetBin, maxSm) &&
           prep1PBigExtPair<320, 16, 0, SMEM_1PBIG_320>(targetBin, maxSm))
         ready1PBigMask |= (1 << 3);
-      if (prep1PBigExtPair<384, 12, 0, SMEM_1PBIG_384>(targetBin, maxSm))
+      if ((min == 0 || !LF_WIDE_F8_MODELS_SM12) &&
+          prep1PBigExtPair<384, 12, 0, SMEM_1PBIG_384>(targetBin, maxSm))
         ready1PBigMask |= (1 << 4);
       if (prep1PBigExtPair<512, 12, 0, SMEM_1PBIG_512>(targetBin, maxSm) &&
           prep1PBigExtPair<512, 16, 0, SMEM_1PBIG_512>(targetBin, maxSm))
         ready1PBigMask |= (1 << 5);
 #endif
 #if LF_MXFP8_GRID_1PBIG_448_SM12
-      if (prep1PBig448<128, SMEM_1PBIG_448_128>(targetBin, maxSm)) ready1PBigMask |= (1 << 6);
-      if (prep1PBig448<160, SMEM_1PBIG_448_160>(targetBin, maxSm)) ready1PBigMask |= (1 << 7);
+      if (min == 0) {
+        if (prep1PBig448<128, SMEM_1PBIG_448_128>(targetBin, maxSm)) ready1PBigMask |= (1 << 6);
+        if (prep1PBig448<160, SMEM_1PBIG_448_160>(targetBin, maxSm)) ready1PBigMask |= (1 << 7);
+      }
 #endif
 #if LF_MOL1_F8L128_SM12
       ready1PBigF8Mask = 0;
+      if (min == 0) {
 #if LF_MXFP8_GRID_BIAS_SM12
       if (prep1PBigExtPair<320, 12, 0, LF_MOL1_F8L128_VT8_SM12 ? 99584u : SMEM_1PBIG_320, true>(targetBin, maxSm)
 #if LF_MOL1_F8L128_VT8_SM12 && LF_MOL1_F8L128_VT8_PAD16_SM12
@@ -1258,6 +1265,7 @@ void init1PBigReady() {
       if (prep1PBigExtPair<384, 12, 0, SMEM_1PBIG_384, true>(targetBin, maxSm)) ready1PBigF8Mask |= (1 << 7);
 #endif
 #endif
+      }
 #endif
     } else {
       (void)cudaGetLastError();
