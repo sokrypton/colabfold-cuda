@@ -30,6 +30,12 @@ namespace tri90 {
 #ifndef LF_EF2_HOPPER_WAVE_GEN
 #define LF_EF2_HOPPER_WAVE_GEN 0
 #endif
+#ifndef LF_EF2_EDGE8_132
+#define LF_EF2_EDGE8_132 0
+#endif
+#if LF_EF2_EDGE8_132 != 0 && LF_EF2_EDGE8_132 != 1
+#error "LF_EF2_EDGE8_132 must be 0 or 1"
+#endif
 constexpr int TI = 1024, BH = 64, NHC = TI / BH;                    // hidden width, its slices
 constexpr int T_BM = 128, T_SLOT = 32768, T_NSLOT = 5, T_NSLOT_SR = 4;
 constexpr int T_SMEM = T_BM * CZ * 2 + T_NSLOT * T_SLOT + 2 * CZ * 4 + 128;
@@ -1975,7 +1981,12 @@ LF_ONCE_H void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp
     if (e8 == 3) p.amax = amax;
     // 193-207 rows on H100 PCIe: pack the last 16 columns into 8x16 tiles (392 -> 319 tiles = 3 waves).
     // Above 207 the unswizzled 32B prod reads cost more than the saved wave in memory-bound triOutG90K.
-    if (edgeOutOn && (e8 == 1 || e8 == 3) && !dst && !output && sms == 114 && L > 192 && L < 208 && rem > 0 && rem <= 16 && edgeWaves < fullWaves) {
+    // On 132 SMs require a quarter fewer waves (199-207: 400..416 -> 325..338 tiles, 4 -> 3 waves).
+    bool pack8 = sms == 114;
+#if LF_EF2_EDGE8_132
+    pack8 |= sms == 132 && 4 * edgeWaves <= 3 * fullWaves && Lp >= (L / BJ) * BJ + 16;
+#endif
+    if (edgeOutOn && (e8 == 1 || e8 == 3) && !dst && !output && pack8 && L > 192 && L < 208 && rem > 0 && rem <= 16 && edgeWaves < fullWaves) {
       GEdgeParams e = edgeParams();
 #ifdef LF_EF2_BUILD          // (outputMode() 3 is ESMFold2's; cf-af3's 8-bit mode is 1)
       if (e8 == 3) {
