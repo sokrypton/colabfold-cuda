@@ -465,3 +465,45 @@ In [C++ #750](https://github.com/sokrypton/colabfold-cpp/pull/750#issuecomment-8
 the largest cases still differed from the base with both vector paths
 disabled. When a rewrite also changes evaluation order, isolate each
 change before attributing the final difference to one of them.
+
+## A saving in one phase lowers the job's peak only if that phase is the peak
+
+Three memory PRs in a row reported a figure in gigabytes. For two of them the figure was exactly
+right and the job still needed the same card. The two quantities are different and both are worth
+reporting:
+
+```
+                                    base      head      delta
+allocator, trunk high-water         5.71 GB   5.44 GB   -0.27      <- what the PR changed
+nvidia-smi peak, 1 recycle 8 steps  6326 MiB  6102 MiB  -224 MiB   <- trunk sets the peak
+nvidia-smi peak, 3 recycles 50 st   8032 MiB  8034 MiB   none      <- diffusion/confidence do
+```
+
+Same binaries, same input, same change. At the light config the trunk is the high-water mark and
+the allocator saving becomes a real device-memory reduction. At the realistic config the later
+phases dominate, and returning 0.27 GB inside the trunk changes the footprint not at all.
+
+**Measure both, and say which you measured.** `--mem` gives the allocator's per-phase figure,
+which isolates what the change did. Sampling `nvidia-smi` gives the device peak, which is what
+decides whether the job fits. A PR that reports only the first invites a reviewer to run a
+realistic fold, watch the peak not move, and conclude the change does nothing -- and a reviewer
+who measures only the second (as I did first) reports a real saving as absent.
+
+The phase list tells you which to expect before you run anything:
+
+```
+memory trunk             5.71 GB in use      <- the peak here
+memory diffusion         5.19 GB in use
+memory confidence        5.67 GB in use
+```
+
+If the changed phase is not the largest line, the device peak will not move, and that is a fact
+about the job shape rather than a defect in the change.
+
+### Check a conditional claim under its condition
+
+A figure quoted "at 1 MSA row" or "on Mol-1" is a claim about one configuration. Running the
+default and reporting a null result tests a different claim than the one made. Read the
+condition out of the PR body first, then pick the job that meets it -- and when the default
+already meets it, as single-sequence does for "1 MSA row", say so, because that is not obvious
+to the next reader.
