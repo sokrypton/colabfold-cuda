@@ -26,6 +26,21 @@ int main() {
   constexpr int kIntMin = std::numeric_limits<int>::min();
   constexpr size_t kSpBuf64 = 16u * sizeof(uint32_t) + 1024u * 4u * 64u * sizeof(uint64_t);
 
+  // The optional square-mean plane holds four floats per token and tile,
+  // independently for Q and K. Check the start of K and the total allocation.
+  for (int n : {900, 1024, 1025, 1400, 2049, 4096}) {
+    const size_t cells = (size_t)n * ((n + 63) / 64);
+    const size_t operandBytes = cells * (128 * sizeof(uint16_t) + 4 * sizeof(float));
+    const size_t total = 2 * operandBytes + 4 * 64 * 64 * sizeof(float) + kSpBuf64;
+    if (sp_conf::seer16Elems(n, 136) != operandBytes / sizeof(uint16_t) ||
+        sp_conf::seer16Bytes(n, 4, 64, kSpBuf64, 136) != total) {
+      return fail("VarIso confidence layout does not cover both operand planes");
+    }
+  }
+  static_assert(sp_conf::seer16Elems(64, 0) == 0u);
+  static_assert(sp_conf::seer16Elems(64, kMax) == 0u);
+  static_assert(sp_conf::seer16Bytes(64, 4, 64, kSpBuf64, kMax) == 0u);
+
   // 1. Valid normal sizes preserve exact layout math.
   {
     if (const size_t v = sp_conf::seer16Elems(1); v != 128u) {
