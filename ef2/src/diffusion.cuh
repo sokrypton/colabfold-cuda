@@ -1512,13 +1512,13 @@ inline void adaLN(const Denoiser& d, float* a, TY* out, int e, const std::string
 #ifndef LF_EF2_TOK_GEMM
 #define LF_EF2_TOK_GEMM 1
 #endif
-// Ragged short lengths (--define=LF_EF2_RAGGED1W=1): the samples' rows just past 1,024 (5 samples of 205 to 230 tokens on 132
+// Ragged short lengths (LF_EF2_RAGGED1W): the samples' rows just past 1,024 (5 samples of 205 to 230 tokens on 132
 // SMs) fell off two one-wave forms onto forms that take as long as twice the rows. The q|k|v|g GEMM keeps runF16Qkv's 3 x 144
 // tiles (ef2gemm90::qkv144OneWave) and the transition's widening AF3's 192 x 96 SwiGLU tiles (upsw90::runCtF16) while either
 // fills one wave, where useCtF16 asked 75% of the SMs (96 of 132 at 1,025 rows). H100 SXM, 16-bit: the two GEMMs 11.7 -> 9.8 and
 // 13.5 -> 10.4 us a block at 205 tokens; the warm sampler 133 -> 128 ms there and 145 -> 139 at 230, every file the same
 #ifndef LF_EF2_RAGGED1W
-#define LF_EF2_RAGGED1W 0
+#define LF_EF2_RAGGED1W 1
 #endif
 inline bool upCtOneWave(int T, int C, int Hd) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
