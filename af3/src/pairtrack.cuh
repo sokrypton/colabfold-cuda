@@ -1712,17 +1712,24 @@ LF_ONCE_P bool runTransition(const float* x, float* dst, size_t rows, int C, int
 #ifndef LF_EF2_BUILD
 #define TRI90_F(n) W(n)
 #define TRI90_FH(n) Wh(n)
-template <class T> T* wpool(size_t n) {
+inline void* wpoolBytes(size_t rawBytes) {
   static LF_TLS char* chunk = nullptr; static LF_TLS size_t used = 0, have = 0;
   // (given back with the derived weights: each cache that points in here is cleared by a hook of its own. Kept, a server
   // whose inputs bring their own weights lost a quarter of a GB a job - CODEX)
   static LF_TLS std::vector<char*> chunks;
   static LF_TLS bool hooked = false;
   if (!hooked) { FORGET_HOOKS.push_back([] { for (char* c : chunks) CK(lfFree(c)); chunks.clear(); chunk = nullptr; used = have = 0; }); hooked = true; }
-  const size_t bytes = (n * sizeof(T) + 255) / 256 * 256;
-  if (used + bytes > have) { have = std::max<size_t>(bytes, (size_t)16 << 20); CK(keptMalloc(&chunk, have)); chunks.push_back(chunk); used = 0; }
-  T* p = (T*)(chunk + used); used += bytes; return p;
+  const size_t bytes = (rawBytes + 255) / 256 * 256;
+  if (used + bytes > have) {
+    const size_t want = std::max<size_t>(bytes, (size_t)16 << 20);
+    char* next = nullptr;
+    CK(keptMalloc(&next, want));
+    chunks.push_back(next);
+    chunk = next; have = want; used = 0;
+  }
+  void* p = chunk + used; used += bytes; return p;
 }
+template <class T> T* wpool(size_t n) { return static_cast<T*>(wpoolBytes(n * sizeof(T))); }
 #endif
 #include "../../ef2/src/pair90.cuh"
 #include "gin256.cuh"      // (Hopper: the grid attention's input projection at 256 channels)
