@@ -267,9 +267,12 @@ struct TrunkGraphCache {
       destroyExecs();
     }
     stageInputs(cond0Src, cond1Src, pairCondSrc, stepBuckets);
+    const auto prevCaptured = SLOT_CAPTURED;
+    const uint64_t startMemGen = MEM_GEN;
     const cudaError_t beginErr = cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal);
     if (beginErr != cudaSuccess) {
       cudaGetLastError();
+      SLOT_CAPTURED = prevCaptured;
       refuseGraph();
       lk.unlock();
       fn(cond0Src, cond1Src, pairCondSrc, stepBuckets);
@@ -284,6 +287,7 @@ struct TrunkGraphCache {
       cudaStreamEndCapture(STREAM, &g);
       if (g) cudaGraphDestroy(g);
       cudaGetLastError();
+      SLOT_CAPTURED = prevCaptured;
       refuseGraph();
       throw;
     }
@@ -292,6 +296,7 @@ struct TrunkGraphCache {
     if (endErr != cudaSuccess || !graph) {
       if (graph) cudaGraphDestroy(graph);
       cudaGetLastError();
+      SLOT_CAPTURED = prevCaptured;
       refuseGraph();
       lk.unlock();
       fn(cond0Src, cond1Src, pairCondSrc, stepBuckets);
@@ -303,15 +308,23 @@ struct TrunkGraphCache {
     if (instErr != cudaSuccess || !exec) {
       if (exec) cudaGraphExecDestroy(exec);
       cudaGetLastError();
+      SLOT_CAPTURED = prevCaptured;
       refuseGraph();
       lk.unlock();
       fn(cond0Src, cond1Src, pairCondSrc, stepBuckets);
       return;
     }
-    if (capturedMemGen != 0 && MEM_GEN != capturedMemGen) {
-      destroyExecs();
+    if (MEM_GEN != startMemGen) {
+      // A scratch allocation/release changed MEM_GEN mid-capture; discard exec rather than
+      // clearing SLOT_CAPTURED after exec recorded pointers into those slots.
+      cudaGraphExecDestroy(exec);
+      SLOT_CAPTURED = prevCaptured;
+      refuseGraph();
+      lk.unlock();
+      fn(cond0Src, cond1Src, pairCondSrc, stepBuckets);
+      return;
     }
-    capturedMemGen = MEM_GEN;
+    capturedMemGen = startMemGen;
     execs[key] = exec;
     CK(cudaGraphLaunch(exec, STREAM));
   }
