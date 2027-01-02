@@ -50,7 +50,7 @@ inline void gemm(const float* X, const float* Wt, float* Y, size_t rows, int in,
 
 // the same with an f16 weight (W's mirror) and f32 X and Y: X narrowed to f16, tensor cores, f32 accumulation
 inline cublasLtHandle_t LT = nullptr;
-template <class T> T* wpool(size_t n) {
+inline void* wpoolBytes(size_t rawBytes) {
   // The pack caches hold slices. Keep every allocation base until the warm fold's weights are forgotten.
   static LF_TLS std::vector<char*> chunks;
   static LF_TLS char* chunk = nullptr; static LF_TLS size_t used = 0, have = 0;
@@ -62,15 +62,17 @@ template <class T> T* wpool(size_t n) {
     });
     hooked = true;
   }
-  const size_t bytes = (n * sizeof(T) + 255) / 256 * 256;
+  const size_t bytes = (rawBytes + 255) / 256 * 256;
   if (used + bytes > have) {
-    chunks.push_back(nullptr);
-    have = std::max<size_t>(bytes, (size_t)64 << 20);
-    CK(devMalloc(&chunks.back(), have));
-    chunk = chunks.back(); used = 0;
+    const size_t want = std::max<size_t>(bytes, (size_t)64 << 20);
+    char* next = nullptr;
+    CK(devMalloc(&next, want));
+    chunks.push_back(next);
+    chunk = next; have = want; used = 0;
   }
-  T* p = (T*)(chunk + used); used += bytes; return p;
+  void* p = chunk + used; used += bytes; return p;
 }
+template <class T> T* wpool(size_t n) { return static_cast<T*>(wpoolBytes(n * sizeof(T))); }
 struct LtPlan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t a, b, c; cublasLtMatmulAlgo_t algo; bool ok; };
 inline std::map<const float*, half*> BIAS_HALF;     // f16 copies of biases (forgotten with the derived weights)
 inline const bool BIAS_HALF_HOOK = (FORGET_HOOKS.push_back([] { BIAS_HALF.clear(); }), true);
