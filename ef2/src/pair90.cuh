@@ -3607,7 +3607,14 @@ __global__ void __launch_bounds__(256) unpackPairTailK(__nv_bfloat16* __restrict
 #if LF_EF2_OT_MCAST != 0 && LF_EF2_OT_MCAST != 1
 #error "LF_EF2_OT_MCAST must be 0 or 1"
 #endif
-#if LF_TRI90 && LF_EF2_OT_MCAST
+#ifndef LF_EF2_OT_EDGE_MCAST
+#define LF_EF2_OT_EDGE_MCAST 0  // opt-in 2-CTA Hopper cluster TMA multicast for MODE=2 edge triOutTrans90K weights (0-byte exact)
+#endif
+#if LF_EF2_OT_EDGE_MCAST != 0 && LF_EF2_OT_EDGE_MCAST != 1
+#error "LF_EF2_OT_EDGE_MCAST must be 0 or 1"
+#endif
+#define LF_EF2_OT_MCAST_ANY (LF_EF2_OT_MCAST || LF_EF2_OT_EDGE_MCAST)
+#if LF_TRI90 && LF_EF2_OT_MCAST_ANY
 T90_DEVI uint32_t ot_cluster_rank() { uint32_t r; asm volatile("mov.u32 %0, %%cluster_ctarank;\n" : "=r"(r)); return r; }
 T90_DEVI void ot_cluster_sync() { asm volatile("barrier.cluster.arrive.aligned;\n barrier.cluster.wait.aligned;\n" ::: "memory"); }
 T90_DEVI uint32_t ot_mapa_u32(uint32_t addr, uint32_t rank) { uint32_t dst; asm volatile("mapa.shared::cluster.u32 %0, %1, %2;\n" : "=r"(dst) : "r"(addr), "r"(rank)); return dst; }
@@ -3624,17 +3631,26 @@ T90_DEVI void ot_tma_load_3d_mcast(void* dst, const CUtensorMap* m, uint64_t* ba
                :: "r"(smem_u32(dst)), "l"(m), "r"(smem_u32(bar)), "r"(c0), "r"(c1), "r"(c2), "h"(mask) : "memory");
 }
 #endif
+#if LF_EF2_OT_EDGE_MCAST
+template <int MODE, typename P, bool E8P = false, bool P8 = false, bool EARLY_X = false, bool FAST_LN = false, bool MCAST = false>
+#else
 template <int MODE, typename P, bool E8P = false, bool P8 = false, bool EARLY_X = false, bool FAST_LN = false>
+#endif
 __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant__ P p)
 #if LF_OWN(2)
 {
 #if LF_TRI90
   constexpr bool TAIL = MODE == 1, EDGE = MODE == 2, WIDE64 = E8P || EDGE, BORROW_X = !E8P && EDGE;
-#if LF_EF2_OT_MCAST
+#if LF_EF2_OT_MCAST_ANY
   // Mode 3 has the same full tiles as mode 0, with a two-CTA launch.
-  // Keep the single-CTA EARLY_X specialization for a declined cluster.
+  // Under LF_EF2_OT_EDGE_MCAST, MCAST=true selects the two-CTA edge launch while keeping MCAST=false for declined clusters.
+#if LF_EF2_OT_EDGE_MCAST
+  constexpr bool OT_MCAST = (LF_EF2_OT_MCAST && MODE == 3) || MCAST;
+  static_assert(!OT_MCAST || (E8P && P8 && FAST_LN && (EDGE || EARLY_X)), "multicast requires FP8 edge or full early-X form");
+#else
   constexpr bool OT_MCAST = MODE == 3;
   static_assert(!OT_MCAST || (E8P && P8 && EARLY_X && FAST_LN), "multicast requires the full FP8 early-X form");
+#endif
   constexpr int OT_C = OT_MCAST ? 2 : 1;
 #endif
   static_assert(!P8 || E8P);
@@ -3651,13 +3667,13 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
   uint64_t *p1Full = bars + 4, *p1Empty = bars + 7;
   uint64_t *w1Full = bars + 10, *w1Empty = bars + 12, *w2Full = bars + 14, *w2Empty = bars + 16;
   uint64_t *m1Done = bars + 18, *m2Done = bars + 19, *xRead = bars + 20;
-#if LF_EF2_OT_MCAST
+#if LF_EF2_OT_MCAST_ANY
   uint64_t *w1Done = bars + 21, *m1Clust = bars + 22;
 #endif
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int wg = __shfl_sync(0xffffffffu, tid >> 7, 0);
   const int nIter = (p.num_tiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x;
-#if LF_EF2_OT_MCAST
+#if LF_EF2_OT_MCAST_ANY
   const uint32_t clRank = OT_MCAST ? ot_cluster_rank() : 0u;
   const int clId = (int)blockIdx.x / OT_C, nClust = (int)gridDim.x / OT_C;
   const int totalClSteps = (p.num_tiles + OT_C - 1) / OT_C;
@@ -3691,7 +3707,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
     else if constexpr (BORROW_X) mbar_init(xRead, 4 * NCWG);
     mbar_init(xFull, 1); mbar_init(xEmpty, 4 * NCWG);
     mbar_init(zFull, 1); mbar_init(zEmpty, NCWG);
-#if LF_EF2_OT_MCAST
+#if LF_EF2_OT_MCAST_ANY
     for (int s = 0; s < (WIDE64 ? 2 : 3); ++s) { mbar_init(p1Full + s, 1); mbar_init(p1Empty + s, 4 * NCWG * OT_C); }
     for (int s = 0; s < 2; ++s) { mbar_init(w1Full + s, 1); mbar_init(w1Empty + s, 4 * NCWG * OT_C); }
     for (int s = 0; s < 2; ++s) { mbar_init(w2Full + s, 1); mbar_init(w2Empty + s, 4 * NCWG * OT_C); }
@@ -3710,7 +3726,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
     if constexpr (EDGE) { prefetch_map(&p.tm_xe); prefetch_map(&p.tm_ze); prefetch_map(&p.tm_oe); }
   }
   __syncthreads();
-#if LF_EF2_OT_MCAST
+#if LF_EF2_OT_MCAST_ANY
   if constexpr (OT_MCAST) ot_cluster_sync();
   auto arriveW = [&](uint64_t* b) {
     if constexpr (OT_MCAST) ot_mbar_arrive_cluster(b, 0u);
@@ -3823,12 +3839,12 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
         for (int kc = 0; kc < 4; ++kc) tma_load_3d(sZ + kc * CHUNK_BYTES, zm, zFull, 64 * kc, j0, i0);
       }
     } else if (warp == 1 && lane == 0
-#if LF_EF2_OT_MCAST
+#if LF_EF2_OT_MCAST_ANY
                && (!OT_MCAST || clRank == 0u)
 #endif
               ) {
       uint32_t w1c = 0, w2c = 0, p1c = 0;
-#if LF_EF2_OT_MCAST
+#if LF_EF2_OT_MCAST_ANY
       const int wIter = OT_MCAST ? nClIter : nIter;
 #else
       const int wIter = nIter;
@@ -3841,7 +3857,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
             const int s = b & 1; const uint32_t u = (uint32_t)(b >> 1);
             if (it || u) mbar_wait(p1Empty + s, (u - 1u) & 1u);
             uint8_t* dst = sW + s * 32768;
-#if LF_EF2_OT_MCAST
+#if LF_EF2_OT_MCAST_ANY
             expectW(p1Full + s, 32768);
 #pragma unroll
             for (int kc = 0; kc < 2; ++kc) ldW(dst + kc * 8192, &p.tm_w8, p1Full + s, 128 * kc, 64 * b, 0);
@@ -3881,7 +3897,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
             for (int kc = 0; kc < 4; ++kc) tma_load_3d(dst + 8192 + kc * 4096, &p.tm_w, p1Full + s, 64 * kc, CZ + 32 * b, 0);
           }
         }
-#if LF_EF2_OT_MCAST
+#if LF_EF2_OT_MCAST_ANY
         mbar_wait(OT_MCAST ? m1Clust : m1Done, it & 1);
 #else
         mbar_wait(m1Done, it & 1);
@@ -3891,7 +3907,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
             const int s = w1c & 1; const uint32_t u = w1c >> 1;
             if (u > 0) mbar_wait(w1Empty + s, (u - 1) & 1);
             uint8_t* dst = sW + s * 32768;
-#if LF_EF2_OT_MCAST
+#if LF_EF2_OT_MCAST_ANY
             expectW(w1Full + s, 32768);
             ldW(dst,         &p.tm_w1, w1Full + s, 0,   128 * j, 0);
             ldW(dst + 16384, &p.tm_w1, w1Full + s, 128, 128 * j, 0);
@@ -3902,7 +3918,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
 #endif
             ++w1c;
           }
-#if LF_EF2_OT_MCAST
+#if LF_EF2_OT_MCAST_ANY
           if constexpr (!OT_MCAST)
 #endif
           {
@@ -3917,7 +3933,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
         }
       }
     }
-#if LF_EF2_OT_MCAST
+#if LF_EF2_OT_MCAST_ANY
     else if (OT_MCAST && warp == 3 && lane == 0 && clRank == 0u) {
       uint32_t w2c = 0;
       for (int it = 0; it < nClIter; ++it) {
@@ -3933,7 +3949,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
     }
 #endif
     __syncwarp();
-#if LF_EF2_OT_MCAST
+#if LF_EF2_OT_MCAST_ANY
     if constexpr (OT_MCAST) ot_cluster_sync();
 #endif
     return;
@@ -4007,7 +4023,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
       }
       if (t > 0 && elect) {
         tma_wait_read0();
-#if LF_EF2_OT_MCAST
+#if LF_EF2_OT_MCAST_ANY
         arriveW(m2Done);
 #else
         mbar_arrive(m2Done);
@@ -4062,7 +4078,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
           wgmma_wait0();
           fence_regs(ap);
           __syncwarp();
-#if LF_EF2_OT_MCAST
+#if LF_EF2_OT_MCAST_ANY
           if (lane == 0) arriveW(p1Empty + sw);
 #else
           if (lane == 0) mbar_arrive(p1Empty + sw);
@@ -4124,11 +4140,11 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
     __syncwarp();
     if (lane == 0) {
       mbar_arrive(m1Done);
-#if LF_EF2_OT_MCAST
+#if LF_EF2_OT_MCAST_ANY
       if constexpr (OT_MCAST) arriveW(m1Clust);
 #endif
     }
-#if LF_EF2_OT_MCAST
+#if LF_EF2_OT_MCAST_ANY
     if constexpr (!OT_MCAST) named_bar_sync(3, 256);
 #else
     named_bar_sync(3, 256);
@@ -4143,7 +4159,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
         const int c = 8 * (lane % LANES) + (e % 8) + (e / 8) * (8 * LANES);
         gm[e] = sGt[c]; bt[e] = sBt[c];
       }
-#if LF_EF2_OT_MCAST
+#if LF_EF2_OT_MCAST_ANY
       uint32_t zBase[4], xBase[4];
       if constexpr (OT_MCAST) {
         const uint32_t lmod = (uint32_t)(lane & 15), lhi = (uint32_t)(lane >> 4);
@@ -4166,7 +4182,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
         float ss[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
-#if LF_EF2_OT_MCAST
+#if LF_EF2_OT_MCAST_ANY
           uint32_t za;
           if constexpr (OT_MCAST) {
             za = zBase[((u4 >> 2) & 1) * 2 + (k & 1)] + (uint32_t)((u4 >> 3) * 1024) + (uint32_t)((k >> 1) * 32768);
@@ -4242,7 +4258,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
             lo8 = h2_x16_to_e4m3x2(h0) | (h2_x16_to_e4m3x2(h1) << 16);
             hi8 = h2_x16_to_e4m3x2(h2) | (h2_x16_to_e4m3x2(h3) << 16);
           }
-#if LF_EF2_OT_MCAST
+#if LF_EF2_OT_MCAST_ANY
           uint32_t xa;
           if constexpr (OT_MCAST) {
             xa = xBase[((u4 >> 2) & 1) * 2 + (k & 1)] + (uint32_t)((u4 >> 3) * 1024) + (uint32_t)((k >> 1) * 16384);
@@ -4271,7 +4287,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
         chainSS128_8(ab, dxa, smem_desc(w1));
         wgmma_commit();
         if (!cw || j + 1 < TI / BH) asm volatile("barrier.cta.arrive %0, 256;" :: "r"(5 - cw) : "memory");
-#if LF_EF2_OT_MCAST
+#if LF_EF2_OT_MCAST_ANY
         if constexpr (OT_MCAST) {
           if (!first) { wgmma_wait1(); __syncwarp(); if (lane == 0) arriveW(w2Empty + (s2 ^ 1)); }
         }
@@ -4280,7 +4296,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
         fence_regs(ab);
         __syncwarp();
         if (lane == 0) {
-#if LF_EF2_OT_MCAST
+#if LF_EF2_OT_MCAST_ANY
           if constexpr (!OT_MCAST) { if (!first) mbar_arrive(w2Empty + (s2 ^ 1)); }
           arriveW(w1Empty + s1);
           if (j == TI / BH - 1) {
@@ -4330,7 +4346,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
       wgmma_wait0();
       fence_regs(out);
       __syncwarp();
-#if LF_EF2_OT_MCAST
+#if LF_EF2_OT_MCAST_ANY
       if (lane == 0) arriveW(w2Empty + ((w2c - 1) & 1));
       if constexpr (OT_MCAST) { mbar_wait(w1Done, t & 1); }
       else { named_bar_sync(3, 256); }
@@ -4380,7 +4396,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
   }
   if constexpr (E8P && !P8) { if (p.amax) reduceAmaxWarp(amax, p.amax); }
   if constexpr (WIDE64) if (idle) {
-#if LF_EF2_OT_MCAST
+#if LF_EF2_OT_MCAST_ANY
     if (mine > 0 && elect) { tma_wait_read0(); arriveW(m2Done); }
 #pragma unroll 1
     for (int b = 0; b < 4; ++b) { mbar_wait(p1Full + (b & 1), (b >> 1) & 1); __syncwarp(); if (lane == 0) arriveW(p1Empty + (b & 1)); }
@@ -4423,7 +4439,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
 #endif
     if (elect) mbar_arrive(zEmpty);
   }
-#if LF_EF2_OT_MCAST
+#if LF_EF2_OT_MCAST_ANY
   if constexpr (OT_MCAST) if (hasTrail) {
     if (nIter > 0 && elect) { tma_wait_read0(); arriveW(m2Done); }
 #pragma unroll 1
@@ -4438,7 +4454,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
   }
 #endif
   if (elect) tma_wait_all();
-#if LF_EF2_OT_MCAST
+#if LF_EF2_OT_MCAST_ANY
   if constexpr (OT_MCAST) ot_cluster_sync();
 #endif
 #else
@@ -4448,6 +4464,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
 #else
 ;
 #endif
+#undef LF_EF2_OT_MCAST_ANY
 
 
 LF_ONCE_EF2T bool triOutTrans(const __nv_bfloat16* prod, float* pair, int L, int Lp, const std::string& TriN, const std::string& TransN, float cnScale = 16.f, float swScale = 4.f, float* amax = nullptr)
@@ -4619,6 +4636,49 @@ LF_ONCE_EF2T bool triOutTrans8(const uint8_t* prod8, float* pair, int L, int Lp,
       if (attrs.insert((const void*)k).second) smemAttrNamed(k, (size_t)F_SMEM, "tri90::triOutTrans90K<edge,e8,p8>");
       k<<<(unsigned)std::min(p.num_tiles, sms), NTHR, F_SMEM, STREAM>>>(p);
     };
+#if LF_EF2_OT_EDGE_MCAST
+    auto launchEMcast = [&](auto kM, auto k1, std::atomic<int8_t> (&okArr)[64]) {
+      cudaLaunchConfig_t cfg{};
+      cfg.gridDim = dim3((unsigned)sms, 1, 1);
+      cfg.blockDim = dim3(NTHR, 1, 1);
+      cfg.dynamicSmemBytes = (size_t)F_SMEM;
+      cfg.stream = STREAM;
+      cudaLaunchAttribute attr{};
+      attr.id = cudaLaunchAttributeClusterDimension;
+      attr.val.clusterDim = {2u, 1u, 1u};
+      cfg.attrs = &attr;
+      cfg.numAttrs = 1;
+      bool useMcast = false;
+      if (p.num_tiles >= sms && (sms & 1) == 0) {
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+          int8_t v = okArr[dev].load(std::memory_order_relaxed);
+          if (v == 0) {
+            smemAttrNamed(kM, (size_t)F_SMEM, "tri90::triOutTrans90K<edge,e8,p8,mcast>");
+            int maxClust = 0;
+            v = (cudaOccupancyMaxActiveClusters(&maxClust, (const void*)kM, &cfg) == cudaSuccess && maxClust * 2 == sms) ? 1 : -1;
+            okArr[dev].store(v, std::memory_order_relaxed);
+          }
+          useMcast = (v > 0);
+        }
+      }
+      if (useMcast) CK(cudaLaunchKernelEx(&cfg, kM, p));
+      else launchE(k1);
+    };
+    if (earlyX && eh == 8) {
+      if constexpr (fastLn) {
+        static std::atomic<int8_t> okE1[64]{};
+        launchEMcast(triOutTrans90K<2, FEdgeParams, true, true, true, true, true>,
+                     triOutTrans90K<2, FEdgeParams, true, true, true, true, false>, okE1);
+      } else { launchE(triOutTrans90K<2, FEdgeParams, true, true, true, false>); }
+    } else {
+      if constexpr (fastLn) {
+        static std::atomic<int8_t> okE0[64]{};
+        launchEMcast(triOutTrans90K<2, FEdgeParams, true, true, false, true, true>,
+                     triOutTrans90K<2, FEdgeParams, true, true, false, true, false>, okE0);
+      } else { launchE(triOutTrans90K<2, FEdgeParams, true, true, false, false>); }
+    }
+#else
     if (earlyX && eh == 8) {
       if constexpr (fastLn) { launchE(triOutTrans90K<2, FEdgeParams, true, true, true, true>); }
       else                  { launchE(triOutTrans90K<2, FEdgeParams, true, true, true, false>); }
@@ -4626,6 +4686,7 @@ LF_ONCE_EF2T bool triOutTrans8(const uint8_t* prod8, float* pair, int L, int Lp,
       if constexpr (fastLn) { launchE(triOutTrans90K<2, FEdgeParams, true, true, false, true>); }
       else                  { launchE(triOutTrans90K<2, FEdgeParams, true, true, false, false>); }
     }
+#endif
     return true;
   }
   if (!useTail) {
