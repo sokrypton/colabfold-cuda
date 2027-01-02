@@ -1036,24 +1036,23 @@ uint32_t* spSelectHook(
   }
 
   uint4*    dBiasWg     = reinterpret_cast<uint4*>(TLS_WS.base + TLS_WS.lay.biasOff);
-  uint32_t* dNegInfMask = reinterpret_cast<uint32_t*>(TLS_WS.base + TLS_WS.lay.maskOff);
+  // Right-align the live mask so one stream operation also clears the per-head flags.
+  uint32_t* dNegInfMask = reinterpret_cast<uint32_t*>(TLS_WS.base + TLS_WS.lay.badOff - needMaskB);
   uint32_t* dBadHead    = reinterpret_cast<uint32_t*>(TLS_WS.base + TLS_WS.lay.badOff);
   uint32_t* dSpBuf      = reinterpret_cast<uint32_t*>(TLS_WS.base + TLS_WS.lay.spBufOff);
-
-  const cudaError_t e1 = cudaMemsetAsync(dNegInfMask, 0, needMaskB, stream);
-  const cudaError_t e2 = cudaMemsetAsync(dBadHead, 0, 16u * sizeof(uint32_t), stream);
-  if (e1 != cudaSuccess || e2 != cudaSuccess) {
-    fprintf(stderr, "af2sp: cudaMemsetAsync failed: %s / %s\n", cudaGetErrorString(e1), cudaGetErrorString(e2));
-    std::fflush(stderr);
-    std::_Exit(1);
-  }
 
   const bool long64 = (tiles > 32);
   static const bool selPdlEnv = envInt2("AF3_AF2_SP_PDL", "AF3_FL_SP_SEL_PDL", 1) > 0;
   const bool usePdl = pdlUse && selPdlEnv;
 
   // Stage 1: full-tile bias NaN/+Inf scan + sampled WGMMA bias & negInfMask pack.
-  {
+  if (!req->preparedBiasT || *req->preparedBiasT != int(biasT)) {
+    const cudaError_t clearErr = cudaMemsetAsync(dNegInfMask, 0, needMaskB + TLS_WS.lay.badBytes, stream);
+    if (clearErr != cudaSuccess) {
+      fprintf(stderr, "af2sp: cudaMemsetAsync failed: %s\n", cudaGetErrorString(clearErr));
+      std::fflush(stderr);
+      std::_Exit(1);
+    }
     const dim3 g1((unsigned)tiles, (unsigned)tiles, (unsigned)heads);
     auto launchB = [&](auto biasK) {
       if (usePdl) {
@@ -1083,6 +1082,7 @@ uint32_t* spSelectHook(
       if (long64) { launchB(af2BiasSmpK<false, true>); }
       else        { launchB(af2BiasSmpK<false, false>); }
     }
+    if (req->preparedBiasT) { *req->preparedBiasT = int(biasT); }
   }
 
   // Stage 2 thresholds / tuning.

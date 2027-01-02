@@ -4638,6 +4638,7 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
     vt8Base = scratch<uint8_t>("attn.vt8", R * (size_t)Wp * ((L + 63) / 64 * 64));
 #endif
 #if defined(LF_AF2_SP_ON) && LF_AF2_SP_ON
+  int preparedBiasT = -1;
   for (size_t b0 = 0, bc = 0; b0 < (size_t)L; b0 += bc) {
     bc = af2SpPairChunk ? af2sp::nextChunkRows((size_t)L - b0, R) : std::min(R, (size_t)L - b0);
     size_t rows = bc * L;
@@ -4724,7 +4725,7 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
     else {
       af2sp::SpReq af2PairReq{};
       if (af2SpPairChunk) {
-        af2PairReq = { false, L, (int)bc, (int)b0 };
+        af2PairReq = { false, L, (int)bc, (int)b0, &preparedBiasT };
         fl90::AF2_SP_FN = &af2sp::spSelectHook;
         fl90::AF2_SP_CTX = &af2PairReq;
       }
