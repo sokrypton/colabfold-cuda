@@ -324,7 +324,19 @@ inline void outerProductMean(B16* pair, const B16* base, const B16* m, const flo
 #if LF_EF2_PWA_PAIR_FUSE < 0 || LF_EF2_PWA_PAIR_FUSE > 1
 #error "LF_EF2_PWA_PAIR_FUSE must be 0 or 1"
 #endif
-#if LF_EF2_PWA_PAIR_FUSE && defined(LF_EF2_MAIN_TU)
+#ifndef LF_EF2_PWA_PAIR_MMA
+#define LF_EF2_PWA_PAIR_MMA 0
+#endif
+#if LF_EF2_PWA_PAIR_MMA < 0 || LF_EF2_PWA_PAIR_MMA > 1
+#error "LF_EF2_PWA_PAIR_MMA must be 0 or 1"
+#endif
+#if LF_EF2_PWA_PAIR_FUSE && LF_EF2_PWA_PAIR_MMA
+#error "LF_EF2_PWA_PAIR_FUSE and LF_EF2_PWA_PAIR_MMA are mutually exclusive"
+#endif
+#if LF_EF2_PWA_PAIR_MMA && defined(LF_EF2_MAIN_TU)
+#include "pwa_pair_mma.cuh"
+#define LF_EF2_PWA_PAIR_HERE 1
+#elif LF_EF2_PWA_PAIR_FUSE && defined(LF_EF2_MAIN_TU)
 #include "pwa_pair_fuse.cuh"
 #define LF_EF2_PWA_PAIR_HERE 1
 #else
