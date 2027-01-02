@@ -343,17 +343,6 @@ inline void shardedParcaeEf2(int T, int C, int loops, uint64_t seed, const Infer
     const bool park = (LF_EF2_SPLIT1_ROOM && mg::WORLD == 1 && loop > 0 && !parkedFirst)
                           ? false : !mg::everyRankHas(shareBytes + sh::wholeFormBytes(T, C, 2) + t / 16);
     if (loop == 0) parkedFirst = park;
-#if LF_EF2_SPLIT1_ROOM
-    // from the second pass, when the first pass's blocks hold their scratch: the encoder's pair onto the device if it fits
-    if (mg::WORLD == 1 && msa && loop == 1 && !park && heldBytes && f > heldBytes + t / 8) {
-      freeEf2ZiDev();
-      if (cudaMalloc(&EF2_ZI_DEV, heldBytes) == cudaSuccess) {
-        EF2_ZI_DEV_HAVE = heldBytes;
-        if (!msaEveryPass) CK(cudaMemcpyAsync(EF2_ZI_DEV, EF2_ZI_HOST.p, heldBytes, cudaMemcpyHostToDevice, STREAM));
-        fprintf(stderr, "  the alignment encoder's pair kept on the device from pass 2 (%.2f GB)\n", heldBytes / 1e9);
-      } else { (void)cudaGetLastError(); EF2_ZI_DEV = nullptr; }
-    }
-#endif
     // Only move an MSA allocation before its first use. A later pass may
     // need that first result, even when it does not call the encoder.
     if (msa && loop == 0 && !park) preferEf2Host(EF2_ZI_HOST, EF2_SHARE_HOST, heldBytes);
@@ -363,6 +352,21 @@ inline void shardedParcaeEf2(int T, int C, int loops, uint64_t seed, const Infer
       mg::release({ "sh.z" }, mg::FREE);
     }
     mg::Shared& iS = mg::shared("sh.inj", shareBytes);
+#if LF_EF2_SPLIT1_ROOM
+    // The previous pass released sh.inj. Count its new allocation before
+    // spending any spare memory on the optional device copy.
+    if (mg::WORLD == 1 && msa && loop == 1 && !park && heldBytes) {
+      freeEf2ZiDev();
+      CK(cudaMemGetInfo(&f, &t));
+      if (f > t / 8 && heldBytes < f - t / 8) {
+        if (cudaMalloc(&EF2_ZI_DEV, heldBytes) == cudaSuccess) {
+          EF2_ZI_DEV_HAVE = heldBytes;
+          if (!msaEveryPass) CK(cudaMemcpyAsync(EF2_ZI_DEV, EF2_ZI_HOST.p, heldBytes, cudaMemcpyHostToDevice, STREAM));
+          fprintf(stderr, "  the alignment encoder's pair kept on the device from pass 2 (%.2f GB)\n", heldBytes / 1e9);
+        } else { (void)cudaGetLastError(); EF2_ZI_DEV = nullptr; }
+      }
+    }
+#endif
     B16* il = (B16*)iS.local;
     if (msa && (loop == 0 || msaEveryPass)) shardedMsaEncodeEf2(iS, T, C, seed, loop, opts);
     // 🔴 ASKED FOR EVERY PASS, NEVER HELD ACROSS THE BLOCKS: zi. is a shared scratch family, so its slot is the other
