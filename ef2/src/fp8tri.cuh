@@ -4,7 +4,7 @@
 #include "fp8tri.h"
 
 #ifndef LF_EF2_TRIIN8_SHORT_4090
-#define LF_EF2_TRIIN8_SHORT_4090 0
+#define LF_EF2_TRIIN8_SHORT_4090 1
 #endif
 
 namespace f8t {
