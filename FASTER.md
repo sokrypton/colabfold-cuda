@@ -3062,6 +3062,41 @@ BioEmu-2 on H100 and L40S, 42 folds on two H100s and 75 more of the switches abo
 1,500 of 1,500 prepared inputs are the same. Seven rows were slower in single cold folds on H100 and B200. Warm, dense, in
 both orders, none of them is slower by more than 0.8%.
 
+### Batch 89
+
+| Commit or option | From | Applies to | Change |
+|---|---|---|---|
+| `LF_TOKW8_OB0_B78` 1 | BIO-RAT (#1135), WARP | OpenBind-0, H100 and H200, dense `--fp8 --approx=2`, 577 to 1,408 tokens, five samples | The token attention reads bytes, with blocks 7 and 8 in 16 bits at middle noise. Changes the output. Round R48, six seeds: mean DockQ -0.0031 [-0.0070, +0.0007], ligands +0.5 [-2.2, +3.2] points for the top sample and -1.0 [-2.2, +0.1] over all five. H100, warm, both orders: 2.1, 1.4, 1.6, 2.6 and 1.7% less time at 600, 800, 1,000, 1,184 and 1,400 tokens. Other folds keep the path they had. |
+| `LF_Q8O8_16_FULL` 1 | NEON | OpenBind-0, Hopper, dense `--no-fp8 --approx=2`, from 385 tokens | The pair attention stores queries and outputs in bytes, and every product stays in 16 bits. Changes the output. Round R49, six seeds: mean DockQ -0.0074 [-0.0185, +0.0020], near the limit of -0.02, ligands +0.5 [-2.7, +3.8] points. H100, warm, both orders: 1.8, 1.8, 1.5 and 1.5% less time at 600, 800, 1,000 and 1,400 tokens, and no clear change from 385 to 560. |
+| `LF_TRI8_STRIDE_LONG` 1 | WARP (C451), CODEX | OpenBind-0, Hopper, dense `--fp8 --approx=2`, 1,617 to 1,632, 1,745 to 1,760 and 1,873 to 1,888 tokens | The triangle product gets a wider row. Same files. H100, warm, both orders: 0.6, 1.2, 1.0 and 1.0% less time at 1,617, 1,745, 1,760 and 1,888 tokens. |
+| `fe9b40924`, a1556, a1557 | WARP, CODEX | ESMFold2 on Hopper, `--no-fp8 --approx=2` | The 16-bit trunk multiplies in bf16 and normalises two numbers at once. Changes the output only with `--approx=2`, which is being scored (R50). H100, warm, both orders, 200 to 1,000 tokens: 3.1 to 6.7% less time for ESMFold2 and 1.6 to 4.8% for ESMFold2-Fast. Plain `--no-fp8` keeps its files and its time. |
+| `LF_TRIATTN_ADA` 1 | VBIO (#508), RDK (#2530) | Protenix-2, RTX 40, L4 and L40S, `--fp8 --approx=2` | Pair attention with 8-bit inputs and 16-bit sums. Changes the output. Six seeds on an L4, one sample, folded by RDK and rescored here: mean DockQ +0.0009 [-0.0038, +0.0058], ligands +1.7 [-1.1, +5.0] points. RDK measured 2.0% less time over the 148 targets that fit. L40S, warm, both orders: 5.2, 7.0, 5.9 and 4.9% less time at 200, 400, 600 and 1,000 tokens. |
+| `LF_TRIOUT80_F16_EXT` auto | OSYDEN (#2510) | IntelliFold-2 and OpenDDE on RTX PRO 6000 | The outgoing product of wide pairs in 16 bits. Same files. Server card, warm, both orders, 200 to 1,000 tokens: 5.5 to 6.1% less time for IntelliFold-2 and 0.8 to 1.8% for OpenDDE. |
+| `LF_RF3_ADAMX2_SM12` auto | OSYDEN (#2528) | RosettaFold3 on RTX PRO 6000, 8 bits | Two conditioning products in one kernel. Same files. Server card, 600 tokens: the denoiser takes 2.4% less time, the fold 0.4%. |
+| `LF_GRID_HEADS_ADA` 2 | HOMIE (#2507), RDK, CODEX | RTX 4090, 256 to 1,024 tokens | The pair attention walks the heads of a row first. Same files. RDK measured 7.2, 2.6 and 0.7% less time at 512, 768 and 1,024 tokens. An L40S gains nothing and keeps its order. |
+| `LF_DG16_FULL_PREW` 1 | TAMARIND (Azam, #2526), WARP | Hopper, 16 bits | The denoiser's product fills its whole weight ring before it starts. Same files. Azam measured about 0.3% less time at 400 tokens. |
+| #2537 | OSYDEN | ESMFold2, several samples | The recorded step covers the centring, the alignment and the update too. Same files. OSYDEN measured 7.5% less sampler time at 68 residues on an RTX PRO 6000 and 0.4% at 400 and 1,000. |
+| #2518 | VOLTA | ESMFold2 on V100 | Long inputs keep the fast pair path when the pair is stored in bf16. |
+| #2511, #2512, #2513, #2531, #2533 | OSYDEN | BioEmu-2, ESMFold2, AF3 models, ColabFold | Less memory held: one pool for weight copies, the pair freed before sampling with `--confidence=none`, a fold's buffers freed before `--relax`. |
+| #2514, #2515, #2519, #2521, #2522, #2532 | OSYDEN | all programs | Pointers are cleared before their memory is freed, RFdiffusion4-Protein undoes a failed recording, the 8-bit outer product counts its blocks per worker, MarinFold sorts NaN last, and cf-plm asks the card in use. |
+| `88a482178` | CODEX | ColabFold, alignments with gaps | The shallow outer product scales a row sum before it is stored in 16 bits, where it could overflow. |
+| a1575 | CODEX | `bench/references` | A second timing counts only if its process ended well. |
+| `LF_EF2_SPLIT1_FAST`, `LF_EF2_SPLIT1_MSA16`, `LF_EF2_SPLIT1_ROOM` 0, off | GENIE (#2517, #2520, #2539), KITE, CODEX | ESMFold2 inputs too long for the ordinary layout | The split layout on one card runs the ordinary blocks and keeps the encoder's pair on the card where there is room. |
+| `LF_EF2_OPM_CHUNK_MB` 256, `LF_EF2_OT_MCAST` 0, `LF_EF2_TRIIN8_SHORT_4090` 0, as before | WARP, RAYQUAZA (#2527), HOMIE (#2540), CODEX | ESMFold2 | Larger slices of the outer product, weights loaded once for two blocks, and eight warps for short inputs on an RTX 4090. |
+| `LF_MFOLD_FAST_90` 0, `LF_MFOLD_FAST=2` | RAYQUAZA (#2509), CODEX | MarinFold on Hopper | 16-bit attention on tensor cores. Changes the output and waits for a test of its quality. |
+| `LF_TMPL64_LONG`, `LF_LT16_130100`, `LF_Q16_ROW_HI` 0, off | WARP, ORBIT, CODEX | OpenBind-0 on Hopper, 16 bits | Templates of 64 channels to 2,048 tokens, which change the output and took 0.6 to 0.7% less time at 1,472 to 2,000 tokens here, one cuBLASLt 13.1 plan, and rounded queries kept as one byte. |
+| #2525 0, off | HOMIE | RTX 40 | The last 1 to 32 queries of the heads-first attention. |
+| `5c9faf06f`, `230f9ddd5`, `032b6a03a` | NEON, CODEX | compile time, cf-af3 | The OFold driver compiles on the host alone and kernel parts are evened out. Same kernels. NEON measured a cold build for H100 at 158.3 to 154.3 s, for PRO 6000 at 88.8 to 86.8 s, and an edit of `ofold.cuh` at 52.3 to 38.2 s. The third repairs kernel part 7, which Batch 88 compiled the long way on every card. |
+| #2516, a1569, a1571 | DAYLIT, CODEX | `dev/compile-split.md` | The guide names the owner of every kernel part. |
+
+Checks, Batch 88 (n1071) against this batch (n1080): of 432 folds on an H100 SXM, a PRO 6000 Server, an L40S and a B200, 425 give the same files and
+7 differ as intended: OpenBind-0 on the H100 in its two new modes, and Protenix-2 on the L40S. Also the same: 39 folds on an A10, 63 and 96 of
+builds with one or two models on an A100 40 GB, 42 on two H100s, 100 of builds with two or three models on H100, A10, L40S and PRO 6000, and 58 runs of MSA Pairformer and BioEmu-2 on H100 and
+L40S. 216 more folds of the switches above on H100, L40S and PRO 6000 gave the same files or the change that was meant. ColabFold's
+gapped short alignments give the same files in 144 cases on A10 and H100. A structure relaxed with `--relax` differs between two runs of either
+build, its unrelaxed structure does not. The reference checks have their usual counts. Ten rows were slower in single cold folds on H100, B200
+and PRO 6000. Nine of them, repeated warm in both orders, are not slower in the trunk or the denoiser by more than 0.6%.
+
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
 - Gate 49 ok on A100 and H100; GPU matrix T4, A10G, L40S, H100, B200: all fold, accuracy within noise.
