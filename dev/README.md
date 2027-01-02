@@ -465,3 +465,44 @@ In [C++ #750](https://github.com/sokrypton/colabfold-cpp/pull/750#issuecomment-8
 the largest cases still differed from the base with both vector paths
 disabled. When a rewrite also changes evaluation order, isolate each
 change before attributing the final difference to one of them.
+
+## The output filename is written into the CIF, so byte-comparing two arms needs one path
+
+A memory-lifetime or scheduling change should leave the output bit-identical, which makes `cmp`
+the sharpest possible check: no tolerance, no statistics, one bit of answer. It is also the check
+most easily broken by the harness rather than the code.
+
+Two arms of the same commit, written to `--out=.../m-base.cif` and `--out=.../m-head.cif`:
+
+```
+cmp: DIFFER
+diff: 4 lines
+  data_m-base          vs  data_m-head
+  _entry.id 'm-base'   vs  _entry.id 'm-head'
+ATOM lines differing: 0
+```
+
+The data block name and `_entry.id` are derived from the output path, so **two arms written to
+different files can never be byte-identical**, however identical the structures are. Reported as
+a finding, that is a false positive with a plausible story attached ("a scratch release changed
+the output").
+
+**Write both arms to the same path and copy between runs:**
+
+```bash
+for arm in base head; do
+  ./$arm/cf-af3 ... --out="$tmp/same.cif" >/dev/null 2>&1
+  cp "$tmp/same.cif" "$tmp/same-$arm.cif"
+done
+cmp -s "$tmp/same-base.cif" "$tmp/same-head.cif" && echo BYTE-IDENTICAL
+```
+
+**The general form, which is worth more than this one field:** any identifier an output carries
+that is derived from *how the run was invoked* -- path, job name, timestamp, hostname, device
+index -- breaks a byte comparison while telling you nothing about the computation. Before
+reporting that two arms differ, look at *which* lines differ. If none of them are data, the
+difference is in the harness.
+
+And if the comparison is not byte-exact, say which lines were excluded and why. "Identical apart
+from the header" is a different claim from "identical", and only one of them is worth the strength
+it implies.
