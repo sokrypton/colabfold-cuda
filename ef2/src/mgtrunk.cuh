@@ -206,6 +206,9 @@ inline void msaPairWeightedAveragingShare(const float* m, const __nv_bfloat16* p
 }
 // z_init through the encoder on this rank's rows, in the shared buffer eS (the injection's, free at a pass's start); the
 // result left in this rank's pinned host buffer (EF2_ZI_HOST)
+#ifndef LF_EF2_SPLIT1_MSA16
+#define LF_EF2_SPLIT1_MSA16 0
+#endif
 inline void shardedMsaEncodeEf2(mg::Shared& eS, int T, int C, uint64_t seed, int pass, const InferenceOptions& opts) {
   using B16 = __nv_bfloat16;
   int lo, hi; sh::rowsOf(T, mg::RANK, lo, hi);
@@ -230,7 +233,33 @@ inline void shardedMsaEncodeEf2(mg::Shared& eS, int T, int C, uint64_t seed, int
   CK(cudaStreamSynchronize(STREAM));                 // (dr's vectors are this call's)
   float* fromInputs = scratch<float>("msak.fromInputs", (size_t)T * Cm);
   gemm(EF2_MG_SINPUTS, F("msaEncoder/projectInputs"), fromInputs, T, Si, Cm);
-  float* m = scratch<float>("msak.m", R * Cm);
+#if LF_EF2_SPLIT1_MSA16
+  // ONE rank: its rows are the whole bf16 pair (EF2_Z16's layout), so the one-GPU bf16 encoder's blocks (msa16: the fused
+  // outer product mean, its pair-weighted averaging and transition, the ordinary trunk blocks) run on it in place - as
+  // msa16::on() would choose but for ef2Pair16, which is what sent the fold here. The f32 encoder below spent ~10 s of a
+  // 2,048-token fold's 39 in its outer products' TF32 GEMMs and permutes
+  {
+    const int Hh = (int)M.meta("meta/opmHidden"), d = (int)M.meta("meta/msaHeadWidth"), Wd = (int)M.meta("meta/msaHeads") * d;
+    const size_t P = (size_t)T * T;
+    // (ef2Pair16's own conditions but its room vote: the fused forms' length and size, bf16 tensor cores - encodeBlocks'
+    //  trunk blocks and its pair-weighted averaging's bf16 GEMMs need them)
+    if (mg::WORLD == 1 && lo == 0 && rowsN == T && LF_EF2_MSA_BF16 && msaUseF16() && C == 256 && Cm == 128 && Hh == 32 &&
+        T >= fused256MinTokens() && fused256Fits() && fused256Big() && bf16Mma() &&
+        (d == 16 || d == 32) && (Wd & 7) == 0 && fitsSmem(PH_SMEM) && P * Hh * (Hh >> 3) < (1ull << 32)) {
+      B16* m16 = scratch<B16>("msak.m16", R * Cm);
+      msa16::msaEmbedEf2Bf16V<<<blocks(R * (Cm >> 2)), 256, 0, STREAM>>>(rowsD, delD, maskD, F("msaEncoder/embed"), fromInputs, m16, R, T, Cm);
+      float* count = scratch<float>("msak.count", P);          // count[i][j] = sum_s mask[s][i] mask[s][j]
+      const float one = 1.f, zero = 0.f;
+      CB(cublasSgemm(H, CUBLAS_OP_N, CUBLAS_OP_T, T, T, S, &one, maskD, T, maskD, T, &zero, count, T));
+      float* pmask = scratch<float>("msak.pmask", P);
+      fillK<<<blocks(P), 256, 0, STREAM>>>(pmask, 1.f, P);
+      msa16::encodeBlocks(el, el, m16, maskD, count, pmask, S, T, Cm, C);
+      goto encoded;
+    }
+  }
+#endif
+  {
+  float* m = scratch<float>("msak.m", R * Cm);       // (the f32 encoder's rows: only where msa16 declines)
   msaEmbedEf2K<<<blocks(R * Cm), 256, 0, STREAM>>>(rowsD, delD, maskD, F("msaEncoder/embed"), fromInputs, m, R, T, Cm);
   mg::Shared& gS = mg::shared("ef2.msa.g", std::max<size_t>((size_t)sh::padded(T) * S * Cm * 4, 16));
   float* G = (float*)gS.local;
@@ -249,6 +278,10 @@ inline void shardedMsaEncodeEf2(mg::Shared& eS, int T, int C, uint64_t seed, int
     shardedBlocksEf2(eS, held, T, C, "msaEncoder/blocks", b, b + 1);
   }
   mg::release({ "ef2.msa.g" }, mg::FREE);
+  }
+#if LF_EF2_SPLIT1_MSA16
+encoded:
+#endif
   releaseScratch({ "msa.", "msak.", "msah." });
   if (EF2_ZI_HOST.have < heldBytes) {
     if (EF2_ZI_HOST.p) { void* old = EF2_ZI_HOST.p; EF2_ZI_HOST.p = nullptr; EF2_ZI_HOST.have = 0; CK(cudaFreeHost(old)); }
