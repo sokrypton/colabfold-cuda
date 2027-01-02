@@ -7,6 +7,8 @@
 #include <cstdio>
 #include <type_traits>
 
+#include "terminal_select.inc"
+
 constexpr int BK = 64, BIAS_B = 8192, STG = 65536;
 constexpr uint16_t NegInf = 0xfc00u;
 constexpr uint32_t Stale = 0x40003c00u;
@@ -70,9 +72,9 @@ int check(int live, int tile, int tig, int stage, int bSlot) {
 }
 
 template <int Width>
-int checkBucket() {
+int checkBucket(int firstLive = Width - 15) {
   int checked = 0;
-  for (int live = Width - 15; live <= Width; ++live) {
+  for (int live = firstLive; live <= Width; ++live) {
     for (int lane = 0; lane < 4; ++lane) {
       checked += check<Width, false>(live, 2, lane, 0, 0);
       checked += check<Width, true>(live, 2, lane, 1, 0);
@@ -84,6 +86,7 @@ int checkBucket() {
 }
 
 int main() {
-  const int checked = checkBucket<16>() + checkBucket<32>() + checkBucket<48>() + checkBucket<64>();
-  std::printf("Hopper16 4P terminal carry: %d exact register-word checks across live widths 1-64\n", checked);
+  const int checked = checkBucket<16>() + checkBucket<32>() + checkBucket<48>() + checkBucket<64>(1);
+  std::printf("Hopper16 4P terminal carry (reload select=%d): %d exact register-word checks across live widths 1-64\n",
+              LF_FL16_4P_RELOAD_SELECT, checked);
 }
