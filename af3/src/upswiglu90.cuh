@@ -4110,7 +4110,7 @@ inline const half* packUpW16(const half* w, int K, int Hd, int parts = 2, bool p
 }
 #endif
 #ifndef LF_STRIP192_GEN
-#define LF_STRIP192_GEN 0
+#define LF_STRIP192_GEN 1
 #endif
 #if LF_STRIP192_GEN != 0 && LF_STRIP192_GEN != 1
 #error "LF_STRIP192_GEN must be 0 or 1"
