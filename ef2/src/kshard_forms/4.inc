@@ -64,9 +64,13 @@ template __global__ void tri90::triIn90K<true, false, false, tri90::Params>(cons
 template __global__ void tri90::triIn90K<true, true, false, tri90::Params>(const __grid_constant__ tri90::Params);
 template __global__ void tri90::triIn90K<true, true, true, tri90::Params>(const __grid_constant__ tri90::Params);
 template __global__ void tri90::triIn90W8K<false, tri90::InEdgeParams, false, true, false>(const __grid_constant__ tri90::InEdgeParams);
+template __global__ void tri90::triIn90W8K<false, tri90::InEdgeParams, false, 2, false>(const __grid_constant__ tri90::InEdgeParams);
 template __global__ void tri90::triIn90W8K<false, tri90::InEdgeParams, true, true, false>(const __grid_constant__ tri90::InEdgeParams);
+template __global__ void tri90::triIn90W8K<false, tri90::InEdgeParams, true, 2, false>(const __grid_constant__ tri90::InEdgeParams);
 template __global__ void tri90::triIn90W8K<false, tri90::Params, false, true, false>(const __grid_constant__ tri90::Params);
+template __global__ void tri90::triIn90W8K<false, tri90::Params, false, 2, false>(const __grid_constant__ tri90::Params);
 template __global__ void tri90::triIn90W8K<false, tri90::Params, true, true, false>(const __grid_constant__ tri90::Params);
+template __global__ void tri90::triIn90W8K<false, tri90::Params, true, 2, false>(const __grid_constant__ tri90::Params);
 template __global__ void tri90::triIn90W8K<true, tri90::Params, false, true, false>(const __grid_constant__ tri90::Params);
 template __global__ void triout80::packF16K<256>(__half const*, __half*);
 template __global__ void triout80::packI8K<256>(__half const*, unsigned char*);

@@ -95,11 +95,15 @@ template __global__ void tri90::triOutTrans90F16HK<tri90::FParamsH, 1024>(const 
 template __global__ void tri90::triOutTrans90K<0, tri90::FParams, false, false, false, false>(const __grid_constant__ tri90::FParams);
 template __global__ void tri90::triOutTrans90K<0, tri90::FParams, true, false, false, false>(const __grid_constant__ tri90::FParams);
 template __global__ void tri90::triOutTrans90K<0, tri90::FParams, true, true, false, true>(const __grid_constant__ tri90::FParams);
+template __global__ void tri90::triOutTrans90K<0, tri90::FParams, true, true, false, 2>(const __grid_constant__ tri90::FParams);
 template __global__ void tri90::triOutTrans90K<0, tri90::FParams, true, true, true, true>(const __grid_constant__ tri90::FParams);
+template __global__ void tri90::triOutTrans90K<0, tri90::FParams, true, true, true, 2>(const __grid_constant__ tri90::FParams);
 template __global__ void tri90::triOutTrans90K<1, tri90::FTailParams, false, false, false, false>(const __grid_constant__ tri90::FTailParams);
 template __global__ void tri90::triOutTrans90K<1, tri90::FTailParams, true, false, false, false>(const __grid_constant__ tri90::FTailParams);
 template __global__ void tri90::triOutTrans90K<1, tri90::FTailParams, true, true, false, false>(const __grid_constant__ tri90::FTailParams);
 template __global__ void tri90::triOutTrans90K<2, tri90::FEdgeParams, false, false, false, false>(const __grid_constant__ tri90::FEdgeParams);
 template __global__ void tri90::triOutTrans90K<2, tri90::FEdgeParams, true, false, false, false>(const __grid_constant__ tri90::FEdgeParams);
 template __global__ void tri90::triOutTrans90K<2, tri90::FEdgeParams, true, true, false, true>(const __grid_constant__ tri90::FEdgeParams);
+template __global__ void tri90::triOutTrans90K<2, tri90::FEdgeParams, true, true, false, 2>(const __grid_constant__ tri90::FEdgeParams);
 template __global__ void tri90::triOutTrans90K<2, tri90::FEdgeParams, true, true, true, true>(const __grid_constant__ tri90::FEdgeParams);
+template __global__ void tri90::triOutTrans90K<2, tri90::FEdgeParams, true, true, true, 2>(const __grid_constant__ tri90::FEdgeParams);

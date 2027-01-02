@@ -65,10 +65,14 @@ template __global__ void tri90::transIn90K<true, false, 1024, true>(const __grid
 template __global__ void tri90::transIn90K<true, false, 512, false>(const __grid_constant__ tri90::TParams);
 template __global__ void tri90::transIn90K<true, false, 512, true>(const __grid_constant__ tri90::TParams);
 template __global__ void tri90::triOutIn90K<tri90::OIEParams, false, true>(const __grid_constant__ tri90::OIEParams);
+template __global__ void tri90::triOutIn90K<tri90::OIEParams, false, 2>(const __grid_constant__ tri90::OIEParams);
 template __global__ void tri90::triOutIn90K<tri90::OIEParams, true, true>(const __grid_constant__ tri90::OIEParams);
+template __global__ void tri90::triOutIn90K<tri90::OIEParams, true, 2>(const __grid_constant__ tri90::OIEParams);
 template __global__ void tri90::triOutIn90K<tri90::OIParams, false, true>(const __grid_constant__ tri90::OIParams);
+template __global__ void tri90::triOutIn90K<tri90::OIParams, false, 2>(const __grid_constant__ tri90::OIParams);
 #if LF_EF2_OI_FWD132 || LF_EF2_HOPPER_WAVE_GEN
 template __global__ void tri90::triOutIn90K<tri90::OIParams, true, true>(const __grid_constant__ tri90::OIParams);
+template __global__ void tri90::triOutIn90K<tri90::OIParams, true, 2>(const __grid_constant__ tri90::OIParams);
 #endif
 #if LF_LIVE_UNITS_256_GRAN   // (the runtime-width transitions: 128-unit live granularity at 256 channels, ef2/src/live256_gran.h)
 template __global__ void tri90::transIn90K<true, false, 0, false>(const __grid_constant__ tri90::TParams);

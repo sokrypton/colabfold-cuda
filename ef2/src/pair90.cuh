@@ -3600,7 +3600,7 @@ __global__ void __launch_bounds__(256) unpackPairTailK(__nv_bfloat16* __restrict
 #ifndef LF_EF2_EARLYX
 #define LF_EF2_EARLYX 2
 #endif
-template <int MODE, typename P, bool E8P = false, bool P8 = false, bool EARLY_X = false, bool FAST_LN = false>
+template <int MODE, typename P, bool E8P = false, bool P8 = false, bool EARLY_X = false, int FAST_LN = 0>
 __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant__ P p)
 #if LF_OWN(2)
 {
@@ -3624,11 +3624,11 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
   const int wg = __shfl_sync(0xffffffffu, tid >> 7, 0);
   const int nIter = (p.num_tiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x;
 #if LF_EF2_LN_EXACT
-  if constexpr (FAST_LN) {
+  if constexpr (FAST_LN != 0) {
     if (tid < CZ / 2) {
-      reinterpret_cast<float4*>(sGi)[tid] = make_float4(p.gi[2 * tid], p.gi[2 * tid + 1], 16.f * p.bi[2 * tid], 16.f * p.bi[2 * tid + 1]);
+      reinterpret_cast<float4*>(sGi)[tid] = ln_gb<FAST_LN>(p.gi[2 * tid], p.gi[2 * tid + 1], 16.f * p.bi[2 * tid], 16.f * p.bi[2 * tid + 1]);
       if constexpr (P8) {
-        reinterpret_cast<float4*>(sGo)[tid] = make_float4(p.go[2 * tid], p.go[2 * tid + 1], p.cnScale * p.bo[2 * tid], p.cnScale * p.bo[2 * tid + 1]);
+        reinterpret_cast<float4*>(sGo)[tid] = ln_gb<FAST_LN>(p.go[2 * tid], p.go[2 * tid + 1], p.cnScale * p.bo[2 * tid], p.cnScale * p.bo[2 * tid + 1], true);
       }
     }
     for (int i = tid; i < CZ; i += NTHR) {
@@ -3865,7 +3865,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
           const uint32_t offset = isEdge ? ((uint32_t)(ch & 63) * 64u + col) : swz64((uint32_t)(ch & 63), col);
           ldsm_x4_t(ex[k], xb + (uint32_t)(ch >> 6) * 4096u + offset);
         }
-        if constexpr (FAST_LN) { ln_regs8_p8_fast(ex, sGo, sBo, lane, p.epsX, p.cnScale); }
+        if constexpr (FAST_LN != 0) { ln_regs8_p8_fast<FAST_LN>(ex, sGo, sBo, lane, p.epsX, p.cnScale); }
         else { ln_regs8_p8(ex, sGo, sBo, lane, p.epsX, p.cnScale); }
       } else if constexpr (E8P) {
         uint32_t fxTmp[KS][4];
@@ -3904,7 +3904,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
         const int row = rho0 + r8 + ((m & 1) ? 8 : 0);
 #pragma unroll
         for (int ks = 0; ks < KS; ++ks) ldsm_x4(fz[ks], sZ_u + (uint32_t)(ks >> 2) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)(((ks & 3) * 16 + ((m & 2) ? 8 : 0)) * 2)));
-        if constexpr (FAST_LN) { ln_regs8_fast(ez, fz, sGi, sBi, lane, p.eps); }
+        if constexpr (FAST_LN != 0) { ln_regs8_fast<FAST_LN>(ez, fz, sGi, sBi, lane, p.eps); }
         else { ln_regs8(ez, fz, sGi, sBi, lane, p.eps); }
       }
       if constexpr (WIDE64) {
@@ -4026,7 +4026,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
           v[k][0] = bflo(x.x); v[k][1] = bfhi(x.x); v[k][2] = bflo(x.y); v[k][3] = bfhi(x.y);
           v[k][4] = bflo(x.z); v[k][5] = bfhi(x.z); v[k][6] = bflo(x.w); v[k][7] = bfhi(x.w);
           s[k] = (v[k][0] + v[k][1]) + (v[k][2] + v[k][3]) + (v[k][4] + v[k][5]) + (v[k][6] + v[k][7]);
-          if constexpr (FAST_LN) {
+          if constexpr (FAST_LN != 0) {
 #pragma unroll
             for (int e = 0; e < 8; ++e) ss[k] = fmaf(v[k][e], v[k][e], ss[k]);
           }
@@ -4041,7 +4041,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
           mean[k] = s[k % ROWS] * (1.f / CZ);
-          if constexpr (!FAST_LN) {
+          if constexpr (FAST_LN == 0) {
 #pragma unroll
             for (int e = 0; e < 8; ++e) { const float d = v[k][e] - mean[k]; ss[k] = fmaf(d, d, ss[k]); }
           }
@@ -4055,7 +4055,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
         float r[4];
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
-          if constexpr (FAST_LN) { r[k] = 16.f * rsqrtf_(fmaxf(0.f, ss[k % ROWS] * (1.f / CZ) - mean[k] * mean[k]) + p.eps); }
+          if constexpr (FAST_LN != 0) { r[k] = 16.f * rsqrtf_(fmaxf(0.f, ss[k % ROWS] * (1.f / CZ) - mean[k] * mean[k]) + p.eps); }
           else { r[k] = rsqrtf_(ss[k % ROWS] * (1.f / CZ) + p.eps); }
         }
 #pragma unroll
@@ -4064,12 +4064,13 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
           const int col = (lane % LANES) + (k / ROWS) * LANES;
           const int off = (k / ROWS) * 8;
           uint32_t lo8, hi8;
-          if constexpr (FAST_LN) {
+          if constexpr (FAST_LN != 0) {
 #if LF_EF2_LN_EXACT
-            lo8 = cvt_e4m3x2_f32(fmaf((v[k][0] - mean[k]) * r[k], gm[off + 0], bt[off + 0]), fmaf((v[k][1] - mean[k]) * r[k], gm[off + 1], bt[off + 1])) |
-                 (cvt_e4m3x2_f32(fmaf((v[k][2] - mean[k]) * r[k], gm[off + 2], bt[off + 2]), fmaf((v[k][3] - mean[k]) * r[k], gm[off + 3], bt[off + 3])) << 16);
-            hi8 = cvt_e4m3x2_f32(fmaf((v[k][4] - mean[k]) * r[k], gm[off + 4], bt[off + 4]), fmaf((v[k][5] - mean[k]) * r[k], gm[off + 5], bt[off + 5])) |
-                 (cvt_e4m3x2_f32(fmaf((v[k][6] - mean[k]) * r[k], gm[off + 6], bt[off + 6]), fmaf((v[k][7] - mean[k]) * r[k], gm[off + 7], bt[off + 7])) << 16);
+#define LN_T(x) (FAST_LN == 2 ? fmaf(x, r[k], -mean[k] * r[k]) : ((x) - mean[k]) * r[k])
+            lo8 = cvt_e4m3x2_f32(fmaf(LN_T(v[k][0]), gm[off + 0], bt[off + 0]), fmaf(LN_T(v[k][1]), gm[off + 1], bt[off + 1])) |
+                 (cvt_e4m3x2_f32(fmaf(LN_T(v[k][2]), gm[off + 2], bt[off + 2]), fmaf(LN_T(v[k][3]), gm[off + 3], bt[off + 3])) << 16);
+            hi8 = cvt_e4m3x2_f32(fmaf(LN_T(v[k][4]), gm[off + 4], bt[off + 4]), fmaf(LN_T(v[k][5]), gm[off + 5], bt[off + 5])) |
+                 (cvt_e4m3x2_f32(fmaf(LN_T(v[k][6]), gm[off + 6], bt[off + 6]), fmaf(LN_T(v[k][7]), gm[off + 7], bt[off + 7])) << 16);
 #else
             lo8 = cvt_e4m3x2_f32(fmaf((v[k][0] - mean[k]) * r[k], gm[off + 0], 16.f * bt[off + 0]), fmaf((v[k][1] - mean[k]) * r[k], gm[off + 1], 16.f * bt[off + 1])) |
                  (cvt_e4m3x2_f32(fmaf((v[k][2] - mean[k]) * r[k], gm[off + 2], 16.f * bt[off + 2]), fmaf((v[k][3] - mean[k]) * r[k], gm[off + 3], 16.f * bt[off + 3])) << 16);
@@ -4390,6 +4391,12 @@ LF_ONCE_EF2T bool triOutTrans8(const uint8_t* prod8, float* pair, int L, int Lp,
       if (attrs.insert((const void*)k).second) smemAttrNamed(k, (size_t)F_SMEM, "tri90::triOutTrans90K<edge,e8,p8>");
       k<<<(unsigned)std::min(p.num_tiles, sms), NTHR, F_SMEM, STREAM>>>(p);
     };
+#ifdef LF_EF2_BUILD
+    if (lnPacked()) {
+      if (earlyX && eh == 8) launchE(triOutTrans90K<2, FEdgeParams, true, true, true, 2>); else launchE(triOutTrans90K<2, FEdgeParams, true, true, false, 2>);
+      return true;
+    }
+#endif
     if (earlyX && eh == 8) {
       if constexpr (fastLn) { launchE(triOutTrans90K<2, FEdgeParams, true, true, true, true>); }
       else                  { launchE(triOutTrans90K<2, FEdgeParams, true, true, true, false>); }
@@ -4408,6 +4415,13 @@ LF_ONCE_EF2T bool triOutTrans8(const uint8_t* prod8, float* pair, int L, int Lp,
       if (attrs.insert((const void*)k).second) smemAttrNamed(k, (size_t)F_SMEM, "tri90::triOutTrans90K<e8,p8>");
       k<<<(unsigned)std::min(p.num_tiles, sms), NTHR, F_SMEM, STREAM>>>(p);
     };
+#ifdef LF_EF2_BUILD
+    if (lnPacked()) {
+      if (LF_EF2_EARLYX && (LF_EF2_HOPPER_WAVE_GEN ? sms >= 114 : sms == 132) && (p.half0 || LF_EF2_EARLYX == 2)) launchP(triOutTrans90K<0, FParams, true, true, true, 2>);
+      else launchP(triOutTrans90K<0, FParams, true, true, false, 2>);
+      return true;
+    }
+#endif
     if constexpr (fastLn) {
       if (LF_EF2_EARLYX && (LF_EF2_HOPPER_WAVE_GEN ? sms >= 114 : sms == 132) && (p.half0 || LF_EF2_EARLYX == 2)) launchP(triOutTrans90K<0, FParams, true, true, true, true>);
       else                       launchP(triOutTrans90K<0, FParams, true, true, false, true>);
@@ -4488,7 +4502,7 @@ T90_DEVI void oi_tma_load_3d_h(void* dst, const CUtensorMap* m, uint64_t* bar, i
 }
 #endif
 
-template <class P = OIParams, bool FORWARD = std::is_same_v<P, OIEParams>, bool FAST_LN = false>
+template <class P = OIParams, bool FORWARD = std::is_same_v<P, OIEParams>, int FAST_LN = 0>
 __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P p)
 #if LF_OWN2(2, 7)
 {
@@ -4512,11 +4526,11 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P
   const int wg = __shfl_sync(0xffffffffu, tid >> 7, 0);
   const int nIter = (p.num_tiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x;
 #if LF_EF2_LN_EXACT
-  if constexpr (FAST_LN) {
+  if constexpr (FAST_LN != 0) {
     if (tid < CZ / 2) {
-      reinterpret_cast<float4*>(sGi)[tid]  = make_float4(p.gi[2 * tid],  p.gi[2 * tid + 1],  16.f * p.bi[2 * tid],       16.f * p.bi[2 * tid + 1]);
-      reinterpret_cast<float4*>(sGo)[tid]  = make_float4(p.go[2 * tid],  p.go[2 * tid + 1],  p.cnScale * p.bo[2 * tid],  p.cnScale * p.bo[2 * tid + 1]);
-      reinterpret_cast<float4*>(sGin)[tid] = make_float4(p.gin[2 * tid], p.gin[2 * tid + 1], p.lnScale * p.bin[2 * tid], p.lnScale * p.bin[2 * tid + 1]);
+      reinterpret_cast<float4*>(sGi)[tid]  = ln_gb<FAST_LN>(p.gi[2 * tid],  p.gi[2 * tid + 1],  16.f * p.bi[2 * tid],       16.f * p.bi[2 * tid + 1]);
+      reinterpret_cast<float4*>(sGo)[tid]  = ln_gb<FAST_LN>(p.go[2 * tid],  p.go[2 * tid + 1],  p.cnScale * p.bo[2 * tid],  p.cnScale * p.bo[2 * tid + 1], true);
+      reinterpret_cast<float4*>(sGin)[tid] = ln_gb<FAST_LN>(p.gin[2 * tid], p.gin[2 * tid + 1], p.lnScale * p.bin[2 * tid], p.lnScale * p.bin[2 * tid + 1]);
     }
   } else {
     for (int i = tid; i < CZ; i += NTHR) {
@@ -4683,7 +4697,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P
       fence_proxy_async();
       __syncwarp();
       if (lane == 0) mbar_arrive(xEmpty);
-      if constexpr (FAST_LN) { ln_regs8_p8_fast(ex, sGo, sBo, lane, p.epsX, p.cnScale); }
+      if constexpr (FAST_LN != 0) { ln_regs8_p8_fast<FAST_LN>(ex, sGo, sBo, lane, p.epsX, p.cnScale); }
       else { ln_regs8_p8(ex, sGo, sBo, lane, p.epsX, p.cnScale); }
 
       mbar_wait(zFull, t & 1);
@@ -4694,7 +4708,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P
 #pragma unroll
         for (int ks = 0; ks < KS; ++ks)
           ldsm_x4(fzTmp[ks], sZ_u + (uint32_t)(ks >> 2) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)(((ks & 3) * 16 + ((m & 2) ? 8 : 0)) * 2)));
-        if constexpr (FAST_LN) { ln_regs8_fast(ez, fzTmp, sGi, sBi, lane, p.eps); }
+        if constexpr (FAST_LN != 0) { ln_regs8_fast<FAST_LN>(ez, fzTmp, sGi, sBi, lane, p.eps); }
         else { ln_regs8(ez, fzTmp, sGi, sBi, lane, p.eps); }
       }
 
@@ -4754,7 +4768,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P
       uint32_t fe[KS / 2][4];
       {
         if constexpr (FORWARD) {
-          if constexpr (FAST_LN) { ln_regs8_fast(fe, fa, sGin, sBin, lane, p.eps, p.lnScale); }
+          if constexpr (FAST_LN != 0) { ln_regs8_fast<FAST_LN>(fe, fa, sGin, sBin, lane, p.eps, p.lnScale); }
           else { ln_regs8(fe, fa, sGin, sBin, lane, p.eps, p.lnScale); }
         } else {
           uint32_t faTmp[KS][4];
@@ -4762,7 +4776,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P
 #pragma unroll
           for (int ks = 0; ks < KS; ++ks)
             ldsm_x4(faTmp[ks], sZ_u + (uint32_t)(ks >> 2) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)(((ks & 3) * 16 + ((m & 2) ? 8 : 0)) * 2)));
-          if constexpr (FAST_LN) { ln_regs8_fast(fe, faTmp, sGin, sBin, lane, p.eps, p.lnScale); }
+          if constexpr (FAST_LN != 0) { ln_regs8_fast<FAST_LN>(fe, faTmp, sGin, sBin, lane, p.eps, p.lnScale); }
           else { ln_regs8(fe, faTmp, sGin, sBin, lane, p.eps, p.lnScale); }
         }
       }
@@ -4990,6 +5004,9 @@ LF_ONCE_EF2T bool triOutIn8(const uint8_t* prod8, float* pair, uint8_t* ab, int 
       k<<<(unsigned)std::min(p.num_tiles, sms), NTHR, OI_SMEM, STREAM>>>(p);
     };
     const bool fwd = ((LF_EF2_HOPPER_WAVE_GEN ? sms >= 114 : sms == 114) && L >= 320);
+#ifdef LF_EF2_BUILD
+    if (lnPacked()) { if (fwd) launch(triOutIn90K<OIEParams, true, 2>); else launch(triOutIn90K<OIEParams, false, 2>); return true; }
+#endif
     if constexpr (fastLn) {
       if (fwd) launch(triOutIn90K<OIEParams, true, true>);
       else     launch(triOutIn90K<OIEParams, false, true>);
@@ -5011,6 +5028,9 @@ LF_ONCE_EF2T bool triOutIn8(const uint8_t* prod8, float* pair, uint8_t* ab, int 
 #if LF_EF2_HOPPER_WAVE_GEN || LF_EF2_OI_FWD132
   const bool fwd = (LF_EF2_HOPPER_WAVE_GEN && sms >= 114 && L >= 320) ||
                    (LF_EF2_OI_FWD132 && sms >= 114 && L >= 512);
+#ifdef LF_EF2_BUILD
+  if (lnPacked()) { if (fwd) launch(triOutIn90K<OIParams, true, 2>); else launch(triOutIn90K<OIParams, false, 2>); return true; }
+#endif
   if constexpr (fastLn) {
     if (fwd) { launch(triOutIn90K<OIParams, true, true>); }
     else     { launch(triOutIn90K<OIParams, false, true>); }
