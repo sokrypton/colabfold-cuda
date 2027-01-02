@@ -244,6 +244,35 @@ def propagation(weights, sampler=None):
             "ms": float(timing.group(1)) if timing else None}
 
 
+# A steered propagation, as the served and batch arms fold it. #1199 gave the steered sampler resident state - each
+# step's previous frame, carried as the denoiser's companion - and CLAUDE.md's rule is that resident state gets a case
+# on a warm server. The featuriser writes the steering tables only when asked (--steering), which the standalone
+# derives from the sampler for itself (cpp/featurise/standalone.cpp, BIOEMU2's lineExtra); a caller that featurises
+# separately, as served.py does, has to ask.
+def propagation_case(sampler="edm_gd"):
+    """(name, the standalone's flags, the cold fold's PDB) for a steered propagation. ALWAYS the case, never None: a
+    reused TMP with the ordinary references but no steered cold fold must report that, not quietly drop the case and
+    pass. served() and batched() each report a missing cold fold themselves, so the arms just register it."""
+    cold = os.path.join(TMP, "6mrr-propagate-" + sampler + ".pdb")
+    flags = ["--job=" + os.path.join(JOBS, "6mrr.json"), "--propagate-from=" + propagation_start(), "--lag-ns=1",
+             "--propagation-steps=2", f"--sampler={sampler}"]
+    return "6mrr-propagation-" + sampler, flags, cold
+
+
+def propagation_start():
+    """The frame --propagate-from continues. The folds arm writes it; no shared helper knows to look for it."""
+    return os.path.join(TMP, "6mrr.pdb")
+
+
+def missing_propagation_start(sampler="edm_gd"):
+    """This gate's own prerequisite for the steered case, when the folds arm has not written it - the shared helpers
+    check the cold fold and nothing else, so an absent start would otherwise read as a fold that simply failed."""
+    start = propagation_start()
+    if os.path.exists(start):
+        return None
+    return f"6mrr-propagation-{sampler}: no --propagate-from start at {start} (run the folds arm first)"
+
+
 def main():
     write = "--write" in sys.argv
     only = option("only", None)
@@ -310,7 +339,12 @@ def batch_arm(weights):
     sys.path.insert(0, os.path.dirname(HERE))
     from served import batch_arm as arm
     cases = [(name, inputs, os.path.join(TMP, name + ".pdb")) for name, (inputs, _, _) in fold_cases(weights).items()]
-    return arm("bioemu2", cases, TMP, [*([f"--weights-dir={weights}"] if weights else []), "--samples=5", "--steps=200", "--seed=0"])
+    cases.append(propagation_case())               # a --batch line names its own sampler; the binary featurises it
+    missing = missing_propagation_start()
+    if missing:
+        print(f"{'batch':24s} FAILED: {missing}", flush=True)
+    problems = arm("bioemu2", cases, TMP, [*([f"--weights-dir={weights}"] if weights else []), "--samples=5", "--steps=200", "--seed=0"])
+    return problems + (1 if missing else 0)
 
 
 def served_arm(weights):
@@ -325,8 +359,16 @@ def served_arm(weights):
         featurise, fold = split(inputs)
         jobs.append((name, [os.path.join(REPO, "cpp", "featurise", "bioemu2-featurise"), "{dir}", *featurise],
                      fold + ["--samples=5", "--steps=200", "--seed=0"], os.path.join(TMP, name + ".pdb")))
+    name, flags, cold = propagation_case()
+    featurise, fold = split(flags)
+    # the steering tables, which the standalone asks its own featuriser for and a separate one must be told
+    jobs.append((name, [os.path.join(REPO, "cpp", "featurise", "bioemu2-featurise"), "{dir}", *featurise, "--steering"],
+                 fold + ["--samples=5", "--steps=200", "--seed=0"], cold))
     print("served on one bioemu2 server:", flush=True)
     problems = served("bioemu2", server, jobs, TMP)
+    missing = missing_propagation_start()
+    if missing:
+        problems = problems + [missing]
     for p in problems:
         print(f"{'served':24s} FAILED: {p}", flush=True)
     print(f"{'served':24s} " + ("ok" if not problems else f"{len(problems)} problem(s)"), flush=True)
