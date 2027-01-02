@@ -6,6 +6,10 @@
 #ifndef LF_FL16_4X4_UNIFIED
 #define LF_FL16_4X4_UNIFIED 1
 #endif
+// Opt-in packed halfword validity checks for the unified 64-key terminal.
+#ifndef LF_FL16_PACKED_TAIL_MASK
+#define LF_FL16_PACKED_TAIL_MASK 0
+#endif
 #include "vsmooth_wide.h"
 // Separate translation unit for Hopper 4-row x 4-query (4x4) PV_HACC triangle attention kernels.
 #include <cuda_fp16.h>
@@ -760,11 +764,30 @@ FL90_DEVI void selectTail8(uint32_t& a, uint32_t& b, int j, int n) {
   b = (b & ~mask) | (0xfc00fc00u & mask);
 }
 FL90_DEVI void maskTail64(int t, int n, int tig, uint32_t (&B)[16]) {
+#if LF_FL16_PACKED_TAIL_MASK
+  const int live = min(BK, max(0, n - t * BK));
+  // A byte reaches 128 exactly when its key column is outside the live prefix.
+  const uint32_t start = (128u + 2u * (uint32_t)tig - (uint32_t)live) * 0x01010101u;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    // Add column offsets 0, 1, 8 and 9 in separate bytes. No sum exceeds 191.
+    // PRMT repeats each sign into the two bytes of its FP16 halfword.
+    const uint32_t edges = start + 0x09080100u + 0x10101010u * (uint32_t)k;
+    uint32_t first, second;
+    asm("prmt.b32 %0, %1, %1, 0x9988;" : "=r"(first) : "r"(edges));
+    asm("prmt.b32 %0, %1, %1, 0xbbaa;" : "=r"(second) : "r"(edges));
+    B[4 * k]     = (B[4 * k]     & ~first)  | (0xfc00fc00u & first);
+    B[4 * k + 1] = (B[4 * k + 1] & ~first)  | (0xfc00fc00u & first);
+    B[4 * k + 2] = (B[4 * k + 2] & ~second) | (0xfc00fc00u & second);
+    B[4 * k + 3] = (B[4 * k + 3] & ~second) | (0xfc00fc00u & second);
+  }
+#else
   const int baseJ = t * BK + 2 * tig;
 #pragma unroll
   for (int nb = 0; nb < 8; ++nb) {
     selectTail8(B[2 * nb], B[2 * nb + 1], baseJ + nb * 8, n);
   }
+#endif
 }
 
 template <int N, bool IS_LAST, int STG, bool BIAS_T = false, bool MASK64 = false, bool MASK32 = false>
