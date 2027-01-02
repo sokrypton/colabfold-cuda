@@ -465,3 +465,39 @@ In [C++ #750](https://github.com/sokrypton/colabfold-cpp/pull/750#issuecomment-8
 the largest cases still differed from the base with both vector paths
 disabled. When a rewrite also changes evaluation order, isolate each
 change before attributing the final difference to one of them.
+
+## Size the thing before reporting that you could not measure it
+
+A null result and a too-small-to-see result look identical on an instrument, and only one of
+them is about the change. Before writing "no measurable saving", compute what there was to see:
+
+```
+ab.wide + ab.gated, from the source:
+  fused path requires C == 128, so I = C * 2 = 256
+  qRows = subsets * queries * NS,  queries = 32
+
+  1,784 atoms, NS=1:   3.5 MiB      <- below what sampling nvidia-smi resolves
+  1,784 atoms, NS=5:  17.5 MiB
+  to reach 100 MiB:   ~50,000 atoms at NS=5
+```
+
+That turns "I cannot confirm the benefit" into "here is the benefit, and here is why the
+measurement could not show it" -- a different and more useful message to the author, reached by
+reading the allocation expression rather than by running anything.
+
+The arithmetic is usually in reach: the allocation line gives the element count, the enclosing
+function gives the shape variables, and a run you already have gives their values. State the
+assumption you are least sure of, so the author can correct that one rather than redo the whole
+estimate.
+
+### A conditional applies to the instantiations it is written in
+
+```c
+if constexpr (std::is_same_v<T, half>) { ... fused = true; }
+```
+
+`crossAttentionBlockT` is instantiated for both `float` and `half`. On the float path `fused`
+can never be true, so a change that defers allocation "whenever the fused FFN runs" does nothing
+there -- correctly, but a reviewer testing an f32 path measures exactly nothing and has no way
+to know why. When a PR describes a benefit unconditionally, check which instantiations and which
+arch gates the condition actually covers, and say which ones you tested.
