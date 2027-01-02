@@ -88,6 +88,12 @@ inline int tokMaxN() {
 inline int tok5s3qGenEnv() { static const int v = getenv("AF3_TOK_5S3Q_GEN") ? atoi(getenv("AF3_TOK_5S3Q_GEN")) : 1; return v; }
 inline bool tok5s3qB8G8Env() { static const bool v = !(getenv("AF3_TOK_5S3Q_B8G8") && !atoi(getenv("AF3_TOK_5S3Q_B8G8"))); return v; }
 inline bool tok5s3qLw32Env() { static const bool v = !(getenv("AF3_TOK_5S3Q_LW32") && !atoi(getenv("AF3_TOK_5S3Q_LW32"))); return v; }
+inline bool tok5s3qPairTail(int qt, int sms) {
+  // Here the dense 16-head paths launch 144 blocks. Leave the last 12 on a 132-SM Hopper to pairs.
+  if (sms != 132 || (qt != 25 && qt != 26)) return false;
+  static const bool on = !(getenv("AF3_TOK_5S3Q_TAIL") && !atoi(getenv("AF3_TOK_5S3Q_TAIL")));
+  return on;
+}
 inline bool tokG8ShortOn() { static const bool v = !(getenv("AF3_TOK_G8_SHORT") && !atoi(getenv("AF3_TOK_G8_SHORT"))); return tokG8Env() && v; }
 inline bool tokR4E8On() {
   static const bool v = getenv("AF3_TOK_R4_E8") && atoi(getenv("AF3_TOK_R4_E8")) != 0 && !getenv("AF3_QKVG8_TILE");
@@ -1416,6 +1422,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
         static LF_TLS bool ready = false;
         if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay5s3qVT<Q8>::BYTES)); ready = true; }
         pv.qkvg = nullptr;
+        pv.pairTail5s3q = !decltype(w4Tag)::value && tok5s3qPairTail(QT, sms);
         pdlLaunch(kernel, dim3((unsigned)pv.items), dim3(Lay5s3qVT<Q8>::THREADS), (size_t)Lay5s3qVT<Q8>::BYTES, pv);
       };
       auto disp5s3 = [&](auto e8Tag, auto w4Tag, auto qk8Tag, auto offTag, auto e5Tag) {
@@ -1737,6 +1744,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
   if (tok5s3q16Env > 0 && rows == 5 && heads == 16 && QT >= 20 && n <= tokMaxN() && (last > 48 || tok5s3q16Gen) && sms >= 128 && usePvHacc && tokApMode == 2 && p.e8 == 0.f) {
     const int nPair = (3 - (QT % 3)) % 3, perH = (QT - 2 * nPair) / 3 + nPair;
     p.items = heads * perH;
+    p.pairTail5s3q = tok5s3qPairTail(QT, sms);
     p.mq32 = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 48, 64, 5 }, CU_TENSOR_MAP_SWIZZLE_128B, tokKvL2p(n));
     p.mq   = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 16, 64, 5 }, CU_TENSOR_MAP_SWIZZLE_32B,  tokKvL2p(n));
     p.mg   = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { (uint32_t)D, 64, 5 }, CU_TENSOR_MAP_SWIZZLE_NONE, tokKvL2p(n));

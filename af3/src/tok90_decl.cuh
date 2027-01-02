@@ -52,6 +52,7 @@ struct Params {
   const half* qkvg = nullptr;
   int perH = 0, c6 = 0, rem = 0;
   bool halfEpi = false;
+  bool pairTail5s3q = false;  // dense 5s3q only, in the padding before s192D
   float s192D = 18.f;  // (#1095: S192 anchor in 16a2, 10.f RD default; 18.f RU when off / !16a2)
 };
 static_assert(offsetof(Params, qkvg) == 576 && sizeof(Params) == 640, "tk90::Params flat ABI");

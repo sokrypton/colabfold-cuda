@@ -9672,6 +9672,15 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
 #endif
 }
 
+#if LF_FL90
+// QT 25/26: nine items per head, the last always a pair. Keep items 0..7 of each
+// head in order, then issue item 8 of all 16 heads. The query groups stay intact.
+FL90_DEVI int tok5s3qItem(int block, bool pairTail) {
+  if (!pairTail) return block;
+  return block < 128 ? block + (block >> 3) : (block - 128) * 9 + 8;
+}
+#endif
+
 template <bool E8, int LAST_W, bool W4, bool QK8, bool PV8_E5, bool TOK_SP>
 __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(const __grid_constant__ VtParams p) {
 #if LF_FL90
@@ -9697,7 +9706,7 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
   const int nPair = pairPlan ? ((QT + 1) / 2) : ((3 - (QT % 3)) % 3);
   const int nTri = pairPlan ? 0 : ((QT - 2 * nPair) / 3), perH = nTri + nPair;
 
-  const int item = (int)blockIdx.x;
+  const int item = tok5s3qItem((int)blockIdx.x, !W4 && !TOK_SP && p.pairTail5s3q);
   if (item >= p.items) return;
   const int h = item / perH, loc = item - h * perH;
   const bool isPair = (loc >= nTri);
@@ -10453,7 +10462,8 @@ __global__ void __launch_bounds__(Lay5s3q::THREADS, 1) tok90_5s3qK(const __grid_
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   __syncthreads();
-  const int itemPre = (int)blockIdx.x;
+  // The preload and reader must agree on both the head and the first two query tiles.
+  const int itemPre = tok5s3qItem((int)blockIdx.x, p.pairTail5s3q);
   const bool bPre0 = p.biasPre && itemPre < p.items;
   if (bPre0 && tid == 640) {
     const int h0 = itemPre / perH, loc0 = itemPre - h0 * perH;
@@ -10467,7 +10477,7 @@ __global__ void __launch_bounds__(Lay5s3q::THREADS, 1) tok90_5s3qK(const __grid_
   }
   PDL_WAIT(); PDL_TRIGGER();
 
-  const int item = (int)blockIdx.x;
+  const int item = itemPre;
   if (item >= p.items) return;
   const int h = item / perH, loc = item - h * perH;
   const bool isPair = (loc >= nTri);
