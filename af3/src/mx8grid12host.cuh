@@ -210,10 +210,16 @@ inline bool can1P256(size_t prs) {
 //   C=448, 512 (BM=128): n >= 269 on 188 SMs (ceil(269^2/128) = 566 >= 3*188).
 inline bool can1PBig(size_t prs, int C, bool ignoreWave = false) {
 #if LF_WIDE_F8_MODELS_SM12
-  if (ccOf() != 120 || (C == 256 && C != jobF8Width)) return false;
+  if (ccOf() == 121) {
+    // Stock sm_121 enables only verified C=320/512 half-output 1PBig (keep 256, 384, 448, and FP8 off).
+    if (ignoreWave || (C != 320 && C != 512)) return false;
+  } else if (ccOf() != 120 || (C == 256 && C != jobF8Width)) {
+    return false;
+  }
 #endif
 #if LF_MXFP8_GRID_1PBIG_EXT_SM12
   if (ccOf() != 120 && ccOf() != 121) return false;
+  if (ccOf() == 121 && (ignoreWave || C == 256 || C == 448)) return false;
 #if LF_MXFP8_GRID_1PBIG_448_SM12
   if (C != 320 && C != 384 && C != 448 && C != 512 && !((LF_WIDE_F8L128_SM12 & 1) && ignoreWave && C == 256)) return false;
 #else
@@ -569,9 +575,12 @@ LF_ONCE_P bool runGridInPairBias(const std::string& pre, const float* pair,
 #if LF_MXFP8_GRID_1PBIG_EXT_SM12
   const bool extHeadOk =
 #if LF_WIDE_F8_MODELS_SM12
-      !jobF8Width ? heads <= 8 :
+      (ccOf() == 121) ? ((C == 320 || C == 512) && heads <= 16)
+                      : (!jobF8Width ? (heads <= 8) : ((C == 384) ? (heads <= 12) : (heads <= 16)));
+#else
+      (ccOf() == 121) ? ((C == 320 || C == 512) ? (heads <= 16) : (C == 384 && heads <= 12))
+                      : ((C == 384) ? (heads <= 12) : (heads <= 16));
 #endif
-      (C == 384) ? (heads <= 12) : (heads <= 16);
 #if LF_MXFP8_GRID_1PBIG_448_SM12
   const bool extLenOk = (heads <= 8) || (C == 448 || C == 512) || (n >= LF_MXFP8_GRID_1PBIG_H12_MIN_N);
   const bool wideF8Bias256 =
