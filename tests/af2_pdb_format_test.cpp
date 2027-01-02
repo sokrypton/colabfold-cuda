@@ -195,6 +195,44 @@ void testPdbParityAndOverflowSafety() {
     const std::string ref2 = refPassLine(99999, "OXT", "UNK", '9', -12, -0.0, 0.0005, -999.9995, -0.0f);
     CHECK(got == ref2);
   }
+
+  // Empty atomName must not embed a NUL byte in PDB element column 78.
+  {
+    std::string got;
+    appendAf2PdbAtomLine(got, 1, "", "ALA", 'A', "   1    ", 8, 1.0, 2.0, 3.0, 50.0f);
+    CHECK(got.find('\0') == std::string::npos);
+    CHECK(got.size() >= 2 && got[got.size() - 2] == ' ' && got.back() == '\n');
+
+    got.clear();
+    appendAf2PassPdbAtomLine(got, 1, "", "ALA", 'A', 1, 1.0, 2.0, 3.0, 50.0f);
+    CHECK(got.find('\0') == std::string::npos);
+    CHECK(got.size() >= 2 && got[got.size() - 2] == ' ' && got.back() == '\n');
+  }
+
+  // Negative L returns "END\n" without size_t wraparound in reserve().
+  {
+    std::string got = formatAf2Pdb(-1, nullptr, 0, nullptr, nullptr, mask37.data(), nullptr, nullptr,
+                                   ATOM37, RESTYPE3, pdbChainRef);
+    CHECK(got == "END\n");
+  }
+
+  // Signed-overflow and negative-delta boundary checks for ri[i] + 1 and asym[i] - firstAsym.
+  {
+    const int L = 3;
+    const int asym[L] = {std::numeric_limits<int>::min(), std::numeric_limits<int>::max(), -1};
+    const int aatype[L] = {0, 0, 0};
+    const int ri[L] = {std::numeric_limits<int>::max(), std::numeric_limits<int>::min(), -1000000};
+    std::vector<float> pos((size_t)L * 37 * 3, 1.0f), plddt(L, 75.0f);
+    const std::string got = formatAf2Pdb(L, asym, 1, aatype, ri, mask37.data(), pos.data(), plddt.data(),
+                                         ATOM37, RESTYPE3, pdbChainRef);
+    CHECK(got.find('\0') == std::string::npos);
+    // ri[0] = INT_MAX -> (int64_t)INT_MAX + 1 = 2147483648 -> 83648 mod 100000.
+    CHECK(got.find("83648   ") != std::string::npos);
+    // ri[1] = INT_MIN -> (int64_t)INT_MIN + 1 = -2147483647 -> 16353 mod 100000.
+    CHECK(got.find("16353   ") != std::string::npos);
+    // asym[2] - firstAsym = -2 -> (-2 mod 62) = 60 -> '8'.
+    CHECK(got.find("ALA 8") != std::string::npos);
+  }
 }
 
 void runBench() {
