@@ -1514,9 +1514,11 @@ inline void adaLN(const Denoiser& d, float* a, TY* out, int e, const std::string
 #endif
 // Ragged short lengths (--define=LF_EF2_RAGGED1W=1): the samples' rows just past 1,024 (5 samples of 205 to 230 tokens on 132
 // SMs) fell off two one-wave forms onto forms that take as long as twice the rows. The q|k|v|g GEMM keeps runF16Qkv's 3 x 144
-// tiles (ef2gemm90::qkv144OneWave) and the transition's widening AF3's 192 x 96 SwiGLU tiles (upsw90::runCtF16) while either
+// tiles (ef2gemm90::qkvOneWave) and the transition's widening AF3's 192 x 96 SwiGLU tiles (upsw90::runCtF16) while either
 // fills one wave, where useCtF16 asked 75% of the SMs (96 of 132 at 1,025 rows). H100 SXM, 16-bit: the two GEMMs 11.7 -> 9.8 and
-// 13.5 -> 10.4 us a block at 205 tokens; the warm sampler 133 -> 128 ms there and 145 -> 139 at 230, every file the same
+// 13.5 -> 10.4 us a block at 205 tokens; the warm sampler 133 -> 128 ms there and 145 -> 139 at 230, every file the same.
+// Past 1,536 rows (308 to 352 tokens) the q|k|v|g GEMM takes 4 x 144 and 4 x 160 Ct tiles (132 CTAs) where ZeroY192's 192 x 256
+// gave 108: 15.8 -> 12.6 us a block at 310 tokens, the warm sampler 4.5 to 5.8 ms lower at 308 to 314, every file the same
 #ifndef LF_EF2_RAGGED1W
 #define LF_EF2_RAGGED1W 0
 #endif
@@ -1592,7 +1594,7 @@ LF_ONCE_EF2H void tokenBlock(const Denoiser& d, float* a, int b, int S = 1)
     // (the projection written f16 by the GEMM itself: it was f32 rows and a conversion pass, 2.7 us a block of every step)
     half* qh = scratch<half>("tb.qkvgh", (size_t)(T + 128) * 4 * C);    // (padding: the last query block's rows)
 #endif
-    if (LF_EF2_RAGGED1W && ef2gemm90::qkv144OneWave(T, C, 4 * C)) ef2gemm90::runQkv144(xh, ptc::kMajor(Wh(wq), C, 4 * C), qh, T);
+    if (const int q1 = LF_EF2_RAGGED1W && (T <= 1024 || tokGemm90(T, qh)) ? ef2gemm90::qkvOneWave(T, C, 4 * C) : 0) ef2gemm90::runQkvOneWave(xh, ptc::kMajor(Wh(wq), C, 4 * C), qh, T, q1);
     else if (ef2gemm90::useF16Qkv(T, C, 4 * C)) ef2gemm90::runF16Qkv(xh, ptc::kMajor(Wh(wq), C, 4 * C), qh, T);
     else if (tokQkvg90(xh, Wh(wq), qh, T, C, 4 * C)) {}
     else if ((C & 7) == 0) ltGemm(xh, Wh(wq), qh, true, T, C, 4 * C, nullptr, false, 0.f);
