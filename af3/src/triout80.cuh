@@ -1361,7 +1361,7 @@ inline bool eligibleF16Ext(int cc, int C, int K, int sms = -1) {
       cardSms = d->sms;
     }
 #if LF_TRIOUT80_F16_EXT_AUTO
-    if (!(cc == 120 && cardSms == 188 && (C == 384 || C == 512))) return false;
+    if (!(cc == 120 && (cardSms == 188 || cardSms == 170) && (C == 384 || C == 512))) return false;
 #else
     if (LF_TRIOUT80_F16_EXT_SM12_MIN_SMS > 0 && cardSms < LF_TRIOUT80_F16_EXT_SM12_MIN_SMS) return false;
 #endif
