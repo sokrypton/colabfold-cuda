@@ -20,6 +20,18 @@ struct B16Host { void* p = nullptr; size_t have = 0, bytes = 0; };
 // this rank's share in pinned host memory: through the sampler (parkShareEf2), and through the released models'
 // language-model blocks on a card short of room (shardedParcaeEf2)
 inline B16Host EF2_SHARE_HOST{};
+// ONE rank with room (--define=LF_EF2_SPLIT1_ROOM=1): from the second pass the alignment encoder's pair stays on the
+// device instead of a pinned host buffer, and z is parked through a later pass's encoders only if the first pass had to park it. The first
+// pass already holds z, the injection, the encoder's pair and the blocks' scratch together, and cudaMemGetInfo does not
+// count the scratch pool's bytes - so from the second pass the room test parked every pass of a 4,096-token fold on
+// 80 GB (38 GB free against 48 asked). 157.9 -> 137.3 s trunk there, the same files
+#ifndef LF_EF2_SPLIT1_ROOM
+#define LF_EF2_SPLIT1_ROOM 0
+#endif
+inline __nv_bfloat16* EF2_ZI_DEV = nullptr;
+inline size_t EF2_ZI_DEV_HAVE = 0;
+inline void freeEf2ZiDev() { if (EF2_ZI_DEV) CK(cudaFree(EF2_ZI_DEV)); EF2_ZI_DEV = nullptr; EF2_ZI_DEV_HAVE = 0; }
+inline bool ef2ZiOnDevice(size_t bytes) { return bytes && EF2_ZI_DEV_HAVE >= bytes; }
 inline void* shareHost(size_t bytes) {
   if (EF2_SHARE_HOST.have < bytes) {
     if (EF2_SHARE_HOST.p) CK(cudaFreeHost(EF2_SHARE_HOST.p));
@@ -228,14 +240,16 @@ inline void shardedMsaEncodeEf2(mg::Shared& eS, int T, int C, uint64_t seed, int
   }
   mg::release({ "ef2.msa.g" }, mg::FREE);
   releaseScratch({ "msa.", "msak.", "msah." });
-  if (EF2_ZI_HOST.have < heldBytes) {
+  const bool zdev = ef2ZiOnDevice(heldBytes);
+  if (!zdev && EF2_ZI_HOST.have < heldBytes) {
     if (EF2_ZI_HOST.p) CK(cudaFreeHost(EF2_ZI_HOST.p));
     if (cudaMallocHost(&EF2_ZI_HOST.p, std::max<size_t>(heldBytes, 1)) != cudaSuccess) {
       fprintf(stderr, "cannot pin %.2f GB of host memory for this GPU's rows of the alignment encoder's pair\n", heldBytes / 1e9); lfExit(1);
     }
     EF2_ZI_HOST.have = heldBytes;
   }
-  if (heldBytes) CK(cudaMemcpyAsync(EF2_ZI_HOST.p, el, heldBytes, cudaMemcpyDeviceToHost, STREAM));
+  if (zdev) CK(cudaMemcpyAsync(EF2_ZI_DEV, el, heldBytes, cudaMemcpyDeviceToDevice, STREAM));
+  else if (heldBytes) CK(cudaMemcpyAsync(EF2_ZI_HOST.p, el, heldBytes, cudaMemcpyDeviceToHost, STREAM));
   CK(cudaStreamSynchronize(STREAM));
 }
 
@@ -268,9 +282,23 @@ inline void shardedParcaeEf2(int T, int C, int loops, uint64_t seed, const Infer
   // deeper than a draw - each pass's own rows, as EF2_PASS_MSA on one GPU) and added into the injection from host memory
   const bool msa = hasMsaEncoder();
   const bool msaEveryPass = msa && (int)M.meta("meta/msa_depth") > opts.msaDepth;
+  bool parkedFirst = true;
   for (int loop = 0; loop < loops; ++loop) {
     size_t f = 0, t = 0; CK(cudaMemGetInfo(&f, &t));
-    const bool park = !mg::everyRankHas(shareBytes + sh::wholeFormBytes(T, C, 2) + t / 16);
+    const bool park = (LF_EF2_SPLIT1_ROOM && mg::WORLD == 1 && loop > 0 && !parkedFirst)
+                          ? false : !mg::everyRankHas(shareBytes + sh::wholeFormBytes(T, C, 2) + t / 16);
+    if (loop == 0) parkedFirst = park;
+#if LF_EF2_SPLIT1_ROOM
+    // from the second pass, when the first pass's blocks hold their scratch: the encoder's pair onto the device if it fits
+    if (mg::WORLD == 1 && msa && loop == 1 && !park && heldBytes && f > heldBytes + t / 8) {
+      freeEf2ZiDev();
+      if (cudaMalloc(&EF2_ZI_DEV, heldBytes) == cudaSuccess) {
+        EF2_ZI_DEV_HAVE = heldBytes;
+        if (!msaEveryPass) CK(cudaMemcpyAsync(EF2_ZI_DEV, EF2_ZI_HOST.p, heldBytes, cudaMemcpyHostToDevice, STREAM));
+        fprintf(stderr, "  the alignment encoder's pair kept on the device from pass 2 (%.2f GB)\n", heldBytes / 1e9);
+      } else { (void)cudaGetLastError(); EF2_ZI_DEV = nullptr; }
+    }
+#endif
     // Only move an MSA allocation before its first use. A later pass may
     // need that first result, even when it does not call the encoder.
     if (msa && loop == 0 && !park) preferEf2Host(EF2_ZI_HOST, EF2_SHARE_HOST, heldBytes);
@@ -305,6 +333,8 @@ inline void shardedParcaeEf2(int T, int C, int loops, uint64_t seed, const Infer
       // Its private float buffer can stage two BF16 chunks at a time.
       B16* zh = reinterpret_cast<B16*>(xn);
       const size_t stage = 2 * chunk;
+      if (ef2ZiOnDevice(heldBytes)) addBf16K<<<blocks(held * C), 256, 0, STREAM>>>(il, EF2_ZI_DEV, held * C);
+      else
       for (size_t r0 = 0; r0 < held; r0 += stage) {
         const size_t r = std::min(stage, held - r0);
         CK(cudaMemcpyAsync(zh, (const B16*)EF2_ZI_HOST.p + r0 * C, r * C * 2, cudaMemcpyHostToDevice, STREAM));
@@ -326,6 +356,7 @@ inline void shardedParcaeEf2(int T, int C, int loops, uint64_t seed, const Infer
     mg::release({ "sh.inj" }, mg::FREE);
     shardedBlocksEf2(mg::sharedBuffers().at("sh.z"), held, T, C, "blocks", 0, blocksN);
   }
+  freeEf2ZiDev();
   for (size_t r0 = 0; r0 < held; r0 += chunk) {       // the readout, in place
     const size_t r = std::min(chunk, held - r0);
     ef2FromBf16K<<<ef2Vec4Blocks(r * C), 256, 0, STREAM>>>(zl + r0 * C, xn, r * C);
