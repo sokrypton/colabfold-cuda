@@ -114,7 +114,7 @@ static_assert(LF_GINW90_BIAS_RES > 0 && LF_GINW90_BIAS_RES <= 3, "LF_GINW90_BIAS
 #include "ginmoments.cuh"
 
 #ifndef LF_GRID_PACK_CHUNKS
-#define LF_GRID_PACK_CHUNKS 0
+#define LF_GRID_PACK_CHUNKS 2
 #endif
 namespace ginw90 {
 // Whether a row chunk of the grid pass may pack its own keys and values: the one check pairtrack's gate and run()'s

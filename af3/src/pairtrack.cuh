@@ -7531,7 +7531,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #define LF_GRID_PACK 1
 #endif
 #ifndef LF_GRID_PACK_CHUNKS
-#define LF_GRID_PACK_CHUNKS 0   // Hopper --fp8 --approx chunked grid passes pack their own keys and values (V8T=2 attention). 1: 320 channels, 2: also 448. Mol-1 2,000 tokens: -11.4% (1), -13.4% (2). Peak up 34 MiB. Output bytes change.
+#define LF_GRID_PACK_CHUNKS 2   // Hopper --fp8 --approx chunked grid passes pack their own keys and values (V8T=2 attention). 1: 320 channels, 2: also 448. Mol-1 2,000 tokens: -11.4% (1), -13.4% (2). Peak up 34 MiB. Output bytes change.
 #endif
   if constexpr (std::is_same_v<T, half>) {
     const bool packs256 = LF_G256_W90 && C == tri90::CZ && heads * 32 == C && D == 32 && fp8TriHopper() && MASK_ALL_ONES &&
@@ -8499,7 +8499,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         // (LF_GRID_PACK_CHUNKS: a row chunk packs its own keys and values, sized to its rows, in its own QKVG space.
         // Only the attention reads them; the bridge, moments and tout fusions stay whole-pass only through ginPacked.)
         const bool packWhole = r0 == 0 && rows == (size_t)n;
-        const bool packChunk = !packWhole && ginw90::packChunkTakes(C, rows * (size_t)n) && Wd == C && heads * 32 == C && (r0 & 3) == 0 &&
+        // In the mode FoldBench scored (round R35).
+        const bool packChunk = !packWhole && jobUses8Bit() && approxAllowed(2) && !sparseAllowed() && ginw90::packChunkTakes(C, rows * (size_t)n) && Wd == C && heads * 32 == C && (r0 & 3) == 0 &&
                                !GRID_JOIN.want && !capturingNow() && !mg::splitting(pair);
         if (LF_GRID_PACK && !g256 && g256K8 && vs != 1.f && (lfmath::allowApprox() || fl90::vsmoothWideOn()) && D == 32 && (packWhole || packChunk)) {
           const size_t qg = (prs * 2 * Wd + 1023) & ~(size_t)1023, kv = (((size_t)rows + 3) / 4) * (((size_t)n + 63) / 64) * heads * 16384;
