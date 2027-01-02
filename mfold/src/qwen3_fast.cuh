@@ -290,6 +290,10 @@ inline void gemmBf16(const bf16* X, const bf16* W, bf16* Y, size_t rows, int in,
     cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(s.lt, p.op, p.a, p.b, p.c, p.c, pref, 1, res, &got);
     CB(cublasLtMatmulPreferenceDestroy(pref));
     if (hs != CUBLAS_STATUS_SUCCESS || got == 0) {
+      cublasLtMatrixLayoutDestroy(p.c);
+      cublasLtMatrixLayoutDestroy(p.b);
+      cublasLtMatrixLayoutDestroy(p.a);
+      cublasLtMatmulDescDestroy(p.op);
       fprintf(stderr, "mfold_fast: cuBLASLt BF16 heuristic failed (%d, got=%d) for %zu x %d x %d\n",
               (int)hs, got, rows, in, out);
       lfExit(1);

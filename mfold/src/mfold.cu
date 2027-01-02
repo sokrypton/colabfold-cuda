@@ -502,7 +502,11 @@ int main(int argc, char** argv) {
     std::vector<float> h = download(lg + (size_t)(R - 1) * cc.vocab, cc.vocab);
     std::vector<int> ord(cc.vocab); for (int i = 0; i < cc.vocab; ++i) ord[i] = i;
     int count = std::min(8, cc.vocab);
-    std::partial_sort(ord.begin(), ord.begin() + count, ord.end(), [&](int a2, int b2) { return h[a2] > h[b2]; });
+    std::partial_sort(ord.begin(), ord.begin() + count, ord.end(), [&](int a2, int b2) {
+      const bool na = std::isnan(h[a2]), nb = std::isnan(h[b2]);
+      if (na != nb) return !na;
+      return h[a2] > h[b2];
+    });
     printf("logits[last] top%d:", count);
     for (int i = 0; i < count; ++i) printf(" %d:%.4f", ord[i], h[ord[i]]);
     double sum = 0; for (float v : h) sum += v;
