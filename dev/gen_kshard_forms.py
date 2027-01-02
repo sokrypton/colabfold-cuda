@@ -115,6 +115,33 @@ def made_in_headers():
     return out
 
 
+def made_in_worker(port, n):
+    """Manual instantiations alongside this worker's list, including nested feature guards."""
+    path = os.path.join(ROOT, port, 'src', f'kshard{n}_tu.cu')
+    try:
+        with open(path, encoding='utf-8') as f:
+            lines = f.readlines()
+    except FileNotFoundError:
+        return set()
+    # Workers put the list and their own optional forms under #if LF_KSHARD_EXPLICIT.
+    # An inner feature's #endif must not hide a second feature later in the block.
+    depth, body = 0, []
+    for line in lines:
+        if not depth:
+            if re.match(r'^\s*#\s*if\s+LF_KSHARD_EXPLICIT\b', line):
+                depth = 1
+        elif re.match(r'^\s*#\s*if(?:def|ndef)?\b', line):
+            depth += 1
+        elif re.match(r'^\s*#\s*endif\b', line):
+            depth -= 1
+        elif depth == 1 and re.match(r'^\s*#\s*(?:else|elif)\b', line):
+            depth = 0
+        else:
+            body.append(line)
+    return {re.sub(r'\s', '', x) for x in re.findall(
+        r'^[ \t]*template\s+__global__\s+void\s+([^;({]+)\(', ''.join(body), flags=re.M)}
+
+
 def guarded(text):
     """The blocks of a list that stand under a switch: [(text of the block, its forms)], and the list's other lines."""
     blocks, rest, block = [], [], None
@@ -142,7 +169,8 @@ def main(argv=None):
         sys.exit(2)
     port, n, obj = rest
     path = os.path.join(ROOT, port, 'src', 'kshard_forms', n + '.inc')
-    own = made_in_headers()
+    worker = made_in_worker(port, n)
+    own = made_in_headers() | worker
     listed = [f for f in forms(obj, skip_cub=(os.path.normpath(port) == 'plm'))
               if re.sub(r'\s', '', f[len('template __global__ void '):].split('(')[0]) not in own]
     header = f'// The kernels of kshard{n}_tu.cu. Written by dev/gen_kshard_forms.py.'
@@ -172,6 +200,13 @@ def main(argv=None):
     under = {f for b, fs in blocks for f in fs}
     text = (header + '\n' +
             ''.join(f + '\n' for f in listed if f not in under) + ''.join(b for b, fs in blocks))
+    # guarded() retains optional blocks even when the object has none of their forms.
+    # An old copy in such a block still collides with an explicit form in the worker.
+    if worker:
+        duplicates = worker & {re.sub(r'\s', '', x) for x in re.findall(
+            r'^template __global__ void ([^(]+)\(', text, flags=re.M)}
+        if duplicates:
+            sys.exit(f'{path}: also instantiated in kshard{n}_tu.cu: {", ".join(sorted(duplicates))}')
     if check:
         old = set(plain) | {f for b, fs in guarded(before)[0] for f in fs if f not in under}
         new = {l for l in text.splitlines() if l not in under and not any(l in b.splitlines() for b, fs in blocks)}

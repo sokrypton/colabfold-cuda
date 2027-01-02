@@ -107,6 +107,42 @@ class TestGenKshardForms(unittest.TestCase):
             self.assertNotIn('pageK<true, 3>', text)
             self.assertEqual(mod.made_in_headers(), {'pageK<true,3>'})
 
+    def test_worker_forms_stay_out_of_their_own_list_only(self):
+        mod = _load_mod()
+        feature = 'template __global__ void featureK<4, false>(int);'
+        other = 'template __global__ void otherK<2>(int);'
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / 'af3' / 'src'
+            lists = src / 'kshard_forms'
+            lists.mkdir(parents=True)
+            (src / 'kshard7_tu.cu').write_text(
+                '#if LF_KSHARD_EXPLICIT\n#include "kshard_forms/7.inc"\n'
+                '#if LF_FIRST\n#if LF_INNER\n#endif\n#endif\n'
+                '#if LF_SECOND\ntemplate __global__ void featureK<4,false>(\n    int);\n#endif\n'
+                '#else\n' + other + '\n#endif\n', encoding='utf-8')
+            mod.ROOT = td
+            mod.forms = lambda obj, **_: [feature, other]
+            args = ['af3', '7', 'dummy.o']
+            path = lists / '7.inc'
+            with mock.patch('sys.stdout', new_callable=io.StringIO):
+                mod.main(args)
+                text = path.read_text(encoding='utf-8')
+                self.assertIn(other, text)
+                self.assertNotIn(feature, text)
+                with self.assertRaises(SystemExit) as e:
+                    mod.main(['--check', *args])
+                self.assertEqual(e.exception.code, 0)
+                mod.main(['af3', '8', 'dummy.o'])
+                self.assertIn(feature, (lists / '8.inc').read_text(encoding='utf-8'))
+                # Fail before overwriting a guarded duplicate, even on an object that omits it.
+                duplicate = text + '#if LF_SECOND\n' + feature + '\n#endif\n'
+                path.write_text(duplicate, encoding='utf-8')
+                mod.forms = lambda obj, **_: [other]
+                for opts in ([], ['--check']):
+                    with self.assertRaisesRegex(SystemExit, r'also instantiated in kshard7_tu\.cu'):
+                        mod.main([*opts, *args])
+                self.assertEqual(path.read_text(encoding='utf-8'), duplicate)
+
     def test_forms_under_a_switch_are_kept_and_checked(self):
         mod = _load_mod()
         f = ['template __global__ void k%d<%d>(int);' % (i, i) for i in range(4)]
