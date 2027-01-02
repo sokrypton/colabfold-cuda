@@ -500,6 +500,11 @@ __device__ __forceinline__ float swaEx2f(float x) {
   asm("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(y) : "f"(x));
   return y;
 }
+// (LF_EF2_SWA_M8: opt-in native Volta m8 path of swaWindowMMAK for !BF16 && !GH && WARPS == 1;
+//  default 0 keeps the stock kernels, 1 enables it)
+#ifndef LF_EF2_SWA_M8
+#define LF_EF2_SWA_M8 0
+#endif
 // (GH: the gate f16, [A][gateStride] halves)
 template <bool BF16 = true, bool GH = false, int WARPS = 1>
 __global__ void __launch_bounds__(32 * WARPS, 8 / WARPS)
@@ -544,6 +549,10 @@ swaWindowMMAK(const uint16_t* __restrict__ qkv16, const float* __restrict__ gate
 #define LF_EF2_SWA_SWZ64_FIX 1
 #endif
   int atoms[COPIES];
+#if LF_M8N8K4 && LF_EF2_SWA_M8
+  // (Volta m8: V is staged [dim][key] in the same 144-key buffer, the 4-key XOR flashSplitHalf uses)
+  auto vtOff = [](int dim, int key) { return dim * SWA_MMA_KT + ((((key >> 2) ^ ((dim >> 2) & 3)) << 2) | (key & 3)); };
+#endif
   #pragma unroll
   for (int i = 0; i < COPIES; ++i) {
     int key = (i * WARPS + warp) * 8 + g, c = tig * 8;
@@ -559,9 +568,21 @@ swaWindowMMAK(const uint16_t* __restrict__ qkv16, const float* __restrict__ gate
   #pragma unroll
   for (int i = 0; i < COPIES; ++i) {
     int key = (i * WARPS + warp) * 8 + g, c = tig * 8;
-    int cs = c ^ ((LF_EF2_SWA_SWZ64_FIX ? ((key >> 1) & 3) : (key & 3)) * 8);
     bool live = (atoms[i] >= 0);
-    swaCpAsync16(Vs + key * 32 + cs, qkv16 + ((size_t)(live ? atoms[i] : 0) * 3 + 2) * C + head * 32 + c, live);
+#if LF_M8N8K4 && LF_EF2_SWA_M8
+    if constexpr (!BF16 && !GH && WARPS == 1) {
+      // (m8's PV B fragment reads four contiguous keys of one channel: eight channels of this key land transposed)
+      const uint4 v4 = live ? *reinterpret_cast<const uint4*>(qkv16 + ((size_t)(live ? atoms[i] : 0) * 3 + 2) * C + head * 32 + c) : make_uint4(0, 0, 0, 0);
+      const half* s8 = reinterpret_cast<const half*>(&v4);
+      half* Vh = reinterpret_cast<half*>(Vs);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) Vh[vtOff(c + j, key)] = s8[j];
+    } else
+#endif
+    {
+      int cs = c ^ ((LF_EF2_SWA_SWZ64_FIX ? ((key >> 1) & 3) : (key & 3)) * 8);
+      swaCpAsync16(Vs + key * 32 + cs, qkv16 + ((size_t)(live ? atoms[i] : 0) * 3 + 2) * C + head * 32 + c, live);
+    }
   }
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
   asm volatile("cp.async.commit_group;\n" ::: "memory");
@@ -588,8 +609,54 @@ swaWindowMMAK(const uint16_t* __restrict__ qkv16, const float* __restrict__ gate
   // at 80, 96 or 112: redirect whole missing fragments to the zero rows at 128
   // so even a non-finite V outside the original window cannot enter the product.
   auto slot = [&](int k) { return WARPS == 4 && first == 0 && k >= nKeys ? 128 : k; };
-  uint32_t kb[2][4];
   const int swL = LF_EF2_SWA_SWZ64_FIX ? ((lane >> 1) & 3) : (lane & 3);
+#if LF_M8N8K4 && LF_EF2_SWA_M8
+  if constexpr (!BF16 && !GH && WARPS == 1) {
+    uint32_t qm8[8][2];
+    {
+      const int mrb = (lane >> 2) & 1, Lb = ((lane & 3) << 2) | ((lane >> 4) << 4);
+#pragma unroll
+      for (int ks = 0; ks < 2; ++ks) {
+        const uint32_t p4[4] = {qa[ks][0], qa[ks][1], qa[ks][2], qa[ks][3]};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const int kb = ks * 4 + j, r = (j >> 1) * 2, ta = (2 * j) & 3, tb = (ta + 1) & 3;
+          uint32_t lo = __shfl_sync(~0u, p4[r], Lb | ta), hi = __shfl_sync(~0u, p4[r + 1], Lb | ta);
+          qm8[kb][0] = mrb ? hi : lo;
+          lo = __shfl_sync(~0u, p4[r], Lb | tb); hi = __shfl_sync(~0u, p4[r + 1], Lb | tb);
+          qm8[kb][1] = mrb ? hi : lo;
+        }
+      }
+    }
+    const int cbc = (lane >> 3) & 1, bhi = lane >> 4;
+#pragma unroll
+    for (int g16 = 0; g16 < SWA_MMA_KT / 16; ++g16) {
+      const int key = 16 * g16 + 8 * cbc + (lane & 3) + 4 * bhi;
+      const int swz = LF_EF2_SWA_SWZ64_FIX ? ((key >> 1) & 3) : (key & 3);
+      float d8[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+      for (int kb = 0; kb < 8; ++kb) {
+        // (Ks: row key, channel block (kb>>1) XOR-swizzled by key, four halfs within it)
+        const uint2 bb = *reinterpret_cast<const uint2*>(Ks + key * 32 + ((kb >> 1) ^ swz) * 8 + (kb & 1) * 4);
+        mmaM8N8K4(d8, qm8[kb][0], qm8[kb][1], bb.x, bb.y);
+      }
+      m8Retile(d8, 0, sv[2 * g16]);
+      m8Retile(d8, 1, sv[2 * g16 + 1]);
+    }
+#pragma unroll
+    for (int nt = 0; nt < SWA_MMA_KT / 8; ++nt) {
+      int idx = nt * 8 + tig * 2, kr = klo + idx;
+      sv[nt][0] = (idx < nKeys && abs(kr - rq0) <= halfWindow) ? sv[nt][0] * scaleLog2 : -1e30f;
+      sv[nt][1] = (idx + 1 < nKeys && abs(kr + 1 - rq0) <= halfWindow) ? sv[nt][1] * scaleLog2 : -1e30f;
+      sv[nt][2] = (idx < nKeys && abs(kr - rq1) <= halfWindow) ? sv[nt][2] * scaleLog2 : -1e30f;
+      sv[nt][3] = (idx + 1 < nKeys && abs(kr + 1 - rq1) <= halfWindow) ? sv[nt][3] * scaleLog2 : -1e30f;
+      m0 = fmaxf(m0, fmaxf(sv[nt][0], sv[nt][1]));
+      m1 = fmaxf(m1, fmaxf(sv[nt][2], sv[nt][3]));
+    }
+  } else
+#endif
+  {
+  uint32_t kb[2][4];
   swaLdsm4(kb[0], Kw + (lane & 7) * 32 + ((lane >> 3) ^ swL) * 8);
   #pragma unroll
   for (int nt = 0; nt < SWA_MMA_KT / 8; ++nt) {
@@ -621,6 +688,7 @@ swaWindowMMAK(const uint16_t* __restrict__ qkv16, const float* __restrict__ gate
     m0 = fmaxf(m0, fmaxf(sv[nt][0], sv[nt][1]));
     m1 = fmaxf(m1, fmaxf(sv[nt][2], sv[nt][3]));
   }
+  }
   m0 = fmaxf(m0, __shfl_xor_sync(~0u, m0, 1)); m0 = fmaxf(m0, __shfl_xor_sync(~0u, m0, 2));
   m1 = fmaxf(m1, __shfl_xor_sync(~0u, m1, 1)); m1 = fmaxf(m1, __shfl_xor_sync(~0u, m1, 2));
   float l0 = 0.f, l1 = 0.f;
@@ -645,6 +713,36 @@ swaWindowMMAK(const uint16_t* __restrict__ qkv16, const float* __restrict__ gate
 #endif
   if constexpr (WARPS == 1) __syncwarp(); else __syncthreads();
   float o[4][4] = {};
+#if LF_M8N8K4 && LF_EF2_SWA_M8
+  if constexpr (!BF16 && !GH && WARPS == 1) {
+    float o8[2][8] = {};
+    const half* Vh = reinterpret_cast<const half*>(Vw);
+    const int rb2 = (lane >> 2) & 1, Lb = ((lane & 3) << 2) | ((lane >> 4) << 4);
+    const int dcol = 8 * ((lane >> 3) & 1) + (lane & 3) + 4 * (lane >> 4);
+#pragma unroll
+    for (int t = 0; t < SWA_MMA_KT / 16; ++t) {
+      const uint32_t* pa = reinterpret_cast<const uint32_t*>(sv[t]);
+#pragma unroll
+      for (int kb = 0; kb < 4; ++kb) {
+        const int rr = (kb >> 1) * 2, ta = (2 * kb) & 3, tb = (ta + 1) & 3;
+        uint32_t lo = __shfl_sync(~0u, pa[rr], Lb | ta), hi = __shfl_sync(~0u, pa[rr + 1], Lb | ta);
+        const uint32_t A0 = rb2 ? hi : lo;
+        lo = __shfl_sync(~0u, pa[rr], Lb | tb); hi = __shfl_sync(~0u, pa[rr + 1], Lb | tb);
+        const uint32_t A1 = rb2 ? hi : lo;
+#pragma unroll
+        for (int dg = 0; dg < 2; ++dg) {
+          const uint2 bb = *reinterpret_cast<const uint2*>(Vh + vtOff(dcol + 16 * dg, 16 * t + 4 * kb));
+          mmaM8N8K4(o8[dg], A0, A1, bb.x, bb.y);
+        }
+      }
+    }
+    m8Retile(o8[0], 0, o[0]);
+    m8Retile(o8[0], 1, o[1]);
+    m8Retile(o8[1], 0, o[2]);
+    m8Retile(o8[1], 1, o[3]);
+  } else
+#endif
+  {
   uint32_t vb0[2][4], vb1[2][4];
   swaLdsm4t(vb0[0], Vw + (((lane >> 3) & 1) * 8 + (lane & 7)) * 32 + ((lane >> 4) ^ swL) * 8);
   swaLdsm4t(vb1[0], Vw + (((lane >> 3) & 1) * 8 + (lane & 7)) * 32 + ((2 + (lane >> 4)) ^ swL) * 8);
@@ -660,6 +758,7 @@ swaWindowMMAK(const uint16_t* __restrict__ qkv16, const float* __restrict__ gate
     swaMma16816<BF16>(o[1], pa, vb0[cur][2], vb0[cur][3]);
     swaMma16816<BF16>(o[2], pa, vb1[cur][0], vb1[cur][1]);
     swaMma16816<BF16>(o[3], pa, vb1[cur][2], vb1[cur][3]);
+  }
   }
   if (rq0 < nValid) {
     float inv0 = 1.f / l0;
