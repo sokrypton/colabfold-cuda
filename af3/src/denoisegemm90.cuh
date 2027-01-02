@@ -45,6 +45,12 @@
 #if LF_DG90_SCALE_UNIFIED != 0 && LF_DG90_SCALE_UNIFIED != 1
 #error "LF_DG90_SCALE_UNIFIED must be 0 or 1"
 #endif
+#ifndef LF_DG16_FULL_PREW
+#define LF_DG16_FULL_PREW 0
+#endif
+#if LF_DG16_FULL_PREW != 0 && LF_DG16_FULL_PREW != 1
+#error "LF_DG16_FULL_PREW must be 0 or 1"
+#endif
 #include "chai_qkv_nogate.h"
 #include "chai_hn8_rht.h"
 
@@ -6454,7 +6460,11 @@ inline void launchF16ZeroYTile(const half* x, const half* wKMajor, half* out, in
             CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajor, K, N, (size_t)K * 2, 64, BN,
             CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
+#if LF_DG16_FULL_PREW
+  constexpr int preW = (BN == 96 && NW <= 2) ? ST : 1;
+#else
   static const int preW = 1;
+#endif
   p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM; p.alpha = alpha; p.preW = preW;
   constexpr bool K_SCALE = LF_DG90_SCALE_UNIFIED ? false : SCALE;
   static LF_TLS bool a = false;
