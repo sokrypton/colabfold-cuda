@@ -12,6 +12,11 @@
 #define LF_FL16_SEER_EARLY 0
 #endif
 
+// Use the shared halfword selector for the four-row pipeline's high bias reloads.
+#ifndef LF_FL16_4P_RELOAD_SELECT
+#define LF_FL16_4P_RELOAD_SELECT 0
+#endif
+
 // Opt-in 32-bit key-mask traversal for the ordinary combined sparse issuer.
 #ifndef LF_FL16_SEER_WORD_CURSOR
 #define LF_FL16_SEER_WORD_CURSOR 0
@@ -1382,7 +1387,9 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
 #pragma unroll
           for (int nb = 6; nb < 8; ++nb) {
             const int j = baseJ + nb * 8;
-            if (j + 1 >= n) {
+            if constexpr (LF_FL16_4P_RELOAD_SELECT != 0) {
+              selectTail8(S[2 * nb], S[2 * nb + 1], j, n);
+            } else if (j + 1 >= n) {
               if (j >= n) { S[2 * nb] = 0xfc00fc00u; S[2 * nb + 1] = 0xfc00fc00u; }
               else { S[2 * nb] = (S[2 * nb] & 0xffffu) | 0xfc000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xffffu) | 0xfc000000u; }
             }

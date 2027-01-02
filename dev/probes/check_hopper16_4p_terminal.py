@@ -23,6 +23,8 @@ def main():
     args = parser.parse_args()
     try:
         kernel = (args.repo / "af3/src/flash90_4x4_16_tu.cu").read_text()
+        common = (args.repo / "af3/src/flash90_4x4_common.cuh").read_text()
+        select = excerpt(common, "FL90_DEVI void selectTail8(", "\n}").removeprefix("FL90_DEVI ")
         quad = excerpt(kernel, "#define STEP4_16_QWG(", "#undef STEP4_16_QWG")
         fill = excerpt(quad, "            if constexpr ((NLAST) && (NW) < 64) {", "\n            } \\")
         fill = "\n".join(line.removesuffix("\\").rstrip() for line in fill.splitlines()
@@ -39,12 +41,15 @@ def main():
         flags += [f"-fsanitize={args.sanitize}", "-fno-sanitize-recover=all"]
     with tempfile.TemporaryDirectory(prefix="hopper16-4p-terminal-") as directory:
         work = Path(directory)
+        (work / "terminal_select.inc").write_text(select + "\n")
         (work / "terminal_fill.inc").write_text(fill + "\n")
         (work / "terminal_reload.inc").write_text(reload + "\n")
-        binary = work / "terminal_carry"
-        subprocess.run([*compiler, *flags, "-std=c++17", "-O2", f"-I{work}",
-                        str(HERE / "hopper16_4p_terminal_cases.cpp"), "-o", str(binary)], check=True, timeout=45)
-        subprocess.run([str(binary)], check=True, timeout=20)
+        for select_reload in (0, 1):
+            binary = work / f"terminal_carry_{select_reload}"
+            subprocess.run([*compiler, *flags, "-std=c++17", "-O2", f"-I{work}",
+                            f"-DLF_FL16_4P_RELOAD_SELECT={select_reload}",
+                            str(HERE / "hopper16_4p_terminal_cases.cpp"), "-o", str(binary)], check=True, timeout=45)
+            subprocess.run([str(binary)], check=True, timeout=20)
 
 
 if __name__ == "__main__":
