@@ -492,7 +492,7 @@ inline bool dualReadyCached() {
     (void)cudaGetLastError();
     return false;
   }
-  if (!(maj == 12 && minr == 0 && sms == 188)) {
+  if (!(maj == 12 && minr == 0 && (sms == 188 || sms == 170))) {
     cache[dev].store(-1, std::memory_order_release);
     return false;
   }
