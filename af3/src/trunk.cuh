@@ -5613,7 +5613,7 @@ trunkTomaUnpoolPairK(PT* __restrict__ pair, const PT* __restrict__ pm, const PT*
   const int i = (int)(ij / (size_t)n), j = (int)(ij - (size_t)i * n);
   const int a = t2m[i], b = t2m[j];
   const size_t ab = (size_t)a * nm + b;
-  if (gl && gl[a] == 1 && gl[b] == 1 && alpha == 1.0f) {
+  if (gl && gl[a] == 1 && gl[b] == 1) {
     *reinterpret_cast<uint4*>(pair + ij * 128 + c) = *reinterpret_cast<const uint4*>(pm + ab * 128 + c);
     return;
   }
@@ -5646,7 +5646,7 @@ __global__ void trunkTomaUnpoolSingleK(float* __restrict__ single, const float* 
   const int i = (int)(idx / (size_t)Cs), c = (int)(idx - (size_t)i * Cs);
   const int a = t2m[i];
   const size_t m = (size_t)a * Cs + c;
-  if (gl && gl[a] == 1 && alpha == 1.0f) { single[idx] = sm[m]; return; }
+  if (gl && gl[a] == 1) { single[idx] = sm[m]; return; }
   single[idx] += alpha * (sm[m] - sm0[m]);
 }
 __global__ void trunkTomaMaskK(const float* __restrict__ seqMask, const float* __restrict__ pairMask, float* __restrict__ seqM,
@@ -7449,6 +7449,7 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
     const int nm = ttCur.nm;
     t.n = ttOrigN; t.pair = ttOrigPair; t.single = ttOrigSingle; t.pairMask = ttOrigPairMask; t.seqMask = ttOrigSeqMask;
     geomEnter(ttOrigN);
+    // alpha scales only updates touching a merged group; singleton-singleton pairs and singleton singles write pm/sm directly.
     static const float ttAlpha = getenv("AF3_TRUNK_TOMA_ALPHA") ? (float)atof(getenv("AF3_TRUNK_TOMA_ALPHA")) : 1.0f;
     WITH_P16(trunkTomaUnpoolPairK<PT><<<blocks(pairs * 16), 256, 0, STREAM>>>(
         reinterpret_cast<PT*>(ttOrigPair), reinterpret_cast<const PT*>(ttPm), reinterpret_cast<const PT*>(ttPm0),
