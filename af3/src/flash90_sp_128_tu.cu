@@ -358,9 +358,8 @@ __global__ void __launch_bounds__(256, 2) sp128WgmmaMaskK(
             if (lane + 32 == bestI) { wPick = w1; rem1 = -1e30f; }
             if (lane + 64 == bestI) { wPick = w2; rem2 = -1e30f; }
             if (lane + 96 == bestI) { wPick = w3; rem3 = -1e30f; }
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) wPick += __shfl_xor_sync(0xffffffffu, wPick, o);
-            cumMass += wPick;
+            // The winning tile's weight is in its lane in all four 32-tile quarters.
+            cumMass += __shfl_sync(0xffffffffu, wPick, bestI & 31);
           }
           m.lo |= shKeyLo;
           m.hi |= shKeyHi;
