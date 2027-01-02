@@ -1677,22 +1677,30 @@ __global__ void operandInterleavedK(const float* proj, const float* gate, half* 
 #else
 ;
 #endif
+// the blocked triangle's [projection | gate] operand (C, 2C) f16 for one side; one cache shared by the f32-pair
+// triangleBlockedEf2 and the bf16-pair triangleBlockedBf16, so mixed requests build each derived weight once
+LF_ONCE_EF2T const half* blockedOperand(const std::string& Tn, int C, int side)
+#if LF_BODY_EF2T
+{
+  static LF_TLS std::map<std::pair<std::string, int>, half*> ops;     // (a derived weight: forgotten with the others)
+  static LF_TLS bool hooked = false;
+  if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& [k, p] : ops) CK(cudaFree(p)); ops.clear(); }); hooked = true; }
+  auto key = std::make_pair(Tn, side);
+  auto it = ops.find(key);
+  if (it != ops.end()) return it->second;
+  half* w = dallocT<half>((size_t)C * 2 * C);
+  operandInterleavedK<<<blocks((size_t)C * 2 * C), 256, 0, STREAM>>>(F(Tn + "projection"), F(Tn + "gate"), w, C, side);
+  return ops[key] = w;
+}
+#else
+;
+#endif
 // the triangle multiplication in output blocks (af3/src/triblocked.cuh), for a card short of room
 LF_ONCE_EF2T void triangleBlockedEf2(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing)
 #if LF_BODY_EF2T
 {
-  static std::map<std::pair<std::string, int>, half*> ops;     // (a derived weight: forgotten with the others)
-  static bool hooked = false;
-  if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& [k, p] : ops) CK(cudaFree(p)); ops.clear(); }); hooked = true; }
-  auto opOf = [&](int side) {
-    auto key = std::make_pair(Tn, side);
-    auto it = ops.find(key);
-    if (it != ops.end()) return it->second;
-    half* w = dallocT<half>((size_t)C * 2 * C);
-    operandInterleavedK<<<blocks((size_t)C * 2 * C), 256, 0, STREAM>>>(F(Tn + "projection"), F(Tn + "gate"), w, C, side);
-    return ops[key] = w;
-  };
-  TriBlockedW w{ F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"), opOf(0), opOf(1), nullptr, nullptr,
+  TriBlockedW w{ F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"),
+                 blockedOperand(Tn, C, 0), blockedOperand(Tn, C, 1), nullptr, nullptr,
                  F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), nullptr,
                  Fh(Tn + "gatingLinear"), nullptr };
   triangleBlockedHalf(pair, mask, L, C, w, outgoing, (size_t)64 << 20);
@@ -1983,6 +1991,99 @@ inline void transitionFastBf16(float* pairF, size_t P, int C, const std::string&
     addIntoBf16K<<<blocks(r * C / 4), 256, 0, STREAM>>>(reinterpret_cast<const float4*>(o), reinterpret_cast<uint2*>(pb + r0 * C), r * C / 4);
   }
 }
+// ---- the V100 bf16-pair blocked-unfused fallback (PAIR16 when the whole unfused form's roomFor declines) ----
+// rect2LayerNormK and rect2GatedAddK (af3/src/triblocked.cuh) read and write an f32 pair; these two are the same
+// passes on a bf16 pair, so triangleBlockedBf16 can drive the existing blocked scheme (rect2GateK, rect2CenterNormK,
+// TriBlockedW, ltGemm, the f16 batched contraction) with the pair kept 16-bit.
+__global__ void rect2LayerNormBf16K(const __nv_bfloat16* pair, const float* mask, half* out, float* m, TriRect2 r, size_t q0,
+                                    size_t cnt, int n, int C, const float* scale, const float* offset)
+#if LF_OWN(0)
+{
+  size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+  int lane = threadIdx.x & 31;
+  if (row >= cnt) return;
+  size_t p = rect2Pair(r, q0 + row, n);
+  const __nv_bfloat16* x = p != SIZE_MAX ? pair + p * C : nullptr;
+  float s = 0, ss = 0;
+  for (int c = lane; c < C; c += 32) { float v = x ? __bfloat162float(x[c]) : 0.f; s += v; ss += v * v; }
+  for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
+  float mean = s / C, inv = rsqrtf(fmaxf(ss / C - mean * mean, 0.f) + 1e-5f);
+  for (int c = lane; c < C; c += 32) out[row * C + c] = __float2half(((x ? __bfloat162float(x[c]) : 0.f) - mean) * inv * scale[c] + offset[c]);
+  if (lane == 0 && m) m[row] = p != SIZE_MAX ? (mask ? mask[p] : 1.f) : 0.f;
+}
+#else
+;
+#endif
+__global__ void rect2GatedAddBf16K(__nv_bfloat16* pair, const float* t1, const half* t2, TriRect2 r, size_t q0, size_t cnt, int n, int C)
+#if LF_OWN(0)
+{
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= cnt * C) return;
+  size_t row = t / C; int c = (int)(t % C);
+  size_t p = rect2Pair(r, q0 + row, n);
+  if (p != SIZE_MAX) {
+    __nv_bfloat16& v = pair[p * C + c];
+    v = __float2bfloat16_rn(__bfloat162float(v) + t1[t] / (1.f + __expf(-__half2float(t2[t]))));
+  }
+}
+#else
+;
+#endif
+// triangleBlockedHalf's scheme (triblocked.cuh) on a bf16-stored pair: the same operands, contraction blocks and
+// scratch names; the pair is read by rect2LayerNormBf16K and updated by rect2GatedAddBf16K (gateMulAddHBfK's rounding).
+LF_ONCE_EF2T void triangleBlockedBf16(float* pairF, const float* mask, int L, int C, const std::string& Tn, bool outgoing)
+#if LF_BODY_EF2T
+{
+  using B16 = __nv_bfloat16;
+  B16* pair = reinterpret_cast<B16*>(pairF);
+  TriBlockedW w{ F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"),
+                 blockedOperand(Tn, C, 0), blockedOperand(Tn, C, 1), nullptr, nullptr,
+                 F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), nullptr,
+                 Fh(Tn + "gatingLinear"), nullptr };
+  int np = (L + 7) / 8 * 8; size_t cs = (size_t)np * np;
+  const float one = 1.f, zero = 0.f;
+  const size_t chunk = (size_t)64 << 20;
+  const size_t per = std::max<size_t>(32, std::min(cs, chunk / (4 * C)));
+  float* m = scratch<float>("trib.mask", per);
+  half* ln = scratch<half>("trib.ln", per * C); half* pgOut = scratch<half>("trib.pg", per * 2 * C);
+  auto operands = [&](const TriRect2& r, half* out, const half* wt, const float* bias) {
+    for (size_t q0 = 0; q0 < r.size(); q0 += per) {
+      size_t cnt = std::min(per, r.size() - q0);
+      rect2LayerNormBf16K<<<(unsigned)((cnt + 7) / 8), 256, 0, STREAM>>>(pair, mask, ln, m, r, q0, cnt, L, C, w.lnScale, w.lnOffset);
+      ltGemm(ln, wt, pgOut, true, cnt, C, 2 * C, bias, false, 0.f);
+      rect2GateK<<<dim3((unsigned)((cnt + 31) / 32), (C + 31) / 32), dim3(32, 8), 0, STREAM>>>(pgOut, m, out, q0, cnt, C, r.size());
+    }
+  };
+  half* b = scratch<half>("trib.b", cs * C);
+  operands({0, np, 0, np}, b, w.wB, w.bB);
+  int width = (int)std::max<size_t>(8, std::min<size_t>(np, (chunk / C) / np / 8 * 8));
+  half* a = scratch<half>("trib.a", (size_t)width * np * C);
+  float* prod = scratch<float>("trib.prod", (size_t)width * np * C);
+  float* t1 = scratch<float>("trib.t1", per * C); half* t2 = scratch<half>("trib.t2", per * C);
+  for (int k0 = 0; k0 < L; k0 += width) {
+    int wd = std::min(width, np - k0);
+    TriRect2 r = outgoing ? TriRect2{k0, wd, 0, np} : TriRect2{0, np, k0, wd};
+    operands(r, a, w.wA, w.bA);
+    if (outgoing)
+      CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_T, CUBLAS_OP_N, np, wd, np, &one, b, CUDA_R_16F, np, cs, a, CUDA_R_16F, np,
+                                    r.size(), &zero, prod, CUDA_R_32F, np, r.size(), C, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    else
+      CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_T, wd, np, np, &one, a, CUDA_R_16F, wd, r.size(), b, CUDA_R_16F, np,
+                                    cs, &zero, prod, CUDA_R_32F, wd, r.size(), C, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    for (size_t q0 = 0; q0 < r.size(); q0 += per) {
+      size_t cnt = std::min(per, r.size() - q0);
+      rect2CenterNormK<<<(unsigned)((cnt + 31) / 32), dim3(32, 8), 0, STREAM>>>(prod, ln, q0, cnt, C, r.size(), w.cnScale, w.cnOffset);
+      ltGemm(ln, w.wOut, t1, false, cnt, C, C, w.bOut, false, 0.f);
+      rect2LayerNormBf16K<<<(unsigned)((cnt + 7) / 8), 256, 0, STREAM>>>(pair, mask, ln, nullptr, r, q0, cnt, L, C, w.lnScale, w.lnOffset);
+      ltGemm(ln, w.wGate, t2, true, cnt, C, C, w.bGate, false, 0.f);
+      rect2GatedAddBf16K<<<blocks(cnt * C), 256, 0, STREAM>>>(pair, t1, t2, r, q0, cnt, L, C);
+    }
+  }
+  releaseScratch({ "trib." });
+}
+#else
+;
+#endif
 LF_ONCE_EF2T void trunkBlock(float* pair, const float* mask, int L, int C, const std::string& prefix, int b)
 #if LF_BODY_EF2T
 {
@@ -1995,7 +2096,8 @@ LF_ONCE_EF2T void trunkBlock(float* pair, const float* mask, int L, int C, const
   // roomFor declines). PAIR16 marks a bf16-stored pair (EF2_Z16's bf16 pair, the confidence z16 stack): it takes
   // triangleFastBf16 / transitionFastBf16 above, which keep the pair bf16 and read/write it through the existing
   // layerNormVK<256, __nv_bfloat16, half> and addIntoBf16K with the same native f16 GEMMs; when roomFor declines it
-  // falls through to the existing shortPair / blocked / fused paths below, unchanged. gateMulAddHBfK is
+  // first tries the blocked unfused form on the bf16 pair (triangleBlockedBf16, if its own roomFor budget fits) and
+  // only otherwise falls through to the existing shortPair / blocked / fused paths below, unchanged. gateMulAddHBfK is
   // gateMulAddHK's arithmetic on a bf16 pair; no new weights or parameters. Their sums may round differently from the
   // fused forms. Every image whose loaded code is sm_75 or newer (m8Runnable() false) and every L < 80 keeps its
   // existing path. The budget is triangleFast's seven ftri buffers; transitionFast's and transitionFastBf16's
@@ -2016,7 +2118,22 @@ LF_ONCE_EF2T void trunkBlock(float* pair, const float* mask, int L, int C, const
         transitionFastBf16(pair, (size_t)L * L, C, B + "pairTransition/");
         return;
       }
-      // no room for the whole form: fall through to the existing shortPair / blocked / fused paths below
+      // no room for the whole form: take the blocked unfused form on the bf16 pair when its scratch fits (the same
+      // trib.* names and sizes as triangleBlockedHalf); otherwise fall through to the existing paths below
+      const size_t chunk = (size_t)64 << 20;
+      const int np = (L + 7) / 8 * 8; const size_t cs = (size_t)np * np;
+      const size_t per = std::max<size_t>(32, std::min(cs, chunk / (4 * C)));
+      const int width = (int)std::max<size_t>(8, std::min<size_t>(np, (chunk / C) / np / 8 * 8));
+      const size_t bm = per * 4, bln = per * (size_t)C * 2, bpg = per * (size_t)2 * C * 2, bb2 = cs * (size_t)C * 2,
+                   ba = (size_t)width * np * C * 2, bprod = (size_t)width * np * C * 4, bt1 = per * (size_t)C * 4, bt2 = per * (size_t)C * 2;
+      if (m8Runnable() && roomFor(bm + bln + bpg + bb2 + ba + bprod + bt1 + bt2,
+                                  {{"trib.mask", bm}, {"trib.ln", bln}, {"trib.pg", bpg}, {"trib.b", bb2},
+                                   {"trib.a", ba}, {"trib.prod", bprod}, {"trib.t1", bt1}, {"trib.t2", bt2}})) {
+        triangleBlockedBf16(pair, mask, L, C, B + "triangleMultiplicationOutgoing/", true);
+        triangleBlockedBf16(pair, mask, L, C, B + "triangleMultiplicationIncoming/", false);
+        transitionFastBf16(pair, (size_t)L * L, C, B + "pairTransition/");
+        return;
+      }
     } else {
       if (fits) {
         triangleFast(pair, mask, L, C, B + "triangleMultiplicationOutgoing/", true);
