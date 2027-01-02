@@ -1327,6 +1327,18 @@ LF_ONCE_EF2H void singleProjections(const Denoiser& d)
 #ifndef LF_EF2_ADALN5
 #define LF_EF2_ADALN5 0      // (off: 2 - 5% slower below 200 tokens on an H100 and B200, level above)
 #endif
+// adaLNHalf768K as a stage of the token blocks' chain: launched with pdlLaunch, PDL_WAIT as its first statement (every load
+// stays behind it) and PDL_TRIGGER so the GEMM behind it starts early. It was a plain launch that never triggered. Same
+// arithmetic (bytes equal; GH200: -2 ms of a 200-token five-sample sampler, -1 at 400, level from 600). 0: the plain launch
+#ifndef LF_EF2_ADALN_PDL
+#define LF_EF2_ADALN_PDL 1
+#endif
+// The token blocks' 16-bit widening + SwiGLU on upsw90's one-wave / Ct tiles where AF3's denoiser takes them (f32 sums as the
+// persistent 128-column form: bytes equal; GH200 five-sample sampler -4.1 / -2.5 / -3.2 / -1.5 / -2.1% at 200 / 400 / 600 /
+// 1,000 / 1,400 tokens). 0: the persistent form at every size
+#ifndef LF_EF2_UP_CT
+#define LF_EF2_UP_CT 1
+#endif
 #ifndef LF_EF2_ADALN_TWOPASS
 #define LF_EF2_ADALN_TWOPASS 0  // off by default: register-resident two-pass variance + __fmul_rn; stages paired multi-seed check separately
 #endif
@@ -1346,6 +1358,10 @@ adaLNHalf768K(float* __restrict__ a, const float* __restrict__ g, const float* _
 #endif
   const size_t first = blockIdx.x;
   const size_t grow = (NS == 1 && T0) ? first % (size_t)T0 : first;
+#if LF_EF2_ADALN_PDL
+  PDL_WAIT();       // (every load of this kernel is behind the wait)
+  PDL_TRIGGER();
+#endif
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   float4 updateGate;
   if constexpr (HAS_O) {
@@ -1467,7 +1483,12 @@ inline void adaLN(const Denoiser& d, float* a, TY* out, int e, const std::string
         if (LF_EF2_ADALN5 && S == 5 && T1 >= 384 && (!o || oHalf)) {   // (a fifth of the blocks: 3 - 4% slower on a B200 below 200 tokens)
           if (o) adaLNHalf768K<true, true, true, true, 5><<<(unsigned)T1, 192, 0, STREAM>>>(a, gate, bias, shift, out, ld, o, hp(og), ogb, T1);
           else adaLNHalf768K<false, true, true, false, 5><<<(unsigned)T1, 192, 0, STREAM>>>(a, gate, bias, shift, out, ld, nullptr, nullptr, nullptr, T1);
-        } else if (o && oHalf) adaLNHalf768K<true, true, true, true><<<(unsigned)T, 192, 0, STREAM>>>(a, gate, bias, shift, out, ld, o, hp(og), ogb, T0);
+        } else if (LF_EF2_ADALN_PDL && o && oHalf)
+          pdlLaunch(adaLNHalf768K<true, true, true, true>, dim3((unsigned)T), dim3(192), 0, a, gate, bias, shift, out, ld, o, hp(og), ogb, T0);
+        else if (LF_EF2_ADALN_PDL && !o)
+          pdlLaunch(adaLNHalf768K<false, true, true>, dim3((unsigned)T), dim3(192), 0, a, gate, bias, shift, out, ld,
+                    (const float*)nullptr, (const float*)nullptr, (const float*)nullptr, T0);
+        else if (o && oHalf) adaLNHalf768K<true, true, true, true><<<(unsigned)T, 192, 0, STREAM>>>(a, gate, bias, shift, out, ld, o, hp(og), ogb, T0);
         else if (o) adaLNHalf768K<true, true, true><<<(unsigned)T, 192, 0, STREAM>>>(a, gate, bias, shift, out, ld, o, hp(og), ogb, T0);
         else adaLNHalf768K<false, true, true><<<(unsigned)T, 192, 0, STREAM>>>(a, gate, bias, shift, out, ld, nullptr, nullptr, nullptr, T0);
         return;
@@ -1614,8 +1635,14 @@ LF_ONCE_EF2H void tokenBlock(const Denoiser& d, float* a, int b, int S = 1)
 #endif
     half* gh = scratch<half>("tb.gatedh", (size_t)T * Hd);
     if (oH && upsw90::useF16(T, C, Hd)) {
-      const half* wUp = upsw90::packUpW16(Fh(B + "transition/swishWeights"), C, Hd);
-      upsw90::runF16(xh, wUp, gh, T, C, Hd);
+      // (AF3's rule for the same 768 -> 2 x 1,536 widening: one block an SM where the rows allow, else 192 x 192 where a wave fills)
+      if (LF_EF2_UP_CT && C == 768 && Hd == 1536 && (((uintptr_t)gh & 15) == 0) &&
+          (upsw90::oneWaveF16(T, C, Hd) || upsw90::useCtF16(T, C, Hd))) {
+        upsw90::runCtF16(xh, upsw90::packUpW16Ct(Fh(B + "transition/swishWeights"), C, Hd), gh, T, C, Hd);
+      } else {
+        const half* wUp = upsw90::packUpW16(Fh(B + "transition/swishWeights"), C, Hd);
+        upsw90::runF16(xh, wUp, gh, T, C, Hd);
+      }
       if (!tokProj90(gh, Fh(B + "transition/outWeights"), reinterpret_cast<half*>(o), T, Hd, C))
         ltGemm(gh, Fh(B + "transition/outWeights"), o, true, T, Hd, C, nullptr, false, 0.f);
     } else {
