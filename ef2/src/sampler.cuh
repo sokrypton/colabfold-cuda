@@ -71,17 +71,20 @@ inline std::vector<double> noiseSchedule(const SamplerSettings& s, double sigmaD
 
 // A sampler step's update on the device (the host's arithmetic, float64): the masked centroid out, the step's rotation, shift and noise in
 struct StepFrame { double R[9], sh[3]; };
-__global__ void __launch_bounds__(256) samplerPreBatchK(float* __restrict__ xAll, const float* __restrict__ mask,
-                                                        const float* __restrict__ noiseAll, const StepFrame* __restrict__ frames, int A)
+struct StepMeta { float level[4]; double f; };
+__global__ void __launch_bounds__(256) samplerPreBatchMetaK(float* __restrict__ xAll, const float* __restrict__ mask,
+                                                            const float* __restrict__ noiseAll, const StepFrame* __restrict__ frames,
+                                                            const StepMeta* __restrict__ meta, float* __restrict__ dLevel, int A)
 #if LF_OWN(0)
 {
   __shared__ double red[8][4];
   __shared__ double cen[3];
   const int s = (int)blockIdx.x;
+  const int tx = threadIdx.x, warp = tx >> 5, lane = tx & 31;
+  if (s == 0 && tx < 4) dLevel[tx] = meta->level[tx];
   float* x = xAll + (size_t)s * A * 3;
   const float* noise = noiseAll + (size_t)s * A * 3;
   const StepFrame f = frames[s];
-  const int tx = threadIdx.x, warp = tx >> 5, lane = tx & 31;
   double tot = 0, c0 = 0, c1 = 0, c2 = 0;
   for (int a = tx; a < A; a += 256) { const double m = mask[a]; tot += m; c0 += m * x[a * 3]; c1 += m * x[a * 3 + 1]; c2 += m * x[a * 3 + 2]; }
   for (int o = 16; o; o >>= 1) {
@@ -106,17 +109,18 @@ __global__ void __launch_bounds__(256) samplerPreBatchK(float* __restrict__ xAll
 #else
 ;
 #endif
-// x += f (x - d)
-__global__ void samplerEulerK(float* __restrict__ x, const float* __restrict__ d, double f, int n)
+__global__ void samplerEulerMetaK(float* __restrict__ x, const float* __restrict__ d, const StepMeta* __restrict__ meta, int n)
 #if LF_OWN(0)
 {
   const int k = blockIdx.x * blockDim.x + threadIdx.x;
-  if (k < n) x[k] = (float)(x[k] + f * (x[k] - d[k]));
+  if (k < n) {
+    const double f = meta->f;
+    x[k] = (float)(x[k] + f * (x[k] - d[k]));
+  }
 }
 #else
 ;
 #endif
-
 // the whole sampler; returns the final coordinates [A, 3] on the host
 // what a sampler step's prediction is handed to (ef2.cu's --frames): the denoised positions on the device
 // On a failed sample, drain its copies while the host vectors are still alive.
@@ -576,9 +580,10 @@ LF_ONCE_EF2H std::vector<std::vector<float>> sampleBatch(const Denoiser& d, cons
       // arrays would have come from different batches. Frames need double alignment.
       static LF_TLS char* storage = nullptr; static LF_TLS size_t capacity = 0;
       const size_t noiseBytes = (size_t)(pages.slots + 1) * S * A * 3 * sizeof(float);
-      const size_t align = alignof(StepFrame);
+      const size_t align = std::max(alignof(StepFrame), alignof(StepMeta));
       const size_t framesAt = (noiseBytes + align - 1) / align * align;
-      const size_t need = framesAt + (size_t)pages.slots * S * sizeof(StepFrame);
+      const size_t metaAt = (framesAt + (size_t)pages.slots * S * sizeof(StepFrame) + align - 1) / align * align;
+      const size_t need = metaAt + (size_t)steps * sizeof(StepMeta);
       if (need > capacity) {
         if (storage) { char* old = storage; storage = nullptr; capacity = 0; CK(cudaFreeHost(old)); }
         CK(cudaMallocHost(&storage, need));
@@ -586,6 +591,14 @@ LF_ONCE_EF2H std::vector<std::vector<float>> sampleBatch(const Denoiser& d, cons
       }
       float* pinned = reinterpret_cast<float*>(storage);
       StepFrame* pinnedFr = reinterpret_cast<StepFrame*>(storage + framesAt);
+      StepMeta* pinnedMeta = reinterpret_cast<StepMeta*>(storage + metaAt);
+      for (int i = 0; i < steps; ++i) {
+        double sigma = sched[i], next = sched[i + 1], gamma = s.churn && next > s.gammaMin ? s.gamma0 : 0;
+        double t = sigma * (1 + gamma);
+        NoiseLevel lv = noiseLevel((float)t, d.sigma);
+        for (int j = 0; j < 4; ++j) pinnedMeta[i].level[j] = lv.v[j];
+        pinnedMeta[i].f = s.exponential ? pow(next / t, s.stepScale) - 1 : s.stepScale * (next - t) / t;
+      }
 
       // Parallel per-sample RNG workers produce each step's frame + noise ahead of the GPU queue
       std::vector<std::atomic<int>> ready(S);
@@ -638,6 +651,7 @@ LF_ONCE_EF2H std::vector<std::vector<float>> sampleBatch(const Denoiser& d, cons
       float* dd = scratch<float>("samp.dd", (size_t)S * A * 3);
       float* dn = scratch<float>("samp.noise", (size_t)S * A * 3);
       StepFrame* dfr = scratch<StepFrame>("samp.frames", (size_t)S);
+      StepMeta* dMeta = scratch<StepMeta>("samp.meta", 1);
       waitReady(1);
       CK(cudaMemcpyAsync(dx, initX, (size_t)S * A * 12, cudaMemcpyHostToDevice, STREAM));
       cudaGraphExec_t graph = nullptr;
@@ -664,10 +678,9 @@ LF_ONCE_EF2H std::vector<std::vector<float>> sampleBatch(const Denoiser& d, cons
         waitReady(i + 2);
         CK(cudaMemcpyAsync(dn, pinned + (size_t)slot * S * A * 3, (size_t)S * A * 12, cudaMemcpyHostToDevice, STREAM));
         CK(cudaMemcpyAsync(dfr, pinnedFr + (size_t)slot * S, (size_t)S * sizeof(StepFrame), cudaMemcpyHostToDevice, STREAM));
+        CK(cudaMemcpyAsync(dMeta, pinnedMeta + i, sizeof(StepMeta), cudaMemcpyHostToDevice, STREAM));
         pages.afterCopies(i, STREAM);
-        samplerPreBatchK<<<(unsigned)S, 256, 0, STREAM>>>(dx, d.atoms.ctx.mask, dn, dfr, A);
         double t = sigma * (1 + gamma);
-        setLevel(d, (float)t);
         bool epochFirst = (i == 0);
 #if defined(LF_EF2_MAIN_TU) && LF_EF2_DN8
         const bool wantHi = useDn8 && ef2dn8Host::wantHi(gamma, t);
@@ -690,21 +703,27 @@ LF_ONCE_EF2H std::vector<std::vector<float>> sampleBatch(const Denoiser& d, cons
         if (inHi) dn8SawHi = true;
         ef2dn8Host::HiGuard hiGuard(inHi);
 #endif
-        if (epochFirst || graphRefused) denoiseAtLevel(d, dx, dd, false, S);
+        auto runStep = [&] {
+          samplerPreBatchMetaK<<<(unsigned)S, 256, 0, STREAM>>>(dx, d.atoms.ctx.mask, dn, dfr, dMeta, d.level, A);
+          denoiseAtLevel(d, dx, dd, false, S);
+          rigidAlignPolarK<float, float><<<(unsigned)S, 256, 0, STREAM>>>(dx, dd, d.atoms.ctx.mask, A);
+          samplerEulerMetaK<<<(unsigned)(((size_t)S * A * 3 + 255) / 256), 256, 0, STREAM>>>(dx, dd, dMeta, S * A * 3);
+        };
+        if (epochFirst || graphRefused) runStep();
         else {
           if (!graph) {
             const auto prevCaptured = SLOT_CAPTURED;
 #if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
             const char* const prevScribble = SCRIBBLE_LAST;
 #endif
-            cudaGraph_t g = lfCaptureJobGraph(STREAM, [&] { denoiseAtLevel(d, dx, dd, false, S); });
+            cudaGraph_t g = lfCaptureJobGraph(STREAM, runStep);
             if (!lfInstantiateGraphOrRefuse(&graph, g, STREAM, true)) {
               graphRefused = true;
               SLOT_CAPTURED = prevCaptured;
 #if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
               SCRIBBLE_LAST = prevScribble;
 #endif
-              denoiseAtLevel(d, dx, dd, false, S);
+              runStep();
             } else {
               CK(cudaGraphLaunch(graph, STREAM));
             }
@@ -712,9 +731,6 @@ LF_ONCE_EF2H std::vector<std::vector<float>> sampleBatch(const Denoiser& d, cons
             CK(cudaGraphLaunch(graph, STREAM));
           }
         }
-        rigidAlignPolarK<float, float><<<(unsigned)S, 256, 0, STREAM>>>(dx, dd, d.atoms.ctx.mask, A);
-        double f = s.exponential ? pow(next / t, s.stepScale) - 1 : s.stepScale * (next - t) / t;
-        samplerEulerK<<<(unsigned)(((size_t)S * A * 3 + 255) / 256), 256, 0, STREAM>>>(dx, dd, f, S * A * 3);
       }
       pages.cancel();
       for (auto& th : workers) if (th.joinable()) th.join();
