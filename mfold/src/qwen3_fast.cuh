@@ -15,12 +15,14 @@
 //   5. FP32 finalNorm -> lmHead -> gatherLogSoftmaxK readout (shared cuBLAS handle allows TF32 on lmHead, matching baseline) avoids BF16 tie quantization.
 #pragma once
 
+// 0: original engine. 1: explicit BF16 build. 2: automatic on a
+// qualifying sm_90a image with --approx=2, before loading weights.
 #ifndef LF_MFOLD_FAST
 #define LF_MFOLD_FAST 0
 #endif
 
 #ifndef LF_MFOLD_FAST_90
-#define LF_MFOLD_FAST_90 0
+#define LF_MFOLD_FAST_90 (LF_MFOLD_FAST == 2)
 #endif
 #if LF_MFOLD_FAST_90 != 0 && LF_MFOLD_FAST_90 != 1
 #error "LF_MFOLD_FAST_90 must be 0 or 1"

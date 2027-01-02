@@ -54,7 +54,11 @@ static const char* USAGE =
     "\n"
     "PRECISION AND DIAGNOSTICS\n"
 #if LF_MFOLD_FAST
+#if LF_MFOLD_FAST == 2 && LF_MFOLD_FAST_90
+    "  --approx[=1|2]    level 2 permits the BF16 fast path on Hopper with an sm_90a image\n"
+#else
     "  --approx[=1|2]    allow approximate paths (enables BF16 fast path when built with -DLF_MFOLD_FAST=1)\n"
+#endif
 #endif
     "  --mem             the device memory each stage holds\n"
     "\n"
@@ -214,7 +218,18 @@ static std::string readFasta(const std::string& path, std::string& name) {
 // the same process reuses them and pays no allocation.
 #if LF_MFOLD_FAST
 static bool fastBf16Enabled() {
+#if LF_MFOLD_FAST == 2
+  // Use the same decision for host-only registration, weight packing
+  // and every batch. The older device path keeps its FP32 weights.
+#if LF_MFOLD_FAST_90
+  return FAST && proc().approx == 2 && ccOf() == 90 &&
+         bf16Kernels() && mfold_fast::fast90::available();
+#else
+  return false;
+#endif
+#else
   return FAST && approxAllowed(1) && ccOf() >= 80 && bf16Kernels();
+#endif
 }
 #endif
 
