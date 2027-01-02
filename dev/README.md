@@ -465,3 +465,55 @@ In [C++ #750](https://github.com/sokrypton/colabfold-cpp/pull/750#issuecomment-8
 the largest cases still differed from the base with both vector paths
 disabled. When a rewrite also changes evaluation order, isolate each
 change before attributing the final difference to one of them.
+
+## Two ways a two-armed review compares the wrong things and says nothing
+
+Both of these compile cleanly, run cleanly, and produce specific plausible numbers. Neither
+announces itself. One inflated a reported speedup by 25x; the other erased it entirely.
+
+### Recompute the merge-base for every PR, not once per session
+
+Pinning one base and reusing it across a batch of reviews is the efficient-looking mistake:
+
+```
+cpp#750   true merge-base ac7fec7ef   the pinned base was 1,494 commits behind it
+cpp#765   true merge-base 9f49c4002   the pinned base was 1,501 commits behind it
+```
+
+Both pinned bases were genuine ancestors of `faster`, so nothing about them looked wrong. But the
+files under review had moved inside the gap -- `relax/cleanup.h` 10 times, `bioemu2_physicality.h`
+12 times -- so the base arm carried other people's landed work as if it were the PR's baseline:
+
+```
+#750   reported "18 digest diffs" and a mechanism for them    true answer: byte-identical
+#765   reported 38.2x and 28.5x speedups                      true answer: 1.31x to 1.53x
+```
+
+`git merge-base <pr-head> faster` costs one command per PR. The same error on a third PR produced
+213 compile errors and was impossible to miss; these two compiled.
+
+### A quoted include resolves to the including file's own directory first, before any -I
+
+Staging the test inside one arm's tree and pointing `-I` at the other does **not** select the
+other arm's header:
+
+```bash
+# WRONG: both arms build against head's header
+cd head && g++ -I../base/featurise  featurise/thing_test.cpp -o test-base
+
+# RIGHT: stage the test outside both trees
+cp head/featurise/thing_test.cpp /tmp/t/ && g++ -I<arm>/featurise /tmp/t/thing_test.cpp -o test-<arm>
+```
+
+`#include "thing.h"` searches the directory of the file containing the directive before the `-I`
+list, so the copy beside the test wins. Both arms then measure the same code and report a flat
+`1.00x`, which reads as "this PR does nothing" -- a far more damaging false finding than an
+inflated one, and just as quiet.
+
+**What caught it was a field in the author's own test**: a `tier=` line printing `AVX-512F` on an
+arm that should have read `unpatched`. Two arms that should differ reporting the same
+configuration is the cheapest available check that a build is what you think it is, and it only
+existed because the author put it there.
+
+So: print something identifying in a test's output that differs between the arms -- a tier, a
+define, a build id -- and read it before reading the numbers.
