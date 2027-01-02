@@ -2639,10 +2639,21 @@ LF_ONCE_O size_t othersReserved(const std::string& name)
   for (auto& [k, l] : LEVERS) {
     if (k == name || !l.taken || l.held.empty() || l.phase != MEM_PHASE) continue;
     size_t live = 0;
-    std::set<std::string> seen;
+    // Most plans have only a few operands. SCRATCH map entries have a stable
+    // address throughout this scan, including when two names resolve to one slot.
+    constexpr size_t localCapacity = 8;
+    const void* local[localCapacity];
+    size_t count = 0;
+    std::set<const void*> large;
     for (auto& h : l.held) {
       auto it = SCRATCH.find(heldAs(h.name));
-      if (it != SCRATCH.end() && seen.insert(it->first).second) live += std::min(h.limit, it->second.second);
+      if (it == SCRATCH.end()) continue;
+      const void* slot = &it->second;
+      if (l.held.size() <= localCapacity) {
+        if (std::find(local, local + count, slot) != local + count) continue;
+        local[count++] = slot;
+      } else if (!large.insert(slot).second) continue;
+      live += std::min(h.limit, it->second.second);
     }
     out += l.reserved > live ? l.reserved - live : 0;
   }

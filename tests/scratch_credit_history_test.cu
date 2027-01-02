@@ -27,6 +27,21 @@ int main() {
     std::fputs("separate backings must each receive their first recorded credit\n", stderr);
     return 1;
   }
+
+  // Grow the plan past the short-history path. A late alias of an early
+  // operand still receives no second credit, even with a larger limit.
+  for (int i = 0; i < 7; ++i) {
+    const std::string name = "operand." + std::to_string(i);
+    SCRATCH[name] = {&backing, 1};
+    lever("grid.chain", 128, {{name.c_str(), 1}});
+    if (othersReserved("other") != 105u - i) return 1;
+  }
+  SHARED_SLOT["late.alias"] = 0;
+  lever("grid.chain", 128, {{"late.alias", 64}});
+  if (othersReserved("other") != 99) {
+    std::fputs("long reservations must credit each physical slot once\n", stderr);
+    return 1;
+  }
   std::puts("PASS bounded scratch credit history");
   return 0;
 }
