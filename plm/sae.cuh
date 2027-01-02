@@ -3,9 +3,11 @@
 #include "../af3/src/kshard.h"
 #include "esmc.cuh"
 #include "safetensors.cuh"
+#if !defined(LF_PLM_MAIN_TU)
 #include <cub/block/block_reduce.cuh>
 #include <cub/block/block_radix_sort.cuh>
 #include <cub/device/device_segmented_radix_sort.cuh>
+#endif
 #include <atomic>
 #include <future>
 
@@ -111,6 +113,23 @@ struct Snapshot : plm::SafeTensors {
   }
 };
 
+constexpr int tile = 2048;
+
+#if defined(LF_PLM_MAIN_TU)
+void tu_launchCenter(const float* x, const float* prev, const float* bias, float* y,
+                     int rows, int C, cudaStream_t stream);
+void tu_launchReduce(const float* in, const int* ids, float* out, int* order,
+                     int tiles, int rows, int width, int k,
+                     const float* maxima, const float* idf, cudaStream_t stream);
+void tu_launchRelu(float* scores, int* ids, int* offsets, int rows, int D,
+                   unsigned grid, cudaStream_t stream);
+cudaError_t tu_sortPairsDescending(void* temp, size_t& bytes, const float* scores, float* sorted,
+                                   const int* ids, int* order, int numItems, int numSegments,
+                                   int* offsets, cudaStream_t stream);
+void tu_launchGather(const float* scores, const int* ids, const float* maxima, const float* idf,
+                     int* indices, float* values, int rows, int D, int k,
+                     unsigned grid, cudaStream_t stream);
+#else
 // Center first, then sample standard deviation (correction=1), epsilon outside sqrt.
 __global__ void centerK(const float* x, const float* prev, const float* bias, float* y, int C)
 #if LF_OWN(0)
@@ -153,7 +172,6 @@ __device__ __forceinline__ float saeRelu(float v) {
 // Each block keeps the best k entries of a contiguous tile. A dropped entry
 // already has k predecessors in its own tile, so it cannot enter the row's top k.
 // Stable passes in tile order preserve the lowest feature IDs for equal keys.
-constexpr int tile = 2048;
 __global__ void reduceK(const float* in, const int* ids, float* out, int* order,
                         int width, int k, const float* maxima, const float* idf)
 #if LF_OWN(0)
@@ -215,6 +233,7 @@ __global__ void gatherK(const float* scores, const int* ids, const float* maxima
 #else
 ;
 #endif
+#endif
 
 struct Encoder : Snapshot {
   using Snapshot::Snapshot;
@@ -252,8 +271,13 @@ struct Encoder : Snapshot {
         float* out = scratch<float>(pass ? "sae.values1" : "sae.values0", count);
         int* order = scratch<int>(pass ? "sae.ids1" : "sae.ids0", count);
         // Apply optional scaling only after the final ranking.
+#if defined(LF_PLM_MAIN_TU)
+        tu_launchReduce(scores, ids, out, order, tiles, rows, D, k,
+                        tiles == 1 ? maxima : nullptr, tiles == 1 ? idf : nullptr, STREAM);
+#else
         reduceK<<<dim3(tiles, rows), 256, 0, STREAM>>>(scores, ids, out, order, D, k,
             tiles == 1 ? maxima : nullptr, tiles == 1 ? idf : nullptr);
+#endif
         if (tiles == 1) return {order, out};
         D = tiles * k;
         scores = out;
@@ -265,15 +289,26 @@ struct Encoder : Snapshot {
     int* ids = scratch<int>("sae.ids", rows * D);
     int* order = scratch<int>("sae.order", rows * D);
     int* offsets = scratch<int>("sae.offsets", rows + 1);
+#if defined(LF_PLM_MAIN_TU)
+    tu_launchRelu(scores, ids, offsets, rows, D, blocks((size_t)rows * D + 1), STREAM);
+    auto sort = [&](void* temp, size_t& bytes) {
+      CK(tu_sortPairsDescending(temp, bytes, scores, sorted, ids, order, rows * D, rows, offsets, STREAM));
+    };
+#else
     reluK<<<blocks((size_t)rows * D + 1), 256, 0, STREAM>>>(scores, ids, offsets, rows, D);
     auto sort = [&](void* temp, size_t& bytes) {
       CK(cub::DeviceSegmentedRadixSort::SortPairsDescending(temp, bytes, scores, sorted, ids, order,
                                                            rows * D, rows, offsets, offsets + 1, 0, 32, STREAM));
     };
+#endif
     size_t bytes = 0;
     sort(nullptr, bytes);
     sort(scratch<unsigned char>("sae.sort", bytes), bytes);
+#if defined(LF_PLM_MAIN_TU)
+    tu_launchGather(sorted, order, maxima, idf, ids, scores, rows, D, k, blocks(rows * k), STREAM);
+#else
     gatherK<<<blocks(rows * k), 256, 0, STREAM>>>(sorted, order, maxima, idf, ids, scores, rows, D, k);
+#endif
     return {ids, scores};
   }
 
@@ -297,7 +332,11 @@ struct Encoder : Snapshot {
     const float one = 1, zero = 0;
     for (int start = 0; start < n; start += chunk) {
       int rows = std::min(n - start, chunk);
+#if defined(LF_PLM_MAIN_TU)
+      tu_launchCenter(x + start*C, prev ? prev + start*C : nullptr, bias, input, rows, C, STREAM);
+#else
       centerK<<<rows, 256, 0, STREAM>>>(x + start*C, prev ? prev + start*C : nullptr, bias, input, C);
+#endif
       if (rows < chunk) CK(cudaMemsetAsync(input + rows*C, 0, (chunk - rows) * C * sizeof(float), STREAM));
       // Explicit pedantic FP32 even when the tower handle allows TF32.
       CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, D, chunk, C, &one, weights, CUDA_R_32F, D,

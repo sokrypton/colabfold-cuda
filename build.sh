@@ -1166,7 +1166,7 @@ for port in "${ports[@]}"; do
   fi
   use_dcut=""
   if [ -n "$use_cut" ] && [ -f "$here/dev/device_cut.py" ] && { [ -n "$incremental" ] || [ -n "${FASTCC_DIR-}" ]; }; then
-    case "$port" in af3|af2|ef2|bioemu2|msap|rfd4p)
+    case "$port" in af3|af2|ef2|bioemu2|msap|rfd4p|plm)
       inc_files+=("$here/dev/device_cut.py")
       use_dcut=1 ;;
     esac
@@ -1499,7 +1499,7 @@ for port in "${ports[@]}"; do
       stub=(); case "$port" in af3|af2|ef2|bioemu2|rfd4p|plm|msap) stub=(${gstub[@]+"${gstub[@]}"}) ;; esac
       driver_how=compile_obj; driver_src="src/$port.cu"
       case "$port" in
-        af3|af2|ef2|bioemu2|msap|rfd4p)
+        af3|af2|ef2|bioemu2|msap|rfd4p|plm)
           if [ -n "$use_dcut" ] && [ -n "$dcut" ]; then
             driver_how=cut_driver; driver_src="$here/$port/src/$port.cu"
           fi ;;

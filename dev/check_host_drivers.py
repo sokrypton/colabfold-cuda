@@ -13,7 +13,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-DRIVERS = {f"{p}/src/{p}.cu" for p in ("af3", "af2", "ef2", "msap", "bioemu2", "rfd4p")}
+DRIVERS = {f"{p}/src/{p}.cu" for p in ("af3", "af2", "ef2", "msap", "bioemu2", "rfd4p", "plm")}
 DRIVERS.add("af3/src/trunk_driver_tu.cu")
 DRIVERS.add("af3/src/pair_driver_tu.cu")
 DRIVERS.add("af3/src/heads_driver_tu.cu")

@@ -1,6 +1,10 @@
 #ifndef LF_KSHARD
 #define LF_KSHARD 0           // (af3/src/kshard.h: the heavy kernels compile in kshardN_tu.cu)
 #endif
+#if defined(__CUDA_ARCH__) && LF_KSHARD == 0
+// Nothing for the device compiler: every kernel launched here stands in kshard1..6_tu.cu or sae_tu.cu.
+#else
+#define LF_ZERO_PART 6        // (af3/src/kshard.h: the kernels of part 0 compile in kshard6_tu.cu)
 #ifndef LF_PLM_MAIN_TU
 #define LF_PLM_MAIN_TU 1
 #endif
@@ -18,12 +22,14 @@
 #include <chrono>
 #endif
 #include "../esm2.cuh"
-// Only the driver owns the kernels in these headers, including the toolkit's CUB sort in sae.cuh.
+// Part 6 owns the LF_OWN(0) kernels in these headers (sae_tu.cu owns the SAE/CUB kernels).
 // Keep the callers when inferring the forms from a full part.
-#if !LF_KSHARD_EXPLICIT || LF_KSHARD == 0
+#if !LF_KSHARD_EXPLICIT || LF_KSHARD == 0 || LF_KSHARD == 6
 #include "../esm3_input.cuh"
-#include "../sae.cuh"
 #include "../masked.cuh"
+#endif
+#if !LF_KSHARD_EXPLICIT || LF_KSHARD == 0
+#include "../sae.cuh"
 #include "../../cpp/featurise/fetch.h"
 #include <fstream>
 
@@ -936,3 +942,4 @@ static int partMain(int argc, char** argv)      // (never called: it names the k
   catch (const std::exception& ex) { fprintf(stderr, "cf-plm: %s\n", ex.what()); return 1; }
 }
 #endif  // driver and parts compiled without explicit lists
+#endif  // !(__CUDA_ARCH__ && LF_KSHARD == 0)
