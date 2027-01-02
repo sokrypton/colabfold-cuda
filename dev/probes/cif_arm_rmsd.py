@@ -40,6 +40,14 @@ def atoms(path, select="all"):
                 continue
             if select == "backbone" and name not in BACKBONE:
                 continue
+            if select == "pseudobeta":
+                # What an AF3-style confidence distogram actually gathers: CB, except
+                # glycine which has none and contributes CA. Selecting plain CA instead
+                # measures a different set -- same count, different atoms, and no error.
+                resname = f[5] if len(f) > 5 else ""
+                want = "CA" if resname == "GLY" else "CB"
+                if name != want:
+                    continue
             try:
                 res = f"{f[5]}{f[8]}" if len(f) > 8 else (f[5] if len(f) > 5 else "?")
                 chain = f[6] if len(f) > 6 else "?"
@@ -72,8 +80,9 @@ def main():
     ap.add_argument("b")
     ap.add_argument("--per-residue", action="store_true", help="worst 10 residues by deviation")
     ap.add_argument("--no-superpose", action="store_true", help="raw coordinates (measures framing too)")
-    ap.add_argument("--select", choices=("all", "ca", "backbone"), default="all",
-                    help="atoms to compare: all (default), ca, or backbone (N CA C O)")
+    ap.add_argument("--select", choices=("all", "ca", "backbone", "pseudobeta"), default="all",
+                    help="atoms to compare: all (default), ca, backbone (N CA C O), or "
+                         "pseudobeta (CB, or CA for glycine -- what a confidence distogram gathers)")
     args = ap.parse_args()
 
     A, B = atoms(args.a, args.select), atoms(args.b, args.select)
@@ -114,7 +123,7 @@ def main():
     rms = math.sqrt(sum(d * d for d in dev) / n)
     over = sum(1 for d in dev if d > 1.0)
     how = "raw (NOT superposed)" if args.no_superpose else "superposed"
-    what = {"all": "atoms", "ca": "CA", "backbone": "backbone"}[args.select]
+    what = {"all": "atoms", "ca": "CA", "backbone": "backbone", "pseudobeta": "pseudo-beta"}[args.select]
     print(f"{what} {n}  RMSD {rms:.4f} A ({how})  max {max(dev):.3f} A  >1A {over} ({100.0*over/n:.1f}%)")
 
     if args.per_residue:
