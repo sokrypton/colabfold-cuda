@@ -224,8 +224,8 @@ static int foldMain(int argc, char** argv) {
   if (savePlm && !serveDir.empty()) {     // (refused here, not by every job the server is handed)
     fprintf(stderr, "--save-plm-embeddings requires one local Chai-1 protein job with its ESM2 tower: not --serve\n"); return 1;
   }
-  if (embeddingsOnly && (!framesDir.empty() || !serveDir.empty() || saveDistogram)) {
-    fprintf(stderr, "--embeddings-only requires no frames, no server and no distogram\n"); return 1;
+  if (embeddingsOnly && (!framesDir.empty() || !serveDir.empty())) {
+    fprintf(stderr, "--embeddings-only requires no frames and no server\n"); return 1;
   }
   if (!framesDir.empty() && !framesDirReady(framesDir)) return 1;
   if (!affinityChain.empty()) {
