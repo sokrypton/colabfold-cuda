@@ -1,4 +1,5 @@
 #pragma once
+#include "q16_storage.h"
 #include <stdint.h>
 // Default-off macro enabling full-range 16-bit Q8/O8/COL_O8 (L=385..400, >=577) across OB0/Boltz-2/RF3
 // under --no-fp8 --approx, declining the last Pairformer trunk block. One-byte storage decoded to FP16 before every product.
@@ -99,6 +100,16 @@ namespace bytes16 {
 // R8(half(float(x) * scale)) == R8(half(x * A + half(x * B))) for each
 // FP32 scale in [0x3e8293e0, 0x3e8293ff]. A = 0x33f8, B = 0x1e28.
 // Keep explicit RN and subnormals for the product and the fused multiply-add.
+// The high-byte store must see exactly the same split multiply and rounding.
+__device__ __forceinline__ uint32_t splitQuery16(uint32_t v0) {
+  uint32_t v;
+  asm("{ .reg .b32 t;\n"
+      "  mul.rn.f16x2 t, %1, %2;\n"
+      "  fma.rn.f16x2 %0, %1, %3, t;\n}"
+      : "=r"(v) : "r"(v0), "r"(0x1e281e28u), "r"(0x33f833f8u));
+  return roundKV16x2<8>(v);
+}
+
 template <bool Eligible, class Acc>
 __device__ __forceinline__ bool storeSplitQ16(const Acc& acc, float scale, uint32_t base,
                                              uint32_t qA, uint32_t qB) {
@@ -110,12 +121,7 @@ __device__ __forceinline__ bool storeSplitQ16(const Acc& acc, float scale, uint3
       uint32_t h[4];
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        uint32_t v;
-        asm("{ .reg .b32 t;\n"
-            "  mul.rn.f16x2 t, %1, %2;\n"
-            "  fma.rn.f16x2 %0, %1, %3, t;\n}"
-            : "=r"(v) : "r"(acc[4 * u + j]), "r"(0x1e281e28u), "r"(0x33f833f8u));
-        h[j] = roundKV16x2<8>(v);
+        h[j] = splitQuery16(acc[4 * u + j]);
       }
       const uint32_t ptr = base + ((((u & 2) ? qB : qA) ^ ((u & 1) ? 32u : 0u)) + ((u & 4) ? 8192u : 0u));
       asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], {%1,%2,%3,%4};\n"

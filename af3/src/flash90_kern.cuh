@@ -9,6 +9,7 @@
 // row sum (m64n8k16 against ones). One more warp issues the loads through a ring of NST stages (the bias tile, R K tiles, R V tiles).
 #pragma once
 #include "af2_only.h"
+#include "q16_storage.h"
 #include "kshard.h"
 #include "bilin_qk16_flags.h"
 #include "seer16_adapt.h"
@@ -277,7 +278,7 @@ struct Params {
   bool gatherE8 = false;     // (8b streamRows8_4x4K: true = write E4M3 permuted gathered tile for gout90)
   uint8_t bHint = 0;         // (16b streamRows16_4x4K: 1 = bias L2 evict_last)
   uint8_t qHint = 0;         // (8b streamRows8_4x4K: 1 = Q L2 evict_first, 2 = + bias L2 evict_last)
-  bool qBytes = false;       // (LF_Q16_BYTES: 16b Q stored as prescaled e4m3 SW32; wide GATED also stores gate x16 as e4m3)
+  bytes16::QueryBytes qBytes = false;       // (LF_Q16_BYTES: 16b Q stored as prescaled e4m3 SW32; wide GATED also stores gate x16 as e4m3)
   bool out8 = false;         // (LF_O16_BYTES: 16b ungated row-attention output written as e4m3 in GATHER_E8 channel order)
   bool spJoint = false;      // (joint masks for the 16b path or the short 8b experiment)
   bool outBf16 = false;      // (flash90K<.., FlOut16, ..>: the 16-bit output is bf16, else half)

@@ -7,6 +7,9 @@
 #include "seer_meta.cuh"
 #include "flash90_sp_128.h"
 #include "q16bytes.h"
+#if LF_Q16_ROW_HI
+#include "trim16_mode.h"
+#endif
 #include "wide_kv16_pack_flags.h"
 #include "chai_gin256_flags.h"
 #include "hacc.h"
@@ -358,7 +361,7 @@ static inline bool vsmoothWideOn() {
   return LF_VSMOOTH_WIDE == 2 || (LF_VSMOOTH_WIDE == 1 && pv8ApproxOn());
 }
 inline LF_TLS bool Q_PACKED = false;
-inline LF_TLS bool Q_BYTES = false;      // (q16bytes.h)
+inline LF_TLS bytes16::QueryBytes Q_BYTES = false;      // (q16bytes.h)
 #ifndef LF_FL8_QPACKED_961
 #define LF_FL8_QPACKED_961 1
 #endif
@@ -1755,7 +1758,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
   const float vShift = V_SHIFT;
   const float* vCorr = V_CORR;
   const bool qPacked = Q_PACKED;
-  const bool qBytes = Q_BYTES;
+  const auto qBytes = Q_BYTES;
   V8T_BUF = nullptr; V8T_PACK = false; KV16_BUF = nullptr; BIAS_T = false; V_SHIFT = 0.f; V_CORR = nullptr; Q_PACKED = false; Q_BYTES = false;
 #if LF_FL_SP_SEER != 0
   const bool seerReady = SEER_READY;
@@ -1890,7 +1893,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
     struct QBytesGuard {
       bool on; bool ok = false; int n;
       ~QBytesGuard() { if (on && !ok) { fprintf(stderr, "flash90: e4m3 16b Q reached unhandled consumer (n=%d)\n", n); lfExit(1); } }
-    } qbg{qBytes, false, n};
+    } qbg{qBytes != 0, false, n};
 #if LF_ROWCOL8
     auto failE8Buf = [&](const char* where) {
       if (E8_BUF_ONLY) {
@@ -2128,13 +2131,29 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 if (kv16Buf && kv16L == n && rows == (size_t)n && (at & 3) == 0 && kv16PackWillConsume(n, heads, D)) {
                   const size_t rg4Slice = (r + 3) >> 2;
                   if (qBytes) {
+#if LF_Q16_ROW_HI
+                    if (qBytes == bytes16::ROW_HI && (!trim16::rf3 || !p.approx || p.outSc < 16.f ||
+                                                      p.heads != 4 || n <= LF_FL16_4X2_MAX_N)) {
+                      fprintf(stderr, "flash90: unexpected high-byte query reader (n=%d)\n", n);
+                      lfExit(1);
+                    }
+#if LF_Q16_ROW_HI == 2
+                    if (qBytes == bytes16::ROW_HI) {
+                      static thread_local bool seen = false;
+                      if (!seen) {
+                        fprintf(stderr, "flash90: high-byte row Q reached 4x4 reader (n=%d)\n", n);
+                        seen = true;
+                      }
+                    }
+#endif
+#endif
                     if (!p.qPre) { fprintf(stderr, "flash90: Q_BYTES requires prescaled Q (n=%d)\n", n); lfExit(1); }
                     const auto qL2Pk16 = l2pEnum(flQL2pEnv >= 0 ? flQL2pEnv : 0);
                     p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, reinterpret_cast<const uint8_t*>(qkvg) + at * (size_t)n * 32u,
                                     { 32, (uint64_t)n, (uint64_t)3 * n + r }, { 32, (uint64_t)n * 32u },
                                     { 32, 64, 4 }, CU_TENSOR_MAP_SWIZZLE_32B, qL2Pk16);
                     p.qHp = n;
-                    p.qBytes = true;
+                    p.qBytes = qBytes;
                     qbg.ok = true;
                   } else if (qPacked) {
                     const auto qL2Pk16 = l2pEnum(flQL2pEnv >= 0 ? flQL2pEnv : 0);

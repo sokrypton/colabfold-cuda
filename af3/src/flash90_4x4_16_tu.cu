@@ -1100,15 +1100,25 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             const int r = warp * 16 + g + rr * 8;
             const uint32_t off = (uint32_t)r * 64u + ((((uint32_t)tig) ^ (((uint32_t)r >> 1) & 3u)) << 4);
             uint32_t h0, h1, h2, h3;
-#if LF_E8_UNPACK_MOV
-            asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %2;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n\tcvt.rn.f16x2.e4m3x2 %1, b;\n}\n" : "=r"(h0), "=r"(h1) : "r"(e[rr].x));
-            asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %2;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n\tcvt.rn.f16x2.e4m3x2 %1, b;\n}\n" : "=r"(h2), "=r"(h3) : "r"(e[rr].y));
-#else
-            asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h0) : "h"((uint16_t)(e[rr].x & 0xffffu)));
-            asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h1) : "h"((uint16_t)(e[rr].x >> 16)));
-            asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"((uint16_t)(e[rr].y & 0xffffu)));
-            asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h3) : "h"((uint16_t)(e[rr].y >> 16)));
+#if LF_Q16_ROW_HI
+            if (RF3_TRIM && !GATED && p.qBytes == bytes16::ROW_HI) {
+              h0 = __byte_perm(0u, e[rr].x, 0x5040);
+              h1 = __byte_perm(0u, e[rr].x, 0x7060);
+              h2 = __byte_perm(0u, e[rr].y, 0x5040);
+              h3 = __byte_perm(0u, e[rr].y, 0x7060);
+            } else
 #endif
+            {
+#if LF_E8_UNPACK_MOV
+              asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %2;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n\tcvt.rn.f16x2.e4m3x2 %1, b;\n}\n" : "=r"(h0), "=r"(h1) : "r"(e[rr].x));
+              asm("{\n\t.reg .b16 a, b;\n\tmov.b32 {a, b}, %2;\n\tcvt.rn.f16x2.e4m3x2 %0, a;\n\tcvt.rn.f16x2.e4m3x2 %1, b;\n}\n" : "=r"(h2), "=r"(h3) : "r"(e[rr].y));
+#else
+              asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h0) : "h"((uint16_t)(e[rr].x & 0xffffu)));
+              asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h1) : "h"((uint16_t)(e[rr].x >> 16)));
+              asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"((uint16_t)(e[rr].y & 0xffffu)));
+              asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h3) : "h"((uint16_t)(e[rr].y >> 16)));
+#endif
+            }
             *reinterpret_cast<uint4*>(dst + off) = make_uint4(h0, h1, h2, h3);
           }
         };

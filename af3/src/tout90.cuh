@@ -32,6 +32,9 @@
 #include "tu_common.cuh"
 #include "trim16.h"
 #include "q16bytes.h"
+#if LF_Q16_ROW_HI
+#include <cstring>
+#endif
 #if defined(LF_TOUT90_AF2)
 #include "tout90_af2.h"
 #else
@@ -824,7 +827,7 @@ struct ParamsTG {
   bool edgeFirst = false;
   CUtensorMap mv8t;
   bool v8t = false, v8tOnly = false, qPk = false;
-  bool q16b = false;         // (LF_Q16_BYTES: 16-bit mode, the queries stored e4m3 through mo8)
+  bytes16::QueryBytes q16b = false;  // packed byte layout through mo8
   uint32_t v8sc = 0x3c003c00u;
   uint8_t* kvPack = nullptr;
   int kvT = 0;
@@ -1906,16 +1909,33 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
           const __half2 scH2 = __float2half2_rn(p.q16s);
           const uint32_t sc2 = *reinterpret_cast<const uint32_t*>(&scH2);
           const uint32_t swB = ((uint32_t)rl >> 2) & 1u;
+#if LF_Q16_ROW_HI
+          if (RF3_TRIM && KV_RND && !QKV_E8 && p.q16b == bytes16::ROW_HI) {
+            // Same swizzle, two adjacent halves per store. The scaled
+            // finite values are all below 0.256 * 65504, so round<8>
+            // always clears the low byte, including for subnormals.
 #pragma unroll
-          for (int nb = 0; nb < 16; ++nb) {
-            const uint32_t off = (uint32_t)(nb >> 2) * 2048u + ((((uint32_t)(nb >> 1) & 1u) ^ swB) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * q;
-            uint32_t s0, s1; uint16_t e0, e1;
-            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(s0) : "r"(acc[2 * nb]),     "r"(sc2));
-            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(s1) : "r"(acc[2 * nb + 1]), "r"(sc2));
-            asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e0) : "r"(s0));
-            asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e1) : "r"(s1));
-            *reinterpret_cast<uint16_t*>(Ys + (uint32_t)rl * 32u + off)       = e0;
-            *reinterpret_cast<uint16_t*>(Ys + (uint32_t)(rl + 8) * 32u + off) = e1;
+            for (int nb = 0; nb < 16; ++nb) {
+              const uint32_t off = (uint32_t)(nb >> 2) * 2048u + ((((uint32_t)(nb >> 1) & 1u) ^ swB) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * q;
+              const uint32_t s0 = bytes16::splitQuery16(acc[2 * nb]);
+              const uint32_t s1 = bytes16::splitQuery16(acc[2 * nb + 1]);
+              *reinterpret_cast<uint16_t*>(Ys + (uint32_t)rl * 32u + off)       = __byte_perm(s0, 0u, 0x4431);
+              *reinterpret_cast<uint16_t*>(Ys + (uint32_t)(rl + 8) * 32u + off) = __byte_perm(s1, 0u, 0x4431);
+            }
+          } else
+#endif
+          {
+#pragma unroll
+            for (int nb = 0; nb < 16; ++nb) {
+              const uint32_t off = (uint32_t)(nb >> 2) * 2048u + ((((uint32_t)(nb >> 1) & 1u) ^ swB) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * q;
+              uint32_t s0, s1; uint16_t e0, e1;
+              asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(s0) : "r"(acc[2 * nb]),     "r"(sc2));
+              asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(s1) : "r"(acc[2 * nb + 1]), "r"(sc2));
+              asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e0) : "r"(s0));
+              asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e1) : "r"(s1));
+              *reinterpret_cast<uint16_t*>(Ys + (uint32_t)rl * 32u + off)       = e0;
+              *reinterpret_cast<uint16_t*>(Ys + (uint32_t)(rl + 8) * 32u + off) = e1;
+            }
           }
           asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
           barSync(1 + wg);
@@ -2919,10 +2939,26 @@ LF_ONCE_P bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const flo
       const int T = (L + 63) / 64;
       const size_t qBytes = ((size_t)L * L * 256u + 1023u) & ~size_t(1023);
       uint8_t* buf = reinterpret_cast<uint8_t*>(FUSE_GIN.out) + qBytes;
-      if (LF_Q16_BYTES && bytes16::active() && q16Pre && lfmath::allowApprox()) {
+      // Only the row producer can use this format. Keep the saved row
+      // output and the column reduction in their ordinary 16-bit layout.
+      bytes16::QueryBytes format = bytes16::active();
+#if LF_Q16_ROW_HI && LF_Q16_BYTES == 1 && LF_Q16_SPLIT && LF_ROWCOL16 && !LF_Q8O8_16_FULL && defined(LF_AF3_MAIN_TU)
+      uint32_t scaleBits;
+      std::memcpy(&scaleBits, &p.q16s, sizeof(scaleBits));
+      // ROWCOL16.want is selected after this row projection finishes.
+      // The per-job model flag is already live here.
+      if (!format && trim16::rf3 && gout90::ROWCOL16_MODEL && tgHaccHost &&
+          approxAllowed(2) && !sparseAllowed() && !fp8Asked90() &&
+          !FUSE_GIN.q8 && !goE8 && !qkvE8 && !ob && !gb &&
+          L >= 961 && L <= 2048 && L > LF_FL16_4X2_MAX_N &&
+          fl90::approxExpAllowed() && FUSE_GIN.heads == 4 &&
+          (scaleBits & ~31u) == 0x3e8293e0u)
+        format = bytes16::ROW_HI;
+#endif
+      if (LF_Q16_BYTES && format && q16Pre && lfmath::allowApprox()) {
         p.mo8 = tc5a::map4(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_GIN.out, { 32, (uint64_t)L, (uint64_t)L, 4 },
                            { 32, (uint64_t)L * 32, (uint64_t)L * L * 32 }, { 32, 64, 1, 4 }, CU_TENSOR_MAP_SWIZZLE_32B);
-        p.q16b = true; fl90::Q_BYTES = true;
+        p.q16b = format; fl90::Q_BYTES = format;
       } else if (fl90::q16PackedOn(L)) {
         p.mo = tc5a::map4(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, FUSE_GIN.out, { 32, (uint64_t)L, (uint64_t)L, 4 },
                           { 64, (uint64_t)L * 64, (uint64_t)L * L * 64 }, { 32, 64, 1, 4 }, CU_TENSOR_MAP_SWIZZLE_64B);
