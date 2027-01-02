@@ -122,10 +122,12 @@ inline int pickFlash8hRR(int n, int heads, size_t rows) {
 }
 
 #if LF_TRIATTN_ADA
+inline bool WIDE8_MODEL = false;      // (af3.cu, at model load: Protenix-2 only; 6-seed FoldBench passed on L4)
 inline bool tryGridInWide8H16(bool pair16, int C, int Wd, int D, int heads, int n, size_t pairs,
                               bool rawBias, bool maskAllOnes, bool hasOutBias,
                               bool residualUntransposed, bool splitting, bool gridJoin) {
-  if (ccOf() != 89 || !pair16) return false;
+  if (!WIDE8_MODEL || ccOf() != 89 || !pair16) return false;
+  if (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ < 1208) return false;      // (empty kernels below CUDA 12.8: triattn_ada_tu.cu)
   if (!lfmath::allowApprox() || !fp8Attn() || !haccAllowed()) return false;
   if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
   if (rawBias || !maskAllOnes || hasOutBias || residualUntransposed || splitting || gridJoin) return false;

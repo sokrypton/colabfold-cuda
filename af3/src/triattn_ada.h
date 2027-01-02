@@ -20,7 +20,7 @@
 #include <cstdint>
 
 #ifndef LF_TRIATTN_ADA
-#define LF_TRIATTN_ADA 0      // (until FoldBench has passed it)
+#define LF_TRIATTN_ADA 1      // (Protenix-2 only via ada::WIDE8_MODEL; 6-seed FoldBench passed on L4)
 #endif
 #ifndef LF_TRIATTN_ADA_FP16IN
 #define LF_TRIATTN_ADA_FP16IN 1      // (OpenDDE alone, ada::FP16IN_MODEL: Protenix-2 missed on FoldBench. 142-SM Ada, --approx: FP16-input/weight FP32-accum mma16816 QKV + FP8 flash8hAdaV2)

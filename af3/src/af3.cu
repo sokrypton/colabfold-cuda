@@ -1453,6 +1453,9 @@ static int foldMain(int argc, char** argv) {
 #if LF_ADA384_ON
     ada384::MODEL_ON = m == "opendde";
 #endif
+#if LF_TRIATTN_ADA && !LF_PAIR_FP16
+    ada::WIDE8_MODEL = m == "protenix2" && approxAllowed(2);
+#endif
 #if (LF_TRIATTN_ADA_FP16IN || LF_TRIATTN_ADA_FP16IN_H16) && !LF_PAIR_FP16
     ada::FP16IN_MODEL = m == "opendde";
 #if LF_TRIATTN_ADA_F32
