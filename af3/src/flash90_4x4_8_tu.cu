@@ -4302,7 +4302,9 @@ static void run8_4x4Impl(const Params& p, int sms, cudaStream_t stream, bool use
     if (p.gatherE8) { fprintf(stderr, "flash90_4x4: gatherE8 unavailable in LF_AF2_ONLY\n"); exit(1); }
   }
   const int grid = std::min(p.items, sms);
-  const bool balOn = (flBal == 1) || (flBal == 2 && (!useApprox || p.n <= 448));
+  // A sparse-only unit disables balancing at launch. Dense fallbacks prepare their own schedule.
+  constexpr bool canBalance = SP_MODE != 2;
+  const bool balOn = canBalance && ((flBal == 1) || (flBal == 2 && (!useApprox || p.n <= 448)));
   BalSched bal = balOn ? computeBalSched(p.n, p.items, grid) : BalSched{};
   const int kvFirstVal = flKvFirst >= 0 ? flKvFirst : (useV8tPack ? 0 : 1);
   bal.kvFirst = (fl8_3w >= 2 || (fl8_3w == 1 && useApprox)) ? 3 : kvFirstVal;
@@ -4367,7 +4369,7 @@ static void run8_4x4Impl(const Params& p, int sms, cudaStream_t stream, bool use
   const int totalItemsP8 = (rg4 >> 1) * p.heads * (2 * perRowP8 + 1);
   const int gridP8 = (usePair8 || usePair8_8d) ? std::min(totalItemsP8, sms) : grid;
 #if LF_FL8_4X4_OPT
-  if (p8Rem1 && usePair8) {
+  if (canBalance && p8Rem1 && usePair8) {
     const int kvfSaved = bal.kvFirst;
     bal = computeBalSchedGS(totalItemsP8, gridP8, 2 * perRowP8 - 1, 2);
     bal.kvFirst = kvfSaved;
@@ -4375,7 +4377,7 @@ static void run8_4x4Impl(const Params& p, int sms, cudaStream_t stream, bool use
 #endif
   // (CODEX: the even deal was worked out for --approx up to 448 tokens and never read. 400 tokens on 132 SMs: 25 query tiles on the
   //  busiest block, 22 with it. Longer inputs have 1 to 3% to gain on that block, and nothing showed in the time.)
-  if (LF_FL8_BAL_APPROX && useApprox && !usePair8) {
+  if (canBalance && LF_FL8_BAL_APPROX && useApprox && !usePair8) {
     const int kvfSaved = bal.kvFirst;
     if (LF_FL8_BAL_APPROX > 1 && !balOn) bal = computeBalSched(p.n, p.items, grid);
     bal.kvFirst = kvfSaved;
