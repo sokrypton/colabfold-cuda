@@ -21,6 +21,10 @@
 #if LF_SEER_SM89
 static_assert(LF_SEER_SM89_MAX_N <= 4096, "seer_sm89 itemMask uses uint64_t (<= 64 tiles of 64 tokens)");
 #endif
+// Opt-in warp minimum for stable top-K ties on Ada.
+#ifndef LF_SEER_SM89_MIN_REDUX
+#define LF_SEER_SM89_MIN_REDUX 0
+#endif
 #ifndef LF_SEER_SM89_K
 #define LF_SEER_SM89_K 6
 #endif

@@ -283,6 +283,13 @@ __global__ void __launch_bounds__(64, 6) seerRg4HeadMeanMaskSm89K(
       float rem0 = scoreTile(qt, lane);
       float rem1 = scoreTile(qt, lane + 32);
       for (int sel = 0; sel < kWant; ++sel) {
+#if LF_SEER_SM89_MIN_REDUX
+        float bestV = fmaxf(rem0, rem1);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+          bestV = fmaxf(bestV, __shfl_xor_sync(0xffffffffu, bestV, o));
+        }
+#else
         float bestV = (rem1 > rem0) ? rem1 : rem0;
         int bestI = (rem1 > rem0) ? (lane + 32) : lane;
 #pragma unroll
@@ -291,8 +298,14 @@ __global__ void __launch_bounds__(64, 6) seerRg4HeadMeanMaskSm89K(
           const int oi = __shfl_xor_sync(0xffffffffu, bestI, o);
           if (ov > bestV || (ov == bestV && oi < bestI)) { bestV = ov; bestI = oi; }
         }
+#endif
         if (bestV >= 1e29f) { m = fullM; break; }
         if (bestV <= -1e29f) break;
+#if LF_SEER_SM89_MIN_REDUX
+        // Ties select the lowest tile, including ties between the two lane groups.
+        const int first = rem0 == bestV ? lane : (rem1 == bestV ? lane + 32 : 64);
+        const int bestI = __reduce_min_sync(0xffffffffu, first);
+#endif
         m |= (1ull << bestI);
         if (lane == bestI) rem0 = -1e30f;
         if (lane + 32 == bestI) rem1 = -1e30f;
