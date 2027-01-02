@@ -41,6 +41,17 @@
 #error "LF_MFOLD_GQA_8R must be 0 or 1"
 #endif
 
+#ifndef LF_MFOLD_FFN90
+#define LF_MFOLD_FFN90 0
+#endif
+#if LF_MFOLD_FFN90 != 0 && LF_MFOLD_FFN90 != 1
+#error "LF_MFOLD_FFN90 must be 0 or 1"
+#endif
+
+#if LF_MFOLD_FFN90
+#include "ffn90.cuh"
+#endif
+
 namespace mfold {
 
 struct Config {
@@ -1143,7 +1154,7 @@ __global__ void stashKvK(const float* __restrict__ qkv, float* __restrict__ K, f
   V[dst] = row[(heads + kvHeads) * D + rest];
 }
 
-#if LF_MFOLD_FUSE_F32
+#if LF_MFOLD_FUSE_F32 || LF_MFOLD_FFN90
 // Preserve rmsNormK's per-thread sum order. Cache up to 2048 columns at 256 threads,
 // then reload only the remaining columns from the updated residual.
 __global__ void addRmsNormF32K(float* __restrict__ x, const float* __restrict__ d, float* __restrict__ y,
@@ -1187,7 +1198,9 @@ __global__ void addRmsNormF32K(float* __restrict__ x, const float* __restrict__ 
   }
   for (int c = threadIdx.x + REG_C * blockDim.x; c < C; c += blockDim.x) yr[c] = xr[c] * inv * scale[c];
 }
+#endif
 
+#if LF_MFOLD_FUSE_F32
 // Attention reads only Q from qkv. Each K block owns the corresponding cache slot for both K and V.
 __global__ void qkNormRopeStashF32K(float* __restrict__ qkv, float* __restrict__ K, float* __restrict__ V,
                                     const float* __restrict__ qScale, const float* __restrict__ kScale,
@@ -1247,7 +1260,9 @@ inline void forward(const Config& c, const int* ids, int rows, float* K, float* 
   float* xn = scratch<float>("mfold.xn", (size_t)rows * C);
   float* qkv = scratch<float>("mfold.qkv", (size_t)rows * qkvCols);
   float* ctx = scratch<float>("mfold.ctx", (size_t)rows * c.heads * D);
+#if !LF_MFOLD_FFN90
   float* mlp = scratch<float>("mfold.mlp", (size_t)rows * 2 * c.inter);
+#endif
   float* gate = scratch<float>("mfold.gate", (size_t)rows * c.inter);
   float* proj = scratch<float>("mfold.proj", (size_t)rows * C);
 
@@ -1270,14 +1285,31 @@ inline void forward(const Config& c, const int* ids, int rows, float* K, float* 
   // One thread per component and full warps for the shuffle. Keep the original two warps for D <= 64.
   const unsigned qkThreads = D <= 64 ? 64u : 32u * blocks(D, 32);
   for (int l = 0; l < c.layers; ++l) {
-#if LF_MFOLD_FUSE_F32
+#if LF_MFOLD_FUSE_F32 || LF_MFOLD_FFN90
     if (l == 0) rmsNormK<<<rows, 256, 0, STREAM>>>(x, xn, blockW(l, "attnNorm"), rows, C, c.rmsEps);
 #else
     rmsNormK<<<rows, 256, 0, STREAM>>>(x, xn, blockW(l, "attnNorm"), rows, C, c.rmsEps);
 #endif
+#if LF_MFOLD_FFN90
+    if (!ffn90::tryGemmTn90(xn, blockW(l, "qkv"), qkv, rows, C, qkvCols))
+      gemm(xn, blockW(l, "qkv"), qkv, rows, C, qkvCols);
+#else
     gemm(xn, blockW(l, "qkv"), qkv, rows, C, qkvCols);
+#endif
     dim3 g(rows, c.heads + c.kvHeads);
-#if LF_MFOLD_FUSE_F32
+#if LF_MFOLD_FFN90
+    float* Kl = K + l * layerStride;
+    float* Vl = V + l * layerStride;
+    if (D == 64) {
+      ffn90::qkNormRopeStashWarpD64K<<<rows, 256, 0, STREAM>>>(
+          qkv, Kl, Vl, blockW(l, "qNorm"), blockW(l, "kNorm"), cosSin, c.heads, c.kvHeads, slot0, c.rmsEps);
+    } else {
+      qkNormRopeK<<<g, qkThreads, D * sizeof(float), STREAM>>>(qkv, blockW(l, "qNorm"), blockW(l, "kNorm"), cosSin,
+                                                               rows, c.heads, c.kvHeads, D, c.rmsEps);
+      stashKvK<<<blocks((size_t)rows * c.kvHeads * D), 256, 0, STREAM>>>(qkv, Kl, Vl, rows, c.heads, c.kvHeads, D,
+                                                                         slot0);
+    }
+#elif LF_MFOLD_FUSE_F32
     float* Kl = K + l * layerStride;
     float* Vl = V + l * layerStride;
     qkNormRopeStashF32K<<<g, qkThreads, D * sizeof(float), STREAM>>>(
@@ -1341,14 +1373,32 @@ inline void forward(const Config& c, const int* ids, int rows, float* K, float* 
       attnK<TILE><<<ga, D, shared, STREAM>>>(qkv, Kl, Vl, ctx, limit, own, c.heads, c.kvHeads, D, qkvCols,
                                              c.kvHeads * D, scale);
     }
+#if LF_MFOLD_FFN90
+    if (!ffn90::tryGemmTn90(ctx, blockW(l, "attnOut"), proj, rows, c.heads * D, C))
+      gemm(ctx, blockW(l, "attnOut"), proj, rows, c.heads * D, C);
+#else
     gemm(ctx, blockW(l, "attnOut"), proj, rows, c.heads * D, C);
-#if LF_MFOLD_FUSE_F32
+#endif
+#if LF_MFOLD_FFN90
+    if (FAST && !GEMM16 && (C & 3) == 0 &&
+        (((uintptr_t)x | (uintptr_t)proj | (uintptr_t)xn | (uintptr_t)blockW(l, "ffnNorm")) & 15u) == 0)
+      ffn90::addRmsNormVec4K<<<rows, 256, 0, STREAM>>>(x, proj, xn, blockW(l, "ffnNorm"), C, c.rmsEps);
+    else
+      addRmsNormF32K<<<rows, 256, 0, STREAM>>>(x, proj, xn, blockW(l, "ffnNorm"), C, c.rmsEps);
+#elif LF_MFOLD_FUSE_F32
     addRmsNormF32K<<<rows, 256, 0, STREAM>>>(x, proj, xn, blockW(l, "ffnNorm"), C, c.rmsEps);
 #else
     addK<<<blocks((size_t)rows * C), 256, 0, STREAM>>>(x, proj, (size_t)rows * C);
 
     rmsNormK<<<rows, 256, 0, STREAM>>>(x, xn, blockW(l, "ffnNorm"), rows, C, c.rmsEps);
 #endif
+#if LF_MFOLD_FFN90
+    if (!ffn90::tryMlpUpSwiglu(xn, blockW(l, "mlpUp"), gate, rows, C, c.inter)) {
+      float* mlp = scratch<float>("mfold.mlp", (size_t)rows * 2 * c.inter);
+      gemm(xn, blockW(l, "mlpUp"), mlp, rows, C, 2 * c.inter);
+      swigluK<float><<<blocks((size_t)rows * c.inter), 256, 0, STREAM>>>(mlp, gate, rows, c.inter);
+    }
+#else
     gemm(xn, blockW(l, "mlpUp"), mlp, rows, C, 2 * c.inter);
 #if LF_MFOLD_FUSE_F32
     // Four outputs per vector thread. The scalar fallback uses a grid-stride loop.
@@ -1357,8 +1407,20 @@ inline void forward(const Config& c, const int* ids, int rows, float* K, float* 
 #else
     swigluK<float><<<blocks((size_t)rows * c.inter), 256, 0, STREAM>>>(mlp, gate, rows, c.inter);
 #endif
+#endif
     gemm(gate, blockW(l, "mlpDown"), proj, rows, c.inter, C);
-#if LF_MFOLD_FUSE_F32
+#if LF_MFOLD_FFN90
+    if (l + 1 < c.layers || logits) {
+      const float* norm = l + 1 < c.layers ? blockW(l + 1, "attnNorm") : Wt(c, "finalNorm");
+      if (FAST && !GEMM16 && (C & 3) == 0 &&
+          (((uintptr_t)x | (uintptr_t)proj | (uintptr_t)xn | (uintptr_t)norm) & 15u) == 0)
+        ffn90::addRmsNormVec4K<<<rows, 256, 0, STREAM>>>(x, proj, xn, norm, C, c.rmsEps);
+      else
+        addRmsNormF32K<<<rows, 256, 0, STREAM>>>(x, proj, xn, norm, C, c.rmsEps);
+    } else {
+      addK<<<blocks((size_t)rows * C), 256, 0, STREAM>>>(x, proj, (size_t)rows * C);
+    }
+#elif LF_MFOLD_FUSE_F32
     // The next layer still needs all rows until its K/V cache has been written.
     if (l + 1 < c.layers || logits) {
       const float* norm = l + 1 < c.layers ? blockW(l + 1, "attnNorm") : Wt(c, "finalNorm");
@@ -1371,7 +1433,7 @@ inline void forward(const Config& c, const int* ids, int rows, float* K, float* 
 #endif
   }
   if (logits) {
-#if LF_MFOLD_FUSE_F32
+#if LF_MFOLD_FUSE_F32 || LF_MFOLD_FFN90
     if (c.layers == 0) rmsNormK<<<rows, 256, 0, STREAM>>>(x, xn, Wt(c, "finalNorm"), rows, C, c.rmsEps);
 #else
     rmsNormK<<<rows, 256, 0, STREAM>>>(x, xn, Wt(c, "finalNorm"), rows, C, c.rmsEps);
