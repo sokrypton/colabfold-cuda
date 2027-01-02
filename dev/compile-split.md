@@ -20,7 +20,7 @@ kshard4_tu.cu  includes af3.cu LF_KSHARD=4    bodies guarded by LF_OWN(4)
 kshard5_tu.cu  includes af3.cu LF_KSHARD=5    bodies guarded by LF_OWN(5)
 kshard6_tu.cu  includes af3.cu LF_KSHARD=6    bodies guarded by LF_OWN(0)
 kshard7_tu.cu  LF_DIFF_OWNER=1                diffusion and sampler kernels
-kshard8_tu.cu  LF_OFOLD_SHARD=8               OFold pair fusion and diffusion AdaLN
+kshard8_tu.cu  LF_OFOLD_SHARD=8               OFold group 0, pair fusion and diffusion AdaLN
 kshard9_tu.cu  LF_OFOLD_SHARD=9               OFold dense linear and mixture of experts
 ```
 
@@ -108,8 +108,9 @@ the regular and wide copies under `.kcut/v1` and `.kcut/v1w` respectively.
 
 For incremental and `fastcc` builds, [device_cut.py](device_cut.py) also prepares
 a copy for eligible host drivers, omitting device definitions. A kernel-only
-edit can then leave the host object unchanged. The OFold driver still compiles
-private kernels, so it uses the original source.
+edit can then leave the host object unchanged. This also applies to the
+[OFold driver](../af3/src/ofold_driver_tu.cu). Worker 8 compiles its device
+definitions from the original headers.
 
 ### Regular and wide AF3 builds
 
@@ -266,9 +267,16 @@ In a program with numbered workers that leaves `LF_DIFF_OWNER` undefined,
 
 [Worker 8](../af3/src/kshard8_tu.cu) and [worker 9](../af3/src/kshard9_tu.cu)
 both set `LF_KSHARD=-1`. The [OFold selector](../af3/src/ofold_moe_flags.h)
-uses `LF_OFOLD_SHARD` instead. Its value is 8 or 9 in these workers and 0 in
-the separate OFold driver, which owns private kernels such as `nfpK`.
-An independent consumer without the selector sees all three sets of bodies.
+uses `LF_OFOLD_SHARD` instead. Each worker includes
+[ofold_driver_tu.cu](../af3/src/ofold_driver_tu.cu) with its own number.
+That file sets `LF_OFOLD_ZERO_PART=8`, so worker 8 compiles the bodies under
+`LF_OFOLD_OWN(0)` alongside its own. Worker 9 keeps the linear and mixture
+of experts kernels.
+
+For example, [nfpK](../af3/src/ofold_net3.cuh) still has the group 0 guard.
+Look for its device code in worker 8. The driver keeps `LF_OFOLD_SHARD=0`
+and owns the host entry point and precision setup. An independent consumer
+without a shard selector still sees all three sets of bodies.
 
 ### Cold builds with 16 CPUs
 
