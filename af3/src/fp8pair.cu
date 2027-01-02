@@ -187,7 +187,8 @@ __global__ void __launch_bounds__(128, 6) repackSmpToBiasWgK(
     uint32_t* __restrict__ negInfMaskA,
     uint32_t* __restrict__ badHead,
     int N, int tiles,
-    uint32_t* __restrict__ biasWgU32B = nullptr, uint32_t* __restrict__ negInfMaskB = nullptr) {     // (#1269 TEST: grid.z = 2 packs phase 1 into the B buffers)
+    uint32_t* __restrict__ biasWgU32B = nullptr, uint32_t* __restrict__ negInfMaskB = nullptr,     // (#1269 TEST: grid.z = 2 packs phase 1 into the B buffers)
+    float* __restrict__ dTrunkTileMass = nullptr, float* __restrict__ dTrunkTileEnt = nullptr) {
 #if SPSW_SM90
   const int kt = (int)blockIdx.x, h = (int)blockIdx.y, ph = (int)blockIdx.z;
   uint32_t* const biasWgU32 = ph ? biasWgU32B : biasWgU32A;
@@ -199,6 +200,10 @@ __global__ void __launch_bounds__(128, 6) repackSmpToBiasWgK(
 
   __shared__ uint32_t sNegInf[128];
   sNegInf[tid] = 0u;
+  if (kt == 0 && h == 0 && ph == 0 && dTrunkTileMass) {
+    for (int i = tid; i < 32 * 32; i += 128) dTrunkTileMass[i] = 0.f;
+    if (dTrunkTileEnt && tid < 32) dTrunkTileEnt[tid] = 0.f;
+  }
   if (kt == 0 && ph == 0) {
     __shared__ uint32_t sBH;
     if (tid == 0) sBH = 0u;
@@ -265,6 +270,16 @@ struct SpXcTable { uint32_t cross[32]; uint32_t inter[32]; };     // (inter[t]: 
 static thread_local SpXcTable gXcTbl = {};
 static thread_local int gXcKeep = 0;
 static thread_local int gXcActive = 0;
+struct SpEntCfg {
+  int mode = 0;       // 0=stock (byte-exact), 1=perplexity on pooled myP, 2=per-(hf,q) perplexity union
+  float gamma = 0.30f;
+  float eps = -1.0f;  // <0 disables mass floor guard; >=0 enforces kept >= 1-eps
+  int flags = 0;      // bit0: noShAll (bypass shAll blanket-dense), bit1: maxPool (for fallback ranking)
+};
+static thread_local const float* gLastTrunkTileMass = nullptr;
+static thread_local const float* gLastTrunkTileEnt = nullptr;
+static thread_local int gLastTrunkTiles = 0;
+static thread_local bool gExportTrunk = false;
 
 template <bool IS8, bool KSPEC, bool OPT = false>
 __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
@@ -278,7 +293,10 @@ __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
     int itemKind, int spDiag, int minKeep,
     uint32_t shKey, uint32_t shAll, int poolPct, int thrPct, float massFloor,
     const uint4* __restrict__ biasWg2 = nullptr, const uint32_t* __restrict__ negInfMask2 = nullptr, int nr = 1,
-    SpXcTable xcTbl = {}, int xcArg = 0) {
+    SpXcTable xcTbl = {}, int xcArg = 0,
+    SpEntCfg entCfg = {},
+    float* __restrict__ dTrunkTileMass = nullptr,
+    float* __restrict__ dTrunkTileEnt = nullptr) {
 #if SPSW_SM90
   const int tid  = (int)threadIdx.x;
   const int wg   = tid >> 7;      // 0 = hf0, 1 = hf1
@@ -603,6 +621,25 @@ __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
     }
     __syncthreads();
   }
+  if (dTrunkTileMass && (g8 & 7) == 0) {
+    for (int qt = warp; qt < tiles; qt += 8) {
+      if (lane < tiles) {
+        float pm = sAcc[0][qt][lane];
+        if (nLiveHf == 2) pm = fmaxf(pm, sAcc[1][qt][lane]);
+        if (pm > 1e-4f)
+          atomicMax(reinterpret_cast<unsigned int*>(dTrunkTileMass + qt * 32 + lane), __float_as_uint(pm));
+      }
+      if (dTrunkTileEnt) {
+        const float p0 = (lane < tiles) ? sAcc[0][qt][lane] : 0.f;
+        const float ps = wsum32(p0);
+        const float pn = (ps > 0.f) ? (p0 / ps) : 0.f;
+        const float ht = (lane < tiles && pn > 1e-12f) ? (-pn * log2f(pn)) : 0.f;
+        const float hval = wsum32(ht);
+        if (lane == 0 && hval > 0.f)
+          atomicMax(reinterpret_cast<unsigned int*>(dTrunkTileEnt + qt), __float_as_uint(hval));
+      }
+    }
+  }
 
   const float thr = 0.01f * (float)thrPct;
   const bool forceDense = (sBad != 0u) || (massFloor >= 1.f);
@@ -613,6 +650,88 @@ __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
     const uint32_t itemQ = ((1u << width) - 1u) << start;
     const float massFloorI = (interFloor > massFloor && (interM & itemQ & fullM) != 0u) ? interFloor : massFloor;
     if (forceDense || all || (interFloor >= 1.f && massFloorI >= 1.f)) return fullM;
+    if (entCfg.mode == 1) {
+      // Mode 1: self-consistent Shannon perplexity cutoff on pooled myP: p_t * N_eff >= gamma
+      const float pSum = wsum32(myP);
+      const float p = (pSum > 0.f) ? (myP / pSum) : ((lane < tiles) ? (1.f / (float)tiles) : 0.f);
+      const float hTerm = (lane < tiles && p > 1e-12f) ? (-p * log2f(p)) : 0.f;
+      const float H = wsum32(hTerm);
+      const float nEff = fminf((float)tiles, fmaxf(1.f, exp2f(H)));
+      uint32_t m = (fMask & fullM) | (__ballot_sync(~0u, lane < tiles && p * nEff >= entCfg.gamma) & fullM);
+      const uint32_t xcAvail = (xcKeep > 0) ? (xcMask & ~fMask & fullM) : 0u;
+      const float xcMul = (xcKeep > 0 && ((xcAvail >> lane) & 1u) != 0u) ? (1.f + 0.5f * (float)xcKeep) : 1.f;
+      const float rankP = p * xcMul;
+      const float effFloor = (entCfg.eps >= 0.f) ? fmaxf(0.f, 1.f - entCfg.eps) : 0.f;
+      float kept = wsum32(((lane < tiles) && (((m >> lane) & 1u) != 0u)) ? p : 0.f);
+      while ((kept < effFloor || __popc(m) < 3) && m != fullM) {
+        const bool av = (lane < tiles) && (((m >> lane) & 1u) == 0u);
+        const uint32_t cu = (av && rankP > 0.f) ? __float_as_uint(rankP) : 0u;
+        uint32_t bu;
+        asm("redux.sync.max.u32 %0, %1, 0xffffffff;\n" : "=r"(bu) : "r"(cu));
+        const uint32_t tie = __ballot_sync(~0u, av && cu == bu);
+        if (!tie) break;
+        const int pick = __ffs((int)tie) - 1;
+        const float trueV = __shfl_sync(~0u, p, pick);
+        m |= (1u << pick);
+        if (trueV > 0.f) kept += trueV;
+      }
+      if (__popc(m) < 3) m = (m | 7u) & fullM;
+      return m & fullM;
+    }
+    if (entCfg.mode == 2) {
+      // Mode 2: per-(hf, q) perplexity union over sAcc (already pooled by poolPct; enforces min 3 tiles, optional AF3_FL_SP_ENT_EPS mass floor)
+      uint32_t m = fMask & fullM;
+      const int hf0 = (halfId < 0) ? 0 : halfId;
+      const int hf1 = (halfId < 0) ? nLiveHf : (halfId + 1);
+      const uint32_t xcAvail = (xcKeep > 0) ? (xcMask & ~fMask & fullM) : 0u;
+      const float xcMul = (xcKeep > 0 && ((xcAvail >> lane) & 1u) != 0u) ? (1.f + 0.5f * (float)xcKeep) : 1.f;
+      const float effFloor = (entCfg.eps >= 0.f) ? fmaxf(0.f, 1.f - entCfg.eps) : -1.f;
+      float pPool = 0.f;
+      const bool useMax = (entCfg.flags & 2) != 0;
+      for (int hf = hf0; hf < hf1; ++hf) {
+        for (int q = start; q < start + width && q < tiles; ++q) {
+          float p = (lane < tiles) ? sAcc[hf][q][lane] : 0.f;
+          const float ps = wsum32(p);
+          p = (ps > 0.f) ? (p / ps) : ((lane < tiles) ? (1.f / (float)tiles) : 0.f);
+          pPool = useMax ? fmaxf(pPool, p) : (pPool + p);
+          const float hTerm = (lane < tiles && p > 1e-12f) ? (-p * log2f(p)) : 0.f;
+          const float H = wsum32(hTerm);
+          const float nEff = fminf((float)tiles, fmaxf(1.f, exp2f(H)));
+          uint32_t mq = (fMask & fullM) | (__ballot_sync(~0u, lane < tiles && p * nEff >= entCfg.gamma) & fullM);
+          if (effFloor >= 0.f) {
+            float keptQ = wsum32(((lane < tiles) && (((mq >> lane) & 1u) != 0u)) ? p : 0.f);
+            const float rankQ = p * xcMul;
+            while (keptQ < effFloor && mq != fullM) {
+              const bool av = (lane < tiles) && (((mq >> lane) & 1u) == 0u);
+              const uint32_t cu = (av && rankQ > 0.f) ? __float_as_uint(rankQ) : 0u;
+              uint32_t bu;
+              asm("redux.sync.max.u32 %0, %1, 0xffffffff;\n" : "=r"(bu) : "r"(cu));
+              const uint32_t tie = __ballot_sync(~0u, av && cu == bu);
+              if (!tie) break;
+              const int pick = __ffs((int)tie) - 1;
+              const float trueV = __shfl_sync(~0u, p, pick);
+              mq |= (1u << pick);
+              if (trueV > 0.f) keptQ += trueV;
+            }
+          }
+          m |= mq;
+        }
+      }
+      // Guarantee min 3 tiles using pooled/max-pooled fallback ranking
+      const float rankP = pPool * xcMul;
+      while (__popc(m) < 3 && m != fullM) {
+        const bool av = (lane < tiles) && (((m >> lane) & 1u) == 0u);
+        const uint32_t cu = (av && rankP > 0.f) ? __float_as_uint(rankP) : 0u;
+        uint32_t bu;
+        asm("redux.sync.max.u32 %0, %1, 0xffffffff;\n" : "=r"(bu) : "r"(cu));
+        const uint32_t tie = __ballot_sync(~0u, av && cu == bu);
+        if (!tie) break;
+        const int pick = __ffs((int)tie) - 1;
+        m |= (1u << pick);
+      }
+      if (__popc(m) < 3) m = (m | 7u) & fullM;
+      return m & fullM;
+    }
     const float pSum = wsum32(myP);
     myP = (pSum > 0.f) ? (myP / pSum) : ((lane < tiles) ? (1.f / (float)tiles) : 0.f);
     uint32_t m = fMask & fullM;
@@ -683,7 +802,7 @@ __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
       if (spDiag & 4) { if (q > 0) fBase |= (1u << (q - 1)); if (q + 1 < tiles) fBase |= (1u << (q + 1)); }
     }
     const uint32_t rBits = (1u << ((8 * g8) >> 6)) | ((8 * g8 + 4 < N) ? (1u << ((8 * g8 + 4) >> 6)) : 0u);
-    const bool all = ((qBits | rBits) & shAll) != 0u;
+    const bool all = (entCfg.mode > 0 && (entCfg.flags & 1)) ? false : (((qBits | rBits) & shAll) != 0u);
     if (forceLast) fBase |= (1u << (tiles - 1));
     if ((((N - 1) % 64) + 1) <= 48 && (spDiag & 96) == 96) {     // (#1270 guard, ChatGPT)
       float tlI = 0.f;
@@ -759,6 +878,8 @@ struct SoftWgState {
   uint4* dBiasWg2 = nullptr;
   uint32_t* dNegInfMask2 = nullptr;
   uint32_t* dBadHead = nullptr;
+  float* dTrunkTileMass = nullptr;
+  float* dTrunkTileEnt = nullptr;
 
   bool ensureAlloc(cudaStream_t stream) {
     if (inited) return true;
@@ -775,6 +896,8 @@ struct SoftWgState {
       if (dBadHead) { (void)cudaFree(dBadHead); dBadHead = nullptr; }
       if (dBiasWg2) { (void)cudaFree(dBiasWg2); dBiasWg2 = nullptr; }
       if (dNegInfMask2) { (void)cudaFree(dNegInfMask2); dNegInfMask2 = nullptr; }
+      if (dTrunkTileMass) { (void)cudaFree(dTrunkTileMass); dTrunkTileMass = nullptr; }
+      if (dTrunkTileEnt) { (void)cudaFree(dTrunkTileEnt); dTrunkTileEnt = nullptr; }
       (void)cudaGetLastError();
       return false;
     };
@@ -788,6 +911,37 @@ struct SoftWgState {
     if (cudaMalloc(&dNegInfMask2, maskBytes) != cudaSuccess) return fail();
     if (cudaMemsetAsync(dNegInfMask2, 0, maskBytes, stream) != cudaSuccess) return fail();
     inited = true;
+    return true;
+  }
+  bool ensureTrunkExport(cudaStream_t stream) {
+    if (dTrunkTileMass && dTrunkTileEnt) return true;
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    if (!dTrunkTileMass) {
+      if (cudaMalloc(&dTrunkTileMass, 32u * 32u * sizeof(float)) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+      }
+      if (cudaMemsetAsync(dTrunkTileMass, 0, 32u * 32u * sizeof(float), stream) != cudaSuccess) {
+        (void)cudaFree(dTrunkTileMass); dTrunkTileMass = nullptr;
+        (void)cudaGetLastError();
+        return false;
+      }
+    }
+    if (!dTrunkTileEnt) {
+      if (cudaMalloc(&dTrunkTileEnt, 32u * sizeof(float)) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+      }
+      if (cudaMemsetAsync(dTrunkTileEnt, 0, 32u * sizeof(float), stream) != cudaSuccess) {
+        (void)cudaFree(dTrunkTileEnt); dTrunkTileEnt = nullptr;
+        (void)cudaGetLastError();
+        return false;
+      }
+    }
     return true;
   }
 };
@@ -807,6 +961,10 @@ extern "C" void spSoftSetXcMasks(const uint32_t* crossMasks, int xcKeep) {
 extern "C" void spSoftSetXcActive(int xcKeep) {
   spsw::gXcActive = xcKeep;
 }
+extern "C" const float* spSoftGetTrunkTileMass() { return spsw::gLastTrunkTileMass; }
+extern "C" const float* spSoftGetTrunkTileEnt()  { return spsw::gLastTrunkTileEnt; }
+extern "C" int spSoftGetTrunkTiles()             { return spsw::gLastTrunkTiles; }
+extern "C" void spSoftSetTrunkExport(bool on)    { spsw::gExportTrunk = on; }
 
 extern "C" bool spSoftWgmmaSelect(
     const void* smpPtr,
@@ -860,10 +1018,44 @@ extern "C" bool spSoftWgmmaSelect(
   const int effMinKeep = (minKeep > 3) ? minKeep : 3;
 
   const bool two = nr == 2, stg = two && stag != 0;     // (fable #1269 TEST)
+  static const int rawEntMode = getenv("AF3_FL_SP_ENT") ? atoi(getenv("AF3_FL_SP_ENT")) : 0;
+  static const int entMode = (rawEntMode == 1 || rawEntMode == 2) ? rawEntMode : 0;
+  static const float entGamma = getenv("AF3_FL_SP_ENT_GAMMA")
+      ? (float)atof(getenv("AF3_FL_SP_ENT_GAMMA"))
+      : ((entMode == 2) ? 0.40f : 0.30f);
+  static const float entEps = []() -> float {
+    const char* e = getenv("AF3_FL_SP_ENT_EPS");
+    if (!e || !*e) return -1.0f;
+    char* end = nullptr;
+    const float v = strtof(e, &end);
+    return (end != e && *end == ' ' && v >= 0.f && v <= 1.f) ? v : -1.0f;
+  }();
+  static const int entNoShAll = getenv("AF3_FL_SP_ENT_NO_SHALL")
+      ? (atoi(getenv("AF3_FL_SP_ENT_NO_SHALL")) ? 1 : 0)
+      : ((entMode == 2) ? 1 : 0);
+  static const int entMaxPool = (getenv("AF3_FL_SP_ENT_MAXPOOL") && atoi(getenv("AF3_FL_SP_ENT_MAXPOOL"))) ? 2 : 0;
+  static const bool envExport = getenv("AF3_FL_SP_EXPORT") && atoi(getenv("AF3_FL_SP_EXPORT")) != 0;
+  const bool wantExport = (entMode > 0) || spsw::gExportTrunk || envExport;
+  float* dMass = nullptr;
+  float* dEnt = nullptr;
+  if (wantExport && st[dev].ensureTrunkExport(stream)) {
+    dMass = st[dev].dTrunkTileMass;
+    dEnt = st[dev].dTrunkTileEnt;
+    spsw::gLastTrunkTileMass = dMass;
+    spsw::gLastTrunkTileEnt = dEnt;
+    spsw::gLastTrunkTiles = tiles;
+  } else {
+    spsw::gLastTrunkTileMass = nullptr;
+    spsw::gLastTrunkTileEnt = nullptr;
+    spsw::gLastTrunkTiles = 0;
+  }
+  const spsw::SpEntCfg entCfg{entMode, entGamma, entEps, (entMode > 0) ? (entNoShAll | entMaxPool) : 0};
+
   spsw::repackSmpToBiasWgK<<<dim3((unsigned)tiles, (unsigned)heads, stg ? 2u : 1u), 128, 0, stream>>>(
       static_cast<const half*>(smpPtr), biasBadG,
       reinterpret_cast<uint32_t*>(st[dev].dBiasWg), st[dev].dNegInfMask, st[dev].dBadHead, n, tiles,
-      reinterpret_cast<uint32_t*>(st[dev].dBiasWg2), st[dev].dNegInfMask2);
+      reinterpret_cast<uint32_t*>(st[dev].dBiasWg2), st[dev].dNegInfMask2,
+      dMass, dEnt);
   const uint4* b2 = stg ? st[dev].dBiasWg2 : nullptr; const uint32_t* m2 = stg ? st[dev].dNegInfMask2 : nullptr; const int nrK = two ? 2 : 1;
 
   static const bool spswOpt = !(getenv("AF3_SPSW_OPT") && !atoi(getenv("AF3_SPSW_OPT")));
@@ -874,26 +1066,31 @@ extern "C" bool spSoftWgmmaSelect(
     if (spswOpt) {
       spsw::spSoftWgmma2WgFusedK<true, true, true><<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
           qU8, kPtr, st[dev].dBiasWg, st[dev].dNegInfMask, st[dev].dBadHead, spBuf, qLayout, kT, kvRg4, heads, n, tiles,
-          itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor, b2, m2, nrK, xcT, xcK);
+          itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor, b2, m2, nrK, xcT, xcK,
+          entCfg, dMass, dEnt);
     } else {
       spsw::spSoftWgmma2WgFusedK<true, true><<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
           qU8, kPtr, st[dev].dBiasWg, st[dev].dNegInfMask, st[dev].dBadHead, spBuf, qLayout, kT, kvRg4, heads, n, tiles,
-          itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor, b2, m2, nrK, xcT, xcK);
+          itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor, b2, m2, nrK, xcT, xcK,
+          entCfg, dMass, dEnt);
     }
   } else if (kSpec) {
     if (spswOpt) {
       spsw::spSoftWgmma2WgFusedK<false, true, true><<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
           qU8, kPtr, st[dev].dBiasWg, st[dev].dNegInfMask, st[dev].dBadHead, spBuf, qLayout, kT, kvRg4, heads, n, tiles,
-          itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor, b2, m2, nrK, spsw::SpXcTable{}, 0);
+          itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor, b2, m2, nrK, spsw::SpXcTable{}, 0,
+          entCfg, dMass, dEnt);
     } else {
       spsw::spSoftWgmma2WgFusedK<false, true><<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
           qU8, kPtr, st[dev].dBiasWg, st[dev].dNegInfMask, st[dev].dBadHead, spBuf, qLayout, kT, kvRg4, heads, n, tiles,
-          itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor, b2, m2, nrK, spsw::SpXcTable{}, 0);
+          itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor, b2, m2, nrK, spsw::SpXcTable{}, 0,
+          entCfg, dMass, dEnt);
     }
   } else {
     spsw::spSoftWgmma2WgFusedK<false, false><<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
         qU8, kPtr, st[dev].dBiasWg, st[dev].dNegInfMask, st[dev].dBadHead, spBuf, qLayout, kT, kvRg4, heads, n, tiles,
-        itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor, b2, m2, nrK, spsw::SpXcTable{}, 0);
+        itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor, b2, m2, nrK, spsw::SpXcTable{}, 0,
+        entCfg, dMass, dEnt);
   }
   return true;
 }
