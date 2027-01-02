@@ -4124,7 +4124,7 @@ inline bool strip192GenPlan(int M, int sms, int& strips, int& k192, int& k128, i
   const int R = (S + 191) / 192;
   k128 = std::min(R, (192 * R - S) / 64);
   k192 = R - k128;
-  if (k192 < 1 || k128 < 1) return false;
+  if (k192 < 1 || k192 > 3 || k128 < 1) return false;    // (four strips of 192 were slower at 1,840 tokens)
   stripH = k192 * 192 + k128 * 128;
   return true;
 }
